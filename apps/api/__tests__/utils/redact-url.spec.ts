@@ -261,6 +261,21 @@ describe('redactSensitiveQueryParams', () => {
         forbidden: ['FRAG_SECRET'],
         required: ['apiKey=[REDACTED]'],
       },
+      {
+        url: '/events?next=apiKey%253DMARKER%26return%3D%252Fstream%253Ftoken%253DOTHER&token=OUTER',
+        forbidden: ['MARKER', 'OTHER', 'OUTER'],
+        required: ['[REDACTED]'],
+      },
+      {
+        url: '/events?next=%2Fstream%3FapiKey%3DINNER%26q%3Drock%2526roll&token=OUTER',
+        forbidden: ['INNER', 'OUTER'],
+        required: ['[REDACTED]'],
+      },
+      {
+        url: `/${'?a'.repeat(32000)}?apiKey=LINEAR_SECRET&other=ok`,
+        forbidden: ['LINEAR_SECRET'],
+        required: ['apiKey=[REDACTED]', 'other=ok'],
+      },
     ];
 
     for (const c of cases) {
@@ -315,6 +330,8 @@ describe('redactSensitiveQueryParams', () => {
       '/events?next=/stream?apiKey=foo%26INNER&token=OUTER',
       '/events?next=/stream?apiKey=foo%23INNER&token=OUTER',
       '/events?next=/stream?flag?apiKey=INNER&token=OUTER',
+      '/events?next=apiKey%253DMARKER%26return%3D%252Fstream%253Ftoken%253DOTHER&token=OUTER',
+      '/events?next=%2Fstream%3FapiKey%3DINNER%26q%3Drock%2526roll&token=OUTER',
     ]) {
       logSpy.mockClear();
       let finishCb: (() => void) | undefined;
@@ -332,14 +349,24 @@ describe('redactSensitiveQueryParams', () => {
       const mwLogged = logSpy.mock.calls[0]?.[0] as string;
       expect(mwLogged).not.toContain('INNER');
       expect(mwLogged).not.toContain('OUTER');
-      if (url.includes('Bearer')) {
-        expect(mwLogged).not.toContain('Bearer');
-      }
-      if (url.includes('foo')) {
-        expect(mwLogged).not.toContain('foo');
+      for (const secret of ['Bearer', 'foo', 'MARKER', 'OTHER']) {
+        if (url.includes(secret)) {
+          expect(mwLogged).not.toContain(secret);
+        }
       }
       expect(mwLogged).toContain('[REDACTED]');
     }
+
+    // Preserve unaffected nested query value encoding (q=rock&roll must not split into roll param).
+    const preserved = redactSensitiveQueryParams(
+      '/events?next=%2Fstream%3FapiKey%3DINNER%26q%3Drock%2526roll&token=OUTER',
+    );
+    const outerParsed = new URL(preserved, 'http://localhost');
+    const innerNext = outerParsed.searchParams.get('next');
+    expect(innerNext).not.toBeNull();
+    const innerParsed = new URL(innerNext!, 'http://localhost');
+    expect(innerParsed.searchParams.get('q')).toBe('rock&roll');
+    expect(innerParsed.searchParams.has('roll')).toBe(false);
   });
 
   it('redacts sensitive params in nested exception arrays/objects and generic Error messages', () => {
