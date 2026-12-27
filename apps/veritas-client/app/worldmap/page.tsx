@@ -7,6 +7,8 @@ import type { EventFilters } from '../../components/nerv/event-filter-panel';
 import { EventFilterPanel } from '../../components/nerv/event-filter-panel';
 import { NervStatus } from '../../components/nerv/nerv-status';
 import { NervTicker } from '../../components/nerv/nerv-ticker';
+import { VesselDetailFlyout } from '../../components/nerv/vessel-detail-flyout';
+import { fetchCapabilities, fetchMaritimeVessels, type VesselRecord } from '../../lib/api';
 import {
   EVENT_COLORS,
   type EventCategory,
@@ -14,6 +16,7 @@ import {
   type GlobalEvent,
 } from '../../lib/global-event.types';
 import { useEventStream } from '../../lib/use-event-stream';
+import { VESSEL_COLORS } from '../../lib/vessel-globe-math';
 
 const CATEGORY_CHIPS: ReadonlyArray<{ key: EventCategory; label: string }> = [
   { key: 'environmental', label: 'ENV' },
@@ -39,6 +42,8 @@ const TIME_RANGE_MS: Record<string, number> = {
 
 const ALL_CATEGORIES = new Set<EventCategory>(['environmental', 'political', 'economic', 'media', 'maritime']);
 const ALL_SEVERITIES = new Set<EventSeverity>(['low', 'medium', 'high', 'critical']);
+const VESSEL_POLL_MS = 60_000;
+const EMPTY_VESSELS: VesselRecord[] = [];
 
 function isWorldMapEvent(event: GlobalEvent): boolean {
   if (event.source === 'CoinGecko') return false;
@@ -54,6 +59,15 @@ function isWorldMapEvent(event: GlobalEvent): boolean {
 export default function WorldMapPage() {
   const { events, connected, error } = useEventStream();
   const [selectedEvent, setSelectedEvent] = useState<GlobalEvent | null>(null);
+  const [selectedVessel, setSelectedVessel] = useState<VesselRecord | null>(null);
+  const [maritimeStatus, setMaritimeStatus] = useState<'loading' | 'available' | 'unavailable'>(
+    'loading',
+  );
+  const [maritimeSource, setMaritimeSource] = useState('AISStream');
+  const [showVessels, setShowVessels] = useState(false);
+  const [vessels, setVessels] = useState<VesselRecord[]>([]);
+  const [vesselsLoading, setVesselsLoading] = useState(false);
+  const [vesselsError, setVesselsError] = useState<string | null>(null);
   const [filters, setFilters] = useState<EventFilters>({
     categories: new Set(ALL_CATEGORIES),
     severities: new Set(ALL_SEVERITIES),
@@ -61,6 +75,80 @@ export default function WorldMapPage() {
   });
   const [search, setSearch] = useState('');
   const [focus, setFocus] = useState<{ lat: number; lng: number } | null>(null);
+
+  // Check deployment capabilities before exposing live vessel telemetry.
+  useEffect(() => {
+    const controller = new AbortController();
+    fetchCapabilities({ signal: controller.signal })
+      .then((caps) => {
+        if (controller.signal.aborted) return;
+        const vesselCaps = caps.maritime?.vessels;
+        if (vesselCaps?.source) {
+          setMaritimeSource(vesselCaps.source);
+        }
+        setMaritimeStatus(vesselCaps?.available === true ? 'available' : 'unavailable');
+      })
+      .catch(() => {
+        if (controller.signal.aborted) return;
+        setMaritimeStatus('unavailable');
+      });
+    return () => {
+      controller.abort();
+    };
+  }, []);
+
+  // Poll /api/maritime/vessels only when capability is live and user toggles it on.
+  useEffect(() => {
+    if (!showVessels || maritimeStatus !== 'available') {
+      setVessels([]);
+      setVesselsLoading(false);
+      setVesselsError(null);
+      setSelectedVessel(null);
+      return undefined;
+    }
+
+    let cancelled = false;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    let activeController: AbortController | null = null;
+
+    const poll = async () => {
+      if (cancelled) return;
+      activeController = new AbortController();
+      setVesselsLoading(true);
+      try {
+        const res = await fetchMaritimeVessels(500, activeController.signal);
+        if (cancelled) return;
+        if (!res.available) {
+          setMaritimeStatus('unavailable');
+          setShowVessels(false);
+          setVessels([]);
+          setSelectedVessel(null);
+          setVesselsError(null);
+          setVesselsLoading(false);
+          return;
+        }
+        setVessels(res.vessels);
+        setVesselsError(null);
+      } catch (err) {
+        if (cancelled || activeController.signal.aborted) return;
+        const message = err instanceof Error ? err.message : 'Failed to load vessels';
+        setVesselsError(`Vessels: ${message}`);
+      } finally {
+        if (!cancelled) {
+          setVesselsLoading(false);
+          timer = setTimeout(poll, VESSEL_POLL_MS);
+        }
+      }
+    };
+
+    poll();
+
+    return () => {
+      cancelled = true;
+      if (timer) clearTimeout(timer);
+      activeController?.abort();
+    };
+  }, [showVessels, maritimeStatus]);
 
   // Fly-to handoff from the tactical map (?lat=&lng=). Read from
   // window.location instead of useSearchParams to avoid a Suspense boundary.
@@ -151,13 +239,22 @@ export default function WorldMapPage() {
   }, [filteredEvents]);
 
   const handleEventClick = useCallback((event: GlobalEvent) => {
+    setSelectedVessel(null);
     setSelectedEvent(event);
+  }, []);
+
+  const handleVesselClick = useCallback((vessel: VesselRecord) => {
+    setSelectedEvent(null);
+    setSelectedVessel(vessel);
   }, []);
 
   const handleTickerClick = useCallback(
     (id: string) => {
       const ev = events.find((event) => event.id === id);
-      if (ev) setSelectedEvent(ev);
+      if (ev) {
+        setSelectedVessel(null);
+        setSelectedEvent(ev);
+      }
     },
     [events],
   );
@@ -174,6 +271,8 @@ export default function WorldMapPage() {
           <EventGlobe
             events={filteredEvents}
             onEventClick={handleEventClick}
+            vessels={showVessels ? vessels : EMPTY_VESSELS}
+            onVesselClick={handleVesselClick}
             focusLocation={focus}
           />
 
@@ -185,6 +284,32 @@ export default function WorldMapPage() {
             <div className="text-[12px] font-mono text-nerv-orange tabular-nums">
               {filteredEvents.length} EVENTS TRACKED
             </div>
+            {showVessels && (
+              <div className="mt-1 space-y-0.5">
+                <div
+                  className="text-[11px] font-mono tabular-nums"
+                  style={{ color: VESSEL_COLORS.cargo }}
+                >
+                  {vessels.length} VESSELS LIVE
+                </div>
+                <div className="flex items-center gap-2 text-[10px] font-mono uppercase tracking-wider text-nerv-text-muted">
+                  <span className="flex items-center gap-1">
+                    <span
+                      className="inline-block h-1.5 w-1.5 rounded-full"
+                      style={{ background: VESSEL_COLORS.cargo }}
+                    />
+                    Cargo
+                  </span>
+                  <span className="flex items-center gap-1">
+                    <span
+                      className="inline-block h-1.5 w-1.5 rounded-full"
+                      style={{ background: VESSEL_COLORS.tanker }}
+                    />
+                    Tanker
+                  </span>
+                </div>
+              </div>
+            )}
           </div>
 
           {/* Search (fly-to) + category chips */}
@@ -249,6 +374,45 @@ export default function WorldMapPage() {
                   </button>
                 );
               })}
+              <span className="h-4 w-px bg-nerv-border/70 mx-0.5" aria-hidden="true" />
+              <button
+                type="button"
+                disabled={maritimeStatus !== 'available'}
+                aria-pressed={maritimeStatus === 'available' ? showVessels : false}
+                title={
+                  maritimeStatus === 'available'
+                    ? `Toggle live vessel positions (${maritimeSource})`
+                    : 'Live vessels unavailable — configure AISSTREAM_API_KEY'
+                }
+                onClick={() => setShowVessels((prev) => !prev)}
+                className={`flex items-center gap-1.5 rounded-sm border px-2 py-1 text-[10px] font-mono uppercase tracking-wider transition-colors ${
+                  maritimeStatus !== 'available'
+                    ? 'border-nerv-border/30 bg-nerv-bg-panel/30 text-nerv-text-muted/50 cursor-not-allowed'
+                    : showVessels
+                      ? 'border-[#00E5FF]/60 bg-nerv-bg-panel/90 text-nerv-text'
+                      : 'border-nerv-border/40 bg-nerv-bg-panel/40 text-nerv-text-muted/70 hover:text-nerv-text'
+                }`}
+              >
+                <span
+                  className="inline-block h-2 w-2 rounded-full"
+                  style={{
+                    background: VESSEL_COLORS.cargo,
+                    opacity: maritimeStatus === 'available' && showVessels ? 1 : 0.3,
+                  }}
+                />
+                VESSELS
+                <span className="tabular-nums opacity-70">
+                  {maritimeStatus === 'loading'
+                    ? '...'
+                    : maritimeStatus === 'unavailable'
+                      ? 'OFF'
+                      : showVessels
+                        ? vesselsLoading && vessels.length === 0
+                          ? '...'
+                          : vessels.length
+                        : 'OFF'}
+                </span>
+              </button>
             </div>
           </div>
 
@@ -260,21 +424,30 @@ export default function WorldMapPage() {
             </span>
           </div>
 
-          {/* Connection error banner */}
-          {error && (
-            <div className="absolute top-10 right-3 z-10">
-              <div className="px-2.5 py-1.5 bg-nerv-red/10 border border-nerv-red/30 rounded-sm">
-                <span className="text-[11px] font-mono text-nerv-red">{error}</span>
-              </div>
+          {/* Connection & overlay error banners */}
+          {(error || vesselsError) && (
+            <div className="absolute top-10 right-3 z-10 flex flex-col items-end gap-1.5">
+              {error && (
+                <div className="px-2.5 py-1.5 bg-nerv-red/10 border border-nerv-red/30 rounded-sm">
+                  <span className="text-[11px] font-mono text-nerv-red">{error}</span>
+                </div>
+              )}
+              {vesselsError && (
+                <div className="px-2.5 py-1.5 bg-nerv-amber/10 border border-nerv-amber/30 rounded-sm">
+                  <span className="text-[11px] font-mono text-nerv-amber">{vesselsError}</span>
+                </div>
+              )}
             </div>
           )}
 
         </div>
 
-        {/* Right: Detail flyout (conditional) */}
-        {selectedEvent && (
+        {/* Right: Detail flyout (mutually exclusive) */}
+        {selectedEvent ? (
           <EventDetailFlyout event={selectedEvent} onClose={() => setSelectedEvent(null)} />
-        )}
+        ) : selectedVessel ? (
+          <VesselDetailFlyout vessel={selectedVessel} onClose={() => setSelectedVessel(null)} />
+        ) : null}
       </div>
 
       {/* Bottom: Ticker */}
