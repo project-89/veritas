@@ -2,6 +2,58 @@ import type { VesselClass, VesselRecord } from './api';
 
 export const MAX_VESSEL_MARKERS = 500;
 export const VESSEL_ALTITUDE = 0.012;
+export const VESSEL_PICK_RADIUS_PX = 12;
+
+export interface ProjectedVesselCandidate {
+  vessel: VesselRecord;
+  sx: number;
+  sy: number;
+  ndcZ: number;
+  facingDot: number;
+}
+
+/**
+ * Scales vessel markers with camera surface distance so they remain legible
+ * when zoomed out and shrink cleanly inside tight chokepoints when zoomed in.
+ */
+export function computeVesselMarkerScale(cameraDistance: number, globeRadius = 100): number {
+  if (!Number.isFinite(cameraDistance)) return 0.85;
+  const surfaceDist = Math.max(20, cameraDistance - globeRadius);
+  return Math.max(0.18, Math.min(1.35, (surfaceDist / 240) * 0.85));
+}
+
+/**
+ * Picks the front-facing vessel whose projected screen center is closest to
+ * the pointer within maxRadiusPx (tie-breaking on facing dot, then depth).
+ */
+export function pickNearestFrontFacingVessel(
+  candidates: readonly ProjectedVesselCandidate[],
+  clickX: number,
+  clickY: number,
+  maxRadiusPx = VESSEL_PICK_RADIUS_PX,
+): VesselRecord | null {
+  let best: ProjectedVesselCandidate | null = null;
+  let bestDist = maxRadiusPx;
+
+  for (const c of candidates) {
+    if (c.facingDot <= 0 || c.ndcZ < -1 || c.ndcZ > 1) continue;
+    if (!Number.isFinite(c.sx) || !Number.isFinite(c.sy)) continue;
+    const dist = Math.hypot(c.sx - clickX, c.sy - clickY);
+    if (dist > maxRadiusPx) continue;
+    if (
+      !best ||
+      dist < bestDist - 1e-6 ||
+      (Math.abs(dist - bestDist) <= 1e-6 &&
+        (c.facingDot > best.facingDot ||
+          (c.facingDot === best.facingDot && c.ndcZ < best.ndcZ)))
+    ) {
+      best = c;
+      bestDist = dist;
+    }
+  }
+
+  return best ? best.vessel : null;
+}
 
 export const VESSEL_COLORS: Record<VesselClass, string> = {
   cargo: '#00E5FF',

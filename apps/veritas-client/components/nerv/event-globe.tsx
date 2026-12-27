@@ -5,11 +5,15 @@ import type { VesselRecord } from '../../lib/api';
 import type { GlobalEvent } from '../../lib/global-event.types';
 import { EVENT_COLORS } from '../../lib/global-event.types';
 import {
+  computeVesselMarkerScale,
   computeVesselOrientationBasis,
   MAX_VESSEL_MARKERS,
   normalizeVesselsForGlobe,
+  pickNearestFrontFacingVessel,
+  type ProjectedVesselCandidate,
   VESSEL_ALTITUDE,
   VESSEL_HEX_COLORS,
+  VESSEL_PICK_RADIUS_PX,
 } from '../../lib/vessel-globe-math';
 
 export interface EventGlobeProps {
@@ -156,6 +160,19 @@ export function EventGlobe({
   const initGlobe = useCallback(
     async (signal: AbortSignal): Promise<(() => void) | undefined> => {
       if (!containerRef.current || signal.aborted) return undefined;
+      const disposers: Array<() => void> = [];
+      let disposedAll = false;
+      const runDisposers = () => {
+        if (disposedAll) return;
+        disposedAll = true;
+        for (let i = disposers.length - 1; i >= 0; i -= 1) {
+          try {
+            disposers[i]?.();
+          } catch {
+            /* ignore cleanup errors */
+          }
+        }
+      };
       try {
         const THREE = await import('three');
         const { default: ThreeGlobe } = await import('three-globe');
@@ -207,6 +224,10 @@ export function EventGlobe({
           alpha: true,
           powerPreference: 'high-performance',
         });
+        disposers.push(() => {
+          renderer.dispose();
+          renderer.domElement.remove();
+        });
         renderer.setSize(w, h);
         renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
         container.insertBefore(renderer.domElement, container.firstChild);
@@ -217,6 +238,30 @@ export function EventGlobe({
           .showAtmosphere(true)
           .atmosphereColor('#FF6B2B')
           .atmosphereAltitude(0.18);
+        disposers.push(() => {
+          const globeInstance = globe as unknown as {
+            pauseAnimation?: () => void;
+            _destructor?: () => void;
+          };
+          globeInstance.pauseAnimation?.();
+          globeInstance._destructor?.();
+          if (threeRef.current?.globe === globe) {
+            threeRef.current = null;
+          }
+          if (resumeSchedulerRef.current === scheduleAutoRotateResume) {
+            resumeSchedulerRef.current = null;
+          }
+          if (globeRef.current === globe) {
+            globeRef.current = null;
+            for (const eventId of Object.keys(overlayNodesRef.current)) {
+              removeOverlayNode(eventId);
+            }
+            for (const badge of badgeNodesRef.current) {
+              badge.g.remove();
+            }
+            badgeNodesRef.current = [];
+          }
+        });
         const gMat = globe.globeMaterial() as InstanceType<typeof THREE.MeshPhongMaterial>;
         gMat.color.setHex(NERV_COLORS.bgDeep);
         gMat.transparent = true;
@@ -261,13 +306,27 @@ export function EventGlobe({
         tanker: new THREE.MeshBasicMaterial({ color: VESSEL_HEX_COLORS.tanker }),
         other: new THREE.MeshBasicMaterial({ color: VESSEL_HEX_COLORS.other }),
       };
+      disposers.push(() => {
+        vesselGroup.clear();
+        globe.remove(vesselGroup);
+        vesselDirectionalGeom.dispose();
+        vesselDotGeom.dispose();
+        vesselMaterials.cargo.dispose();
+        vesselMaterials.tanker.dispose();
+        vesselMaterials.other.dispose();
+        if (vesselLayerRef.current?.group === vesselGroup) {
+          vesselLayerRef.current = null;
+        }
+      });
 
+      let lastVesselScale = computeVesselMarkerScale(camera.position.length());
       const basisMatrix = new THREE.Matrix4();
       const rightVec = new THREE.Vector3();
       const forwardVec = new THREE.Vector3();
       const upVec = new THREE.Vector3();
       const syncVessels = (nextVessels: VesselRecord[]) => {
         vesselGroup.clear();
+        lastVesselScale = computeVesselMarkerScale(camera.position.length());
         const normalized = normalizeVesselsForGlobe(nextVessels, MAX_VESSEL_MARKERS);
         for (const item of normalized) {
           const geom = item.hasHeading ? vesselDirectionalGeom : vesselDotGeom;
@@ -281,6 +340,7 @@ export function EventGlobe({
           upVec.set(basis.up[0], basis.up[1], basis.up[2]);
           basisMatrix.makeBasis(rightVec, forwardVec, upVec);
           mesh.quaternion.setFromRotationMatrix(basisMatrix);
+          mesh.scale.setScalar(lastVesselScale);
           mesh.userData = { vessel: item.record };
           vesselGroup.add(mesh);
         }
@@ -299,6 +359,7 @@ export function EventGlobe({
 
       // Stars
       const sg = new THREE.BufferGeometry();
+      disposers.push(() => sg.dispose());
       const sp = new Float32Array(1500 * 3);
       for (let i = 0; i < 1500 * 3; i += 3) {
         const t = Math.random() * Math.PI * 2;
@@ -318,6 +379,7 @@ export function EventGlobe({
 
       // Controls
       const controls = new OrbitControls(camera, renderer.domElement);
+      disposers.push(() => controls.dispose());
       controls.enableDamping = true;
       // Higher damping factor = the camera settles faster after a zoom/drag, so
       // the projected label anchors catch up quickly instead of drifting for a
@@ -328,61 +390,99 @@ export function EventGlobe({
       controls.maxDistance = 600;
       controls.rotateSpeed = 0.5;
       controls.zoomSpeed = 1.1;
-      const raycaster = new THREE.Raycaster();
-      const pointerNdc = new THREE.Vector2();
-      const rayGlobeCenter = new THREE.Vector3();
-      const hitToCamera = new THREE.Vector3();
-      const hitNormal = new THREE.Vector3();
+      const pickGlobeCenter = new THREE.Vector3();
+      const pickWorldPos = new THREE.Vector3();
+      const pickProjected = new THREE.Vector3();
+      const pickToCamera = new THREE.Vector3();
+      const pickNormal = new THREE.Vector3();
       let pointerDownPos: { x: number; y: number } | null = null;
+      let maxDragDist = 0;
       const markInteraction = () => {
         lastInteractionAtRef.current = performance.now();
       };
       const handleMouseDown = (e: MouseEvent) => {
         mouseDown.current = true;
-        pointerDownPos = { x: e.clientX, y: e.clientY };
+        if (e.button === 0) {
+          pointerDownPos = { x: e.clientX, y: e.clientY };
+          maxDragDist = 0;
+        } else {
+          pointerDownPos = null;
+          maxDragDist = 0;
+        }
         markInteraction();
+      };
+      const handleMouseMove = (e: MouseEvent) => {
+        if (pointerDownPos === null) return;
+        const dist = Math.hypot(e.clientX - pointerDownPos.x, e.clientY - pointerDownPos.y);
+        if (dist > maxDragDist) maxDragDist = dist;
       };
       const handleMouseUp = (e: MouseEvent) => {
         mouseDown.current = false;
         const downPos = pointerDownPos;
+        const dragDist = downPos
+          ? Math.max(maxDragDist, Math.hypot(e.clientX - downPos.x, e.clientY - downPos.y))
+          : Infinity;
         pointerDownPos = null;
+        maxDragDist = 0;
         markInteraction();
         if (
+          e.button !== 0 ||
           !downPos ||
+          dragDist >= 6 ||
           vesselGroup.children.length === 0 ||
           !onVesselClickRef.current
         ) {
           return;
         }
-        const dragDist = Math.hypot(e.clientX - downPos.x, e.clientY - downPos.y);
-        if (dragDist >= 6) return;
         const rect = renderer.domElement.getBoundingClientRect();
         if (rect.width <= 0 || rect.height <= 0) return;
-        pointerNdc.x = ((e.clientX - rect.left) / rect.width) * 2 - 1;
-        pointerNdc.y = -((e.clientY - rect.top) / rect.height) * 2 + 1;
-        raycaster.setFromCamera(pointerNdc, camera);
-        const hits = raycaster.intersectObjects(vesselGroup.children, false);
-        if (hits.length === 0) return;
-        globe.getWorldPosition(rayGlobeCenter);
-        for (const hit of hits) {
-          hitToCamera.copy(camera.position).sub(hit.point);
-          hitNormal.copy(hit.point).sub(rayGlobeCenter);
-          if (hitToCamera.dot(hitNormal) <= 0) continue;
-          const v = hit.object.userData?.['vessel'] as VesselRecord | undefined;
+        const clickX = e.clientX - rect.left;
+        const clickY = e.clientY - rect.top;
+        camera.updateMatrixWorld();
+        globe.updateMatrixWorld(true);
+        globe.getWorldPosition(pickGlobeCenter);
+        const candidates: ProjectedVesselCandidate[] = [];
+        for (const child of vesselGroup.children) {
+          const v = child.userData?.['vessel'] as VesselRecord | undefined;
           if (!v) continue;
-          autoRotate.current = false;
-          targetRotationX.current = v.lat * (Math.PI / 180);
-          targetRotationY.current = -v.lng * (Math.PI / 180);
-          scheduleAutoRotateResume(10000);
-          onVesselClickRef.current(v);
-          break;
+          child.getWorldPosition(pickWorldPos);
+          pickToCamera.copy(camera.position).sub(pickWorldPos);
+          pickNormal.copy(pickWorldPos).sub(pickGlobeCenter);
+          const facingDot = pickToCamera.dot(pickNormal);
+          pickProjected.copy(pickWorldPos).project(camera);
+          candidates.push({
+            vessel: v,
+            sx: (pickProjected.x * 0.5 + 0.5) * rect.width,
+            sy: (-pickProjected.y * 0.5 + 0.5) * rect.height,
+            ndcZ: pickProjected.z,
+            facingDot,
+          });
         }
+        const picked = pickNearestFrontFacingVessel(
+          candidates,
+          clickX,
+          clickY,
+          VESSEL_PICK_RADIUS_PX,
+        );
+        if (!picked) return;
+        autoRotate.current = false;
+        scheduleAutoRotateResume(10000);
+        onVesselClickRef.current(picked);
       };
       renderer.domElement.addEventListener('mousedown', handleMouseDown);
+      renderer.domElement.addEventListener('mousemove', handleMouseMove);
       renderer.domElement.addEventListener('mouseup', handleMouseUp);
       controls.addEventListener('start', markInteraction);
       controls.addEventListener('change', markInteraction);
       controls.addEventListener('end', markInteraction);
+      disposers.push(() => {
+        controls.removeEventListener('start', markInteraction);
+        controls.removeEventListener('change', markInteraction);
+        controls.removeEventListener('end', markInteraction);
+        renderer.domElement.removeEventListener('mousedown', handleMouseDown);
+        renderer.domElement.removeEventListener('mousemove', handleMouseMove);
+        renderer.domElement.removeEventListener('mouseup', handleMouseUp);
+      });
 
       // --- RENDER LOOP ---
       const getOverlayNode = (eventId: string) => {
@@ -561,6 +661,15 @@ export function EventGlobe({
         }
 
         controls.update();
+        if (vesselGroup.children.length > 0) {
+          const nextVesselScale = computeVesselMarkerScale(camera.position.length());
+          if (Math.abs(nextVesselScale - lastVesselScale) > 0.002) {
+            lastVesselScale = nextVesselScale;
+            for (const child of vesselGroup.children) {
+              child.scale.setScalar(nextVesselScale);
+            }
+          }
+        }
         renderer.render(scene, camera);
 
         // --- SCREEN-SPACE LABELS: sticky slot, fade in / stable / fade out ---
@@ -809,6 +918,14 @@ export function EventGlobe({
           }
         }
       };
+      disposers.push(() => {
+        localDisposed = true;
+        cancelAnimationFrame(localFrameId);
+        if (localResumeTimeout !== null) {
+          window.clearTimeout(localResumeTimeout);
+          localResumeTimeout = null;
+        }
+      });
       animate();
 
       // Resize
@@ -822,60 +939,17 @@ export function EventGlobe({
           }
         }
       });
+      disposers.push(() => ro.disconnect());
       ro.observe(container);
+      if (signal.aborted) {
+        runDisposers();
+        return undefined;
+      }
       setLoaded(true);
 
-      return () => {
-        localDisposed = true;
-        ro.disconnect();
-        cancelAnimationFrame(localFrameId);
-        if (localResumeTimeout !== null) {
-          window.clearTimeout(localResumeTimeout);
-          localResumeTimeout = null;
-        }
-        controls.removeEventListener('start', markInteraction);
-        controls.removeEventListener('change', markInteraction);
-        controls.removeEventListener('end', markInteraction);
-        renderer.domElement.removeEventListener('mousedown', handleMouseDown);
-        renderer.domElement.removeEventListener('mouseup', handleMouseUp);
-        vesselGroup.clear();
-        globe.remove(vesselGroup);
-        vesselDirectionalGeom.dispose();
-        vesselDotGeom.dispose();
-        vesselMaterials.cargo.dispose();
-        vesselMaterials.tanker.dispose();
-        vesselMaterials.other.dispose();
-        if (vesselLayerRef.current?.group === vesselGroup) {
-          vesselLayerRef.current = null;
-        }
-        renderer.dispose();
-        renderer.domElement.remove();
-        controls.dispose();
-        sg.dispose();
-        const globeInstance = globe as unknown as {
-          pauseAnimation?: () => void;
-          _destructor?: () => void;
-        };
-        globeInstance.pauseAnimation?.();
-        globeInstance._destructor?.();
-        if (threeRef.current?.globe === globe) {
-          threeRef.current = null;
-        }
-        if (resumeSchedulerRef.current === scheduleAutoRotateResume) {
-          resumeSchedulerRef.current = null;
-        }
-        if (globeRef.current === globe) {
-          globeRef.current = null;
-          for (const eventId of Object.keys(overlayNodesRef.current)) {
-            removeOverlayNode(eventId);
-          }
-          for (const badge of badgeNodesRef.current) {
-            badge.g.remove();
-          }
-          badgeNodesRef.current = [];
-        }
-      };
+      return runDisposers;
     } catch (err) {
+      runDisposers();
       if (signal.aborted) return undefined;
       setError(err instanceof Error ? err.message : 'Failed to initialize globe');
       return undefined;

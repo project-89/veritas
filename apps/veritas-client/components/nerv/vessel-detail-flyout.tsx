@@ -33,6 +33,13 @@ export function formatUtcTimestamp(updatedAt: number): string {
   return `${d.toISOString().replace('T', ' ').slice(0, 19)} UTC`;
 }
 
+export function formatCourse(cog: number | undefined): string {
+  if (!hasValidCourse(cog)) return 'Unavailable';
+  const rounded = Math.round(cog * 10) / 10;
+  const normalized = rounded >= 360 ? 0 : rounded;
+  return `${normalized.toFixed(1)}\u00B0`;
+}
+
 export function VesselDetailFlyout({ vessel, onClose }: VesselDetailFlyoutProps) {
   if (!vessel) return null;
 
@@ -108,7 +115,7 @@ export function VesselDetailFlyout({ vessel, onClose }: VesselDetailFlyoutProps)
               Course (COG)
             </span>
             <span className="text-[12px] font-mono text-nerv-text-secondary tabular-nums">
-              {hasValidCourse(vessel.cog) ? `${vessel.cog.toFixed(0)}\u00B0` : 'Unavailable'}
+              {formatCourse(vessel.cog)}
             </span>
           </div>
           <div className="flex items-center justify-between gap-2 px-2.5 py-1.5">

@@ -1352,7 +1352,10 @@ export async function fetchMaritimeVessels(
   limit = 500,
   signal?: AbortSignal,
 ): Promise<MaritimeVesselsResponse> {
-  const safeLimit = Number.isFinite(limit) && limit > 0 ? Math.min(Math.floor(limit), 2000) : 500;
+  const safeLimit =
+    Number.isFinite(limit) && limit > 0
+      ? Math.max(1, Math.min(Math.floor(limit), 2000))
+      : 500;
   const raw = await request<unknown>(`/api/maritime/vessels?limit=${safeLimit}`, { signal });
   if (
     !raw ||
