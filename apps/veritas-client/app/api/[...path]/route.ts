@@ -91,38 +91,108 @@ function parseConnectionNominated(headers: Headers): Set<string> {
   return nominated;
 }
 
+function extractRawPathname(rawLocation: string): string | null {
+  if (rawLocation.startsWith('/')) {
+    return rawLocation.split(/[?#]/, 1)[0] ?? null;
+  }
+  const match = rawLocation.match(/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\/[^/?#]+(\/[^?#]*)?/);
+  if (!match) return null;
+  return match[1] ?? '/';
+}
+
+function hasUnsafeRawLocationSegment(rawPathname: string): boolean {
+  const segments = rawPathname.slice(1).split('/');
+  for (const seg of segments) {
+    if (seg.includes('\\') || seg.includes('\0')) {
+      return true;
+    }
+    let decoded: string;
+    try {
+      decoded = decodeURIComponent(seg);
+    } catch {
+      return true;
+    }
+    if (
+      (decoded === '.' || decoded === '..') && decoded !== seg ||
+      decoded.includes('/') ||
+      decoded.includes('\\') ||
+      decoded.includes('\0')
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function hasUnsafeLocationSegment(pathname: string): boolean {
+  const segments = pathname.slice(1).split('/');
+  for (const seg of segments) {
+    if (seg === '.' || seg === '..' || seg.includes('\\') || seg.includes('\0')) {
+      return true;
+    }
+    let decoded: string;
+    try {
+      decoded = decodeURIComponent(seg);
+    } catch {
+      return true;
+    }
+    if (
+      decoded === '.' ||
+      decoded === '..' ||
+      decoded.includes('/') ||
+      decoded.includes('\\') ||
+      decoded.includes('\0')
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
 function sanitizeLocationHeader(rawLocation: string, upstreamOrigin: string): string | null {
-  if (/[\r\n]/.test(rawLocation)) {
+  if (
+    !rawLocation ||
+    /[\r\n]/.test(rawLocation) ||
+    rawLocation.startsWith('//') ||
+    rawLocation.startsWith('/\\')
+  ) {
     return null;
   }
 
-  let relativePath: string | null = null;
-  if (rawLocation.startsWith('/')) {
-    if (rawLocation.startsWith('//') || rawLocation.startsWith('/\\')) {
-      return null;
-    }
-    relativePath = rawLocation;
-  } else {
-    try {
-      const parsed = new URL(rawLocation);
-      if (
-        parsed.origin !== upstreamOrigin ||
-        !parsed.pathname.startsWith('/') ||
-        parsed.pathname.startsWith('//') ||
-        parsed.pathname.startsWith('/\\')
-      ) {
-        return null;
-      }
-      relativePath = `${parsed.pathname}${parsed.search}${parsed.hash}`;
-    } catch {
-      return null;
-    }
+  // Reject encoded dot-segments / separators before WHATWG URL parsing normalizes %2e%2e to ..
+  const rawPathname = extractRawPathname(rawLocation);
+  if (!rawPathname || hasUnsafeRawLocationSegment(rawPathname)) {
+    return null;
   }
 
-  if (/^\/api(?:\/|\?|#|$)/.test(relativePath)) {
-    return relativePath;
+  let parsed: URL;
+  try {
+    parsed = rawLocation.startsWith('/')
+      ? new URL(rawLocation, upstreamOrigin)
+      : new URL(rawLocation);
+  } catch {
+    return null;
   }
-  return `/api${relativePath}`;
+
+  if (
+    parsed.origin !== upstreamOrigin ||
+    !parsed.pathname.startsWith('/') ||
+    parsed.pathname.startsWith('//') ||
+    parsed.pathname.startsWith('/\\') ||
+    hasUnsafeLocationSegment(parsed.pathname)
+  ) {
+    return null;
+  }
+
+  const prefixedPath = /^\/api(?:\/|$)/.test(parsed.pathname)
+    ? parsed.pathname
+    : `/api${parsed.pathname}`;
+  const verified = new URL(prefixedPath, 'http://localhost').pathname;
+  if (verified !== prefixedPath || !/^\/api(?:\/|$)/.test(verified)) {
+    return null;
+  }
+
+  return `${prefixedPath}${parsed.search}${parsed.hash}`;
 }
 
 async function proxy(req: NextRequest, params: { path: string[] }) {

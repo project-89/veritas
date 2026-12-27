@@ -52,8 +52,8 @@ class FakeEventSource {
   }
 }
 
-function StreamProbe({ categories }: { categories?: string[] }) {
-  const { events, connected, error } = useEventStream({ categories });
+function StreamProbe({ categories, regions }: { categories?: string[]; regions?: string[] }) {
+  const { events, connected, error } = useEventStream({ categories, regions });
   return (
     <div>
       <span data-testid="count">{events.length}</span>
@@ -169,6 +169,23 @@ describe('VF-01 launch hygiene', () => {
     } finally {
       jest.useRealTimers();
     }
+  });
+
+  it('rejects already-aborted requests before calling fetch and avoids unhandled rejections', async () => {
+    const fetchMock = jest.fn();
+    global.fetch = fetchMock as unknown as typeof fetch;
+
+    const controller = new AbortController();
+    controller.abort(new DOMException('Caller aborted', 'AbortError'));
+
+    let api!: typeof import('../lib/api');
+    jest.isolateModules(() => {
+      // eslint-disable-next-line @typescript-eslint/no-require-imports
+      api = require('../lib/api') as typeof import('../lib/api');
+    });
+
+    await expect(api.fetchHealth(controller.signal)).rejects.toMatchObject({ name: 'AbortError' });
+    expect(fetchMock).not.toHaveBeenCalled();
   });
 
   it('routes JSON endpoints through /api with x-api-key and enforces strict JSON vs void vs nullable contracts', async () => {
@@ -309,7 +326,7 @@ describe('VF-01 launch hygiene', () => {
     );
   });
 
-  it('populates scoped cache when joining an in-flight prefetch and ignores SSE events missing metadata', async () => {
+  it('merges live SSE events received during pending prefetch into scoped cache and drops malformed events', async () => {
     let resolveRecent: ((value: unknown) => void) | undefined;
     const fetchMock = jest.fn().mockImplementation(
       () =>
@@ -319,17 +336,19 @@ describe('VF-01 launch hygiene', () => {
     );
     global.fetch = fetchMock as unknown as typeof fetch;
 
+    const nowMs = Date.now();
     const geoEvent = {
       id: 'evt-geo-1',
       source: 'GDELT',
       category: 'geopolitical',
+      severity: 'medium',
       title: 'Diplomatic summit',
       description: 'desc',
-      timestamp: new Date().toISOString(),
+      timestamp: new Date(nowMs).toISOString(),
       location: { lat: 48.8, lng: 2.3, label: 'Paris' },
       magnitude: 0.6,
       metadata: {},
-      expiresAt: new Date(Date.now() + 86_400_000).toISOString(),
+      expiresAt: new Date(nowMs + 86_400_000).toISOString(),
     };
     const envEvent = {
       ...geoEvent,
@@ -340,6 +359,44 @@ describe('VF-01 launch hygiene', () => {
 
     const prefetchPromise = prefetchRecentEvents(true);
     render(<StreamProbe categories={['geopolitical']} />);
+
+    // Emit a live SSE event BEFORE the pending HTTP snapshot resolves, plus malformed events.
+    const es = FakeEventSource.instances[0]!;
+    act(() => {
+      es.emit('event', {
+        id: 'evt-bad-no-meta',
+        source: 'GDELT',
+        category: 'geopolitical',
+        severity: 'medium',
+        title: 'Broken event',
+        description: 'desc',
+        timestamp: new Date(nowMs).toISOString(),
+        location: { lat: 40, lng: -74, label: 'NYC' },
+      });
+      es.emit('event', {
+        ...geoEvent,
+        id: 'evt-bad-num-label',
+        location: { lat: 40, lng: -74, label: 12345 },
+      });
+      es.emit('event', {
+        ...geoEvent,
+        id: 'evt-bad-obj-desc',
+        description: { nested: true },
+      });
+      es.emit('event', {
+        ...geoEvent,
+        id: 'evt-bad-ts',
+        timestamp: 'not-a-date',
+      });
+      es.emit('event', {
+        ...geoEvent,
+        id: 'evt-geo-live-first',
+        title: 'Live update during prefetch',
+        timestamp: new Date(nowMs + 2_000).toISOString(),
+      });
+    });
+
+    await waitFor(() => expect(screen.getByTestId('count').textContent).toBe('1'));
 
     act(() => {
       resolveRecent?.({
@@ -354,34 +411,65 @@ describe('VF-01 launch hygiene', () => {
       await prefetchPromise;
     });
 
-    await waitFor(() => expect(screen.getByTestId('count').textContent).toBe('1'));
+    await waitFor(() => expect(screen.getByTestId('count').textContent).toBe('2'));
     expect(fetchMock).toHaveBeenCalledTimes(1);
 
     const scopedRaw = window.sessionStorage.getItem('veritas:worldmap:recent-events:geopolitical|');
     expect(scopedRaw).not.toBeNull();
     const scopedParsed = JSON.parse(scopedRaw!) as { events: Array<{ id: string }> };
-    expect(scopedParsed.events.map((e) => e.id)).toEqual(['evt-geo-1']);
+    expect(scopedParsed.events.map((e) => e.id).sort()).toEqual([
+      'evt-geo-1',
+      'evt-geo-live-first',
+    ]);
+  });
 
-    // Event missing metadata must be dropped without crashing mergeEvents.
+  it('filters out-of-scope and regionless SSE events when regions filter is active', async () => {
+    global.fetch = jest.fn().mockResolvedValue({
+      ok: true,
+      status: 200,
+      statusText: 'OK',
+      text: async () => '[]',
+    }) as unknown as typeof fetch;
+
+    render(<StreamProbe regions={['eu']} />);
     const es = FakeEventSource.instances[0]!;
+    const base = {
+      source: 'GDELT',
+      category: 'political',
+      severity: 'high',
+      description: 'desc',
+      timestamp: new Date().toISOString(),
+      magnitude: 0.7,
+      metadata: {},
+      expiresAt: new Date(Date.now() + 86_400_000).toISOString(),
+    };
+
     act(() => {
       es.emit('event', {
-        id: 'evt-bad-no-meta',
-        source: 'GDELT',
-        category: 'geopolitical',
-        title: 'Broken event',
-        timestamp: new Date().toISOString(),
-        location: { lat: 40, lng: -74 },
+        ...base,
+        id: 'evt-no-region',
+        title: 'No region',
+        location: { lat: 50, lng: 10, label: 'Unknown' },
       });
       es.emit('event', {
-        ...geoEvent,
-        id: 'evt-geo-2',
-        title: 'Second diplomatic update',
-        timestamp: new Date(Date.now() + 1_000).toISOString(),
+        ...base,
+        id: 'evt-us',
+        title: 'US event',
+        location: { lat: 38.9, lng: -77, label: 'DC', region: 'us' },
+      });
+      es.emit('event', {
+        ...base,
+        id: 'evt-eu',
+        title: 'EU event',
+        location: { lat: 50.8, lng: 4.3, label: 'Brussels', region: 'eu' },
       });
     });
 
-    await waitFor(() => expect(screen.getByTestId('count').textContent).toBe('2'));
+    await waitFor(() => expect(screen.getByTestId('count').textContent).toBe('1'));
+    const euRaw = window.sessionStorage.getItem('veritas:worldmap:recent-events:|eu');
+    expect(euRaw).not.toBeNull();
+    const euParsed = JSON.parse(euRaw!) as { events: Array<{ id: string }> };
+    expect(euParsed.events.map((e) => e.id)).toEqual(['evt-eu']);
   });
 
   it('aborts stale window requests and keeps existing stories visible on refresh failure in PerspectivesPage', async () => {

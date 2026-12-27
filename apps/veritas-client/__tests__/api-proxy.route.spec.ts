@@ -218,6 +218,42 @@ describe('apps/veritas-client API proxy route', () => {
           status: 302,
           headers: { location: '/api/events/recent?limit=5' },
         }),
+      )
+      .mockResolvedValueOnce(
+        new Response(null, {
+          status: 302,
+          headers: { location: '/../monitor' },
+        }),
+      )
+      .mockResolvedValueOnce(
+        new Response(null, {
+          status: 302,
+          headers: { location: '/api/../monitor' },
+        }),
+      )
+      .mockResolvedValueOnce(
+        new Response(null, {
+          status: 302,
+          headers: { location: '/%2e%2e/monitor' },
+        }),
+      )
+      .mockResolvedValueOnce(
+        new Response(null, {
+          status: 302,
+          headers: { location: '/api/%2e%2e/monitor' },
+        }),
+      )
+      .mockResolvedValueOnce(
+        new Response(null, {
+          status: 302,
+          headers: { location: '/%2e%2e%2fmonitor' },
+        }),
+      )
+      .mockResolvedValueOnce(
+        new Response(null, {
+          status: 302,
+          headers: { location: '/events/100%25' },
+        }),
       ) as unknown as typeof fetch;
 
     const callRedir = () =>
@@ -231,6 +267,12 @@ describe('apps/veritas-client API proxy route', () => {
     expect((await callRedir()).headers.get('location')).toBe('/api/events/recent');
     expect((await callRedir()).headers.get('location')).toBe('/api/events/recent?limit=10');
     expect((await callRedir()).headers.get('location')).toBe('/api/events/recent?limit=5');
+    expect((await callRedir()).headers.get('location')).toBe('/api/monitor');
+    expect((await callRedir()).headers.get('location')).toBe('/api/monitor');
+    expect((await callRedir()).headers.get('location')).toBeNull();
+    expect((await callRedir()).headers.get('location')).toBeNull();
+    expect((await callRedir()).headers.get('location')).toBeNull();
+    expect((await callRedir()).headers.get('location')).toBe('/api/events/100%25');
   });
 
   it('strips Connection-nominated response headers even when allowlisted', async () => {

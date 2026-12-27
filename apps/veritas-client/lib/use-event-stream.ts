@@ -11,7 +11,9 @@ type RecentEventsCache = {
   fetchedAt: number;
 };
 
+const VALID_EVENT_SEVERITIES = new Set(['low', 'medium', 'high', 'critical']);
 const recentEventsMemoryCache = new Map<string, RecentEventsCache>();
+const activeFetchLiveBuffers = new Set<GlobalEvent[]>();
 let recentEventsInFlight: Promise<GlobalEvent[]> | null = null;
 
 function cacheKeyFor(categoriesKey: string, regionsKey: string): string {
@@ -19,22 +21,40 @@ function cacheKeyFor(categoriesKey: string, regionsKey: string): string {
 }
 
 function isValidEvent(value: unknown): value is GlobalEvent {
-  if (!value || typeof value !== 'object') return false;
-  const ev = value as Partial<GlobalEvent>;
-  return (
-    typeof ev.id === 'string' &&
-    typeof ev.source === 'string' &&
-    typeof ev.category === 'string' &&
-    typeof ev.title === 'string' &&
-    typeof ev.timestamp === 'string' &&
-    Boolean(
-      ev.location &&
-        typeof ev.location === 'object' &&
-        Number.isFinite(ev.location.lat) &&
-        Number.isFinite(ev.location.lng),
-    ) &&
-    Boolean(ev.metadata && typeof ev.metadata === 'object' && !Array.isArray(ev.metadata))
-  );
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  const ev = value as Record<string, unknown>;
+  if (typeof ev.id !== 'string' || ev.id.length === 0) return false;
+  if (typeof ev.source !== 'string') return false;
+  if (typeof ev.category !== 'string' || ev.category.length === 0) return false;
+  if (typeof ev.severity !== 'string' || !VALID_EVENT_SEVERITIES.has(ev.severity)) return false;
+  if (typeof ev.title !== 'string') return false;
+  if (typeof ev.description !== 'string') return false;
+  if (typeof ev.timestamp !== 'string' || !Number.isFinite(Date.parse(ev.timestamp))) return false;
+  if (ev.magnitude !== undefined && (typeof ev.magnitude !== 'number' || !Number.isFinite(ev.magnitude))) {
+    return false;
+  }
+  if (
+    ev.expiresAt !== undefined &&
+    (typeof ev.expiresAt !== 'string' || !Number.isFinite(Date.parse(ev.expiresAt)))
+  ) {
+    return false;
+  }
+  const loc = ev.location;
+  if (!loc || typeof loc !== 'object' || Array.isArray(loc)) return false;
+  const locRec = loc as Record<string, unknown>;
+  if (
+    typeof locRec.lat !== 'number' ||
+    !Number.isFinite(locRec.lat) ||
+    typeof locRec.lng !== 'number' ||
+    !Number.isFinite(locRec.lng) ||
+    typeof locRec.label !== 'string'
+  ) {
+    return false;
+  }
+  if (locRec.countryCode !== undefined && typeof locRec.countryCode !== 'string') return false;
+  if (locRec.region !== undefined && typeof locRec.region !== 'string') return false;
+  if (!ev.metadata || typeof ev.metadata !== 'object' || Array.isArray(ev.metadata)) return false;
+  return true;
 }
 
 function matchesScope(event: GlobalEvent, categoriesKey: string, regionsKey: string): boolean {
@@ -53,8 +73,8 @@ function normalizeTitle(title: string): string {
   return title.trim().toLowerCase().replace(/\s+/g, ' ');
 }
 
-function normalizeText(value: string | undefined): string {
-  return (value ?? '')
+function normalizeText(value: unknown): string {
+  return (typeof value === 'string' ? value : '')
     .trim()
     .toLowerCase()
     .replace(/[^a-z0-9,\s-]/g, ' ')
@@ -356,36 +376,44 @@ async function fetchRecentEvents(
     return existingCache!.events;
   }
 
-  const defaultScopeKey = cacheKeyFor('', '');
-  if (!force && recentEventsInFlight) {
-    const all = await recentEventsInFlight;
+  const mergeIntoScopedCache = (all: GlobalEvent[]): GlobalEvent[] => {
     const scoped = all.filter((ev) => matchesScope(ev, categoriesKey, regionsKey));
     if (scopeKey !== defaultScopeKey) {
       const fetchedAt = readRecentEventsCache(defaultScopeKey)?.fetchedAt ?? Date.now();
-      return writeRecentEventsCache(scopeKey, scoped, fetchedAt);
+      const existingScoped = readRecentEventsCache(scopeKey);
+      const merged =
+        existingScoped && existingScoped.fetchedAt === 0
+          ? mergeEvents(existingScoped.events, scoped)
+          : scoped;
+      return writeRecentEventsCache(scopeKey, merged, fetchedAt);
     }
     return scoped;
+  };
+
+  const defaultScopeKey = cacheKeyFor('', '');
+  if (!force && recentEventsInFlight) {
+    const all = await recentEventsInFlight;
+    return mergeIntoScopedCache(all);
   }
 
   // 500, not 200: the environmental layer (EONET) is high-volume, and at 200
   // the newest-first cut starved whole categories — every non-crypto economic
   // event ranked below the cutoff and the world map showed ECON 0.
+  const liveBuffer: GlobalEvent[] = [];
+  activeFetchLiveBuffers.add(liveBuffer);
   recentEventsInFlight = fetchRecentEventsApi(500)
     .then((data) => {
       const valid = data.filter(isValidEvent);
-      return writeRecentEventsCache(defaultScopeKey, valid, Date.now());
+      const combined = liveBuffer.length > 0 ? mergeEvents(liveBuffer, valid) : valid;
+      return writeRecentEventsCache(defaultScopeKey, combined, Date.now());
     })
     .finally(() => {
+      activeFetchLiveBuffers.delete(liveBuffer);
       recentEventsInFlight = null;
     });
 
   const all = await recentEventsInFlight;
-  const scoped = all.filter((ev) => matchesScope(ev, categoriesKey, regionsKey));
-  if (scopeKey !== defaultScopeKey) {
-    const fetchedAt = readRecentEventsCache(defaultScopeKey)?.fetchedAt ?? Date.now();
-    return writeRecentEventsCache(scopeKey, scoped, fetchedAt);
-  }
-  return scoped;
+  return mergeIntoScopedCache(all);
 }
 
 export function prefetchRecentEvents(force = false): Promise<GlobalEvent[]> {
@@ -449,6 +477,10 @@ export function useEventStream(options?: { categories?: string[]; regions?: stri
       try {
         const parsed = JSON.parse(e.data) as unknown;
         if (!isValidEvent(parsed)) return;
+        for (const buf of activeFetchLiveBuffers) {
+          buf.push(parsed);
+        }
+        if (!matchesScope(parsed, categoriesKey, regionsKey)) return;
         setEvents((prev) => {
           const merged = mergeEvents(prev, [parsed]);
           // Preserve existing fetchedAt — a single streamed event does NOT prove

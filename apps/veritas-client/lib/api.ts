@@ -359,6 +359,7 @@ function raceWithAbort<T>(
   onAbort?: () => void,
 ): Promise<T> {
   if (signal.aborted) {
+    promise.catch(() => undefined);
     onAbort?.();
     return Promise.reject(
       isTimeout()
@@ -400,6 +401,12 @@ async function withAuthResponse<T>(
 ): Promise<T> {
   const { timeoutMs = DEFAULT_TIMEOUT_MS, signal: callerSignal, ...init } = options ?? {};
 
+  if (callerSignal?.aborted) {
+    throw callerSignal.reason instanceof Error
+      ? callerSignal.reason
+      : new DOMException('The operation was aborted.', 'AbortError');
+  }
+
   // Abort on timeout, but still honor a caller-supplied signal if present.
   // Keep timeoutController and timer active until consume(res) completes so
   // stalled response bodies cannot hang forever after headers arrive.
@@ -439,6 +446,15 @@ async function withAuthResponse<T>(
         cancelBody,
       );
       throw new ApiError(`API request failed: ${res.status} ${res.statusText}`, res.status, body);
+    }
+
+    if (signal.aborted) {
+      cancelBody();
+      throw isTimeout()
+        ? makeTimeoutError(timeoutMs)
+        : (signal.reason instanceof Error
+            ? signal.reason
+            : new DOMException('The operation was aborted.', 'AbortError'));
     }
 
     return await raceWithAbort(consume(res), signal, isTimeout, timeoutMs, cancelBody);

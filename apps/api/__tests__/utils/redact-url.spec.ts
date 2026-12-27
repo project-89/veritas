@@ -119,6 +119,54 @@ describe('redactSensitiveQueryParams', () => {
     expect(payload.message).not.toContain('EXAMPLE');
   });
 
+  it('redacts percent-encoded param names and values containing punctuation in NotFoundException', () => {
+    const errSpy = jest.spyOn(Logger.prototype, 'error').mockImplementation(() => undefined);
+    const filter = new GlobalExceptionFilter();
+    const jsonMock = jest.fn();
+    const statusMock = jest.fn().mockReturnValue({ json: jsonMock });
+
+    const cases = [
+      {
+        url: '/events/missing/stream?api%4Bey=EXAMPLE',
+        forbidden: ['EXAMPLE'],
+        required: ['[REDACTED]'],
+      },
+      {
+        url: '/events/missing/stream?apiKey=EXA,MPLE&other=ok',
+        forbidden: ['EXA', 'MPLE'],
+        required: ['apiKey=[REDACTED]', 'other=ok'],
+      },
+    ];
+
+    for (const c of cases) {
+      errSpy.mockClear();
+      jsonMock.mockClear();
+      const req = { method: 'GET', url: c.url } as Request;
+      const res = { status: statusMock } as unknown as Response;
+      const host = {
+        switchToHttp: () => ({
+          getRequest: () => req,
+          getResponse: () => res,
+        }),
+      } as unknown as ArgumentsHost;
+
+      filter.catch(new NotFoundException(`Cannot GET ${c.url}`), host);
+
+      const loggedMessage = errSpy.mock.calls[0]?.[0] as string;
+      const loggedStack = errSpy.mock.calls[0]?.[1] as string;
+      const payload = jsonMock.mock.calls[0]?.[0] as { path: string; message: string };
+
+      for (const field of [loggedMessage, loggedStack, payload.path, payload.message]) {
+        for (const secret of c.forbidden) {
+          expect(field).not.toContain(secret);
+        }
+        for (const token of c.required) {
+          expect(field).toContain(token);
+        }
+      }
+    }
+  });
+
   it('redacts sensitive params in nested exception arrays/objects and generic Error messages', () => {
     const errSpy = jest.spyOn(Logger.prototype, 'error').mockImplementation(() => undefined);
     const filter = new GlobalExceptionFilter();
