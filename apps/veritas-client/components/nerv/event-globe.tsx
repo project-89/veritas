@@ -1,6 +1,6 @@
 'use client';
 
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { GlobalEvent } from '../../lib/global-event.types';
 import { EVENT_COLORS } from '../../lib/global-event.types';
 
@@ -98,29 +98,34 @@ export function EventGlobe({ events, onEventClick, focusLocation }: EventGlobePr
   const badgeNodesRef = useRef<
     Array<{ g: SVGGElement; circle: SVGCircleElement; text: SVGTextElement }>
   >([]);
-  const pointsRef = useRef<GlobePointData[]>([]);
-  pointsRef.current = events.flatMap((ev) => {
-    if (!Number.isFinite(ev.location?.lat) || !Number.isFinite(ev.location?.lng)) {
-      return [];
-    }
-    // The globe only plots events whose location actually means something. Skip
-    // global-scope events (e.g. crypto markets) that carry a placeholder
-    // "Global" location at (20, 0) — they'd just pile up in one meaningless spot.
-    if (ev.location.region === 'global' || ev.location.label === 'Global') {
-      return [];
-    }
+  const points = useMemo<GlobePointData[]>(
+    () =>
+      events.flatMap((ev) => {
+        if (!Number.isFinite(ev.location?.lat) || !Number.isFinite(ev.location?.lng)) {
+          return [];
+        }
+        // The globe only plots events whose location actually means something. Skip
+        // global-scope events (e.g. crypto markets) that carry a placeholder
+        // "Global" location at (20, 0) — they'd just pile up in one meaningless spot.
+        if (ev.location.region === 'global' || ev.location.label === 'Global') {
+          return [];
+        }
 
-    return [
-      {
-        lat: Math.max(-90, Math.min(90, ev.location.lat)),
-        lng: ((((ev.location.lng + 180) % 360) + 360) % 360) - 180,
-        color: EVENT_COLORS[ev.category] ?? '#ffffff',
-        size: SEVERITY_SIZE[ev.severity] ?? 0.4,
-        eventId: ev.id,
-        title: ev.title,
-      },
-    ];
-  });
+        return [
+          {
+            lat: Math.max(-90, Math.min(90, ev.location.lat)),
+            lng: ((((ev.location.lng + 180) % 360) + 360) % 360) - 180,
+            color: EVENT_COLORS[ev.category] ?? '#ffffff',
+            size: SEVERITY_SIZE[ev.severity] ?? 0.4,
+            eventId: ev.id,
+            title: ev.title,
+          },
+        ];
+      }),
+    [events],
+  );
+  const pointsRef = useRef<GlobePointData[]>(points);
+  pointsRef.current = points;
 
   // Store Three.js objects for render loop
   const threeRef = useRef<{ camera: unknown; globe: unknown; Vector3: unknown } | null>(null);
@@ -182,7 +187,8 @@ export function EventGlobe({ events, onEventClick, focusLocation }: EventGlobePr
         .pointAltitude(0.007)
         .pointRadius((d: unknown) => 0.4 + (d as GlobePointData).size * 0.6)
         .pointColor((d: unknown) => (d as GlobePointData).color)
-        .pointResolution(8);
+        .pointResolution(8)
+        .pointsTransitionDuration(0);
 
       scene.add(globe);
       globeRef.current = globe;
@@ -727,11 +733,17 @@ export function EventGlobe({ events, onEventClick, focusLocation }: EventGlobePr
   }, []);
 
   useEffect(() => {
+    let cancelled = false;
     let cleanup: (() => void) | undefined;
     initGlobe().then((fn) => {
+      if (cancelled) {
+        fn?.();
+        return;
+      }
       cleanup = fn as (() => void) | undefined;
     });
     return () => {
+      cancelled = true;
       cancelAnimationFrame(frameRef.current);
       cleanup?.();
     };
@@ -741,8 +753,8 @@ export function EventGlobe({ events, onEventClick, focusLocation }: EventGlobePr
   useEffect(() => {
     const globe = globeRef.current as { pointsData: (d: GlobePointData[]) => void } | null;
     if (!globe || !loaded) return;
-    globe.pointsData(pointsRef.current);
-  }, [events, loaded]);
+    globe.pointsData(points);
+  }, [points, loaded]);
 
   // Fly-to: rotate the globe to bring a searched location to the front, then
   // hand control back to auto-rotate after a pause.

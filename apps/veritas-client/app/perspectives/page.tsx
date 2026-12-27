@@ -249,23 +249,34 @@ export default function PerspectivesPage() {
   const [windowHours, setWindowHours] = useState<number>(48);
   const [selectedId, setSelectedId] = useState<string | null>(null);
 
-  const load = useCallback(async (hours: number) => {
+  const load = useCallback(async (hours: number, signal?: AbortSignal) => {
     try {
-      const data = await fetchNarrativeDivergence(hours, 50);
+      const data = await fetchNarrativeDivergence(hours, 50, signal);
+      if (signal?.aborted) return;
       setStories(data);
       setError(null);
     } catch (err) {
+      if (signal?.aborted || (err instanceof Error && err.name === 'AbortError')) {
+        return;
+      }
       setError(err instanceof Error ? err.message : String(err));
     } finally {
-      setLoading(false);
+      if (!signal?.aborted) {
+        setLoading(false);
+      }
     }
   }, []);
 
   useEffect(() => {
+    const controller = new AbortController();
     setLoading(true);
-    void load(windowHours);
-    const t = setInterval(() => void load(windowHours), REFRESH_MS);
-    return () => clearInterval(t);
+    setError(null);
+    void load(windowHours, controller.signal);
+    const t = setInterval(() => void load(windowHours, controller.signal), REFRESH_MS);
+    return () => {
+      controller.abort();
+      clearInterval(t);
+    };
   }, [load, windowHours]);
 
   // Keep a valid selection: honor a deep-link hash, else default to the first
@@ -322,7 +333,7 @@ export default function PerspectivesPage() {
 
       {loading && stories.length === 0 ? (
         <p className="py-12 text-center text-[12px] font-mono text-nerv-text-muted">loading…</p>
-      ) : error ? (
+      ) : error && stories.length === 0 ? (
         <p className="py-12 text-center text-[12px] font-mono text-nerv-red">
           failed to load divergence data: {error}
         </p>
@@ -338,6 +349,11 @@ export default function PerspectivesPage() {
         <div className="grid min-h-0 flex-1 grid-cols-1 lg:grid-cols-[360px_1fr]">
           {/* Left rail: scannable index */}
           <div className="flex min-h-0 flex-col border-b border-nerv-border lg:border-b-0 lg:border-r">
+            {error && (
+              <div className="shrink-0 border-b border-nerv-red/30 bg-nerv-red/10 px-3 py-1.5 text-[11px] font-mono text-nerv-red">
+                Refresh failed (showing cached stories): {error}
+              </div>
+            )}
             <div className="shrink-0 border-b border-nerv-border px-3 py-1.5">
               <span className="text-[10px] font-mono uppercase tracking-wider text-nerv-text-muted">
                 {stories.length} contested {stories.length === 1 ? 'story' : 'stories'}

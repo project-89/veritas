@@ -1,0 +1,87 @@
+import type { ArgumentsHost } from '@nestjs/common';
+import { HttpException, HttpStatus, Logger } from '@nestjs/common';
+import type { NextFunction, Request, Response } from 'express';
+import { LoggingMiddleware } from '../../src/app/middleware/logging.middleware';
+import { redactSensitiveQueryParams } from '../../src/app/utils/redact-url';
+import { GlobalExceptionFilter } from '../../src/filters/global-exception.filter';
+
+describe('redactSensitiveQueryParams', () => {
+  afterEach(() => {
+    jest.restoreAllMocks();
+  });
+
+  it('redacts apiKey, token, access_token, secret, and key query params while preserving others', () => {
+    const raw =
+      '/events/stream?categories=media&apiKey=super-secret-123&token=abc&access_token=def&secret=ghi&key=jkl&regions=eu';
+    const redacted = redactSensitiveQueryParams(raw);
+    expect(redacted).toContain('/events/stream?');
+    expect(redacted).toContain('categories=media');
+    expect(redacted).toContain('regions=eu');
+    expect(redacted).not.toContain('super-secret-123');
+    expect(redacted).not.toContain('token=abc');
+    expect(redacted).not.toContain('access_token=def');
+    expect(redacted).not.toContain('secret=ghi');
+    expect(redacted).not.toContain('key=jkl');
+    expect(redacted).toContain('apiKey=[REDACTED]');
+  });
+
+  it('leaves URLs without sensitive params untouched', () => {
+    expect(redactSensitiveQueryParams('/health')).toBe('/health');
+    expect(redactSensitiveQueryParams('/events/recent?limit=500')).toBe('/events/recent?limit=500');
+  });
+
+  it('redacts apiKey in LoggingMiddleware', () => {
+    const logSpy = jest.spyOn(Logger.prototype, 'log').mockImplementation(() => undefined);
+    const middleware = new LoggingMiddleware();
+    let finishCb: (() => void) | undefined;
+    const req = {
+      method: 'GET',
+      originalUrl: '/events/stream?categories=media&apiKey=super-secret-123',
+    } as Request;
+    const res = {
+      statusCode: 200,
+      on: (event: string, cb: () => void) => {
+        if (event === 'finish') finishCb = cb;
+      },
+    } as unknown as Response;
+    const next = jest.fn() as NextFunction;
+
+    middleware.use(req, res, next);
+    expect(next).toHaveBeenCalledTimes(1);
+    finishCb?.();
+
+    expect(logSpy).toHaveBeenCalledTimes(1);
+    const logged = logSpy.mock.calls[0]?.[0] as string;
+    expect(logged).toContain('apiKey=[REDACTED]');
+    expect(logged).not.toContain('super-secret-123');
+  });
+
+  it('redacts apiKey in GlobalExceptionFilter log and JSON response path', () => {
+    const errSpy = jest.spyOn(Logger.prototype, 'error').mockImplementation(() => undefined);
+    const filter = new GlobalExceptionFilter();
+    const jsonMock = jest.fn();
+    const statusMock = jest.fn().mockReturnValue({ json: jsonMock });
+    const req = {
+      method: 'GET',
+      url: '/events/stream?categories=media&apiKey=super-secret-123',
+    } as Request;
+    const res = { status: statusMock } as unknown as Response;
+    const host = {
+      switchToHttp: () => ({
+        getRequest: () => req,
+        getResponse: () => res,
+      }),
+    } as unknown as ArgumentsHost;
+
+    filter.catch(new HttpException('Unauthorized', HttpStatus.UNAUTHORIZED), host);
+
+    expect(errSpy).toHaveBeenCalledTimes(1);
+    const logged = errSpy.mock.calls[0]?.[0] as string;
+    expect(logged).toContain('apiKey=[REDACTED]');
+    expect(logged).not.toContain('super-secret-123');
+
+    const payload = jsonMock.mock.calls[0]?.[0] as { path: string };
+    expect(payload.path).toContain('apiKey=[REDACTED]');
+    expect(payload.path).not.toContain('super-secret-123');
+  });
+});

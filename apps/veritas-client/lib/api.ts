@@ -285,7 +285,7 @@ export interface InvestigationResult {
 // Helpers
 // ---------------------------------------------------------------------------
 
-class ApiError extends Error {
+export class ApiError extends Error {
   constructor(
     message: string,
     public status: number,
@@ -296,7 +296,7 @@ class ApiError extends Error {
   }
 }
 
-export const API_BASE_URL = process.env['NEXT_PUBLIC_API_URL'] || 'http://localhost:3000';
+export const API_BASE_URL = process.env['NEXT_PUBLIC_API_URL'] || '';
 
 // Sent as x-api-key when the backend enforces VERITAS_API_KEY. NEXT_PUBLIC_
 // values are baked into the browser bundle — this gates casual access for
@@ -304,8 +304,11 @@ export const API_BASE_URL = process.env['NEXT_PUBLIC_API_URL'] || 'http://localh
 const API_KEY = process.env['NEXT_PUBLIC_VERITAS_API_KEY'];
 
 /**
- * Build the SSE stream URL for live global events. EventSource cannot send
- * custom headers, so ApiKeyGuard accepts ?apiKey= for SSE connections.
+ * Build the SSE stream URL for live global events. Defaults to same-origin
+ * `/api/events/stream` so browser traffic flows through the Next.js proxy in
+ * both local dev and K8s production unless `NEXT_PUBLIC_API_URL` is explicit.
+ * EventSource cannot send custom headers, so ApiKeyGuard accepts ?apiKey= for
+ * SSE connections.
  */
 export function buildEventStreamUrl(options?: {
   categories?: string[];
@@ -317,14 +320,19 @@ export function buildEventStreamUrl(options?: {
   const apiKey = process.env['NEXT_PUBLIC_VERITAS_API_KEY'];
   if (apiKey) params.set('apiKey', apiKey);
   const qs = params.toString();
-  return `${API_BASE_URL}/events/stream${qs ? `?${qs}` : ''}`;
+  const explicitBase = process.env['NEXT_PUBLIC_API_URL']?.replace(/\/+$/, '');
+  const streamPath = explicitBase ? `${explicitBase}/events/stream` : '/api/events/stream';
+  return `${streamPath}${qs ? `?${qs}` : ''}`;
 }
 
 // Default per-request timeout. A hung backend/connector must not leave the UI
 // waiting forever; callers can override via options.signal or the timeoutMs arg.
 const DEFAULT_TIMEOUT_MS = 60_000;
 
-async function request<T>(url: string, options?: RequestInit & { timeoutMs?: number }): Promise<T> {
+async function fetchWithAuth(
+  url: string,
+  options?: RequestInit & { timeoutMs?: number },
+): Promise<Response> {
   const { timeoutMs = DEFAULT_TIMEOUT_MS, signal: callerSignal, ...init } = options ?? {};
 
   // Abort on timeout, but still honor a caller-supplied signal if present.
@@ -350,15 +358,7 @@ async function request<T>(url: string, options?: RequestInit & { timeoutMs?: num
       throw new ApiError(`API request failed: ${res.status} ${res.statusText}`, res.status, body);
     }
 
-    if (res.status === 204 || res.status === 205) {
-      return undefined as T;
-    }
-
-    const text = await res.text();
-    if (!text) {
-      return undefined as T;
-    }
-    return JSON.parse(text) as T;
+    return res;
   } catch (err) {
     if (
       err instanceof DOMException &&
@@ -370,6 +370,51 @@ async function request<T>(url: string, options?: RequestInit & { timeoutMs?: num
     throw err;
   } finally {
     clearTimeout(timer);
+  }
+}
+
+async function request<T>(url: string, options?: RequestInit & { timeoutMs?: number }): Promise<T> {
+  const res = await fetchWithAuth(url, options);
+  if (res.status === 204 || res.status === 205) {
+    throw new ApiError(`Unexpected empty response (${res.status})`, res.status);
+  }
+  const text = await res.text();
+  if (!text) {
+    throw new ApiError('Unexpected empty JSON response', res.status);
+  }
+  try {
+    return JSON.parse(text) as T;
+  } catch {
+    throw new ApiError('Invalid JSON response from API', res.status);
+  }
+}
+
+async function requestVoid(
+  url: string,
+  options?: RequestInit & { timeoutMs?: number },
+): Promise<void> {
+  const res = await fetchWithAuth(url, options);
+  if (res.status !== 204 && res.status !== 205) {
+    await res.text().catch(() => '');
+  }
+}
+
+async function requestNullable<T>(
+  url: string,
+  options?: RequestInit & { timeoutMs?: number },
+): Promise<T | null> {
+  const res = await fetchWithAuth(url, options);
+  if (res.status === 204 || res.status === 205) {
+    return null;
+  }
+  const text = await res.text();
+  if (!text) {
+    return null;
+  }
+  try {
+    return JSON.parse(text) as T;
+  } catch {
+    throw new ApiError('Invalid JSON response from API', res.status);
   }
 }
 
@@ -829,7 +874,7 @@ export async function fetchInvestigation(id: string): Promise<{
  * Archive an investigation (soft-delete).
  */
 export async function archiveInvestigation(id: string): Promise<void> {
-  await request<void>(`/api/investigations/${encodeURIComponent(id)}/archive`, {
+  await requestVoid(`/api/investigations/${encodeURIComponent(id)}/archive`, {
     method: 'PATCH',
   });
 }
@@ -838,7 +883,7 @@ export async function archiveInvestigation(id: string): Promise<void> {
  * Permanently delete an investigation and its related records.
  */
 export async function deleteInvestigation(id: string): Promise<void> {
-  await request<void>(`/api/investigations/${encodeURIComponent(id)}/permanent`, {
+  await requestVoid(`/api/investigations/${encodeURIComponent(id)}/permanent`, {
     method: 'DELETE',
   });
 }
@@ -847,7 +892,7 @@ export async function deleteInvestigation(id: string): Promise<void> {
  * Rename an investigation.
  */
 export async function renameInvestigation(id: string, name: string): Promise<void> {
-  await request<void>(`/api/investigations/${encodeURIComponent(id)}/rename`, {
+  await requestVoid(`/api/investigations/${encodeURIComponent(id)}/rename`, {
     method: 'PATCH',
     body: JSON.stringify({ name }),
   });
@@ -860,7 +905,7 @@ export async function saveSessionState(
   id: string,
   sessionState: Record<string, unknown>,
 ): Promise<void> {
-  await request<void>(`/api/investigations/${encodeURIComponent(id)}/session`, {
+  await requestVoid(`/api/investigations/${encodeURIComponent(id)}/session`, {
     method: 'PATCH',
     body: JSON.stringify({ sessionState }),
   });
@@ -1048,7 +1093,11 @@ export async function fetchSurgeZones(): Promise<SurgeZone[]> {
 }
 
 export async function fetchRecentEventsApi(limit = 500): Promise<GlobalEvent[]> {
-  return request<GlobalEvent[]>(`/api/events/recent?limit=${limit}`);
+  const data = await request<unknown>(`/api/events/recent?limit=${limit}`);
+  if (!Array.isArray(data)) {
+    throw new ApiError('Unexpected non-array response from /api/events/recent', 502);
+  }
+  return data as GlobalEvent[];
 }
 
 export type PerspectiveClass =
@@ -1071,10 +1120,16 @@ export interface DivergenceStoryCluster {
 export async function fetchNarrativeDivergence(
   windowHours = 48,
   limit = 50,
+  signal?: AbortSignal,
 ): Promise<DivergenceStoryCluster[]> {
-  return request<DivergenceStoryCluster[]>(
+  const data = await request<unknown>(
     `/api/events/divergence?limit=${limit}&windowHours=${windowHours}`,
+    { signal },
   );
+  if (!Array.isArray(data)) {
+    throw new ApiError('Unexpected non-array response from /api/events/divergence', 502);
+  }
+  return data as DivergenceStoryCluster[];
 }
 
 export interface SystemHealthReport {
@@ -1850,7 +1905,7 @@ export async function saveAnalysisCache(
  * Get cached analysis results from a scan job.
  */
 export async function getAnalysisCache(scanId: string): Promise<Record<string, unknown> | null> {
-  return request<Record<string, unknown> | null>(
+  return requestNullable<Record<string, unknown>>(
     `/api/scan/${encodeURIComponent(scanId)}/analysis-cache`,
   );
 }

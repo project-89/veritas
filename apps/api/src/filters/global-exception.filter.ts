@@ -7,6 +7,7 @@ import {
   Logger,
 } from '@nestjs/common';
 import { Request, Response } from 'express';
+import { redactSensitiveQueryParams } from '../app/utils/redact-url';
 
 @Catch()
 export class GlobalExceptionFilter implements ExceptionFilter {
@@ -27,8 +28,9 @@ export class GlobalExceptionFilter implements ExceptionFilter {
           ? exception.message
           : 'Internal server error';
 
+    const safeUrl = redactSensitiveQueryParams(request.url);
     this.logger.error(
-      `${request.method} ${request.url} - ${status}: ${
+      `${request.method} ${safeUrl} - ${status}: ${
         typeof message === 'string' ? message : JSON.stringify(message)
       }`,
       exception instanceof Error ? exception.stack : undefined,
@@ -37,7 +39,7 @@ export class GlobalExceptionFilter implements ExceptionFilter {
     response.status(status).json({
       statusCode: status,
       timestamp: new Date().toISOString(),
-      path: request.url,
+      path: safeUrl,
       message:
         typeof message === 'string'
           ? message

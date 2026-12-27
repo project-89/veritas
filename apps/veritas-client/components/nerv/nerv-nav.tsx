@@ -3,7 +3,7 @@
 import Link from 'next/link';
 import { usePathname } from 'next/navigation';
 import { useEffect, useState } from 'react';
-import { fetchHealth } from '../../lib/api';
+import { ApiError, fetchHealth } from '../../lib/api';
 import { getTopNavItemsFromPlugins, usePluginManifest } from '../../lib/plugins';
 import { prefetchRecentEvents } from '../../lib/use-event-stream';
 import { NervStatus } from './nerv-status';
@@ -88,9 +88,15 @@ export function NervNav() {
         const report = await fetchHealth(controller.signal);
         if (cancelled || controller.signal.aborted) return;
         setHealthState(report?.status === 'ok' ? 'ok' : 'degraded');
-      } catch {
+      } catch (err) {
         if (cancelled || controller.signal.aborted) return;
-        setHealthState('offline');
+        // HTTP errors other than 502 (proxy unreachable) and 408 (timeout) mean
+        // the API responded but is degraded (e.g., 429, 500, malformed JSON).
+        if (err instanceof ApiError && err.status !== 502 && err.status !== 408) {
+          setHealthState('degraded');
+        } else {
+          setHealthState('offline');
+        }
       }
     };
 

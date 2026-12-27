@@ -335,6 +335,8 @@ metadata:
     kubernetes.io/ingress.class: "nginx"
     nginx.ingress.kubernetes.io/ssl-redirect: "true"
     nginx.ingress.kubernetes.io/proxy-body-size: "50m"
+    nginx.ingress.kubernetes.io/proxy-buffering: "off"
+    nginx.ingress.kubernetes.io/proxy-read-timeout: "3600"
     cert-manager.io/cluster-issuer: "letsencrypt-prod"
 spec:
   tls:
@@ -345,13 +347,8 @@ spec:
   - host: veritas.example.com
     http:
       paths:
-      - path: /api
-        pathType: Prefix
-        backend:
-          service:
-            name: veritas-api-service
-            port:
-              number: 4000
+      # Route all traffic (including /api/*) through Next.js so its /api/[...path]
+      # proxy strips the /api prefix before forwarding to veritas-api-service:4000.
       - path: /
         pathType: Prefix
         backend:

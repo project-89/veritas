@@ -1,22 +1,44 @@
 import { NextRequest } from 'next/server';
 
-const API_URL = process.env.API_URL || 'http://localhost:3000';
-
-const SKIP_FORWARD_HEADERS = new Set([
-  'host',
+const HOP_BY_HOP_HEADERS = new Set([
   'connection',
-  'content-length',
+  'keep-alive',
+  'proxy-authenticate',
+  'proxy-authorization',
+  'te',
+  'trailer',
   'transfer-encoding',
+  'upgrade',
+]);
+
+const SKIP_REQUEST_HEADERS = new Set([...HOP_BY_HOP_HEADERS, 'host', 'content-length']);
+
+const ALLOWED_RESPONSE_HEADERS = new Set([
+  'content-type',
+  'cache-control',
+  'etag',
+  'last-modified',
+  'vary',
+  'retry-after',
+  'content-disposition',
+  'x-accel-buffering',
 ]);
 
 const NULL_BODY_STATUSES = new Set([204, 205, 304]);
 
+function getApiUrl(): string {
+  return process.env.API_URL || 'http://localhost:3000';
+}
+
 /**
  * Catch-all API proxy route. Replaces Next.js rewrites to give us
- * control over timeouts. The default rewrite proxy times out at ~30s
- * which is too short for search + classification pipelines.
+ * control over timeouts, streaming (SSE), and binary payloads.
  */
 export async function GET(req: NextRequest, { params }: { params: Promise<{ path: string[] }> }) {
+  return proxy(req, await params);
+}
+
+export async function HEAD(req: NextRequest, { params }: { params: Promise<{ path: string[] }> }) {
   return proxy(req, await params);
 }
 
@@ -39,25 +61,37 @@ export async function DELETE(
   return proxy(req, await params);
 }
 
+/**
+ * Next.js already URL-decodes catch-all `params.path` segments once before
+ * invoking the handler. Reject dot-segments, separators (including encoded `%2F`
+ * decoded to `/`), backslashes, NUL bytes, and empty segments without decoding
+ * a second time (so literal `%25` values like `100%` stay valid).
+ */
 function hasUnsafeSegment(segments: string[]): boolean {
-  return segments.some((seg) => {
-    let decoded = seg;
-    try {
-      decoded = decodeURIComponent(seg);
-    } catch {
-      return true;
-    }
-    return (
+  return segments.some(
+    (seg) =>
       seg === '' ||
       seg === '.' ||
       seg === '..' ||
-      decoded === '.' ||
-      decoded === '..' ||
-      decoded.includes('/') ||
-      decoded.includes('\\') ||
-      decoded.includes('\0')
-    );
-  });
+      seg.includes('/') ||
+      seg.includes('\\') ||
+      seg.includes('\0'),
+  );
+}
+
+function sanitizeLocationHeader(rawLocation: string, upstreamOrigin: string): string | null {
+  if (rawLocation.startsWith('/') && !rawLocation.startsWith('//')) {
+    return rawLocation;
+  }
+  try {
+    const parsed = new URL(rawLocation);
+    if (parsed.origin === upstreamOrigin) {
+      return `${parsed.pathname}${parsed.search}${parsed.hash}`;
+    }
+  } catch {
+    return null;
+  }
+  return null;
 }
 
 async function proxy(req: NextRequest, params: { path: string[] }) {
@@ -68,7 +102,7 @@ async function proxy(req: NextRequest, params: { path: string[] }) {
     });
   }
 
-  const base = new URL(API_URL);
+  const base = new URL(getApiUrl());
   const encodedPath = params.path.map((seg) => encodeURIComponent(seg)).join('/');
   const url = new URL(`/${encodedPath}`, base);
 
@@ -80,46 +114,75 @@ async function proxy(req: NextRequest, params: { path: string[] }) {
     });
   }
 
-  // Forward query params
+  // Forward repeated query parameters faithfully.
   req.nextUrl.searchParams.forEach((value, key) => {
-    url.searchParams.set(key, value);
+    url.searchParams.append(key, value);
   });
+
+  const connectionNominated = new Set<string>();
+  const connectionHeader = req.headers.get('connection');
+  if (connectionHeader) {
+    for (const token of connectionHeader.split(',')) {
+      const normalized = token.trim().toLowerCase();
+      if (normalized) connectionNominated.add(normalized);
+    }
+  }
 
   const headers: Record<string, string> = {};
   req.headers.forEach((value, key) => {
     const lower = key.toLowerCase();
-    // Skip hop-by-hop, framing, host, and next-specific headers.
+    // Skip hop-by-hop, Connection-nominated, host, framing, and next-specific headers.
     // Do NOT inject server-side VERITAS_API_KEY here — preserve the caller's auth boundary.
-    if (!SKIP_FORWARD_HEADERS.has(lower) && !lower.startsWith('x-next-')) {
+    if (
+      !SKIP_REQUEST_HEADERS.has(lower) &&
+      !connectionNominated.has(lower) &&
+      !lower.startsWith('x-next-')
+    ) {
       headers[key] = value;
     }
   });
 
-  const body = req.method !== 'GET' && req.method !== 'HEAD' ? await req.text() : undefined;
+  const body = req.method !== 'GET' && req.method !== 'HEAD' ? await req.arrayBuffer() : undefined;
 
   try {
     const response = await fetch(url.toString(), {
       method: req.method,
       headers,
       body,
-      // No timeout — let the browser handle it (default ~5 min)
+      redirect: 'manual',
+      signal: req.signal,
     });
 
-    if (NULL_BODY_STATUSES.has(response.status)) {
+    const responseHeaders = new Headers();
+    response.headers.forEach((value, key) => {
+      const lower = key.toLowerCase();
+      if (ALLOWED_RESPONSE_HEADERS.has(lower)) {
+        responseHeaders.set(lower, value);
+      } else if (lower === 'location') {
+        const safeLocation = sanitizeLocationHeader(value, base.origin);
+        if (safeLocation) {
+          responseHeaders.set('location', safeLocation);
+        }
+      }
+    });
+
+    if (req.method === 'HEAD' || NULL_BODY_STATUSES.has(response.status)) {
       return new Response(null, {
         status: response.status,
         statusText: response.statusText,
+        headers: responseHeaders,
       });
     }
 
-    const responseBody = await response.text();
+    if (!responseHeaders.has('content-type')) {
+      responseHeaders.set('content-type', 'application/octet-stream');
+    }
 
-    return new Response(responseBody, {
+    // Stream response bytes directly to preserve binary payloads and SSE streams.
+    return new Response(response.body, {
       status: response.status,
       statusText: response.statusText,
-      headers: {
-        'content-type': response.headers.get('content-type') || 'application/json',
-      },
+      headers: responseHeaders,
     });
   } catch (error) {
     const message = error instanceof Error ? error.message : 'Proxy error';
