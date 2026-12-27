@@ -196,6 +196,21 @@ describe('redactSensitiveQueryParams', () => {
         forbidden: ['INNER', 'OUTER'],
         required: ['[REDACTED]'],
       },
+      {
+        url: '/events?next=%2Fstream%3Fapi%254Bey%253DINNER%3D&token=OUTER',
+        forbidden: ['INNER', 'OUTER'],
+        required: ['[REDACTED]'],
+      },
+      {
+        url: '/events?next=%2Fstream%3Fapi%254Bey%253DBearer%20INNER&token=OUTER',
+        forbidden: ['Bearer', 'INNER', 'OUTER'],
+        required: ['[REDACTED]'],
+      },
+      {
+        url: '/events?next=%2Fstream%3FapiKey%3DBearer+INNER&token=OUTER',
+        forbidden: ['Bearer', 'INNER', 'OUTER'],
+        required: ['[REDACTED]'],
+      },
     ];
 
     for (const c of cases) {
@@ -239,6 +254,9 @@ describe('redactSensitiveQueryParams', () => {
       '/events?next=%252Fstream%253Fbad%253D%FF%2526apiKey%253DINNER&token=OUTER',
       '/events?next=%2Fstream%3Fapi%254Bey%3DINNER&token=OUTER',
       '/events?next=%2Fstream%3Fapi%254Bey%253DINNER&token=OUTER',
+      '/events?next=%2Fstream%3Fapi%254Bey%253DINNER%3D&token=OUTER',
+      '/events?next=%2Fstream%3Fapi%254Bey%253DBearer%20INNER&token=OUTER',
+      '/events?next=%2Fstream%3FapiKey%3DBearer+INNER&token=OUTER',
     ]) {
       logSpy.mockClear();
       let finishCb: (() => void) | undefined;
@@ -256,6 +274,9 @@ describe('redactSensitiveQueryParams', () => {
       const mwLogged = logSpy.mock.calls[0]?.[0] as string;
       expect(mwLogged).not.toContain('INNER');
       expect(mwLogged).not.toContain('OUTER');
+      if (url.includes('Bearer')) {
+        expect(mwLogged).not.toContain('Bearer');
+      }
       expect(mwLogged).toContain('[REDACTED]');
     }
   });

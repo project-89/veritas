@@ -64,7 +64,11 @@ function isSensitiveParamName(rawKey: string): boolean {
   return false;
 }
 
-function tryRedactMultiEncodedSegment(raw: string, decodeDepth: number): string | null {
+function tryRedactMultiEncodedSegment(
+  raw: string,
+  decodeDepth: number,
+  keepLeadingDelim: string,
+): string | null {
   if (decodeDepth >= MAX_ENCODED_LAYERS || !raw.includes('%25')) {
     return null;
   }
@@ -82,14 +86,138 @@ function tryRedactMultiEncodedSegment(raw: string, decodeDepth: number): string 
       candidate.includes('%3F') ||
       candidate.includes('%26')
     ) {
-      const redactedCandidate = redactSensitiveText(candidate, decodeDepth + 1);
+      const redactedCandidate = redactToken(candidate, decodeDepth + 1);
       if (redactedCandidate !== candidate) {
+        if (keepLeadingDelim && redactedCandidate.startsWith(keepLeadingDelim)) {
+          return `${keepLeadingDelim}${encodeURIComponent(redactedCandidate.slice(1)).replace(/%5BREDACTED%5D/gi, '[REDACTED]')}`;
+        }
         return encodeURIComponent(redactedCandidate).replace(/%5BREDACTED%5D/gi, '[REDACTED]');
       }
       break;
     }
   }
   return null;
+}
+
+function redactToken(tok: string, decodeDepth: number): string {
+  if (!tok || (!tok.includes('?') && !tok.includes('&') && !tok.includes('%'))) {
+    return tok;
+  }
+
+  const len = tok.length;
+  const parts: string[] = [];
+  let lastFlush = 0;
+  let i = 0;
+
+  while (i < len) {
+    const delimLen = matchQueryDelimLen(tok, i);
+    if (delimLen === 0) {
+      i += 1;
+      continue;
+    }
+
+    let keyEnd = i + delimLen;
+    while (keyEnd < len) {
+      if (
+        tok.charCodeAt(keyEnd) === 35 || // '#'
+        matchEqualsLen(tok, keyEnd) > 0 ||
+        matchQueryDelimLen(tok, keyEnd) > 0 ||
+        isEncodedFragOrAmp(tok, keyEnd)
+      ) {
+        break;
+      }
+      keyEnd += 1;
+    }
+
+    const eqLen = keyEnd < len ? matchEqualsLen(tok, keyEnd) : 0;
+    if (keyEnd > i + delimLen && eqLen > 0) {
+      const rawKey = tok.slice(i + delimLen, keyEnd);
+      const valStart = keyEnd + eqLen;
+      if (isSensitiveParamName(rawKey)) {
+        const isEncodedPair = delimLen === 3 || eqLen === 3;
+        let valEnd = valStart;
+        while (valEnd < len) {
+          const code = tok.charCodeAt(valEnd);
+          if (
+            code === 38 || // '&'
+            code === 35 || // '#'
+            (isEncodedPair && isEncodedFragOrAmp(tok, valEnd))
+          ) {
+            break;
+          }
+          valEnd += 1;
+        }
+        parts.push(tok.slice(lastFlush, valStart), '[REDACTED]');
+        lastFlush = valEnd;
+        i = valEnd;
+        continue;
+      }
+
+      // Non-sensitive param: scan disjoint entry up to the next literal or encoded ?, &, or #.
+      let entryEnd = valStart;
+      while (entryEnd < len) {
+        if (
+          tok.charCodeAt(entryEnd) === 35 || // '#'
+          matchQueryDelimLen(tok, entryEnd) > 0 ||
+          isEncodedFragOrAmp(tok, entryEnd)
+        ) {
+          break;
+        }
+        entryEnd += 1;
+      }
+
+      if (rawKey.includes('%25')) {
+        const encodedRedacted = tryRedactMultiEncodedSegment(
+          tok.slice(i, entryEnd),
+          decodeDepth,
+          delimLen === 1 ? tok[i]! : '',
+        );
+        if (encodedRedacted !== null) {
+          parts.push(tok.slice(lastFlush, i), encodedRedacted);
+          lastFlush = entryEnd;
+          i = entryEnd;
+          continue;
+        }
+      } else {
+        const encodedRedacted = tryRedactMultiEncodedSegment(
+          tok.slice(valStart, entryEnd),
+          decodeDepth,
+          '',
+        );
+        if (encodedRedacted !== null) {
+          parts.push(tok.slice(lastFlush, valStart), encodedRedacted);
+          lastFlush = entryEnd;
+          i = entryEnd;
+          continue;
+        }
+      }
+
+      i = entryEnd;
+      continue;
+    }
+
+    if (keyEnd > i + delimLen) {
+      const encodedRedacted = tryRedactMultiEncodedSegment(
+        tok.slice(i, keyEnd),
+        decodeDepth,
+        delimLen === 1 ? tok[i]! : '',
+      );
+      if (encodedRedacted !== null) {
+        parts.push(tok.slice(lastFlush, i), encodedRedacted);
+        lastFlush = keyEnd;
+        i = keyEnd;
+        continue;
+      }
+    }
+
+    i += delimLen;
+  }
+
+  if (lastFlush === 0) {
+    return tok;
+  }
+  parts.push(tok.slice(lastFlush));
+  return parts.join('');
 }
 
 /**
@@ -119,7 +247,7 @@ export function redactSensitiveQueryParams(rawUrl: string): string {
           changed = true;
         }
       } else {
-        const nextValues = values.map((v) => redactSensitiveText(v));
+        const nextValues = values.map((v) => redactToken(v, 0));
         if (nextValues.some((v, idx) => v !== values[idx])) {
           parsed.searchParams.delete(key);
           for (const nextVal of nextValues) {
@@ -145,109 +273,11 @@ export function redactSensitiveQueryParams(rawUrl: string): string {
  * parameter names (e.g. `api%4Bey`) and redacts the entire query value using
  * a single-pass iterative scanner (O(n) time, O(1) stack).
  */
-export function redactSensitiveText(text: string, decodeDepth = 0): string {
+export function redactSensitiveText(text: string): string {
   if (!text || (!text.includes('?') && !text.includes('&') && !text.includes('%'))) {
     return text;
   }
-
-  const len = text.length;
-  const parts: string[] = [];
-  let lastFlush = 0;
-  let i = 0;
-
-  while (i < len) {
-    const delimLen = matchQueryDelimLen(text, i);
-    if (delimLen === 0) {
-      i += 1;
-      continue;
-    }
-
-    let keyEnd = i + delimLen;
-    while (keyEnd < len) {
-      const code = text.charCodeAt(keyEnd);
-      if (
-        code === 35 || // '#'
-        code <= 32 ||
-        (code >= 128 && /\s/.test(text[keyEnd]!)) ||
-        matchEqualsLen(text, keyEnd) > 0 ||
-        matchQueryDelimLen(text, keyEnd) > 0 ||
-        isEncodedFragOrAmp(text, keyEnd)
-      ) {
-        break;
-      }
-      keyEnd += 1;
-    }
-
-    const eqLen = keyEnd < len ? matchEqualsLen(text, keyEnd) : 0;
-    if (keyEnd > i + delimLen && eqLen > 0) {
-      const rawKey = text.slice(i + delimLen, keyEnd);
-      const valStart = keyEnd + eqLen;
-      if (isSensitiveParamName(rawKey)) {
-        const isEncodedPair = delimLen === 3 || eqLen === 3;
-        let valEnd = valStart;
-        while (valEnd < len) {
-          const code = text.charCodeAt(valEnd);
-          if (
-            code === 38 || // '&'
-            code === 35 || // '#'
-            code <= 32 ||
-            (code >= 128 && /\s/.test(text[valEnd]!)) ||
-            (isEncodedPair && isEncodedFragOrAmp(text, valEnd))
-          ) {
-            break;
-          }
-          valEnd += 1;
-        }
-        parts.push(text.slice(lastFlush, valStart), '[REDACTED]');
-        lastFlush = valEnd;
-        i = valEnd;
-        continue;
-      }
-
-      // Non-sensitive param: scan disjoint segment up to the next literal or encoded ?, &, #, or whitespace.
-      let valEnd = valStart;
-      while (valEnd < len) {
-        const code = text.charCodeAt(valEnd);
-        if (
-          code === 35 || // '#'
-          code <= 32 ||
-          (code >= 128 && /\s/.test(text[valEnd]!)) ||
-          matchQueryDelimLen(text, valEnd) > 0 ||
-          isEncodedFragOrAmp(text, valEnd)
-        ) {
-          break;
-        }
-        valEnd += 1;
-      }
-
-      const encodedRedacted = tryRedactMultiEncodedSegment(text.slice(valStart, valEnd), decodeDepth);
-      if (encodedRedacted !== null) {
-        parts.push(text.slice(lastFlush, valStart), encodedRedacted);
-        lastFlush = valEnd;
-      }
-
-      i = valEnd;
-      continue;
-    }
-
-    if (keyEnd > i + delimLen) {
-      const encodedRedacted = tryRedactMultiEncodedSegment(text.slice(i, keyEnd), decodeDepth);
-      if (encodedRedacted !== null) {
-        parts.push(text.slice(lastFlush, i), encodedRedacted);
-        lastFlush = keyEnd;
-        i = keyEnd;
-        continue;
-      }
-    }
-
-    i += delimLen;
-  }
-
-  if (lastFlush === 0) {
-    return text;
-  }
-  parts.push(text.slice(lastFlush));
-  return parts.join('');
+  return text.replace(/\S+/g, (token) => redactToken(token, 0));
 }
 
 /**
