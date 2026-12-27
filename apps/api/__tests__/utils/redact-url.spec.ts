@@ -291,6 +291,51 @@ describe('redactSensitiveQueryParams', () => {
         forbidden: ['MARKER', 'OTHER', 'OUTER'],
         required: ['[REDACTED]'],
       },
+      {
+        url: '/events?apiKey%3DMARKER=%26token%3DOTHER',
+        forbidden: ['MARKER', 'OTHER'],
+        required: ['[REDACTED]'],
+      },
+      {
+        url: '/events?apiKey%3DMARKER=%26token%3DOTHER?flag',
+        forbidden: ['MARKER', 'OTHER'],
+        required: ['[REDACTED]'],
+      },
+      {
+        url: '/events?apiKey%253DMARKER=%26token%3DOTHER',
+        forbidden: ['MARKER', 'OTHER'],
+        required: ['[REDACTED]'],
+      },
+      {
+        url: '/events?apiKey%3DMARKER=PLAIN_SECRET',
+        forbidden: ['MARKER', 'PLAIN_SECRET'],
+        required: ['[REDACTED]'],
+      },
+      {
+        url: '/events?apiKey%3DMARKER%26token=OTHER',
+        forbidden: ['MARKER', 'OTHER'],
+        required: ['[REDACTED]'],
+      },
+      {
+        url: '/ev%65nts?next=apiKey%3DMARKER%26token%3DOTHER?flag',
+        forbidden: ['MARKER', 'OTHER'],
+        required: ['[REDACTED]'],
+      },
+      {
+        url: '/events?%6Eext=/s?next=apiKey%3DMARKER%26token%3DOTHER?flag',
+        forbidden: ['MARKER', 'OTHER'],
+        required: ['[REDACTED]'],
+      },
+      {
+        url: '/events?%6Eext=apiKey=MARKER',
+        forbidden: ['MARKER'],
+        required: ['[REDACTED]'],
+      },
+      {
+        url: '/events?next=apiKey%3D[REDACTED]?INNER&token=OUTER',
+        forbidden: ['INNER', 'OUTER'],
+        required: ['[REDACTED]'],
+      },
     ];
 
     for (const c of cases) {
@@ -350,6 +395,15 @@ describe('redactSensitiveQueryParams', () => {
       '/events?%6Eext=apiKey%3DMARKER%26token%3DOTHER&token=OUTER',
       '/events?next=apiKey%3DMARKER%26token%3DOTHER?flag&token=OUTER',
       '/events?%6Eext=apiKey%3DMARKER%26token%3DOTHER?flag&token=OUTER',
+      '/events?apiKey%3DMARKER=%26token%3DOTHER',
+      '/events?apiKey%3DMARKER=%26token%3DOTHER?flag',
+      '/events?apiKey%253DMARKER=%26token%3DOTHER',
+      '/events?apiKey%3DMARKER=PLAIN_SECRET',
+      '/events?apiKey%3DMARKER%26token=OTHER',
+      '/ev%65nts?next=apiKey%3DMARKER%26token%3DOTHER?flag',
+      '/events?%6Eext=/s?next=apiKey%3DMARKER%26token%3DOTHER?flag',
+      '/events?%6Eext=apiKey=MARKER',
+      '/events?next=apiKey%3D[REDACTED]?INNER&token=OUTER',
     ]) {
       logSpy.mockClear();
       let finishCb: (() => void) | undefined;
@@ -367,7 +421,7 @@ describe('redactSensitiveQueryParams', () => {
       const mwLogged = logSpy.mock.calls[0]?.[0] as string;
       expect(mwLogged).not.toContain('INNER');
       expect(mwLogged).not.toContain('OUTER');
-      for (const secret of ['Bearer', 'foo', 'MARKER', 'OTHER']) {
+      for (const secret of ['Bearer', 'foo', 'MARKER', 'OTHER', 'PLAIN_SECRET']) {
         if (url.includes(secret)) {
           expect(mwLogged).not.toContain(secret);
         }
@@ -413,6 +467,32 @@ describe('redactSensitiveQueryParams', () => {
     expect(combinedPreserved).not.toContain('OTHER');
     expect(combinedPreserved).not.toContain('OUTER');
     expect(combinedPreserved).toContain('token=[REDACTED]');
+
+    // Per-atom boundary preservation for encoded paths, nested keys, and literal assignments.
+    const encodedPathPreserved = redactSensitiveQueryParams(
+      '/ev%65nts?next=apiKey%3DMARKER%26token%3DOTHER?flag',
+    );
+    expect(encodedPathPreserved.startsWith('/ev%65nts?next=')).toBe(true);
+    expect(encodedPathPreserved).not.toContain('MARKER');
+    expect(encodedPathPreserved).not.toContain('OTHER');
+
+    const encodedOuterNestedPreserved = redactSensitiveQueryParams(
+      '/events?%6Eext=/s?next=apiKey%3DMARKER%26token%3DOTHER?flag',
+    );
+    expect(encodedOuterNestedPreserved.startsWith('/events?%6Eext=/s?next=')).toBe(true);
+    expect(encodedOuterNestedPreserved).not.toContain('MARKER');
+    expect(encodedOuterNestedPreserved).not.toContain('OTHER');
+
+    expect(redactSensitiveQueryParams('/events?%6Eext=apiKey=MARKER')).toBe(
+      '/events?%6Eext=apiKey=[REDACTED]',
+    );
+
+    const encodedKeyAssignmentPreserved = redactSensitiveQueryParams(
+      '/events?apiKey%3DMARKER=%26token%3DOTHER',
+    );
+    expect(encodedKeyAssignmentPreserved.startsWith('/events?')).toBe(true);
+    expect(encodedKeyAssignmentPreserved).not.toContain('MARKER');
+    expect(encodedKeyAssignmentPreserved).not.toContain('OTHER');
   });
 
   it('redacts sensitive params in nested exception arrays/objects and generic Error messages', () => {

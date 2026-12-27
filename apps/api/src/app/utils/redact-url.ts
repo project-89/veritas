@@ -46,24 +46,87 @@ function tryDecodeAndRedact(
   if (remainingLayers <= 0 || !raw.includes('%')) {
     return null;
   }
-  let candidate = raw;
+  const decoded = tolerantDecodeURIComponent(raw);
+  if (decoded === raw) {
+    return null;
+  }
+  const redacted = redactFn(decoded, remainingLayers - 1);
+  if (redacted !== decoded) {
+    return encodePreservingRedacted(redacted);
+  }
+  return null;
+}
+
+function endsWithSensitiveParamName(rawKey: string): boolean {
+  if (isSensitiveParamName(rawKey)) {
+    return true;
+  }
+  if (!rawKey.includes('%')) {
+    return false;
+  }
+  let candidate = rawKey;
+  for (let layer = 0; layer < MAX_DECODE_LAYERS; layer += 1) {
+    if (!candidate.includes('%')) {
+      break;
+    }
+    const decoded = tolerantDecodeURIComponent(candidate);
+    if (decoded === candidate) {
+      break;
+    }
+    candidate = decoded;
+    const lastDelim = Math.max(
+      candidate.lastIndexOf('?'),
+      candidate.lastIndexOf('&'),
+      candidate.lastIndexOf('#'),
+    );
+    if (lastDelim !== -1) {
+      const tail = candidate.slice(lastDelim + 1);
+      if (!tail.includes('=') && isSensitiveParamName(tail)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+function endsWithOpenRedactedSensitiveParam(rawAtom: string, remainingLayers: number): boolean {
+  if (remainingLayers <= 0 || !rawAtom.includes('%')) {
+    return false;
+  }
+  let candidate = rawAtom;
   for (let layer = 1; layer <= remainingLayers; layer += 1) {
     const decoded = tolerantDecodeURIComponent(candidate);
     if (decoded === candidate) {
       break;
     }
     candidate = decoded;
-    const redacted = redactFn(candidate, remainingLayers - layer);
-    if (redacted !== candidate) {
-      return encodePreservingRedacted(redacted);
+    const lastSegStart = Math.max(candidate.lastIndexOf('&'), candidate.lastIndexOf('#')) + 1;
+    const lastSeg = candidate.slice(lastSegStart);
+    let pos = 0;
+    while (pos < lastSeg.length) {
+      const qIdx = lastSeg.indexOf('?', pos);
+      const eqIdx = lastSeg.indexOf('=', pos);
+      if (eqIdx === -1) break;
+      if (qIdx !== -1 && qIdx < eqIdx) {
+        pos = qIdx + 1;
+        continue;
+      }
+      const key = lastSeg.slice(pos, eqIdx);
+      if (endsWithSensitiveParamName(key)) {
+        return lastSeg.slice(eqIdx + 1) === '[REDACTED]';
+      }
+      pos = qIdx !== -1 ? qIdx + 1 : eqIdx + 1;
     }
   }
-  return null;
+  return false;
 }
 
 /**
- * Redacts a single `#`-free, `&`-free query pair using monotonically advancing
- * forward cursors so `?`-chains run in strict O(n) time and O(1) stack.
+ * Redacts a single `#`-free, `&`-free query pair by walking `?`/`=`-delimited
+ * atoms with monotonically advancing forward cursors in strict O(n) time and
+ * O(1) stack. Each atom is inspected independently so earlier encoded path or
+ * key segments never corrupt outer delimiters, while encoded secrets that span
+ * a following `?` or `=` decode from the exact atom start (at most once).
  */
 function redactAmpFreePair(pair: string, remainingLayers: number): string {
   const len = pair.length;
@@ -73,102 +136,85 @@ function redactAmpFreePair(pair: string, remainingLayers: number): string {
   let nextQ = pair.indexOf('?', 0);
   let nextEq = pair.indexOf('=', 0);
   let nextPct = pair.indexOf('%', 0);
-  let encodedPrefixStart = -1;
+  let triedTailDecode = false;
 
   while (pos < len) {
     if (nextQ !== -1 && nextQ < pos) nextQ = pair.indexOf('?', pos);
     if (nextEq !== -1 && nextEq < pos) nextEq = pair.indexOf('=', pos);
     if (nextPct !== -1 && nextPct < pos) nextPct = pair.indexOf('%', pos);
 
-    // Case 1: No '=' left in remainder.
-    if (nextEq === -1) {
-      if (nextQ !== -1) {
-        const lastQ = pair.lastIndexOf('?');
-        if (encodedPrefixStart === -1 && nextPct !== -1 && nextPct < lastQ) {
-          encodedPrefixStart = pos;
-        }
-        pos = lastQ + 1;
-        if (nextPct !== -1 && nextPct < pos) nextPct = pair.indexOf('%', pos);
-      }
-      if (nextPct !== -1) {
-        const tail = pair.slice(pos);
-        const decodedTail = tryDecodeAndRedact(tail, remainingLayers, redactLiteralToken);
-        if (decodedTail !== null) {
-          parts.push(pair.slice(lastFlush, pos), decodedTail);
-          lastFlush = len;
-        }
-      }
-      break;
-    }
+    const hasQ = nextQ !== -1;
+    const hasEq = nextEq !== -1;
+    const sepPos = hasQ && hasEq ? Math.min(nextQ, nextEq) : hasQ ? nextQ : hasEq ? nextEq : len;
+    const sep = sepPos < len ? pair[sepPos] : '';
+    const atomHasPct = nextPct !== -1 && nextPct < sepPos;
+    const atom = pair.slice(pos, sepPos);
 
-    // Case 2: '?' precedes '=' -> valueless prefix (e.g. `/events?apiKey=1` or `flag?flag?apiKey=1`).
-    if (nextQ !== -1 && nextQ < nextEq) {
-      if (encodedPrefixStart === -1 && nextPct !== -1 && nextPct < nextQ) {
-        encodedPrefixStart = pos;
-      }
-      pos = nextQ + 1;
-      continue;
-    }
-
-    // Case 3: '=' precedes any '?' -> `rawKey = pair.slice(pos, nextEq)`.
-    const rawKey = pair.slice(pos, nextEq);
-    const valStart = nextEq + 1;
-
-    if (isSensitiveParamName(rawKey)) {
-      if (pair.slice(valStart) !== '[REDACTED]') {
-        parts.push(pair.slice(lastFlush, valStart), '[REDACTED]');
+    // 1. Literal or encoded-tail sensitive key before '=': redact any earlier
+    //    encoded secret inside the key atom itself, then redact the entire
+    //    remainder of the pair after '='.
+    if (sep === '=' && endsWithSensitiveParamName(atom)) {
+      const valStart = sepPos + 1;
+      const redactedAtom =
+        atomHasPct && remainingLayers > 0
+          ? tryDecodeAndRedact(atom, remainingLayers, redactLiteralToken)
+          : null;
+      const valNeedsRedact = pair.slice(valStart) !== '[REDACTED]';
+      if (redactedAtom !== null || valNeedsRedact) {
+        parts.push(
+          pair.slice(lastFlush, pos),
+          redactedAtom ?? atom,
+          '=[REDACTED]',
+        );
         lastFlush = len;
       }
       break;
     }
 
-    // Non-sensitive key with a later '?' in its value (e.g. `a=?a=?...` or `next=/stream?apiKey=1`).
-    if (nextQ !== -1) {
-      if (encodedPrefixStart === -1 && nextPct !== -1 && nextPct < nextQ) {
-        const valPct = pair.indexOf('%', valStart);
-        encodedPrefixStart = valPct !== -1 && valPct < nextQ ? valStart : pos;
+    // 2. Percent-encoded content inside this atom: check the atom alone first
+    //    so benign encoded paths/keys (e.g. `/ev%65nts`, `%6Eext`) leave outer
+    //    delimiters intact. If the atom contains a secret (or ends in an open
+    //    redacted sensitive assignment before '?'/'='), redact from `pos` across
+    //    the remaining tail (at most once per pair to guarantee O(n)).
+    if (atomHasPct && remainingLayers > 0) {
+      const decodedAtom = tryDecodeAndRedact(atom, remainingLayers, redactLiteralToken);
+      const openRedacted =
+        decodedAtom === null && sep !== '' && endsWithOpenRedactedSensitiveParam(atom, remainingLayers);
+      if (decodedAtom !== null || openRedacted) {
+        if (sep === '') {
+          if (decodedAtom !== null) {
+            parts.push(pair.slice(lastFlush, pos), decodedAtom);
+            lastFlush = len;
+          }
+          break;
+        }
+        if (!triedTailDecode) {
+          triedTailDecode = true;
+          const decodedTail = tryDecodeAndRedact(
+            pair.slice(pos),
+            remainingLayers,
+            redactLiteralToken,
+          );
+          if (decodedTail !== null) {
+            parts.push(pair.slice(lastFlush, pos), decodedTail);
+            lastFlush = len;
+            break;
+          }
+        }
+        if (decodedAtom !== null) {
+          parts.push(pair.slice(lastFlush, pos), decodedAtom);
+          lastFlush = sepPos;
+        }
       }
-      pos = nextQ + 1;
-      continue;
     }
 
-    // Leaf non-sensitive `rawKey=rawVal` (no '?' left).
-    if (nextPct !== -1 && pair.indexOf('%', valStart) !== -1) {
-      const rawVal = pair.slice(valStart);
-      const decodedVal = tryDecodeAndRedact(rawVal, remainingLayers, redactLiteralToken);
-      if (decodedVal !== null) {
-        parts.push(pair.slice(lastFlush, valStart), decodedVal);
-        lastFlush = len;
-        break;
-      }
+    if (sepPos === len) {
+      break;
     }
-    if (nextPct !== -1 && nextPct < nextEq) {
-      const fullPair = pair.slice(pos);
-      const decodedPair = tryDecodeAndRedact(fullPair, remainingLayers, redactLiteralToken);
-      if (decodedPair !== null) {
-        parts.push(pair.slice(lastFlush, pos), decodedPair);
-        lastFlush = len;
-      }
-    }
-    break;
+    pos = sepPos + 1;
   }
 
-  const literalResult = lastFlush === 0 ? pair : `${parts.join('')}${pair.slice(lastFlush)}`;
-
-  // If an earlier prefix before '?' contained '%' (e.g. `%2Fstream%3FapiKey%3Dfoo?token=[REDACTED]`
-  // or `%2Fstream%3FapiKey%3Dfoo?INNER`), decode and redact the whole pair so mixed-depth
-  // encoded prefixes before '?' are never left behind.
-  if (encodedPrefixStart !== -1 && remainingLayers > 0) {
-    const encodedSlice = literalResult.slice(encodedPrefixStart);
-    if (encodedSlice.includes('%')) {
-      const decoded = tryDecodeAndRedact(encodedSlice, remainingLayers, redactLiteralToken);
-      if (decoded !== null) {
-        return `${literalResult.slice(0, encodedPrefixStart)}${decoded}`;
-      }
-    }
-  }
-
-  return literalResult;
+  return lastFlush === 0 ? pair : `${parts.join('')}${pair.slice(lastFlush)}`;
 }
 
 function redactLiteralSegment(seg: string, remainingLayers: number): string {
