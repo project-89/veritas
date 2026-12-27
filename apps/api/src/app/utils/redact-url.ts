@@ -1,5 +1,5 @@
 const SENSITIVE_QUERY_PARAM = /^(x[-_]?)?(api[-_]?key|token|access[-_]?token|secret|key)$/i;
-const MAX_ENCODED_LAYERS = 3;
+const MAX_DECODE_LAYERS = 4;
 
 function tolerantDecodeURIComponent(value: string): string {
   return value.replace(/(?:%[0-9a-fA-F]{2})+/g, (seq) => {
@@ -13,34 +13,8 @@ function tolerantDecodeURIComponent(value: string): string {
   });
 }
 
-function matchQueryDelimLen(text: string, i: number): number {
-  const ch = text[i];
-  if (ch === '?' || ch === '&') return 1;
-  if (ch === '%' && i + 2 < text.length) {
-    const c1 = text[i + 1];
-    const c2 = text[i + 2];
-    if (c1 === '3' && (c2 === 'f' || c2 === 'F')) return 3;
-    if (c1 === '2' && c2 === '6') return 3;
-  }
-  return 0;
-}
-
-function matchEqualsLen(text: string, i: number): number {
-  const ch = text[i];
-  if (ch === '=') return 1;
-  if (ch === '%' && i + 2 < text.length) {
-    const c1 = text[i + 1];
-    const c2 = text[i + 2];
-    if (c1 === '3' && (c2 === 'd' || c2 === 'D')) return 3;
-  }
-  return 0;
-}
-
-function isEncodedFragOrAmp(text: string, i: number): boolean {
-  if (text[i] !== '%' || i + 2 >= text.length) return false;
-  const c1 = text[i + 1];
-  const c2 = text[i + 2];
-  return c1 === '2' && (c2 === '6' || c2 === '3');
+function encodePreservingRedacted(value: string): string {
+  return encodeURIComponent(value).replace(/%5BREDACTED%5D/gi, '[REDACTED]');
 }
 
 function isSensitiveParamName(rawKey: string): boolean {
@@ -48,7 +22,7 @@ function isSensitiveParamName(rawKey: string): boolean {
   if (SENSITIVE_QUERY_PARAM.test(candidate)) {
     return true;
   }
-  for (let layer = 0; layer < MAX_ENCODED_LAYERS; layer += 1) {
+  for (let layer = 0; layer < MAX_DECODE_LAYERS; layer += 1) {
     if (!candidate.includes('%') && !candidate.includes('+')) {
       break;
     }
@@ -64,221 +38,175 @@ function isSensitiveParamName(rawKey: string): boolean {
   return false;
 }
 
-function hasMultiEncodedSensitivePrefix(segment: string): string | null {
-  if (!segment.includes('%25')) {
-    return null;
-  }
-  let candidate = segment;
-  for (let layer = 0; layer < MAX_ENCODED_LAYERS; layer += 1) {
-    const decoded = tolerantDecodeURIComponent(candidate);
-    if (decoded === candidate) {
-      break;
-    }
-    candidate = decoded;
-    let kEnd = 0;
-    while (kEnd < candidate.length) {
-      if (
-        matchEqualsLen(candidate, kEnd) > 0 ||
-        matchQueryDelimLen(candidate, kEnd) > 0 ||
-        candidate.charCodeAt(kEnd) === 35 ||
-        isEncodedFragOrAmp(candidate, kEnd)
-      ) {
-        break;
-      }
-      kEnd += 1;
-    }
-    if (kEnd > 0 && kEnd < candidate.length && matchEqualsLen(candidate, kEnd) > 0) {
-      const candidateKey = candidate.slice(0, kEnd);
-      return isSensitiveParamName(candidateKey) ? candidateKey : null;
-    }
-  }
-  return null;
-}
-
-function tryRedactMultiEncodedSegment(
+function tryDecodeAndRedact(
   raw: string,
-  decodeDepth: number,
-  keepLeadingDelim: string,
+  remainingLayers: number,
+  redactFn: (decoded: string, nextLayers: number) => string,
 ): string | null {
-  if (decodeDepth >= MAX_ENCODED_LAYERS || !raw.includes('%25')) {
+  if (remainingLayers <= 0 || !raw.includes('%')) {
     return null;
   }
   let candidate = raw;
-  for (let layer = 0; layer < MAX_ENCODED_LAYERS - decodeDepth; layer += 1) {
+  for (let layer = 1; layer <= remainingLayers; layer += 1) {
     const decoded = tolerantDecodeURIComponent(candidate);
     if (decoded === candidate) {
       break;
     }
     candidate = decoded;
-    if (
-      candidate.includes('?') ||
-      candidate.includes('&') ||
-      candidate.includes('%3f') ||
-      candidate.includes('%3F') ||
-      candidate.includes('%26')
-    ) {
-      const redactedCandidate = redactToken(candidate, decodeDepth + 1);
-      if (redactedCandidate !== candidate) {
-        if (keepLeadingDelim && redactedCandidate.startsWith(keepLeadingDelim)) {
-          return `${keepLeadingDelim}${encodeURIComponent(redactedCandidate.slice(1)).replace(/%5BREDACTED%5D/gi, '[REDACTED]')}`;
-        }
-        return encodeURIComponent(redactedCandidate).replace(/%5BREDACTED%5D/gi, '[REDACTED]');
-      }
-      break;
+    const redacted = redactFn(candidate, remainingLayers - layer);
+    if (redacted !== candidate) {
+      return encodePreservingRedacted(redacted);
     }
   }
   return null;
 }
 
-function redactToken(tok: string, decodeDepth: number): string {
+function redactLiteralQueryString(query: string, remainingLayers: number): string {
+  const prefixes: string[] = [];
+  let current = query;
+  let triedWholeChainDecode = false;
+
+  while (true) {
+    if (!current.includes('&')) {
+      const eqIdx = current.indexOf('=');
+      if (eqIdx > 0) {
+        const rawKey = current.slice(0, eqIdx);
+        const rawVal = current.slice(eqIdx + 1);
+        if (isSensitiveParamName(rawKey)) {
+          prefixes.push(`${rawKey}=[REDACTED]`);
+          return prefixes.join('');
+        }
+        if (rawVal.includes('%') && !triedWholeChainDecode) {
+          const decodedRedacted = tryDecodeAndRedact(rawVal, remainingLayers, redactLiteralToken);
+          if (decodedRedacted !== null) {
+            prefixes.push(`${rawKey}=${decodedRedacted}`);
+            return prefixes.join('');
+          }
+          triedWholeChainDecode = true;
+        }
+        if (rawVal.includes('?') && !rawVal.includes('#')) {
+          const qIdx = rawVal.indexOf('?');
+          prefixes.push(`${rawKey}=${rawVal.slice(0, qIdx + 1)}`);
+          current = rawVal.slice(qIdx + 1);
+          continue;
+        }
+        if (rawVal.includes('#')) {
+          const nextVal = redactLiteralToken(rawVal, remainingLayers);
+          prefixes.push(`${rawKey}=${nextVal}`);
+          return prefixes.join('');
+        }
+        if (rawKey.includes('%')) {
+          const decodedPair = tryDecodeAndRedact(current, remainingLayers, redactLiteralQueryString);
+          if (decodedPair !== null) {
+            prefixes.push(decodedPair);
+            return prefixes.join('');
+          }
+        }
+        prefixes.push(current);
+        return prefixes.join('');
+      }
+      if (current.includes('%')) {
+        const decodedPair = tryDecodeAndRedact(current, remainingLayers, redactLiteralQueryString);
+        if (decodedPair !== null) {
+          prefixes.push(decodedPair);
+          return prefixes.join('');
+        }
+      }
+      prefixes.push(current);
+      return prefixes.join('');
+    }
+
+    const pairs = current.split('&');
+    const redactedPairs = pairs.map((pair) => {
+      const eqIdx = pair.indexOf('=');
+      if (eqIdx > 0) {
+        const rawKey = pair.slice(0, eqIdx);
+        const rawVal = pair.slice(eqIdx + 1);
+        if (isSensitiveParamName(rawKey)) {
+          return `${rawKey}=[REDACTED]`;
+        }
+        let nextVal = rawVal;
+        if (rawVal.includes('%')) {
+          const decodedRedacted = tryDecodeAndRedact(rawVal, remainingLayers, redactLiteralToken);
+          if (decodedRedacted !== null) {
+            return `${rawKey}=${decodedRedacted}`;
+          }
+        }
+        if (rawVal.includes('?') || rawVal.includes('#')) {
+          nextVal = redactLiteralToken(rawVal, remainingLayers);
+        }
+        if (nextVal !== rawVal) {
+          return `${rawKey}=${nextVal}`;
+        }
+        if (rawKey.includes('%')) {
+          const decodedPair = tryDecodeAndRedact(pair, remainingLayers, redactLiteralQueryString);
+          if (decodedPair !== null) {
+            return decodedPair;
+          }
+        }
+        return pair;
+      }
+      if (pair.includes('%')) {
+        const decodedPair = tryDecodeAndRedact(pair, remainingLayers, redactLiteralQueryString);
+        if (decodedPair !== null) {
+          return decodedPair;
+        }
+      }
+      return pair;
+    });
+
+    prefixes.push(redactedPairs.join('&'));
+    return prefixes.join('');
+  }
+}
+
+function redactLiteralToken(tok: string, remainingLayers: number): string {
   if (!tok || (!tok.includes('?') && !tok.includes('&') && !tok.includes('%'))) {
     return tok;
   }
 
-  const len = tok.length;
-  const parts: string[] = [];
-  let lastFlush = 0;
-  let i = 0;
+  const hashIdx = tok.indexOf('#');
+  const mainPart = hashIdx === -1 ? tok : tok.slice(0, hashIdx);
+  const hashPart = hashIdx === -1 ? '' : tok.slice(hashIdx + 1);
 
-  while (i < len) {
-    const delimLen = matchQueryDelimLen(tok, i);
-    if (delimLen === 0) {
-      i += 1;
-      continue;
-    }
-
-    let keyEnd = i + delimLen;
-    while (keyEnd < len) {
-      if (
-        tok.charCodeAt(keyEnd) === 35 || // '#'
-        matchEqualsLen(tok, keyEnd) > 0 ||
-        matchQueryDelimLen(tok, keyEnd) > 0 ||
-        isEncodedFragOrAmp(tok, keyEnd)
-      ) {
-        break;
-      }
-      keyEnd += 1;
-    }
-
-    const eqLen = keyEnd < len ? matchEqualsLen(tok, keyEnd) : 0;
-    if (keyEnd > i + delimLen) {
-      const multiSensitiveKey = hasMultiEncodedSensitivePrefix(tok.slice(i + delimLen, keyEnd));
-      if (multiSensitiveKey !== null) {
-        let valEnd = keyEnd;
-        while (valEnd < len) {
-          const code = tok.charCodeAt(valEnd);
-          if (
-            code === 38 || // '&'
-            code === 35 || // '#'
-            isEncodedFragOrAmp(tok, valEnd)
-          ) {
-            break;
-          }
-          valEnd += 1;
-        }
-        const encodedRedacted = tryRedactMultiEncodedSegment(
-          tok.slice(i, valEnd),
-          decodeDepth,
-          delimLen === 1 ? tok[i]! : '',
-        );
-        parts.push(
-          tok.slice(lastFlush, i),
-          encodedRedacted ?? `${tok.slice(i, i + delimLen)}${multiSensitiveKey}=[REDACTED]`,
-        );
-        lastFlush = valEnd;
-        i = valEnd;
-        continue;
+  let nextMain = mainPart;
+  const qIdx = mainPart.indexOf('?');
+  if (qIdx !== -1) {
+    const query = mainPart.slice(qIdx + 1);
+    const nextQuery = redactLiteralQueryString(query, remainingLayers);
+    if (nextQuery !== query) {
+      nextMain = `${mainPart.slice(0, qIdx + 1)}${nextQuery}`;
+    } else if (mainPart.includes('%')) {
+      const decodedMain = tryDecodeAndRedact(mainPart, remainingLayers, redactLiteralToken);
+      if (decodedMain !== null) {
+        nextMain = decodedMain;
       }
     }
-
-    if (keyEnd > i + delimLen && eqLen > 0) {
-      const rawKey = tok.slice(i + delimLen, keyEnd);
-      const valStart = keyEnd + eqLen;
-      if (isSensitiveParamName(rawKey)) {
-        const isEncodedPair = delimLen === 3 || eqLen === 3;
-        let valEnd = valStart;
-        while (valEnd < len) {
-          const code = tok.charCodeAt(valEnd);
-          if (
-            code === 38 || // '&'
-            code === 35 || // '#'
-            (isEncodedPair && isEncodedFragOrAmp(tok, valEnd))
-          ) {
-            break;
-          }
-          valEnd += 1;
-        }
-        parts.push(tok.slice(lastFlush, valStart), '[REDACTED]');
-        lastFlush = valEnd;
-        i = valEnd;
-        continue;
-      }
-
-      // Non-sensitive param: scan disjoint entry up to the next literal or encoded ?, &, or #.
-      let entryEnd = valStart;
-      while (entryEnd < len) {
-        if (
-          tok.charCodeAt(entryEnd) === 35 || // '#'
-          matchQueryDelimLen(tok, entryEnd) > 0 ||
-          isEncodedFragOrAmp(tok, entryEnd)
-        ) {
-          break;
-        }
-        entryEnd += 1;
-      }
-
-      if (rawKey.includes('%25')) {
-        const encodedRedacted = tryRedactMultiEncodedSegment(
-          tok.slice(i, entryEnd),
-          decodeDepth,
-          delimLen === 1 ? tok[i]! : '',
-        );
-        if (encodedRedacted !== null) {
-          parts.push(tok.slice(lastFlush, i), encodedRedacted);
-          lastFlush = entryEnd;
-          i = entryEnd;
-          continue;
-        }
-      } else {
-        const encodedRedacted = tryRedactMultiEncodedSegment(
-          tok.slice(valStart, entryEnd),
-          decodeDepth,
-          '',
-        );
-        if (encodedRedacted !== null) {
-          parts.push(tok.slice(lastFlush, valStart), encodedRedacted);
-          lastFlush = entryEnd;
-          i = entryEnd;
-          continue;
-        }
-      }
-
-      i = entryEnd;
-      continue;
-    }
-
-    if (keyEnd > i + delimLen) {
-      const encodedRedacted = tryRedactMultiEncodedSegment(
-        tok.slice(i, keyEnd),
-        decodeDepth,
-        delimLen === 1 ? tok[i]! : '',
-      );
-      if (encodedRedacted !== null) {
-        parts.push(tok.slice(lastFlush, i), encodedRedacted);
-        lastFlush = keyEnd;
-        i = keyEnd;
-        continue;
+  } else if (mainPart.includes('&')) {
+    const nextQuery = redactLiteralQueryString(mainPart, remainingLayers);
+    if (nextQuery !== mainPart) {
+      nextMain = nextQuery;
+    } else if (mainPart.includes('%')) {
+      const decodedMain = tryDecodeAndRedact(mainPart, remainingLayers, redactLiteralToken);
+      if (decodedMain !== null) {
+        nextMain = decodedMain;
       }
     }
-
-    i += delimLen;
+  } else if (mainPart.includes('%')) {
+    const decodedMain = tryDecodeAndRedact(mainPart, remainingLayers, redactLiteralToken);
+    if (decodedMain !== null) {
+      nextMain = decodedMain;
+    }
   }
 
-  if (lastFlush === 0) {
-    return tok;
+  if (hashIdx === -1) {
+    return nextMain;
   }
-  parts.push(tok.slice(lastFlush));
-  return parts.join('');
+  const nextHash =
+    hashPart.includes('?') || hashPart.includes('&') || hashPart.includes('%')
+      ? redactLiteralToken(hashPart, remainingLayers)
+      : hashPart;
+  return `${nextMain}#${nextHash}`;
 }
 
 /**
@@ -308,7 +236,7 @@ export function redactSensitiveQueryParams(rawUrl: string): string {
           changed = true;
         }
       } else {
-        const nextValues = values.map((v) => redactToken(v, 0));
+        const nextValues = values.map((v) => redactLiteralToken(v, MAX_DECODE_LAYERS));
         if (nextValues.some((v, idx) => v !== values[idx])) {
           parsed.searchParams.delete(key);
           for (const nextVal of nextValues) {
@@ -330,15 +258,15 @@ export function redactSensitiveQueryParams(rawUrl: string): string {
 
 /**
  * Redacts sensitive query parameter values embedded inside arbitrary strings
- * such as NestJS NotFoundException messages or stack traces. Matches decoded
- * parameter names (e.g. `api%4Bey`) and redacts the entire query value using
- * a single-pass iterative scanner (O(n) time, O(1) stack).
+ * such as NestJS NotFoundException messages or stack traces. Tokenizes prose
+ * on whitespace first, then applies bounded layer-by-layer literal query
+ * redaction to each token with iterative `?`-chain peeling.
  */
 export function redactSensitiveText(text: string): string {
   if (!text || (!text.includes('?') && !text.includes('&') && !text.includes('%'))) {
     return text;
   }
-  return text.replace(/\S+/g, (token) => redactToken(token, 0));
+  return text.replace(/\S+/g, (token) => redactLiteralToken(token, MAX_DECODE_LAYERS));
 }
 
 /**

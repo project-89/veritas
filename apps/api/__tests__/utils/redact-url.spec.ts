@@ -221,6 +221,21 @@ describe('redactSensitiveQueryParams', () => {
         forbidden: ['foo', 'INNER', 'OUTER'],
         required: ['[REDACTED]'],
       },
+      {
+        url: '/events?next=%252Fstream%253FapiKey%253Dfoo%3FINNER&token=OUTER',
+        forbidden: ['foo', 'INNER', 'OUTER'],
+        required: ['[REDACTED]'],
+      },
+      {
+        url: '/events?next=%25252Fstream%25253FapiKey%25253Dfoo%253FINNER&token=OUTER',
+        forbidden: ['foo', 'INNER', 'OUTER'],
+        required: ['[REDACTED]'],
+      },
+      {
+        url: `/${'?a=%FF'.repeat(2500)}?apiKey=DEEP_SECRET&other=ok`,
+        forbidden: ['DEEP_SECRET'],
+        required: ['apiKey=[REDACTED]', 'other=ok'],
+      },
     ];
 
     for (const c of cases) {
@@ -269,6 +284,8 @@ describe('redactSensitiveQueryParams', () => {
       '/events?next=%2Fstream%3FapiKey%3DBearer+INNER&token=OUTER',
       '/events?next=%2Fstream%3FapiKey%25253Dfoo%3FINNER&token=OUTER',
       '/events?next=%2Fstream%3FapiKey%253Dfoo%3FINNER&token=OUTER',
+      '/events?next=%252Fstream%253FapiKey%253Dfoo%3FINNER&token=OUTER',
+      '/events?next=%25252Fstream%25253FapiKey%25253Dfoo%253FINNER&token=OUTER',
     ]) {
       logSpy.mockClear();
       let finishCb: (() => void) | undefined;
