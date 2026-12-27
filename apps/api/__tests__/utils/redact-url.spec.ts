@@ -151,6 +151,11 @@ describe('redactSensitiveQueryParams', () => {
         forbidden: ['DEEP_SECRET'],
         required: ['apiKey=[REDACTED]', 'other=ok'],
       },
+      {
+        url: '/events?next=/stream?apiKey=INNER&token=OUTER',
+        forbidden: ['INNER', 'OUTER'],
+        required: ['[REDACTED]'],
+      },
     ];
 
     for (const c of cases) {
@@ -180,6 +185,50 @@ describe('redactSensitiveQueryParams', () => {
         }
       }
     }
+
+    // Mixed percent-encoded nested credential + top-level sensitive param:
+    // LoggingMiddleware and GlobalExceptionFilter path redact both INNER and OUTER.
+    const encodedMixedUrl = '/events?next=%2Fstream%3FapiKey%3DINNER&token=OUTER';
+    const redactedMixed = redactSensitiveQueryParams(encodedMixedUrl);
+    expect(redactedMixed).not.toContain('INNER');
+    expect(redactedMixed).not.toContain('OUTER');
+    expect(redactedMixed).toContain('[REDACTED]');
+
+    const logSpy = jest.spyOn(Logger.prototype, 'log').mockImplementation(() => undefined);
+    const mw = new LoggingMiddleware();
+    let finishCb: (() => void) | undefined;
+    mw.use(
+      { method: 'GET', originalUrl: '/events?next=/stream?apiKey=INNER&token=OUTER' } as Request,
+      {
+        statusCode: 404,
+        on: (ev: string, cb: () => void) => {
+          if (ev === 'finish') finishCb = cb;
+        },
+      } as unknown as Response,
+      jest.fn() as NextFunction,
+    );
+    finishCb?.();
+    const mwLogged = logSpy.mock.calls[0]?.[0] as string;
+    expect(mwLogged).not.toContain('INNER');
+    expect(mwLogged).not.toContain('OUTER');
+    expect(mwLogged).toContain('apiKey=[REDACTED]');
+    expect(mwLogged).toContain('token=[REDACTED]');
+
+    errSpy.mockClear();
+    jsonMock.mockClear();
+    const encodedReq = { method: 'GET', url: encodedMixedUrl } as Request;
+    const encodedRes = { status: statusMock } as unknown as Response;
+    const encodedHost = {
+      switchToHttp: () => ({
+        getRequest: () => encodedReq,
+        getResponse: () => encodedRes,
+      }),
+    } as unknown as ArgumentsHost;
+    filter.catch(new NotFoundException(`Cannot GET ${encodedMixedUrl}`), encodedHost);
+    const encodedPayload = jsonMock.mock.calls[0]?.[0] as { path: string; message: string };
+    expect(encodedPayload.path).not.toContain('INNER');
+    expect(encodedPayload.path).not.toContain('OUTER');
+    expect(encodedPayload.message).not.toContain('OUTER');
   });
 
   it('redacts sensitive params in nested exception arrays/objects and generic Error messages', () => {

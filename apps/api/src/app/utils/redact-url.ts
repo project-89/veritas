@@ -19,30 +19,45 @@ function isSensitiveParamName(rawKey: string): boolean {
  * credentials are never written to HTTP logs or echoed back in error payloads.
  */
 export function redactSensitiveQueryParams(rawUrl: string): string {
-  if (!rawUrl || !rawUrl.includes('?')) {
+  if (!rawUrl || (!rawUrl.includes('?') && !rawUrl.includes('&'))) {
     return rawUrl;
   }
 
+  // Redact raw text first so nested delimiters (e.g. `?next=/stream?apiKey=INNER&token=OUTER`)
+  // are caught before URLSearchParams serialization percent-encodes them.
+  const preRedacted = redactSensitiveText(rawUrl);
+
   try {
-    const parsed = new URL(rawUrl, 'http://localhost');
+    const parsed = new URL(preRedacted, 'http://localhost');
     let changed = false;
     for (const key of Array.from(new Set(parsed.searchParams.keys()))) {
+      const values = parsed.searchParams.getAll(key);
       if (isSensitiveParamName(key)) {
-        const count = parsed.searchParams.getAll(key).length;
-        parsed.searchParams.delete(key);
-        for (let i = 0; i < count; i += 1) {
-          parsed.searchParams.append(key, '[REDACTED]');
+        if (values.some((v) => v !== '[REDACTED]')) {
+          parsed.searchParams.delete(key);
+          for (let i = 0; i < values.length; i += 1) {
+            parsed.searchParams.append(key, '[REDACTED]');
+          }
+          changed = true;
         }
-        changed = true;
+      } else {
+        const nextValues = values.map((v) => redactSensitiveText(v));
+        if (nextValues.some((v, idx) => v !== values[idx])) {
+          parsed.searchParams.delete(key);
+          for (const nextVal of nextValues) {
+            parsed.searchParams.append(key, nextVal);
+          }
+          changed = true;
+        }
       }
     }
     if (!changed) {
-      return redactSensitiveText(rawUrl);
+      return preRedacted;
     }
     const query = parsed.search.replace(/%5BREDACTED%5D/gi, '[REDACTED]');
-    return redactSensitiveText(`${parsed.pathname}${query}${parsed.hash}`);
+    return `${parsed.pathname}${query}${parsed.hash}`;
   } catch {
-    return redactSensitiveText(rawUrl);
+    return preRedacted;
   }
 }
 
