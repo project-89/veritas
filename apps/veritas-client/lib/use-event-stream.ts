@@ -54,6 +54,14 @@ function isValidEvent(value: unknown): value is GlobalEvent {
   if (locRec.countryCode !== undefined && typeof locRec.countryCode !== 'string') return false;
   if (locRec.region !== undefined && typeof locRec.region !== 'string') return false;
   if (!ev.metadata || typeof ev.metadata !== 'object' || Array.isArray(ev.metadata)) return false;
+  const meta = ev.metadata as Record<string, unknown>;
+  for (const key of ['feedOwnership', 'feedAudience', 'originalTitle', 'originalLanguage']) {
+    const val = meta[key];
+    if (val !== undefined && val !== null && typeof val !== 'string') return false;
+  }
+  if (meta.translated !== undefined && meta.translated !== null && typeof meta.translated !== 'boolean') {
+    return false;
+  }
   return true;
 }
 
@@ -380,12 +388,7 @@ async function fetchRecentEvents(
     const scoped = all.filter((ev) => matchesScope(ev, categoriesKey, regionsKey));
     if (scopeKey !== defaultScopeKey) {
       const fetchedAt = readRecentEventsCache(defaultScopeKey)?.fetchedAt ?? Date.now();
-      const existingScoped = readRecentEventsCache(scopeKey);
-      const merged =
-        existingScoped && existingScoped.fetchedAt === 0
-          ? mergeEvents(existingScoped.events, scoped)
-          : scoped;
-      return writeRecentEventsCache(scopeKey, merged, fetchedAt);
+      return writeRecentEventsCache(scopeKey, scoped, fetchedAt);
     }
     return scoped;
   };

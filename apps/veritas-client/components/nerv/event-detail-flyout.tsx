@@ -28,13 +28,18 @@ function formatTimestamp(ts: string): string {
 export function EventDetailFlyout({ event, onClose }: EventDetailFlyoutProps) {
   if (!event) return null;
 
-  const ownership = event.metadata['feedOwnership'] as string | undefined;
-  const audience = event.metadata['feedAudience'] as string | undefined;
-  const originalTitle = event.metadata['originalTitle'] as string | undefined;
-  const isTranslated = event.metadata['translated'] === true;
-  const originalLanguage = event.metadata['originalLanguage'] as string | undefined;
+  const metadata = event.metadata && typeof event.metadata === 'object' ? event.metadata : {};
+  const stringMeta = (key: string): string | undefined => {
+    const val = metadata[key];
+    return typeof val === 'string' && val.length > 0 ? val : undefined;
+  };
+  const ownership = stringMeta('feedOwnership');
+  const audience = stringMeta('feedAudience');
+  const originalTitle = stringMeta('originalTitle');
+  const isTranslated = metadata['translated'] === true;
+  const originalLanguage = stringMeta('originalLanguage');
 
-  const metaEntries = Object.entries(event.metadata).filter(
+  const metaEntries = Object.entries(metadata).filter(
     ([k, v]) =>
       v !== null &&
       v !== undefined &&

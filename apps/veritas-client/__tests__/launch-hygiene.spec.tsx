@@ -2,6 +2,7 @@ import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import fs from 'node:fs';
 import path from 'node:path';
 import PerspectivesPage from '../app/perspectives/page';
+import { EventDetailFlyout } from '../components/nerv/event-detail-flyout';
 import { NervNav } from '../components/nerv/nerv-nav';
 import { useEventStream, prefetchRecentEvents } from '../lib/use-event-stream';
 
@@ -470,6 +471,118 @@ describe('VF-01 launch hygiene', () => {
     expect(euRaw).not.toBeNull();
     const euParsed = JSON.parse(euRaw!) as { events: Array<{ id: string }> };
     expect(euParsed.events.map((e) => e.id)).toEqual(['evt-eu']);
+  });
+
+  it('discards stale fetchedAt=0 scoped events when a subsequent snapshot succeeds empty', async () => {
+    let fail = true;
+    global.fetch = jest.fn().mockImplementation(async () => {
+      if (fail) {
+        return {
+          ok: false,
+          status: 500,
+          statusText: 'Server Error',
+          json: async () => ({ message: 'down' }),
+        };
+      }
+      return {
+        ok: true,
+        status: 200,
+        statusText: 'OK',
+        text: async () => '[]',
+      };
+    }) as unknown as typeof fetch;
+
+    const first = render(<StreamProbe categories={['media']} />);
+    await waitFor(() =>
+      expect(screen.getByTestId('error').textContent).toMatch(/Recent events unavailable/),
+    );
+    const es = FakeEventSource.instances[0]!;
+    act(() => {
+      es.emit('event', {
+        id: 'evt-expired-media',
+        source: 'GDELT',
+        category: 'media',
+        severity: 'low',
+        title: 'Old media event',
+        description: 'desc',
+        timestamp: '2026-12-20T00:00:00Z',
+        location: { lat: 40, lng: -74, label: 'NYC' },
+        magnitude: 0.2,
+        metadata: {},
+        expiresAt: '2026-12-21T00:00:00Z',
+      });
+    });
+    await waitFor(() => expect(screen.getByTestId('count').textContent).toBe('1'));
+    first.unmount();
+
+    fail = false;
+    render(<StreamProbe categories={['media']} />);
+    await waitFor(() => {
+      const raw = window.sessionStorage.getItem('veritas:worldmap:recent-events:media|');
+      expect(raw).not.toBeNull();
+      const parsed = JSON.parse(raw!) as { events: unknown[]; fetchedAt: number };
+      expect(parsed.fetchedAt).toBeGreaterThan(0);
+      expect(parsed.events).toEqual([]);
+    });
+    expect(screen.getByTestId('count').textContent).toBe('0');
+  });
+
+  it('rejects malformed metadata.originalTitle in useEventStream and renders EventDetailFlyout safely', async () => {
+    const view = render(
+      <EventDetailFlyout
+        event={{
+          id: 'evt-meta-bad',
+          source: 'GDELT',
+          category: 'political',
+          severity: 'medium',
+          title: 'Translated item',
+          description: 'desc',
+          timestamp: '2026-12-27T12:00:00Z',
+          location: { lat: 52.5, lng: 13.4, label: 'Berlin' },
+          magnitude: 0.5,
+          metadata: {
+            translated: true,
+            originalLanguage: 'de',
+            originalTitle: { bad: true },
+          },
+          expiresAt: '2026-12-28T12:00:00Z',
+        }}
+        onClose={() => undefined}
+      />,
+    );
+    expect(screen.getByText('Translated item')).toBeTruthy();
+    expect(screen.getByText(/Machine-translated from de/)).toBeTruthy();
+    view.unmount();
+
+    global.fetch = jest.fn().mockResolvedValue({
+      ok: true,
+      status: 200,
+      statusText: 'OK',
+      text: async () => '[]',
+    }) as unknown as typeof fetch;
+
+    render(<StreamProbe categories={['economic']} />);
+    const es = FakeEventSource.instances[0]!;
+    act(() => {
+      es.emit('event', {
+        id: 'evt-econ-bad-meta',
+        source: 'GDELT',
+        category: 'economic',
+        severity: 'low',
+        title: 'Bad meta event',
+        description: 'desc',
+        timestamp: new Date().toISOString(),
+        location: { lat: 51.5, lng: -0.1, label: 'London' },
+        magnitude: 0.3,
+        metadata: {
+          translated: true,
+          originalLanguage: 'de',
+          originalTitle: { bad: true },
+        },
+        expiresAt: new Date(Date.now() + 86_400_000).toISOString(),
+      });
+    });
+    expect(screen.getByTestId('count').textContent).toBe('0');
   });
 
   it('aborts stale window requests and keeps existing stories visible on refresh failure in PerspectivesPage', async () => {

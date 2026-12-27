@@ -1,5 +1,5 @@
 const SENSITIVE_QUERY_PARAM = /^(x[-_]?)?(api[-_]?key|token|access[-_]?token|secret|key)$/i;
-const QUERY_PAIR_RE = /([?&])([^=&#\s]+)=([^&#\s]*)/g;
+const QUERY_PAIR_RE = /([?&])([^?&#=\s]+)=([^&#\s]*)/g;
 
 function safeDecodeParamName(rawKey: string): string {
   try {
@@ -56,9 +56,15 @@ export function redactSensitiveText(text: string): string {
   if (!text || (!text.includes('?') && !text.includes('&'))) {
     return text;
   }
-  return text.replace(QUERY_PAIR_RE, (match, sep: string, rawKey: string) =>
-    isSensitiveParamName(rawKey) ? `${sep}${rawKey}=[REDACTED]` : match,
-  );
+  return text.replace(QUERY_PAIR_RE, (_match, sep: string, rawKey: string, rawVal: string) => {
+    if (isSensitiveParamName(rawKey)) {
+      return `${sep}${rawKey}=[REDACTED]`;
+    }
+    if (rawVal.includes('?') || rawVal.includes('&')) {
+      return `${sep}${rawKey}=${redactSensitiveText(rawVal)}`;
+    }
+    return `${sep}${rawKey}=${rawVal}`;
+  });
 }
 
 /**

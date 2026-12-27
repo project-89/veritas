@@ -76,7 +76,7 @@ export function EventGlobe({ events, onEventClick, focusLocation }: EventGlobePr
   const autoRotate = useRef(true);
   const targetRotationX = useRef<number | null>(null);
   const targetRotationY = useRef<number | null>(null);
-  const resumeAutoRotateTimeoutRef = useRef<number | null>(null);
+  const resumeSchedulerRef = useRef<((delayMs: number) => void) | null>(null);
   const [loaded, setLoaded] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -157,6 +157,18 @@ export function EventGlobe({ events, onEventClick, focusLocation }: EventGlobePr
         let localFrameId = 0;
         let localDisposed = false;
         let localResumeTimeout: number | null = null;
+        const scheduleAutoRotateResume = (delayMs: number) => {
+          if (localDisposed || signal.aborted) return;
+          if (localResumeTimeout !== null) {
+            window.clearTimeout(localResumeTimeout);
+          }
+          localResumeTimeout = window.setTimeout(() => {
+            localResumeTimeout = null;
+            if (!localDisposed && !signal.aborted) {
+              autoRotate.current = true;
+            }
+          }, delayMs);
+        };
 
         const w = container.clientWidth;
         const h = container.clientHeight;
@@ -209,6 +221,7 @@ export function EventGlobe({ events, onEventClick, focusLocation }: EventGlobePr
       scene.add(globe);
       globeRef.current = globe;
       threeRef.current = { camera, globe, Vector3: THREE.Vector3 };
+      resumeSchedulerRef.current = scheduleAutoRotateResume;
 
       // Lights
       scene.add(new THREE.AmbientLight(0x444466, 1.2));
@@ -321,13 +334,7 @@ export function EventGlobe({ events, onEventClick, focusLocation }: EventGlobePr
           autoRotate.current = false;
           targetRotationX.current = ev.location.lat * (Math.PI / 180);
           targetRotationY.current = -ev.location.lng * (Math.PI / 180);
-          if (localResumeTimeout !== null) {
-            window.clearTimeout(localResumeTimeout);
-          }
-          localResumeTimeout = window.setTimeout(() => {
-            autoRotate.current = true;
-            localResumeTimeout = null;
-          }, 10000);
+          scheduleAutoRotateResume(10000);
           onClickRef.current?.(ev);
         });
 
@@ -411,13 +418,7 @@ export function EventGlobe({ events, onEventClick, focusLocation }: EventGlobePr
           autoRotate.current = false;
           targetRotationX.current = ev.location.lat * (Math.PI / 180);
           targetRotationY.current = -ev.location.lng * (Math.PI / 180);
-          if (localResumeTimeout !== null) {
-            window.clearTimeout(localResumeTimeout);
-          }
-          localResumeTimeout = window.setTimeout(() => {
-            autoRotate.current = true;
-            localResumeTimeout = null;
-          }, 10000);
+          scheduleAutoRotateResume(10000);
         });
         svgRef.current.appendChild(g);
         const created = { g, circle, text };
@@ -746,6 +747,9 @@ export function EventGlobe({ events, onEventClick, focusLocation }: EventGlobePr
         if (threeRef.current?.globe === globe) {
           threeRef.current = null;
         }
+        if (resumeSchedulerRef.current === scheduleAutoRotateResume) {
+          resumeSchedulerRef.current = null;
+        }
         if (globeRef.current === globe) {
           globeRef.current = null;
           for (const eventId of Object.keys(overlayNodesRef.current)) {
@@ -794,13 +798,7 @@ export function EventGlobe({ events, onEventClick, focusLocation }: EventGlobePr
     autoRotate.current = false;
     targetRotationX.current = focusLocation.lat * (Math.PI / 180);
     targetRotationY.current = -focusLocation.lng * (Math.PI / 180);
-    if (resumeAutoRotateTimeoutRef.current !== null) {
-      window.clearTimeout(resumeAutoRotateTimeoutRef.current);
-    }
-    resumeAutoRotateTimeoutRef.current = window.setTimeout(() => {
-      autoRotate.current = true;
-      resumeAutoRotateTimeoutRef.current = null;
-    }, 12000);
+    resumeSchedulerRef.current?.(12000);
   }, [focusLocation, loaded]);
 
   return (

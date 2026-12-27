@@ -136,6 +136,16 @@ describe('redactSensitiveQueryParams', () => {
         forbidden: ['EXA', 'MPLE'],
         required: ['apiKey=[REDACTED]', 'other=ok'],
       },
+      {
+        url: '/events/AT&T/stream?apiKey=EXAMPLE&other=ok',
+        forbidden: ['EXAMPLE'],
+        required: ['apiKey=[REDACTED]', 'other=ok'],
+      },
+      {
+        url: '/events/AT&T=1/stream?apiKey=EXAMPLE&other=ok',
+        forbidden: ['EXAMPLE'],
+        required: ['apiKey=[REDACTED]', 'other=ok'],
+      },
     ];
 
     for (const c of cases) {
