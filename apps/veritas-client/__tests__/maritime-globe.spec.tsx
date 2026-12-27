@@ -57,6 +57,7 @@ const mockTankerVessel: VesselRecord = {
 // Shared harness state for real EventGlobe component tests below.
 const globeTestState: {
   throwOnPointsData: boolean;
+  throwOnShowAtmosphere: boolean;
   rendererDisposed: number;
   canvas: HTMLCanvasElement | null;
   camera: { position: { set: (x: number, y: number, z: number) => void } } | null;
@@ -67,14 +68,17 @@ const globeTestState: {
   } | null;
   controlsDisposed: number;
   destructorCalls: number;
+  rafCallback: FrameRequestCallback | null;
 } = {
   throwOnPointsData: false,
+  throwOnShowAtmosphere: false,
   rendererDisposed: 0,
   canvas: null,
   camera: null,
   globe: null,
   controlsDisposed: 0,
   destructorCalls: 0,
+  rafCallback: null,
 };
 
 jest.mock('three', () => {
@@ -137,6 +141,9 @@ jest.mock('three-globe', () => {
       return this;
     }
     showAtmosphere() {
+      if (globeTestState.throwOnShowAtmosphere) {
+        throw new Error('simulated showAtmosphere failure');
+      }
       return this;
     }
     atmosphereColor() {
@@ -568,6 +575,48 @@ describe('VF-02 WorldMapPage integration', () => {
     );
   });
 
+  it('re-checks capabilities repeatedly while unavailable (false -> false -> true)', async () => {
+    jest.useFakeTimers();
+    let capCalls = 0;
+    const fetchMock = jest.fn().mockImplementation((url: string) => {
+      if (url.includes('/api/capabilities')) {
+        capCalls += 1;
+        return Promise.resolve(makeCapabilitiesResponse(capCalls >= 3));
+      }
+      return Promise.reject(new Error(`Unexpected URL: ${url}`));
+    });
+    global.fetch = fetchMock as unknown as typeof fetch;
+
+    const { unmount } = render(<WorldMapPage />);
+    const btn = await screen.findByRole('button', { name: /VESSELS/i });
+    await waitFor(() => {
+      expect(capCalls).toBe(1);
+      expect(btn.textContent).toContain('OFF');
+      expect((btn as HTMLButtonElement).disabled).toBe(true);
+    });
+
+    await act(async () => {
+      jest.advanceTimersByTime(60_000);
+    });
+    await waitFor(() => {
+      expect(capCalls).toBe(2);
+      expect(btn.textContent).toContain('OFF');
+      expect((btn as HTMLButtonElement).disabled).toBe(true);
+    });
+
+    await act(async () => {
+      jest.advanceTimersByTime(60_000);
+    });
+    await waitFor(() => {
+      expect(capCalls).toBe(3);
+      expect((btn as HTMLButtonElement).disabled).toBe(false);
+    });
+    expect(fetchMock.mock.calls.some(([u]) => String(u).includes('/api/maritime/vessels'))).toBe(
+      false,
+    );
+    unmount();
+  });
+
   it('exposes retry state when /api/capabilities fails and recovers on click', async () => {
     let capCalls = 0;
     const fetchMock = jest.fn().mockImplementation((url: string) => {
@@ -641,6 +690,11 @@ describe('VF-02 WorldMapPage integration', () => {
             makeJsonResponse({ available: true, count: 500, vessels: cappedList }),
           );
         }
+        if (vesselCallCount === 5) {
+          return Promise.resolve(
+            makeJsonResponse({ available: true, count: 1, vessels: [cappedList[0]!] }),
+          );
+        }
         return Promise.resolve(makeJsonResponse({ available: false, count: 0, vessels: [] }));
       }
       return Promise.reject(new Error(`Unexpected URL: ${url}`));
@@ -682,7 +736,7 @@ describe('VF-02 WorldMapPage integration', () => {
     });
     expect(screen.getByTestId('globe-vessel-count').textContent).toBe('1');
 
-    // Poll 4: original MMSI gone + 500-cap hit -> flyout closes and shows 500+ cap
+    // Poll 4: original MMSI omitted by 500-vessel cap -> retain last-known record with notice
     await act(async () => {
       jest.advanceTimersByTime(60_000);
     });
@@ -690,6 +744,16 @@ describe('VF-02 WorldMapPage integration', () => {
       expect(screen.getByText('500+ VESSELS LIVE (CAPPED)')).toBeTruthy();
     });
     expect(btn.textContent).toContain('500+');
+    expect(screen.getByText('MV PACIFIC STAR')).toBeTruthy();
+    expect(screen.getByText(/Outside newest 500 cap/i)).toBeTruthy();
+
+    // Poll 5: uncapped response omitting original MMSI -> flyout closes cleanly
+    await act(async () => {
+      jest.advanceTimersByTime(60_000);
+    });
+    await waitFor(() => {
+      expect(screen.getByText('1 VESSELS LIVE')).toBeTruthy();
+    });
     expect(screen.queryByText('MV PACIFIC STAR')).toBeNull();
 
     // Mutual-exclusive flyouts
@@ -699,7 +763,7 @@ describe('VF-02 WorldMapPage integration', () => {
     expect(screen.queryByText('MV PACIFIC STAR')).toBeNull();
     expect(screen.getByText('Strait Advisory')).toBeTruthy();
 
-    // Poll 5: mid-session available:false disables toggle and clears vessels
+    // Poll 6: mid-session available:false disables toggle and clears vessels
     await act(async () => {
       jest.advanceTimersByTime(60_000);
     });
@@ -782,12 +846,14 @@ describe('VF-02 EventGlobe vessel layer (real Three.js math)', () => {
 
   beforeEach(() => {
     globeTestState.throwOnPointsData = false;
+    globeTestState.throwOnShowAtmosphere = false;
     globeTestState.rendererDisposed = 0;
     globeTestState.canvas = null;
     globeTestState.camera = null;
     globeTestState.globe = null;
     globeTestState.controlsDisposed = 0;
     globeTestState.destructorCalls = 0;
+    globeTestState.rafCallback = null;
 
     Object.defineProperty(HTMLElement.prototype, 'clientWidth', {
       configurable: true,
@@ -812,7 +878,10 @@ describe('VF-02 EventGlobe vessel layer (real Three.js math)', () => {
         /* noop */
       }
     } as unknown as typeof ResizeObserver;
-    global.requestAnimationFrame = () => 1;
+    global.requestAnimationFrame = (cb) => {
+      globeTestState.rafCallback = cb;
+      return 1;
+    };
     global.cancelAnimationFrame = () => undefined;
   });
 
@@ -908,6 +977,86 @@ describe('VF-02 EventGlobe vessel layer (real Three.js math)', () => {
     expect(globeTestState.rendererDisposed).toBe(1);
     expect(globeTestState.controlsDisposed).toBe(1);
     expect(globeTestState.destructorCalls).toBe(1);
+  });
+
+  it('cancels an active fly-to animation when clicking a visible vessel', async () => {
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    const { EventGlobe } = require('../components/nerv/event-globe') as typeof import('../components/nerv/event-globe');
+    const onVesselClick = jest.fn();
+
+    const originVessel: VesselRecord = {
+      ...mockCargoVessel,
+      mmsi: 333333333,
+      name: 'ORIGIN RUNNER',
+      lat: 0,
+      lng: 0,
+      cog: 90,
+    };
+
+    const { unmount } = render(
+      <EventGlobe
+        events={[]}
+        vessels={[originVessel]}
+        onVesselClick={onVesselClick}
+        focusLocation={{ lat: 0, lng: 150 }}
+      />,
+    );
+
+    await waitFor(() => {
+      expect(globeTestState.canvas).not.toBeNull();
+      expect(globeTestState.rafCallback).not.toBeNull();
+      expect(globeTestState.globe).not.toBeNull();
+    });
+
+    // Run 1 frame so the fly-to rotation begins.
+    globeTestState.rafCallback?.(16);
+    const canvas = globeTestState.canvas!;
+
+    // Compute vessel projected center after 1 frame and click it.
+    const actualThree = jest.requireActual('three') as typeof import('three');
+    const vesselGroup = globeTestState.globe!.children.find(
+      (c) => (c as { name?: string }).name === 'maritime-vessels',
+    ) as { children: Array<InstanceType<typeof actualThree.Object3D>> };
+    const mesh = vesselGroup.children[0]!;
+    const cam = globeTestState.camera as unknown as InstanceType<typeof actualThree.Camera>;
+    (globeTestState.globe as unknown as InstanceType<typeof actualThree.Object3D>).updateMatrixWorld(true);
+    const pos = new actualThree.Vector3();
+    mesh.getWorldPosition(pos);
+    pos.project(cam);
+    const sx = (pos.x * 0.5 + 0.5) * 1200;
+    const sy = (-pos.y * 0.5 + 0.5) * 800;
+
+    fireEvent.mouseDown(canvas, { button: 0, clientX: sx, clientY: sy });
+    fireEvent.mouseUp(canvas, { button: 0, clientX: sx, clientY: sy });
+    expect(onVesselClick).toHaveBeenCalledTimes(1);
+    expect(onVesselClick).toHaveBeenCalledWith(expect.objectContaining({ mmsi: 333333333 }));
+
+    const rotXAtClick = globeTestState.globe!.rotation.x;
+    const rotYAtClick = globeTestState.globe!.rotation.y;
+
+    // 100 subsequent frames must NOT continue rotating toward lng=150.
+    for (let i = 0; i < 100; i += 1) {
+      globeTestState.rafCallback?.(32 + i * 16);
+    }
+    expect(globeTestState.globe!.rotation.x).toBe(rotXAtClick);
+    expect(globeTestState.globe!.rotation.y).toBe(rotYAtClick);
+
+    unmount();
+  });
+
+  it('disposes renderer and globe when showAtmosphere throws during early init', async () => {
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    const { EventGlobe } = require('../components/nerv/event-globe') as typeof import('../components/nerv/event-globe');
+    globeTestState.throwOnShowAtmosphere = true;
+
+    const { container } = render(<EventGlobe events={[]} vessels={[mockCargoVessel]} />);
+
+    await waitFor(() => {
+      expect(screen.getByText('GLOBE RENDER ERROR')).toBeTruthy();
+    });
+    expect(globeTestState.rendererDisposed).toBe(1);
+    expect(globeTestState.destructorCalls).toBe(1);
+    expect(container.querySelector('canvas')).toBeNull();
   });
 
   it('disposes renderer and removes canvas when initGlobe throws midway', async () => {

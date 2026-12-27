@@ -232,12 +232,8 @@ export function EventGlobe({
         renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
         container.insertBefore(renderer.domElement, container.firstChild);
 
-        // Globe
-        const globe = new ThreeGlobe({ animateIn: true })
-          .showGlobe(true)
-          .showAtmosphere(true)
-          .atmosphereColor('#FF6B2B')
-          .atmosphereAltitude(0.18);
+        // Globe — register disposer immediately so configuration failures still clean up.
+        const globe = new ThreeGlobe({ animateIn: true });
         disposers.push(() => {
           const globeInstance = globe as unknown as {
             pauseAnimation?: () => void;
@@ -262,6 +258,11 @@ export function EventGlobe({
             badgeNodesRef.current = [];
           }
         });
+        globe
+          .showGlobe(true)
+          .showAtmosphere(true)
+          .atmosphereColor('#FF6B2B')
+          .atmosphereAltitude(0.18);
         const gMat = globe.globeMaterial() as InstanceType<typeof THREE.MeshPhongMaterial>;
         gMat.color.setHex(NERV_COLORS.bgDeep);
         gMat.transparent = true;
@@ -370,12 +371,14 @@ export function EventGlobe({
         sp[i + 2] = r * Math.cos(p);
       }
       sg.setAttribute('position', new THREE.BufferAttribute(sp, 3));
-      scene.add(
-        new THREE.Points(
-          sg,
-          new THREE.PointsMaterial({ color: 0x6b6b8a, size: 0.6, transparent: true, opacity: 0.5 }),
-        ),
-      );
+      const starMat = new THREE.PointsMaterial({
+        color: 0x6b6b8a,
+        size: 0.6,
+        transparent: true,
+        opacity: 0.5,
+      });
+      disposers.push(() => starMat.dispose());
+      scene.add(new THREE.Points(sg, starMat));
 
       // Controls
       const controls = new OrbitControls(camera, renderer.domElement);
@@ -466,6 +469,8 @@ export function EventGlobe({
         );
         if (!picked) return;
         autoRotate.current = false;
+        targetRotationX.current = null;
+        targetRotationY.current = null;
         scheduleAutoRotateResume(10000);
         onVesselClickRef.current(picked);
       };

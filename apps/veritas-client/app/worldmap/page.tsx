@@ -60,11 +60,14 @@ function isWorldMapEvent(event: GlobalEvent): boolean {
 export default function WorldMapPage() {
   const { events, connected, error } = useEventStream();
   const [selectedEvent, setSelectedEvent] = useState<GlobalEvent | null>(null);
-  const [selectedVesselMmsi, setSelectedVesselMmsi] = useState<number | null>(null);
+  const [selectedVesselSnapshot, setSelectedVesselSnapshot] = useState<VesselRecord | null>(null);
   const [maritimeStatus, setMaritimeStatus] = useState<
     'loading' | 'available' | 'unavailable' | 'error'
   >('loading');
-  const [capabilityTick, setCapabilityTick] = useState(0);
+  const [capabilityCheck, setCapabilityCheck] = useState<{ tick: number; delayMs: number }>({
+    tick: 0,
+    delayMs: 0,
+  });
   const [maritimeSource, setMaritimeSource] = useState('AISStream');
   const [showVessels, setShowVessels] = useState(false);
   const [vessels, setVessels] = useState<VesselRecord[]>([]);
@@ -78,41 +81,58 @@ export default function WorldMapPage() {
   const [search, setSearch] = useState('');
   const [focus, setFocus] = useState<{ lat: number; lng: number } | null>(null);
 
-  const selectedVessel = useMemo(
+  const liveSelectedVessel = useMemo(
     () =>
-      selectedVesselMmsi === null
+      selectedVesselSnapshot === null
         ? null
-        : (vessels.find((v) => v.mmsi === selectedVesselMmsi) ?? null),
-    [selectedVesselMmsi, vessels],
+        : (vessels.find((v) => v.mmsi === selectedVesselSnapshot.mmsi) ?? null),
+    [selectedVesselSnapshot, vessels],
   );
+  const selectedVessel = liveSelectedVessel ?? selectedVesselSnapshot;
+  const selectedVesselOutsideCap =
+    selectedVesselSnapshot !== null && liveSelectedVessel === null;
 
-  // Check deployment capabilities before exposing live vessel telemetry.
+  // Check deployment capabilities and re-check periodically while unavailable
+  // (without calling /api/maritime/vessels).
   useEffect(() => {
-    const controller = new AbortController();
-    fetchCapabilities({ signal: controller.signal })
-      .then((caps) => {
-        if (controller.signal.aborted) return;
+    let cancelled = false;
+    let activeController: AbortController | null = null;
+    let retryTimer: ReturnType<typeof setTimeout> | null = null;
+
+    const checkCapabilities = async () => {
+      if (cancelled) return;
+      activeController = new AbortController();
+      try {
+        const caps = await fetchCapabilities({ signal: activeController.signal });
+        if (cancelled || activeController.signal.aborted) return;
         const vesselCaps = caps.maritime?.vessels;
         if (vesselCaps?.source) {
           setMaritimeSource(vesselCaps.source);
         }
-        setMaritimeStatus(vesselCaps?.available === true ? 'available' : 'unavailable');
-      })
-      .catch(() => {
-        if (controller.signal.aborted) return;
+        if (vesselCaps?.available === true) {
+          setMaritimeStatus('available');
+        } else {
+          setMaritimeStatus('unavailable');
+          retryTimer = setTimeout(checkCapabilities, VESSEL_POLL_MS);
+        }
+      } catch {
+        if (cancelled || activeController.signal.aborted) return;
         setMaritimeStatus('error');
-      });
-    return () => {
-      controller.abort();
+      }
     };
-  }, [capabilityTick]);
 
-  // Periodically re-check capabilities when unavailable (without calling /api/maritime/vessels).
-  useEffect(() => {
-    if (maritimeStatus !== 'unavailable') return undefined;
-    const timer = setTimeout(() => setCapabilityTick((n) => n + 1), VESSEL_POLL_MS);
-    return () => clearTimeout(timer);
-  }, [maritimeStatus]);
+    if (capabilityCheck.delayMs > 0) {
+      retryTimer = setTimeout(checkCapabilities, capabilityCheck.delayMs);
+    } else {
+      checkCapabilities();
+    }
+
+    return () => {
+      cancelled = true;
+      if (retryTimer) clearTimeout(retryTimer);
+      activeController?.abort();
+    };
+  }, [capabilityCheck]);
 
   // Poll /api/maritime/vessels only when capability is live and user toggles it on.
   useEffect(() => {
@@ -120,7 +140,7 @@ export default function WorldMapPage() {
       setVessels([]);
       setVesselsLoading(false);
       setVesselsError(null);
-      setSelectedVesselMmsi(null);
+      setSelectedVesselSnapshot(null);
       return undefined;
     }
 
@@ -139,15 +159,20 @@ export default function WorldMapPage() {
           setMaritimeStatus('unavailable');
           setShowVessels(false);
           setVessels([]);
-          setSelectedVesselMmsi(null);
+          setSelectedVesselSnapshot(null);
           setVesselsError(null);
           setVesselsLoading(false);
+          setCapabilityCheck((prev) => ({ tick: prev.tick + 1, delayMs: VESSEL_POLL_MS }));
           return;
         }
+        const isCapped = res.vessels.length >= VESSEL_FETCH_LIMIT;
         setVessels(res.vessels);
-        setSelectedVesselMmsi((prev) =>
-          prev !== null && res.vessels.some((v) => v.mmsi === prev) ? prev : null,
-        );
+        setSelectedVesselSnapshot((prev) => {
+          if (!prev) return null;
+          const fresh = res.vessels.find((v) => v.mmsi === prev.mmsi);
+          if (fresh) return fresh;
+          return isCapped ? prev : null;
+        });
         setVesselsError(null);
       } catch (err) {
         if (cancelled || activeController.signal.aborted) return;
@@ -259,20 +284,20 @@ export default function WorldMapPage() {
   }, [filteredEvents]);
 
   const handleEventClick = useCallback((event: GlobalEvent) => {
-    setSelectedVesselMmsi(null);
+    setSelectedVesselSnapshot(null);
     setSelectedEvent(event);
   }, []);
 
   const handleVesselClick = useCallback((vessel: VesselRecord) => {
     setSelectedEvent(null);
-    setSelectedVesselMmsi(vessel.mmsi);
+    setSelectedVesselSnapshot(vessel);
   }, []);
 
   const handleTickerClick = useCallback(
     (id: string) => {
       const ev = events.find((event) => event.id === id);
       if (ev) {
-        setSelectedVesselMmsi(null);
+        setSelectedVesselSnapshot(null);
         setSelectedEvent(ev);
       }
     },
@@ -413,7 +438,7 @@ export default function WorldMapPage() {
                 onClick={() => {
                   if (maritimeStatus === 'error') {
                     setMaritimeStatus('loading');
-                    setCapabilityTick((n) => n + 1);
+                    setCapabilityCheck((prev) => ({ tick: prev.tick + 1, delayMs: 0 }));
                     return;
                   }
                   setShowVessels((prev) => !prev);
@@ -492,7 +517,8 @@ export default function WorldMapPage() {
         ) : selectedVessel ? (
           <VesselDetailFlyout
             vessel={selectedVessel}
-            onClose={() => setSelectedVesselMmsi(null)}
+            outsideCap={selectedVesselOutsideCap}
+            onClose={() => setSelectedVesselSnapshot(null)}
           />
         ) : null}
       </div>

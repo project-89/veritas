@@ -5,6 +5,7 @@ import { hasValidCourse, hasValidSpeed, VESSEL_COLORS } from '../../lib/vessel-g
 
 export interface VesselDetailFlyoutProps {
   vessel: VesselRecord | null;
+  outsideCap?: boolean;
   onClose: () => void;
 }
 
@@ -40,7 +41,7 @@ export function formatCourse(cog: number | undefined): string {
   return `${normalized.toFixed(1)}\u00B0`;
 }
 
-export function VesselDetailFlyout({ vessel, onClose }: VesselDetailFlyoutProps) {
+export function VesselDetailFlyout({ vessel, outsideCap = false, onClose }: VesselDetailFlyoutProps) {
   if (!vessel) return null;
 
   const trimmedName = vessel.name.trim();
@@ -72,6 +73,12 @@ export function VesselDetailFlyout({ vessel, onClose }: VesselDetailFlyoutProps)
       <div className="flex-1 p-3 space-y-4">
         {/* Title */}
         <h2 className="text-sm font-mono font-bold text-nerv-text leading-tight">{displayName}</h2>
+
+        {outsideCap && (
+          <div className="px-2.5 py-1.5 bg-nerv-amber/10 border border-nerv-amber/30 rounded-sm text-[11px] font-mono text-nerv-amber">
+            Outside newest 500 cap — showing last-known position
+          </div>
+        )}
 
         {/* Badges */}
         <div className="flex items-center gap-2 flex-wrap">
