@@ -325,110 +325,208 @@ export function buildEventStreamUrl(options?: {
   return `${streamPath}${qs ? `?${qs}` : ''}`;
 }
 
+/**
+ * Build the SSE stream URL for live scan progress. Mirrors buildEventStreamUrl:
+ * defaults to same-origin `/api/scan/:id/stream` unless `NEXT_PUBLIC_API_URL`
+ * is explicitly configured.
+ */
+export function buildScanStreamUrl(scanId: string): string {
+  const params = new URLSearchParams();
+  const apiKey = process.env['NEXT_PUBLIC_VERITAS_API_KEY'];
+  if (apiKey) params.set('apiKey', apiKey);
+  const qs = params.toString();
+  const explicitBase = process.env['NEXT_PUBLIC_API_URL']?.replace(/\/+$/, '');
+  const encodedId = encodeURIComponent(scanId);
+  const streamPath = explicitBase
+    ? `${explicitBase}/scan/${encodedId}/stream`
+    : `/api/scan/${encodedId}/stream`;
+  return `${streamPath}${qs ? `?${qs}` : ''}`;
+}
+
 // Default per-request timeout. A hung backend/connector must not leave the UI
 // waiting forever; callers can override via options.signal or the timeoutMs arg.
 const DEFAULT_TIMEOUT_MS = 60_000;
 
-async function fetchWithAuth(
+function makeTimeoutError(timeoutMs: number): ApiError {
+  return new ApiError(`API request timed out after ${timeoutMs}ms`, 408);
+}
+
+function raceWithAbort<T>(
+  promise: Promise<T>,
+  signal: AbortSignal,
+  isTimeout: () => boolean,
+  timeoutMs: number,
+  onAbort?: () => void,
+): Promise<T> {
+  if (signal.aborted) {
+    onAbort?.();
+    return Promise.reject(
+      isTimeout()
+        ? makeTimeoutError(timeoutMs)
+        : (signal.reason instanceof Error
+            ? signal.reason
+            : new DOMException('The operation was aborted.', 'AbortError')),
+    );
+  }
+  return new Promise<T>((resolve, reject) => {
+    const handleAbort = () => {
+      onAbort?.();
+      reject(
+        isTimeout()
+          ? makeTimeoutError(timeoutMs)
+          : (signal.reason instanceof Error
+              ? signal.reason
+              : new DOMException('The operation was aborted.', 'AbortError')),
+      );
+    };
+    signal.addEventListener('abort', handleAbort, { once: true });
+    promise.then(
+      (value) => {
+        signal.removeEventListener('abort', handleAbort);
+        resolve(value);
+      },
+      (err) => {
+        signal.removeEventListener('abort', handleAbort);
+        reject(err);
+      },
+    );
+  });
+}
+
+async function withAuthResponse<T>(
   url: string,
-  options?: RequestInit & { timeoutMs?: number },
-): Promise<Response> {
+  options: (RequestInit & { timeoutMs?: number }) | undefined,
+  consume: (res: Response) => Promise<T>,
+): Promise<T> {
   const { timeoutMs = DEFAULT_TIMEOUT_MS, signal: callerSignal, ...init } = options ?? {};
 
   // Abort on timeout, but still honor a caller-supplied signal if present.
+  // Keep timeoutController and timer active until consume(res) completes so
+  // stalled response bodies cannot hang forever after headers arrive.
   const timeoutController = new AbortController();
   const timer = setTimeout(() => timeoutController.abort(), timeoutMs);
-  const signal = callerSignal
-    ? anySignal([callerSignal, timeoutController.signal])
-    : timeoutController.signal;
+  const combined = callerSignal ? anySignal([callerSignal, timeoutController.signal]) : null;
+  const signal = combined ? combined.signal : timeoutController.signal;
+  const isTimeout = () => timeoutController.signal.aborted;
 
+  let res: Response | undefined;
   try {
-    const res = await fetch(url, {
-      ...init,
+    res = await raceWithAbort(
+      fetch(url, {
+        ...init,
+        signal,
+        headers: {
+          'Content-Type': 'application/json',
+          ...(API_KEY ? { 'x-api-key': API_KEY } : {}),
+          ...options?.headers,
+        },
+      }),
       signal,
-      headers: {
-        'Content-Type': 'application/json',
-        ...(API_KEY ? { 'x-api-key': API_KEY } : {}),
-        ...options?.headers,
-      },
-    });
+      isTimeout,
+      timeoutMs,
+    );
+
+    const cancelBody = () => {
+      res?.body?.cancel?.().catch(() => undefined);
+    };
 
     if (!res.ok) {
-      const body = await res.json().catch(() => undefined);
+      const body = await raceWithAbort(
+        res.json().catch(() => undefined),
+        signal,
+        isTimeout,
+        timeoutMs,
+        cancelBody,
+      );
       throw new ApiError(`API request failed: ${res.status} ${res.statusText}`, res.status, body);
     }
 
-    return res;
+    return await raceWithAbort(consume(res), signal, isTimeout, timeoutMs, cancelBody);
   } catch (err) {
     if (
-      err instanceof DOMException &&
+      err instanceof Error &&
       err.name === 'AbortError' &&
       timeoutController.signal.aborted
     ) {
-      throw new ApiError(`API request timed out after ${timeoutMs}ms`, 408);
+      res?.body?.cancel?.().catch(() => undefined);
+      throw makeTimeoutError(timeoutMs);
     }
     throw err;
   } finally {
     clearTimeout(timer);
+    combined?.cleanup();
   }
 }
 
 async function request<T>(url: string, options?: RequestInit & { timeoutMs?: number }): Promise<T> {
-  const res = await fetchWithAuth(url, options);
-  if (res.status === 204 || res.status === 205) {
-    throw new ApiError(`Unexpected empty response (${res.status})`, res.status);
-  }
-  const text = await res.text();
-  if (!text) {
-    throw new ApiError('Unexpected empty JSON response', res.status);
-  }
-  try {
-    return JSON.parse(text) as T;
-  } catch {
-    throw new ApiError('Invalid JSON response from API', res.status);
-  }
+  return withAuthResponse(url, options, async (res) => {
+    if (res.status === 204 || res.status === 205) {
+      throw new ApiError(`Unexpected empty response (${res.status})`, res.status);
+    }
+    const text = await res.text();
+    if (!text) {
+      throw new ApiError('Unexpected empty JSON response', res.status);
+    }
+    try {
+      return JSON.parse(text) as T;
+    } catch {
+      throw new ApiError('Invalid JSON response from API', res.status);
+    }
+  });
 }
 
 async function requestVoid(
   url: string,
   options?: RequestInit & { timeoutMs?: number },
 ): Promise<void> {
-  const res = await fetchWithAuth(url, options);
-  if (res.status !== 204 && res.status !== 205) {
-    await res.text().catch(() => '');
-  }
+  return withAuthResponse(url, options, async (res) => {
+    if (res.status !== 204 && res.status !== 205) {
+      await res.text().catch(() => '');
+    }
+  });
 }
 
 async function requestNullable<T>(
   url: string,
   options?: RequestInit & { timeoutMs?: number },
 ): Promise<T | null> {
-  const res = await fetchWithAuth(url, options);
-  if (res.status === 204 || res.status === 205) {
-    return null;
-  }
-  const text = await res.text();
-  if (!text) {
-    return null;
-  }
-  try {
-    return JSON.parse(text) as T;
-  } catch {
-    throw new ApiError('Invalid JSON response from API', res.status);
-  }
+  return withAuthResponse(url, options, async (res) => {
+    if (res.status === 204 || res.status === 205) {
+      return null;
+    }
+    const text = await res.text();
+    if (!text) {
+      return null;
+    }
+    try {
+      return JSON.parse(text) as T;
+    } catch {
+      throw new ApiError('Invalid JSON response from API', res.status);
+    }
+  });
 }
 
 /** Combine multiple AbortSignals — aborts as soon as any of them aborts. */
-function anySignal(signals: AbortSignal[]): AbortSignal {
+function anySignal(signals: AbortSignal[]): { signal: AbortSignal; cleanup: () => void } {
   const controller = new AbortController();
+  const listeners: Array<{ signal: AbortSignal; handler: () => void }> = [];
   for (const s of signals) {
     if (s.aborted) {
-      controller.abort();
+      controller.abort(s.reason);
       break;
     }
-    s.addEventListener('abort', () => controller.abort(), { once: true });
+    const handler = () => controller.abort(s.reason);
+    s.addEventListener('abort', handler, { once: true });
+    listeners.push({ signal: s, handler });
   }
-  return controller.signal;
+  return {
+    signal: controller.signal,
+    cleanup: () => {
+      for (const { signal, handler } of listeners) {
+        signal.removeEventListener('abort', handler);
+      }
+    },
+  };
 }
 
 function normalizeIdValue(value: unknown): string | undefined {

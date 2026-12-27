@@ -200,4 +200,16 @@ describe('NwsAdapter', () => {
     await expect(new NwsAdapter().fetchSignals()).resolves.toEqual([]);
     expect(fetchErr).toHaveBeenCalledTimes(2);
   });
+
+  it('does not retry when HTTP 200 returns malformed JSON', async () => {
+    const fetchMalformed = jest.fn().mockResolvedValue({
+      ok: true,
+      json: async () => {
+        throw new SyntaxError('Unexpected token < in JSON');
+      },
+    });
+    global.fetch = fetchMalformed as unknown as typeof fetch;
+    await expect(new NwsAdapter().fetchSignals()).resolves.toEqual([]);
+    expect(fetchMalformed).toHaveBeenCalledTimes(1);
+  });
 });

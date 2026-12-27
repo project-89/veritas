@@ -79,19 +79,50 @@ function hasUnsafeSegment(segments: string[]): boolean {
   );
 }
 
-function sanitizeLocationHeader(rawLocation: string, upstreamOrigin: string): string | null {
-  if (rawLocation.startsWith('/') && !rawLocation.startsWith('//')) {
-    return rawLocation;
-  }
-  try {
-    const parsed = new URL(rawLocation);
-    if (parsed.origin === upstreamOrigin) {
-      return `${parsed.pathname}${parsed.search}${parsed.hash}`;
+function parseConnectionNominated(headers: Headers): Set<string> {
+  const nominated = new Set<string>();
+  const connectionHeader = headers.get('connection');
+  if (connectionHeader) {
+    for (const token of connectionHeader.split(',')) {
+      const normalized = token.trim().toLowerCase();
+      if (normalized) nominated.add(normalized);
     }
-  } catch {
+  }
+  return nominated;
+}
+
+function sanitizeLocationHeader(rawLocation: string, upstreamOrigin: string): string | null {
+  if (/[\r\n]/.test(rawLocation)) {
     return null;
   }
-  return null;
+
+  let relativePath: string | null = null;
+  if (rawLocation.startsWith('/')) {
+    if (rawLocation.startsWith('//') || rawLocation.startsWith('/\\')) {
+      return null;
+    }
+    relativePath = rawLocation;
+  } else {
+    try {
+      const parsed = new URL(rawLocation);
+      if (
+        parsed.origin !== upstreamOrigin ||
+        !parsed.pathname.startsWith('/') ||
+        parsed.pathname.startsWith('//') ||
+        parsed.pathname.startsWith('/\\')
+      ) {
+        return null;
+      }
+      relativePath = `${parsed.pathname}${parsed.search}${parsed.hash}`;
+    } catch {
+      return null;
+    }
+  }
+
+  if (/^\/api(?:\/|\?|#|$)/.test(relativePath)) {
+    return relativePath;
+  }
+  return `/api${relativePath}`;
 }
 
 async function proxy(req: NextRequest, params: { path: string[] }) {
@@ -119,14 +150,7 @@ async function proxy(req: NextRequest, params: { path: string[] }) {
     url.searchParams.append(key, value);
   });
 
-  const connectionNominated = new Set<string>();
-  const connectionHeader = req.headers.get('connection');
-  if (connectionHeader) {
-    for (const token of connectionHeader.split(',')) {
-      const normalized = token.trim().toLowerCase();
-      if (normalized) connectionNominated.add(normalized);
-    }
-  }
+  const connectionNominated = parseConnectionNominated(req.headers);
 
   const headers: Record<string, string> = {};
   req.headers.forEach((value, key) => {
@@ -153,9 +177,13 @@ async function proxy(req: NextRequest, params: { path: string[] }) {
       signal: req.signal,
     });
 
+    const responseConnectionNominated = parseConnectionNominated(response.headers);
     const responseHeaders = new Headers();
     response.headers.forEach((value, key) => {
       const lower = key.toLowerCase();
+      if (responseConnectionNominated.has(lower)) {
+        return;
+      }
       if (ALLOWED_RESPONSE_HEADERS.has(lower)) {
         responseHeaders.set(lower, value);
       } else if (lower === 'location') {

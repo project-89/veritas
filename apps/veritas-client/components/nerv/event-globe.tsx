@@ -718,6 +718,13 @@ export function EventGlobe({ events, onEventClick, focusLocation }: EventGlobePr
         renderer.dispose();
         controls.dispose();
         sg.dispose();
+        const globeInstance = globe as unknown as {
+          pauseAnimation?: () => void;
+          _destructor?: () => void;
+        };
+        globeInstance.pauseAnimation?.();
+        globeInstance._destructor?.();
+        globeRef.current = null;
         for (const eventId of Object.keys(overlayNodesRef.current)) {
           removeOverlayNode(eventId);
         }

@@ -180,7 +180,7 @@ describe('apps/veritas-client API proxy route', () => {
     }
   });
 
-  it('sanitizes cross-origin redirect Location headers and keeps same-origin paths', async () => {
+  it('sanitizes cross-origin and protocol-relative redirects and prefixes same-origin paths with /api', async () => {
     global.fetch = jest
       .fn()
       .mockResolvedValueOnce(
@@ -192,19 +192,66 @@ describe('apps/veritas-client API proxy route', () => {
       .mockResolvedValueOnce(
         new Response(null, {
           status: 302,
+          headers: { location: '//evil.example/steal' },
+        }),
+      )
+      .mockResolvedValueOnce(
+        new Response(null, {
+          status: 302,
+          headers: { location: 'http://upstream.test:4000//evil.example/steal' },
+        }),
+      )
+      .mockResolvedValueOnce(
+        new Response(null, {
+          status: 302,
+          headers: { location: '/events/recent' },
+        }),
+      )
+      .mockResolvedValueOnce(
+        new Response(null, {
+          status: 302,
           headers: { location: 'http://upstream.test:4000/events/recent?limit=10' },
+        }),
+      )
+      .mockResolvedValueOnce(
+        new Response(null, {
+          status: 302,
+          headers: { location: '/api/events/recent?limit=5' },
         }),
       ) as unknown as typeof fetch;
 
-    const evilRes = await GET(makeRequest('http://localhost:4200/api/redir', { method: 'GET' }), {
-      params: Promise.resolve({ path: ['redir'] }),
-    });
-    expect(evilRes.headers.get('location')).toBeNull();
+    const callRedir = () =>
+      GET(makeRequest('http://localhost:4200/api/redir', { method: 'GET' }), {
+        params: Promise.resolve({ path: ['redir'] }),
+      });
 
-    const safeRes = await GET(makeRequest('http://localhost:4200/api/redir', { method: 'GET' }), {
-      params: Promise.resolve({ path: ['redir'] }),
+    expect((await callRedir()).headers.get('location')).toBeNull();
+    expect((await callRedir()).headers.get('location')).toBeNull();
+    expect((await callRedir()).headers.get('location')).toBeNull();
+    expect((await callRedir()).headers.get('location')).toBe('/api/events/recent');
+    expect((await callRedir()).headers.get('location')).toBe('/api/events/recent?limit=10');
+    expect((await callRedir()).headers.get('location')).toBe('/api/events/recent?limit=5');
+  });
+
+  it('strips Connection-nominated response headers even when allowlisted', async () => {
+    global.fetch = jest.fn().mockResolvedValue(
+      new Response(JSON.stringify({ ok: true }), {
+        status: 200,
+        headers: {
+          'content-type': 'application/json',
+          connection: 'keep-alive, etag',
+          etag: '"drop-me"',
+          'cache-control': 'public, max-age=60',
+        },
+      }),
+    ) as unknown as typeof fetch;
+
+    const res = await GET(makeRequest('http://localhost:4200/api/resource', { method: 'GET' }), {
+      params: Promise.resolve({ path: ['resource'] }),
     });
-    expect(safeRes.headers.get('location')).toBe('/events/recent?limit=10');
+    expect(res.headers.get('etag')).toBeNull();
+    expect(res.headers.get('connection')).toBeNull();
+    expect(res.headers.get('cache-control')).toBe('public, max-age=60');
   });
 
   it('allows decoded literal percent values like 100% while rejecting traversal and separators', async () => {

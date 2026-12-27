@@ -1,5 +1,5 @@
 import type { ArgumentsHost } from '@nestjs/common';
-import { HttpException, HttpStatus, Logger } from '@nestjs/common';
+import { HttpException, HttpStatus, Logger, NotFoundException } from '@nestjs/common';
 import type { NextFunction, Request, Response } from 'express';
 import { LoggingMiddleware } from '../../src/app/middleware/logging.middleware';
 import { redactSensitiveQueryParams } from '../../src/app/utils/redact-url';
@@ -83,5 +83,97 @@ describe('redactSensitiveQueryParams', () => {
     const payload = jsonMock.mock.calls[0]?.[0] as { path: string };
     expect(payload.path).toContain('apiKey=[REDACTED]');
     expect(payload.path).not.toContain('super-secret-123');
+  });
+
+  it('redacts sensitive params in NotFoundException messages, stacks, and JSON response payloads', () => {
+    const errSpy = jest.spyOn(Logger.prototype, 'error').mockImplementation(() => undefined);
+    const filter = new GlobalExceptionFilter();
+    const jsonMock = jest.fn();
+    const statusMock = jest.fn().mockReturnValue({ json: jsonMock });
+    const req = {
+      method: 'GET',
+      url: '/events/missing/stream?apiKey=EXAMPLE',
+    } as Request;
+    const res = { status: statusMock } as unknown as Response;
+    const host = {
+      switchToHttp: () => ({
+        getRequest: () => req,
+        getResponse: () => res,
+      }),
+    } as unknown as ArgumentsHost;
+
+    filter.catch(new NotFoundException('Cannot GET /events/missing/stream?apiKey=EXAMPLE'), host);
+
+    expect(errSpy).toHaveBeenCalledTimes(1);
+    const loggedMessage = errSpy.mock.calls[0]?.[0] as string;
+    const loggedStack = errSpy.mock.calls[0]?.[1] as string;
+    expect(loggedMessage).toContain('apiKey=[REDACTED]');
+    expect(loggedMessage).not.toContain('EXAMPLE');
+    expect(loggedStack).toContain('apiKey=[REDACTED]');
+    expect(loggedStack).not.toContain('EXAMPLE');
+
+    const payload = jsonMock.mock.calls[0]?.[0] as { path: string; message: string };
+    expect(payload.path).toContain('apiKey=[REDACTED]');
+    expect(payload.path).not.toContain('EXAMPLE');
+    expect(payload.message).toContain('apiKey=[REDACTED]');
+    expect(payload.message).not.toContain('EXAMPLE');
+  });
+
+  it('redacts sensitive params in nested exception arrays/objects and generic Error messages', () => {
+    const errSpy = jest.spyOn(Logger.prototype, 'error').mockImplementation(() => undefined);
+    const filter = new GlobalExceptionFilter();
+    const jsonMock = jest.fn();
+    const statusMock = jest.fn().mockReturnValue({ json: jsonMock });
+    const req = {
+      method: 'GET',
+      url: '/events/stream?token=req-tok',
+    } as Request;
+    const res = { status: statusMock } as unknown as Response;
+    const host = {
+      switchToHttp: () => ({
+        getRequest: () => req,
+        getResponse: () => res,
+      }),
+    } as unknown as ArgumentsHost;
+
+    filter.catch(
+      new HttpException(
+        {
+          error: 'Bad Request',
+          message: [
+            'Rejected /stream?token=arr-tok&secret=arr-sec',
+            { detail: 'Upstream /x?access_token=nested-tok' },
+          ],
+        },
+        HttpStatus.BAD_REQUEST,
+      ),
+      host,
+    );
+
+    const logged = errSpy.mock.calls[0]?.[0] as string;
+    expect(logged).not.toContain('arr-tok');
+    expect(logged).not.toContain('arr-sec');
+    expect(logged).not.toContain('nested-tok');
+    expect(logged).toContain('token=[REDACTED]');
+    expect(logged).toContain('secret=[REDACTED]');
+    expect(logged).toContain('access_token=[REDACTED]');
+
+    const payload = jsonMock.mock.calls[0]?.[0] as { message: unknown[] };
+    expect(JSON.stringify(payload.message)).not.toContain('arr-tok');
+    expect(JSON.stringify(payload.message)).not.toContain('arr-sec');
+    expect(JSON.stringify(payload.message)).not.toContain('nested-tok');
+
+    errSpy.mockClear();
+    jsonMock.mockClear();
+    filter.catch(new Error('Fetch failed for /stream?token=err-tok&secret=err-sec'), host);
+    const errLogged = errSpy.mock.calls[0]?.[0] as string;
+    const errStack = errSpy.mock.calls[0]?.[1] as string;
+    const errPayload = jsonMock.mock.calls[0]?.[0] as { message: string };
+    for (const field of [errLogged, errStack, errPayload.message]) {
+      expect(field).not.toContain('err-tok');
+      expect(field).not.toContain('err-sec');
+      expect(field).toContain('token=[REDACTED]');
+      expect(field).toContain('secret=[REDACTED]');
+    }
   });
 });

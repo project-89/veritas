@@ -27,7 +27,13 @@ function isValidEvent(value: unknown): value is GlobalEvent {
     typeof ev.category === 'string' &&
     typeof ev.title === 'string' &&
     typeof ev.timestamp === 'string' &&
-    Boolean(ev.location && typeof ev.location === 'object')
+    Boolean(
+      ev.location &&
+        typeof ev.location === 'object' &&
+        Number.isFinite(ev.location.lat) &&
+        Number.isFinite(ev.location.lng),
+    ) &&
+    Boolean(ev.metadata && typeof ev.metadata === 'object' && !Array.isArray(ev.metadata))
   );
 }
 
@@ -78,7 +84,7 @@ function eventSignature(event: GlobalEvent): string {
 }
 
 function hasExactCoordinates(event: GlobalEvent): boolean {
-  const coords = event.metadata.coordinates as
+  const coords = event.metadata?.coordinates as
     | { latitude?: number; longitude?: number }
     | undefined;
   return Number.isFinite(coords?.latitude) && Number.isFinite(coords?.longitude);
@@ -104,7 +110,7 @@ function sourcePriority(source: string): number {
 }
 
 function earthquakeMagnitude(event: GlobalEvent): number | null {
-  const raw = event.metadata.mag;
+  const raw = event.metadata?.mag;
   return typeof raw === 'number' && Number.isFinite(raw) ? raw : null;
 }
 
@@ -112,7 +118,7 @@ function isEarthquakeLike(event: GlobalEvent): boolean {
   if (event.category !== 'environmental') return false;
 
   const metadataType = normalizeText(
-    typeof event.metadata.type === 'string' ? event.metadata.type : '',
+    typeof event.metadata?.type === 'string' ? event.metadata.type : '',
   );
   const text = `${normalizeText(event.title)} ${normalizeText(event.description)} ${normalizeText(event.location.label)}`;
   return (
@@ -350,9 +356,15 @@ async function fetchRecentEvents(
     return existingCache!.events;
   }
 
+  const defaultScopeKey = cacheKeyFor('', '');
   if (!force && recentEventsInFlight) {
     const all = await recentEventsInFlight;
-    return all.filter((ev) => matchesScope(ev, categoriesKey, regionsKey));
+    const scoped = all.filter((ev) => matchesScope(ev, categoriesKey, regionsKey));
+    if (scopeKey !== defaultScopeKey) {
+      const fetchedAt = readRecentEventsCache(defaultScopeKey)?.fetchedAt ?? Date.now();
+      return writeRecentEventsCache(scopeKey, scoped, fetchedAt);
+    }
+    return scoped;
   }
 
   // 500, not 200: the environmental layer (EONET) is high-volume, and at 200
@@ -361,7 +373,7 @@ async function fetchRecentEvents(
   recentEventsInFlight = fetchRecentEventsApi(500)
     .then((data) => {
       const valid = data.filter(isValidEvent);
-      return writeRecentEventsCache(cacheKeyFor('', ''), valid, Date.now());
+      return writeRecentEventsCache(defaultScopeKey, valid, Date.now());
     })
     .finally(() => {
       recentEventsInFlight = null;
@@ -369,8 +381,9 @@ async function fetchRecentEvents(
 
   const all = await recentEventsInFlight;
   const scoped = all.filter((ev) => matchesScope(ev, categoriesKey, regionsKey));
-  if (scopeKey !== cacheKeyFor('', '')) {
-    return writeRecentEventsCache(scopeKey, scoped, Date.now());
+  if (scopeKey !== defaultScopeKey) {
+    const fetchedAt = readRecentEventsCache(defaultScopeKey)?.fetchedAt ?? Date.now();
+    return writeRecentEventsCache(scopeKey, scoped, fetchedAt);
   }
   return scoped;
 }

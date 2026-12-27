@@ -46,7 +46,7 @@ export class NwsAdapter implements SignalAdapter {
     url.searchParams.set('message_type', 'alert');
     url.searchParams.set('severity', 'Extreme,Severe');
 
-    let data: NwsResponse | null = null;
+    let okResponse: Response | null = null;
     for (let attempt = 0; attempt < 2; attempt++) {
       try {
         const response = await fetch(url.toString(), {
@@ -62,7 +62,7 @@ export class NwsAdapter implements SignalAdapter {
           this.logger.warn(`NWS returned HTTP ${response.status}`);
           return [];
         }
-        data = (await response.json()) as NwsResponse;
+        okResponse = response;
         break;
       } catch (err) {
         if (attempt === 0) {
@@ -75,7 +75,15 @@ export class NwsAdapter implements SignalAdapter {
       }
     }
 
-    if (!data) {
+    if (!okResponse) {
+      return [];
+    }
+
+    let data: NwsResponse;
+    try {
+      data = (await okResponse.json()) as NwsResponse;
+    } catch (err) {
+      this.logger.warn(`NWS response JSON parsing failed: ${err}`);
       return [];
     }
 

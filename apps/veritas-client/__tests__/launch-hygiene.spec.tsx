@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import PerspectivesPage from '../app/perspectives/page';
 import { NervNav } from '../components/nerv/nerv-nav';
-import { useEventStream } from '../lib/use-event-stream';
+import { useEventStream, prefetchRecentEvents } from '../lib/use-event-stream';
 
 jest.mock('next/navigation', () => ({
   usePathname: () => '/',
@@ -114,6 +114,61 @@ describe('VF-01 launch hygiene', () => {
       delete process.env['NEXT_PUBLIC_VERITAS_API_KEY'];
       expect(api.buildEventStreamUrl()).toBe('https://api.example.com/events/stream');
     });
+  });
+
+  it('builds same-origin /api/scan/:id/stream URL by default and honors explicit NEXT_PUBLIC_API_URL', () => {
+    delete process.env['NEXT_PUBLIC_API_URL'];
+    process.env['NEXT_PUBLIC_VERITAS_API_KEY'] = 'scan-sse-key';
+
+    jest.isolateModules(() => {
+      // eslint-disable-next-line @typescript-eslint/no-require-imports
+      const api = require('../lib/api') as typeof import('../lib/api');
+
+      expect(api.buildScanStreamUrl('scan/123')).toBe(
+        '/api/scan/scan%2F123/stream?apiKey=scan-sse-key',
+      );
+
+      process.env['NEXT_PUBLIC_API_URL'] = 'https://api.example.com/';
+      expect(api.buildScanStreamUrl('scan/123')).toBe(
+        'https://api.example.com/scan/scan%2F123/stream?apiKey=scan-sse-key',
+      );
+
+      delete process.env['NEXT_PUBLIC_VERITAS_API_KEY'];
+      expect(api.buildScanStreamUrl('scan/123')).toBe(
+        'https://api.example.com/scan/scan%2F123/stream',
+      );
+    });
+  });
+
+  it('times out stalled response bodies after headers arrive and cancels the stream', async () => {
+    const cancelMock = jest.fn().mockResolvedValue(undefined);
+    global.fetch = jest.fn().mockResolvedValue({
+      ok: true,
+      status: 200,
+      statusText: 'OK',
+      body: { cancel: cancelMock },
+      text: () => new Promise<string>(() => undefined),
+    }) as unknown as typeof fetch;
+
+    jest.useFakeTimers();
+    try {
+      let api!: typeof import('../lib/api');
+      jest.isolateModules(() => {
+        // eslint-disable-next-line @typescript-eslint/no-require-imports
+        api = require('../lib/api') as typeof import('../lib/api');
+      });
+
+      const pending = api.fetchHealth();
+      const expectation = expect(pending).rejects.toMatchObject({
+        name: 'ApiError',
+        status: 408,
+      });
+      await jest.advanceTimersByTimeAsync(8_050);
+      await expectation;
+      expect(cancelMock).toHaveBeenCalledTimes(1);
+    } finally {
+      jest.useRealTimers();
+    }
   });
 
   it('routes JSON endpoints through /api with x-api-key and enforces strict JSON vs void vs nullable contracts', async () => {
@@ -254,6 +309,81 @@ describe('VF-01 launch hygiene', () => {
     );
   });
 
+  it('populates scoped cache when joining an in-flight prefetch and ignores SSE events missing metadata', async () => {
+    let resolveRecent: ((value: unknown) => void) | undefined;
+    const fetchMock = jest.fn().mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          resolveRecent = resolve;
+        }),
+    );
+    global.fetch = fetchMock as unknown as typeof fetch;
+
+    const geoEvent = {
+      id: 'evt-geo-1',
+      source: 'GDELT',
+      category: 'geopolitical',
+      title: 'Diplomatic summit',
+      description: 'desc',
+      timestamp: new Date().toISOString(),
+      location: { lat: 48.8, lng: 2.3, label: 'Paris' },
+      magnitude: 0.6,
+      metadata: {},
+      expiresAt: new Date(Date.now() + 86_400_000).toISOString(),
+    };
+    const envEvent = {
+      ...geoEvent,
+      id: 'evt-env-1',
+      category: 'environmental',
+      title: 'Storm alert',
+    };
+
+    const prefetchPromise = prefetchRecentEvents(true);
+    render(<StreamProbe categories={['geopolitical']} />);
+
+    act(() => {
+      resolveRecent?.({
+        ok: true,
+        status: 200,
+        statusText: 'OK',
+        text: async () => JSON.stringify([geoEvent, envEvent]),
+      });
+    });
+
+    await act(async () => {
+      await prefetchPromise;
+    });
+
+    await waitFor(() => expect(screen.getByTestId('count').textContent).toBe('1'));
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+
+    const scopedRaw = window.sessionStorage.getItem('veritas:worldmap:recent-events:geopolitical|');
+    expect(scopedRaw).not.toBeNull();
+    const scopedParsed = JSON.parse(scopedRaw!) as { events: Array<{ id: string }> };
+    expect(scopedParsed.events.map((e) => e.id)).toEqual(['evt-geo-1']);
+
+    // Event missing metadata must be dropped without crashing mergeEvents.
+    const es = FakeEventSource.instances[0]!;
+    act(() => {
+      es.emit('event', {
+        id: 'evt-bad-no-meta',
+        source: 'GDELT',
+        category: 'geopolitical',
+        title: 'Broken event',
+        timestamp: new Date().toISOString(),
+        location: { lat: 40, lng: -74 },
+      });
+      es.emit('event', {
+        ...geoEvent,
+        id: 'evt-geo-2',
+        title: 'Second diplomatic update',
+        timestamp: new Date(Date.now() + 1_000).toISOString(),
+      });
+    });
+
+    await waitFor(() => expect(screen.getByTestId('count').textContent).toBe('2'));
+  });
+
   it('aborts stale window requests and keeps existing stories visible on refresh failure in PerspectivesPage', async () => {
     const cluster24 = [
       {
@@ -315,6 +445,98 @@ describe('VF-01 launch hygiene', () => {
       });
     });
     expect(screen.queryByText('Stale 48h story')).toBeNull();
+  });
+
+  it('clears previous window stories when switching to a failing window, and retains them on same-window refresh failure', async () => {
+    const cluster48 = [
+      {
+        id: 'story-48h',
+        title: 'Cached 48h story',
+        category: 'political',
+        location: { lat: 50, lng: 30, label: 'Kyiv' },
+        earliest: '2026-12-26T10:00:00Z',
+        latest: '2026-12-27T11:00:00Z',
+        perspectives: ['independent'],
+        events: [
+          {
+            id: 'e48',
+            source: 'RSS:Test',
+            category: 'political',
+            severity: 'high',
+            title: 'Cached 48h story',
+            description: 'desc',
+            timestamp: '2026-12-27T11:00:00Z',
+            location: { lat: 50, lng: 30, label: 'Kyiv' },
+            magnitude: 0.7,
+            metadata: {},
+            expiresAt: '2026-12-28T11:00:00Z',
+          },
+        ],
+      },
+    ];
+
+    global.fetch = jest.fn().mockImplementation(async (url: string) => {
+      if (url.includes('windowHours=48')) {
+        return {
+          ok: true,
+          status: 200,
+          statusText: 'OK',
+          text: async () => JSON.stringify(cluster48),
+        };
+      }
+      return {
+        ok: false,
+        status: 500,
+        statusText: 'Internal Server Error',
+        json: async () => ({ message: '24h failed' }),
+      };
+    }) as unknown as typeof fetch;
+
+    const view = render(<PerspectivesPage />);
+    await waitFor(() => expect(screen.getAllByText('Cached 48h story').length).toBeGreaterThan(0));
+
+    fireEvent.click(screen.getByRole('button', { name: '24h' }));
+    await waitFor(() =>
+      expect(screen.getByText(/failed to load divergence data/i)).toBeTruthy(),
+    );
+    expect(screen.queryByText('Cached 48h story')).toBeNull();
+    view.unmount();
+
+    // Same-window refresh failure retains loaded stories with a non-blocking banner.
+    jest.useFakeTimers();
+    try {
+      let calls = 0;
+      global.fetch = jest.fn().mockImplementation(async () => {
+        calls += 1;
+        if (calls === 1) {
+          return {
+            ok: true,
+            status: 200,
+            statusText: 'OK',
+            text: async () => JSON.stringify(cluster48),
+          };
+        }
+        return {
+          ok: false,
+          status: 500,
+          statusText: 'Internal Server Error',
+          json: async () => ({ message: 'transient refresh error' }),
+        };
+      }) as unknown as typeof fetch;
+
+      render(<PerspectivesPage />);
+      await waitFor(() => expect(screen.getAllByText('Cached 48h story').length).toBeGreaterThan(0));
+
+      await act(async () => {
+        await jest.advanceTimersByTimeAsync(5 * 60 * 1000);
+      });
+      await waitFor(() =>
+        expect(screen.getByText(/Refresh failed \(showing cached stories\)/)).toBeTruthy(),
+      );
+      expect(screen.getAllByText('Cached 48h story').length).toBeGreaterThan(0);
+    } finally {
+      jest.useRealTimers();
+    }
   });
 
   it('bundles valid Natural Earth 110m GeoJSON with NAME and ISO_A3 and zero raw.githubusercontent.com references', () => {

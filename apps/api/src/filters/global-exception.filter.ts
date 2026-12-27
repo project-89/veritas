@@ -7,7 +7,11 @@ import {
   Logger,
 } from '@nestjs/common';
 import { Request, Response } from 'express';
-import { redactSensitiveQueryParams } from '../app/utils/redact-url';
+import {
+  redactSensitiveQueryParams,
+  redactSensitiveText,
+  redactSensitiveValue,
+} from '../app/utils/redact-url';
 
 @Catch()
 export class GlobalExceptionFilter implements ExceptionFilter {
@@ -21,19 +25,25 @@ export class GlobalExceptionFilter implements ExceptionFilter {
     const status =
       exception instanceof HttpException ? exception.getStatus() : HttpStatus.INTERNAL_SERVER_ERROR;
 
-    const message =
+    const rawMessage =
       exception instanceof HttpException
         ? exception.getResponse()
         : exception instanceof Error
           ? exception.message
           : 'Internal server error';
 
-    const safeUrl = redactSensitiveQueryParams(request.url);
+    const safeUrl = redactSensitiveQueryParams(request.url ?? '');
+    const safeMessage = redactSensitiveValue(rawMessage);
+    const safeStack =
+      exception instanceof Error && exception.stack
+        ? redactSensitiveText(exception.stack)
+        : undefined;
+
     this.logger.error(
       `${request.method} ${safeUrl} - ${status}: ${
-        typeof message === 'string' ? message : JSON.stringify(message)
+        typeof safeMessage === 'string' ? safeMessage : JSON.stringify(safeMessage)
       }`,
-      exception instanceof Error ? exception.stack : undefined,
+      safeStack,
     );
 
     response.status(status).json({
@@ -41,9 +51,9 @@ export class GlobalExceptionFilter implements ExceptionFilter {
       timestamp: new Date().toISOString(),
       path: safeUrl,
       message:
-        typeof message === 'string'
-          ? message
-          : ((message as Record<string, unknown>).message ?? message),
+        typeof safeMessage === 'string'
+          ? safeMessage
+          : ((safeMessage as Record<string, unknown>).message ?? safeMessage),
     });
   }
 }

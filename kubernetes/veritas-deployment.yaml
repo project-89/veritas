@@ -86,6 +86,8 @@ spec:
             name: veritas-secrets
             optional: true
         env:
+        - name: PORT
+          value: "4000"
         - name: REDIS_HOST
           valueFrom:
             configMapKeyRef:
@@ -181,6 +183,8 @@ spec:
         - configMapRef:
             name: veritas-config
         env:
+        - name: PORT
+          value: "3000"
         - name: API_URL
           value: "http://veritas-api-service:4000"
         resources:

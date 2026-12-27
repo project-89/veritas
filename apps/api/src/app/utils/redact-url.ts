@@ -1,4 +1,6 @@
 const SENSITIVE_QUERY_PARAM = /^(api[-_]?key|token|access[-_]?token|secret|key)$/i;
+const SENSITIVE_TEXT_PARAM_RE =
+  /([?&])(api[-_]?key|token|access[-_]?token|secret|key)=([^&#\s"'`,;)\]}]*)/gi;
 
 /**
  * Redacts sensitive query parameters (e.g., `?apiKey=...` on SSE streams) so
@@ -33,4 +35,45 @@ export function redactSensitiveQueryParams(rawUrl: string): string {
       '$1$2=[REDACTED]',
     );
   }
+}
+
+/**
+ * Redacts sensitive query parameter values embedded inside arbitrary strings
+ * such as NestJS NotFoundException messages or stack traces.
+ */
+export function redactSensitiveText(text: string): string {
+  if (!text || (!text.includes('?') && !text.includes('&'))) {
+    return text;
+  }
+  return text.replace(SENSITIVE_TEXT_PARAM_RE, '$1$2=[REDACTED]');
+}
+
+/**
+ * Recursively redacts sensitive query parameter values inside strings, arrays,
+ * and plain objects while guarding against circular references.
+ */
+export function redactSensitiveValue<T>(value: T, seen = new WeakSet<object>()): T {
+  if (typeof value === 'string') {
+    return redactSensitiveText(value) as T;
+  }
+  if (!value || typeof value !== 'object') {
+    return value;
+  }
+  if (seen.has(value)) {
+    return '[Circular]' as T;
+  }
+  if (Array.isArray(value)) {
+    seen.add(value);
+    return value.map((item) => redactSensitiveValue(item, seen)) as T;
+  }
+  const proto = Object.getPrototypeOf(value);
+  if (proto !== Object.prototype && proto !== null) {
+    return value;
+  }
+  seen.add(value);
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(value)) {
+    out[k] = redactSensitiveValue(v, seen);
+  }
+  return out as T;
 }
