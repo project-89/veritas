@@ -276,6 +276,21 @@ describe('redactSensitiveQueryParams', () => {
         forbidden: ['LINEAR_SECRET'],
         required: ['apiKey=[REDACTED]', 'other=ok'],
       },
+      {
+        url: '/events?%6Eext=apiKey%3DMARKER%26token%3DOTHER&token=OUTER',
+        forbidden: ['MARKER', 'OTHER', 'OUTER'],
+        required: ['[REDACTED]'],
+      },
+      {
+        url: '/events?next=apiKey%3DMARKER%26token%3DOTHER?flag&token=OUTER',
+        forbidden: ['MARKER', 'OTHER', 'OUTER'],
+        required: ['[REDACTED]'],
+      },
+      {
+        url: '/events?%6Eext=apiKey%3DMARKER%26token%3DOTHER?flag&token=OUTER',
+        forbidden: ['MARKER', 'OTHER', 'OUTER'],
+        required: ['[REDACTED]'],
+      },
     ];
 
     for (const c of cases) {
@@ -332,6 +347,9 @@ describe('redactSensitiveQueryParams', () => {
       '/events?next=/stream?flag?apiKey=INNER&token=OUTER',
       '/events?next=apiKey%253DMARKER%26return%3D%252Fstream%253Ftoken%253DOTHER&token=OUTER',
       '/events?next=%2Fstream%3FapiKey%3DINNER%26q%3Drock%2526roll&token=OUTER',
+      '/events?%6Eext=apiKey%3DMARKER%26token%3DOTHER&token=OUTER',
+      '/events?next=apiKey%3DMARKER%26token%3DOTHER?flag&token=OUTER',
+      '/events?%6Eext=apiKey%3DMARKER%26token%3DOTHER?flag&token=OUTER',
     ]) {
       logSpy.mockClear();
       let finishCb: (() => void) | undefined;
@@ -367,6 +385,34 @@ describe('redactSensitiveQueryParams', () => {
     const innerParsed = new URL(innerNext!, 'http://localhost');
     expect(innerParsed.searchParams.get('q')).toBe('rock&roll');
     expect(innerParsed.searchParams.has('roll')).toBe(false);
+
+    // Preserve outer delimiters when decoding nested values with encoded keys or trailing `?`.
+    const encodedKeyPreserved = redactSensitiveQueryParams(
+      '/events?%6Eext=apiKey%3DMARKER%26token%3DOTHER&token=OUTER',
+    );
+    expect(encodedKeyPreserved.startsWith('/events?%6Eext=')).toBe(true);
+    expect(encodedKeyPreserved).not.toContain('MARKER');
+    expect(encodedKeyPreserved).not.toContain('OTHER');
+    expect(encodedKeyPreserved).not.toContain('OUTER');
+    expect(encodedKeyPreserved).toContain('token=[REDACTED]');
+
+    const trailingQPreserved = redactSensitiveQueryParams(
+      '/events?next=apiKey%3DMARKER%26token%3DOTHER?flag&token=OUTER',
+    );
+    expect(trailingQPreserved.startsWith('/events?next=')).toBe(true);
+    expect(trailingQPreserved).not.toContain('MARKER');
+    expect(trailingQPreserved).not.toContain('OTHER');
+    expect(trailingQPreserved).not.toContain('OUTER');
+    expect(trailingQPreserved).toContain('token=[REDACTED]');
+
+    const combinedPreserved = redactSensitiveQueryParams(
+      '/events?%6Eext=apiKey%3DMARKER%26token%3DOTHER?flag&token=OUTER',
+    );
+    expect(combinedPreserved.startsWith('/events?%6Eext=')).toBe(true);
+    expect(combinedPreserved).not.toContain('MARKER');
+    expect(combinedPreserved).not.toContain('OTHER');
+    expect(combinedPreserved).not.toContain('OUTER');
+    expect(combinedPreserved).toContain('token=[REDACTED]');
   });
 
   it('redacts sensitive params in nested exception arrays/objects and generic Error messages', () => {

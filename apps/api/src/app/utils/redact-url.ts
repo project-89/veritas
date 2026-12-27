@@ -73,7 +73,7 @@ function redactAmpFreePair(pair: string, remainingLayers: number): string {
   let nextQ = pair.indexOf('?', 0);
   let nextEq = pair.indexOf('=', 0);
   let nextPct = pair.indexOf('%', 0);
-  let hasPrefixPercent = false;
+  let encodedPrefixStart = -1;
 
   while (pos < len) {
     if (nextQ !== -1 && nextQ < pos) nextQ = pair.indexOf('?', pos);
@@ -84,8 +84,8 @@ function redactAmpFreePair(pair: string, remainingLayers: number): string {
     if (nextEq === -1) {
       if (nextQ !== -1) {
         const lastQ = pair.lastIndexOf('?');
-        if (nextPct !== -1 && nextPct < lastQ) {
-          hasPrefixPercent = true;
+        if (encodedPrefixStart === -1 && nextPct !== -1 && nextPct < lastQ) {
+          encodedPrefixStart = pos;
         }
         pos = lastQ + 1;
         if (nextPct !== -1 && nextPct < pos) nextPct = pair.indexOf('%', pos);
@@ -103,8 +103,8 @@ function redactAmpFreePair(pair: string, remainingLayers: number): string {
 
     // Case 2: '?' precedes '=' -> valueless prefix (e.g. `/events?apiKey=1` or `flag?flag?apiKey=1`).
     if (nextQ !== -1 && nextQ < nextEq) {
-      if (nextPct !== -1 && nextPct < nextQ) {
-        hasPrefixPercent = true;
+      if (encodedPrefixStart === -1 && nextPct !== -1 && nextPct < nextQ) {
+        encodedPrefixStart = pos;
       }
       pos = nextQ + 1;
       continue;
@@ -124,15 +124,16 @@ function redactAmpFreePair(pair: string, remainingLayers: number): string {
 
     // Non-sensitive key with a later '?' in its value (e.g. `a=?a=?...` or `next=/stream?apiKey=1`).
     if (nextQ !== -1) {
-      if (nextPct !== -1 && nextPct < nextQ) {
-        hasPrefixPercent = true;
+      if (encodedPrefixStart === -1 && nextPct !== -1 && nextPct < nextQ) {
+        const valPct = pair.indexOf('%', valStart);
+        encodedPrefixStart = valPct !== -1 && valPct < nextQ ? valStart : pos;
       }
       pos = nextQ + 1;
       continue;
     }
 
     // Leaf non-sensitive `rawKey=rawVal` (no '?' left).
-    if (nextPct !== -1 && nextPct >= valStart) {
+    if (nextPct !== -1 && pair.indexOf('%', valStart) !== -1) {
       const rawVal = pair.slice(valStart);
       const decodedVal = tryDecodeAndRedact(rawVal, remainingLayers, redactLiteralToken);
       if (decodedVal !== null) {
@@ -157,10 +158,13 @@ function redactAmpFreePair(pair: string, remainingLayers: number): string {
   // If an earlier prefix before '?' contained '%' (e.g. `%2Fstream%3FapiKey%3Dfoo?token=[REDACTED]`
   // or `%2Fstream%3FapiKey%3Dfoo?INNER`), decode and redact the whole pair so mixed-depth
   // encoded prefixes before '?' are never left behind.
-  if (hasPrefixPercent && remainingLayers > 0 && literalResult.includes('%')) {
-    const decoded = tryDecodeAndRedact(literalResult, remainingLayers, redactLiteralToken);
-    if (decoded !== null) {
-      return decoded;
+  if (encodedPrefixStart !== -1 && remainingLayers > 0) {
+    const encodedSlice = literalResult.slice(encodedPrefixStart);
+    if (encodedSlice.includes('%')) {
+      const decoded = tryDecodeAndRedact(encodedSlice, remainingLayers, redactLiteralToken);
+      if (decoded !== null) {
+        return `${literalResult.slice(0, encodedPrefixStart)}${decoded}`;
+      }
     }
   }
 
