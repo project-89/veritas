@@ -71,6 +71,7 @@ export default function WorldMapPage() {
   const [maritimeSource, setMaritimeSource] = useState('AISStream');
   const [showVessels, setShowVessels] = useState(false);
   const [vessels, setVessels] = useState<VesselRecord[]>([]);
+  const [vesselsCapped, setVesselsCapped] = useState(false);
   const [vesselsLoading, setVesselsLoading] = useState(false);
   const [vesselsError, setVesselsError] = useState<string | null>(null);
   const [filters, setFilters] = useState<EventFilters>({
@@ -118,6 +119,7 @@ export default function WorldMapPage() {
       } catch {
         if (cancelled || activeController.signal.aborted) return;
         setMaritimeStatus('error');
+        retryTimer = setTimeout(checkCapabilities, VESSEL_POLL_MS);
       }
     };
 
@@ -138,6 +140,7 @@ export default function WorldMapPage() {
   useEffect(() => {
     if (!showVessels || maritimeStatus !== 'available') {
       setVessels([]);
+      setVesselsCapped(false);
       setVesselsLoading(false);
       setVesselsError(null);
       setSelectedVesselSnapshot(null);
@@ -159,19 +162,20 @@ export default function WorldMapPage() {
           setMaritimeStatus('unavailable');
           setShowVessels(false);
           setVessels([]);
+          setVesselsCapped(false);
           setSelectedVesselSnapshot(null);
           setVesselsError(null);
           setVesselsLoading(false);
           setCapabilityCheck((prev) => ({ tick: prev.tick + 1, delayMs: VESSEL_POLL_MS }));
           return;
         }
-        const isCapped = res.vessels.length >= VESSEL_FETCH_LIMIT;
         setVessels(res.vessels);
+        setVesselsCapped(res.capped);
         setSelectedVesselSnapshot((prev) => {
           if (!prev) return null;
           const fresh = res.vessels.find((v) => v.mmsi === prev.mmsi);
           if (fresh) return fresh;
-          return isCapped ? prev : null;
+          return res.capped ? prev : null;
         });
         setVesselsError(null);
       } catch (err) {
@@ -335,8 +339,8 @@ export default function WorldMapPage() {
                   className="text-[11px] font-mono tabular-nums"
                   style={{ color: VESSEL_COLORS.cargo }}
                 >
-                  {vessels.length >= VESSEL_FETCH_LIMIT
-                    ? `${VESSEL_FETCH_LIMIT}+ VESSELS LIVE (CAPPED)`
+                  {vesselsCapped
+                    ? `${vessels.length}+ VESSELS LIVE (CAPPED)`
                     : `${vessels.length} VESSELS LIVE`}
                 </div>
                 <div className="flex items-center gap-2 text-[10px] font-mono uppercase tracking-wider text-nerv-text-muted">
@@ -476,8 +480,8 @@ export default function WorldMapPage() {
                         : showVessels
                           ? vesselsLoading && vessels.length === 0
                             ? '...'
-                            : vessels.length >= VESSEL_FETCH_LIMIT
-                              ? `${VESSEL_FETCH_LIMIT}+`
+                            : vesselsCapped
+                              ? `${vessels.length}+`
                               : vessels.length
                           : 'OFF'}
                 </span>

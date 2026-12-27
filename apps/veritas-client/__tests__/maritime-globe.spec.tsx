@@ -393,6 +393,40 @@ describe('VF-02 maritime vessels API helper', () => {
 
     await expect(api.fetchMaritimeVessels()).rejects.toThrow('Invalid maritime vessels payload');
   });
+
+  it('computes capped from raw array length before filtering invalid records', async () => {
+    const rawWithOneInvalid = [
+      ...Array.from({ length: 499 }, (_, i) => ({
+        ...mockCargoVessel,
+        mmsi: 300000000 + i,
+      })),
+      { ...mockCargoVessel, mmsi: 399999999, lat: 99 },
+    ];
+    global.fetch = jest
+      .fn()
+      .mockResolvedValueOnce(
+        makeJsonResponse({ available: true, count: 500, vessels: rawWithOneInvalid }),
+      )
+      .mockResolvedValueOnce(
+        makeJsonResponse({ available: true, count: 1, vessels: [mockCargoVessel] }),
+      ) as unknown as typeof fetch;
+
+    let api!: typeof import('../lib/api');
+    jest.isolateModules(() => {
+      // eslint-disable-next-line @typescript-eslint/no-require-imports
+      api = require('../lib/api') as typeof import('../lib/api');
+    });
+
+    const cappedRes = await api.fetchMaritimeVessels(500);
+    expect(cappedRes.rawCount).toBe(500);
+    expect(cappedRes.count).toBe(499);
+    expect(cappedRes.capped).toBe(true);
+
+    const uncappedRes = await api.fetchMaritimeVessels(500);
+    expect(uncappedRes.rawCount).toBe(1);
+    expect(uncappedRes.count).toBe(1);
+    expect(uncappedRes.capped).toBe(false);
+  });
 });
 
 describe('VF-02 vessel-globe-math', () => {
@@ -617,6 +651,49 @@ describe('VF-02 WorldMapPage integration', () => {
     unmount();
   });
 
+  it('auto-recovers after transient capability error (false -> error -> true)', async () => {
+    jest.useFakeTimers();
+    let capCalls = 0;
+    const fetchMock = jest.fn().mockImplementation((url: string) => {
+      if (url.includes('/api/capabilities')) {
+        capCalls += 1;
+        if (capCalls === 1) return Promise.resolve(makeCapabilitiesResponse(false));
+        if (capCalls === 2) return Promise.reject(new Error('transient restart error'));
+        return Promise.resolve(makeCapabilitiesResponse(true));
+      }
+      return Promise.reject(new Error(`Unexpected URL: ${url}`));
+    });
+    global.fetch = fetchMock as unknown as typeof fetch;
+
+    const { unmount } = render(<WorldMapPage />);
+    const btn = await screen.findByRole('button', { name: /VESSELS/i });
+    await waitFor(() => {
+      expect(capCalls).toBe(1);
+      expect(btn.textContent).toContain('OFF');
+    });
+
+    await act(async () => {
+      jest.advanceTimersByTime(60_000);
+    });
+    await waitFor(() => {
+      expect(capCalls).toBe(2);
+      expect(btn.textContent).toContain('RETRY');
+    });
+
+    await act(async () => {
+      jest.advanceTimersByTime(60_000);
+    });
+    await waitFor(() => {
+      expect(capCalls).toBe(3);
+      expect(btn.textContent).toContain('OFF');
+      expect((btn as HTMLButtonElement).disabled).toBe(false);
+    });
+    expect(fetchMock.mock.calls.some(([u]) => String(u).includes('/api/maritime/vessels'))).toBe(
+      false,
+    );
+    unmount();
+  });
+
   it('exposes retry state when /api/capabilities fails and recovers on click', async () => {
     let capCalls = 0;
     const fetchMock = jest.fn().mockImplementation((url: string) => {
@@ -661,10 +738,13 @@ describe('VF-02 WorldMapPage integration', () => {
       destination: 'FUJAIRAH',
     };
 
-    const cappedList: VesselRecord[] = Array.from({ length: 500 }, (_, i) => ({
-      ...mockCargoVessel,
-      mmsi: 200000000 + i,
-    }));
+    const cappedList: VesselRecord[] = [
+      ...Array.from({ length: 499 }, (_, i) => ({
+        ...mockCargoVessel,
+        mmsi: 200000000 + i,
+      })),
+      { ...mockCargoVessel, mmsi: 299999999, lat: 99 },
+    ];
 
     const fetchMock = jest.fn().mockImplementation((url: string) => {
       if (url.includes('/api/capabilities')) {
@@ -736,14 +816,14 @@ describe('VF-02 WorldMapPage integration', () => {
     });
     expect(screen.getByTestId('globe-vessel-count').textContent).toBe('1');
 
-    // Poll 4: original MMSI omitted by 500-vessel cap -> retain last-known record with notice
+    // Poll 4: 500 raw records (1 invalid -> 499 valid) omitting open MMSI -> retain with notice
     await act(async () => {
       jest.advanceTimersByTime(60_000);
     });
     await waitFor(() => {
-      expect(screen.getByText('500+ VESSELS LIVE (CAPPED)')).toBeTruthy();
+      expect(screen.getByText('499+ VESSELS LIVE (CAPPED)')).toBeTruthy();
     });
-    expect(btn.textContent).toContain('500+');
+    expect(btn.textContent).toContain('499+');
     expect(screen.getByText('MV PACIFIC STAR')).toBeTruthy();
     expect(screen.getByText(/Outside newest 500 cap/i)).toBeTruthy();
 
@@ -998,18 +1078,21 @@ describe('VF-02 EventGlobe vessel layer (real Three.js math)', () => {
         events={[]}
         vessels={[originVessel]}
         onVesselClick={onVesselClick}
-        focusLocation={{ lat: 0, lng: 150 }}
+        focusLocation={{ lat: 40, lng: 150 }}
       />,
     );
 
     await waitFor(() => {
+      expect(screen.queryByText(/INITIALIZING/)).toBeNull();
       expect(globeTestState.canvas).not.toBeNull();
       expect(globeTestState.rafCallback).not.toBeNull();
       expect(globeTestState.globe).not.toBeNull();
     });
 
-    // Run 1 frame so the fly-to rotation begins.
+    // Run 1 frame so the fly-to rotation actively moves both axes.
     globeTestState.rafCallback?.(16);
+    expect(Math.abs(globeTestState.globe!.rotation.x)).toBeGreaterThan(0.02);
+    expect(Math.abs(globeTestState.globe!.rotation.y)).toBeGreaterThan(0.05);
     const canvas = globeTestState.canvas!;
 
     // Compute vessel projected center after 1 frame and click it.

@@ -1321,6 +1321,8 @@ export interface VesselRecord {
 export interface MaritimeVesselsResponse {
   available: boolean;
   count: number;
+  rawCount: number;
+  capped: boolean;
   vessels: VesselRecord[];
 }
 
@@ -1366,12 +1368,15 @@ export async function fetchMaritimeVessels(
     throw new ApiError('Invalid maritime vessels payload', 502);
   }
   const available = (raw as { available: boolean }).available;
+  const rawVessels = (raw as { vessels: unknown[] }).vessels;
+  const rawCount = rawVessels.length;
+  const capped = rawCount >= safeLimit;
   const vessels: VesselRecord[] = [];
-  for (const item of (raw as { vessels: unknown[] }).vessels) {
+  for (const item of rawVessels) {
     const normalized = normalizeVesselRecord(item);
     if (normalized) vessels.push(normalized);
   }
-  return { available, count: vessels.length, vessels };
+  return { available, count: vessels.length, rawCount, capped, vessels };
 }
 
 /** Query refinement: vague natural language -> what it currently refers to +
