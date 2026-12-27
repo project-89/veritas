@@ -585,6 +585,78 @@ describe('VF-01 launch hygiene', () => {
     expect(screen.getByTestId('count').textContent).toBe('0');
   });
 
+  it('preserves in-flight live events in scoped cache even when snapshot returns 500 newer other-category events', async () => {
+    let resolveRecent: ((value: unknown) => void) | undefined;
+    global.fetch = jest.fn().mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          resolveRecent = resolve;
+        }),
+    ) as unknown as typeof fetch;
+
+    const baseMs = Date.now();
+    const envSnapshot = Array.from({ length: 500 }, (_, i) => ({
+      id: `evt-env-full-${i}`,
+      source: 'EONET',
+      category: 'environmental',
+      severity: 'medium',
+      title: `Env event ${i}`,
+      description: 'desc',
+      timestamp: new Date(baseMs + 10_000 + i * 100).toISOString(),
+      location: { lat: 10 + (i % 40), lng: 10 + (i % 40), label: `Loc ${i}` },
+      magnitude: 0.4,
+      metadata: {},
+      expiresAt: new Date(baseMs + 86_400_000).toISOString(),
+    }));
+
+    const prefetchPromise = prefetchRecentEvents(true);
+    const first = render(<StreamProbe categories={['maritime']} />);
+    const es = FakeEventSource.instances[0]!;
+
+    act(() => {
+      es.emit('event', {
+        id: 'evt-maritime-live-500',
+        source: 'GFW',
+        category: 'maritime',
+        severity: 'high',
+        title: 'Vessel dark event',
+        description: 'desc',
+        timestamp: new Date(baseMs).toISOString(),
+        location: { lat: 36, lng: -5, label: 'Gibraltar' },
+        magnitude: 0.8,
+        metadata: {},
+        expiresAt: new Date(baseMs + 86_400_000).toISOString(),
+      });
+    });
+
+    await waitFor(() => expect(screen.getByTestId('count').textContent).toBe('1'));
+
+    act(() => {
+      resolveRecent?.({
+        ok: true,
+        status: 200,
+        statusText: 'OK',
+        text: async () => JSON.stringify(envSnapshot),
+      });
+    });
+
+    await act(async () => {
+      await prefetchPromise;
+    });
+
+    await waitFor(() => {
+      const raw = window.sessionStorage.getItem('veritas:worldmap:recent-events:maritime|');
+      expect(raw).not.toBeNull();
+      const parsed = JSON.parse(raw!) as { events: Array<{ id: string }>; fetchedAt: number };
+      expect(parsed.fetchedAt).toBeGreaterThan(0);
+      expect(parsed.events.map((e) => e.id)).toEqual(['evt-maritime-live-500']);
+    });
+
+    first.unmount();
+    render(<StreamProbe categories={['maritime']} />);
+    expect(screen.getByTestId('count').textContent).toBe('1');
+  });
+
   it('aborts stale window requests and keeps existing stories visible on refresh failure in PerspectivesPage', async () => {
     const cluster24 = [
       {

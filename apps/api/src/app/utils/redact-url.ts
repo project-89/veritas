@@ -1,5 +1,4 @@
 const SENSITIVE_QUERY_PARAM = /^(x[-_]?)?(api[-_]?key|token|access[-_]?token|secret|key)$/i;
-const QUERY_PAIR_RE = /([?&])([^?&#=\s]+)=([^&#\s]*)/g;
 
 function safeDecodeParamName(rawKey: string): string {
   try {
@@ -38,10 +37,10 @@ export function redactSensitiveQueryParams(rawUrl: string): string {
       }
     }
     if (!changed) {
-      return rawUrl;
+      return redactSensitiveText(rawUrl);
     }
     const query = parsed.search.replace(/%5BREDACTED%5D/gi, '[REDACTED]');
-    return `${parsed.pathname}${query}${parsed.hash}`;
+    return redactSensitiveText(`${parsed.pathname}${query}${parsed.hash}`);
   } catch {
     return redactSensitiveText(rawUrl);
   }
@@ -50,21 +49,73 @@ export function redactSensitiveQueryParams(rawUrl: string): string {
 /**
  * Redacts sensitive query parameter values embedded inside arbitrary strings
  * such as NestJS NotFoundException messages or stack traces. Matches decoded
- * parameter names (e.g. `api%4Bey`) and redacts the entire query value.
+ * parameter names (e.g. `api%4Bey`) and redacts the entire query value using
+ * a single-pass iterative scanner (O(n) time, O(1) stack).
  */
 export function redactSensitiveText(text: string): string {
   if (!text || (!text.includes('?') && !text.includes('&'))) {
     return text;
   }
-  return text.replace(QUERY_PAIR_RE, (_match, sep: string, rawKey: string, rawVal: string) => {
-    if (isSensitiveParamName(rawKey)) {
-      return `${sep}${rawKey}=[REDACTED]`;
+
+  const len = text.length;
+  const parts: string[] = [];
+  let lastFlush = 0;
+  let i = 0;
+
+  while (i < len) {
+    const ch = text[i];
+    if (ch !== '?' && ch !== '&') {
+      i += 1;
+      continue;
     }
-    if (rawVal.includes('?') || rawVal.includes('&')) {
-      return `${sep}${rawKey}=${redactSensitiveText(rawVal)}`;
+
+    let keyEnd = i + 1;
+    while (keyEnd < len) {
+      const code = text.charCodeAt(keyEnd);
+      if (
+        code === 61 || // '='
+        code === 63 || // '?'
+        code === 38 || // '&'
+        code === 35 || // '#'
+        code <= 32 ||
+        (code >= 128 && /\s/.test(text[keyEnd]!))
+      ) {
+        break;
+      }
+      keyEnd += 1;
     }
-    return `${sep}${rawKey}=${rawVal}`;
-  });
+
+    if (keyEnd > i + 1 && keyEnd < len && text.charCodeAt(keyEnd) === 61) {
+      const rawKey = text.slice(i + 1, keyEnd);
+      if (isSensitiveParamName(rawKey)) {
+        let valEnd = keyEnd + 1;
+        while (valEnd < len) {
+          const code = text.charCodeAt(valEnd);
+          if (
+            code === 38 || // '&'
+            code === 35 || // '#'
+            code <= 32 ||
+            (code >= 128 && /\s/.test(text[valEnd]!))
+          ) {
+            break;
+          }
+          valEnd += 1;
+        }
+        parts.push(text.slice(lastFlush, keyEnd + 1), '[REDACTED]');
+        lastFlush = valEnd;
+        i = valEnd;
+        continue;
+      }
+    }
+
+    i += 1;
+  }
+
+  if (lastFlush === 0) {
+    return text;
+  }
+  parts.push(text.slice(lastFlush));
+  return parts.join('');
 }
 
 /**

@@ -11,10 +11,14 @@ type RecentEventsCache = {
   fetchedAt: number;
 };
 
+type InFlightRecentResult = {
+  snapshot: GlobalEvent[];
+  liveEvents: GlobalEvent[];
+};
 const VALID_EVENT_SEVERITIES = new Set(['low', 'medium', 'high', 'critical']);
 const recentEventsMemoryCache = new Map<string, RecentEventsCache>();
 const activeFetchLiveBuffers = new Set<GlobalEvent[]>();
-let recentEventsInFlight: Promise<GlobalEvent[]> | null = null;
+let recentEventsInFlight: Promise<InFlightRecentResult> | null = null;
 
 function cacheKeyFor(categoriesKey: string, regionsKey: string): string {
   return `${categoriesKey}|${regionsKey}`;
@@ -384,19 +388,27 @@ async function fetchRecentEvents(
     return existingCache!.events;
   }
 
-  const mergeIntoScopedCache = (all: GlobalEvent[]): GlobalEvent[] => {
-    const scoped = all.filter((ev) => matchesScope(ev, categoriesKey, regionsKey));
-    if (scopeKey !== defaultScopeKey) {
-      const fetchedAt = readRecentEventsCache(defaultScopeKey)?.fetchedAt ?? Date.now();
-      return writeRecentEventsCache(scopeKey, scoped, fetchedAt);
+  const mergeIntoScopedCache = (result: InFlightRecentResult): GlobalEvent[] => {
+    if (scopeKey === defaultScopeKey) {
+      return (
+        readRecentEventsCache(defaultScopeKey)?.events ??
+        mergeEvents(result.liveEvents, result.snapshot)
+      );
     }
-    return scoped;
+    const scopedSnapshot = result.snapshot.filter((ev) =>
+      matchesScope(ev, categoriesKey, regionsKey),
+    );
+    const scopedLive = result.liveEvents.filter((ev) =>
+      matchesScope(ev, categoriesKey, regionsKey),
+    );
+    const fetchedAt = readRecentEventsCache(defaultScopeKey)?.fetchedAt ?? Date.now();
+    return writeRecentEventsCache(scopeKey, mergeEvents(scopedLive, scopedSnapshot), fetchedAt);
   };
 
   const defaultScopeKey = cacheKeyFor('', '');
   if (!force && recentEventsInFlight) {
-    const all = await recentEventsInFlight;
-    return mergeIntoScopedCache(all);
+    const result = await recentEventsInFlight;
+    return mergeIntoScopedCache(result);
   }
 
   // 500, not 200: the environmental layer (EONET) is high-volume, and at 200
@@ -407,16 +419,17 @@ async function fetchRecentEvents(
   recentEventsInFlight = fetchRecentEventsApi(500)
     .then((data) => {
       const valid = data.filter(isValidEvent);
-      const combined = liveBuffer.length > 0 ? mergeEvents(liveBuffer, valid) : valid;
-      return writeRecentEventsCache(defaultScopeKey, combined, Date.now());
+      const liveEvents = [...liveBuffer];
+      writeRecentEventsCache(defaultScopeKey, mergeEvents(liveEvents, valid), Date.now());
+      return { snapshot: valid, liveEvents };
     })
     .finally(() => {
       activeFetchLiveBuffers.delete(liveBuffer);
       recentEventsInFlight = null;
     });
 
-  const all = await recentEventsInFlight;
-  return mergeIntoScopedCache(all);
+  const result = await recentEventsInFlight;
+  return mergeIntoScopedCache(result);
 }
 
 export function prefetchRecentEvents(force = false): Promise<GlobalEvent[]> {

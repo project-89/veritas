@@ -146,6 +146,11 @@ describe('redactSensitiveQueryParams', () => {
         forbidden: ['EXAMPLE'],
         required: ['apiKey=[REDACTED]', 'other=ok'],
       },
+      {
+        url: `/${'?a='.repeat(2500)}?apiKey=DEEP_SECRET&other=ok`,
+        forbidden: ['DEEP_SECRET'],
+        required: ['apiKey=[REDACTED]', 'other=ok'],
+      },
     ];
 
     for (const c of cases) {
