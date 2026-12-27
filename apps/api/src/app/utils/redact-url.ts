@@ -1,4 +1,13 @@
 const SENSITIVE_QUERY_PARAM = /^(x[-_]?)?(api[-_]?key|token|access[-_]?token|secret|key)$/i;
+const MAX_ENCODED_LAYERS = 3;
+
+function safeDecodeComponent(value: string): string | null {
+  try {
+    return decodeURIComponent(value);
+  } catch {
+    return null;
+  }
+}
 
 function safeDecodeParamName(rawKey: string): string {
   try {
@@ -67,7 +76,7 @@ export function redactSensitiveQueryParams(rawUrl: string): string {
  * parameter names (e.g. `api%4Bey`) and redacts the entire query value using
  * a single-pass iterative scanner (O(n) time, O(1) stack).
  */
-export function redactSensitiveText(text: string): string {
+export function redactSensitiveText(text: string, decodeDepth = 0): string {
   if (!text || (!text.includes('?') && !text.includes('&'))) {
     return text;
   }
@@ -121,6 +130,51 @@ export function redactSensitiveText(text: string): string {
         i = valEnd;
         continue;
       }
+
+      // Non-sensitive param: scan disjoint segment up to the next ?, &, #, or whitespace.
+      let valEnd = keyEnd + 1;
+      while (valEnd < len) {
+        const code = text.charCodeAt(valEnd);
+        if (
+          code === 63 || // '?'
+          code === 38 || // '&'
+          code === 35 || // '#'
+          code <= 32 ||
+          (code >= 128 && /\s/.test(text[valEnd]!))
+        ) {
+          break;
+        }
+        valEnd += 1;
+      }
+
+      if (decodeDepth < MAX_ENCODED_LAYERS) {
+        const rawVal = text.slice(keyEnd + 1, valEnd);
+        if (rawVal.includes('%')) {
+          let candidate = rawVal;
+          for (let layer = 0; layer < MAX_ENCODED_LAYERS - decodeDepth; layer += 1) {
+            const decoded = safeDecodeComponent(candidate);
+            if (decoded === null || decoded === candidate) {
+              break;
+            }
+            candidate = decoded;
+            if (candidate.includes('?') || candidate.includes('&')) {
+              const redactedCandidate = redactSensitiveText(candidate, decodeDepth + 1);
+              if (redactedCandidate !== candidate) {
+                const encodedRedacted = encodeURIComponent(redactedCandidate).replace(
+                  /%5BREDACTED%5D/gi,
+                  '[REDACTED]',
+                );
+                parts.push(text.slice(lastFlush, keyEnd + 1), encodedRedacted);
+                lastFlush = valEnd;
+              }
+              break;
+            }
+          }
+        }
+      }
+
+      i = valEnd;
+      continue;
     }
 
     i += 1;
