@@ -356,6 +356,26 @@ describe('redactSensitiveQueryParams', () => {
         forbidden: ['SECRET'],
         required: ['apiKey=[REDACTED]', 'k0=1', 'k3999=1'],
       },
+      {
+        url: '/events?next=/s%3FapiKey=INNER%26q%3D1',
+        forbidden: ['INNER'],
+        required: ['[REDACTED]', 'q%3D1'],
+      },
+      {
+        url: '/events?next=/s%3FapiKey=INNER%26q%3Drock%2526roll',
+        forbidden: ['INNER'],
+        required: ['[REDACTED]', 'q%3Drock%2526roll'],
+      },
+      {
+        url: '/events?next=/s%3FapiKey=INNER%26token%3DOTHER%26q%3D1',
+        forbidden: ['INNER', 'OTHER'],
+        required: ['[REDACTED]', 'q%3D1'],
+      },
+      {
+        url: '/events?next=/s%3FapiKey=[REDACTED]%26q%3D1',
+        forbidden: [],
+        required: ['[REDACTED]', 'q%3D1'],
+      },
     ];
 
     for (const c of cases) {
@@ -426,6 +446,10 @@ describe('redactSensitiveQueryParams', () => {
       '/events?next=apiKey%3D[REDACTED]?INNER&token=OUTER',
       '/events?next=apiKey%253D[REDACTED]?INNER&token=OUTER',
       '/events?next=next%3D%2Fstream%253FapiKey%3D[REDACTED]?INNER&token=OUTER',
+      '/events?next=/s%3FapiKey=INNER%26q%3D1',
+      '/events?next=/s%3FapiKey=INNER%26q%3Drock%2526roll',
+      '/events?next=/s%3FapiKey=INNER%26token%3DOTHER%26q%3D1',
+      '/events?next=/s%3FapiKey=[REDACTED]%26q%3D1',
     ]) {
       logSpy.mockClear();
       let finishCb: (() => void) | undefined;
@@ -529,6 +553,25 @@ describe('redactSensitiveQueryParams', () => {
     expect(manyKeysPreserved.startsWith('/events?k0=1&')).toBe(true);
     expect(manyKeysPreserved).toContain('k3999=1&apiKey=[REDACTED]');
     expect(manyKeysPreserved).not.toContain('SECRET');
+
+    // Preserve unrelated nested sibling params on mixed encoded delimiter + literal '='.
+    expect(redactSensitiveQueryParams('/events?next=/s%3FapiKey=INNER%26q%3D1')).toBe(
+      '/events?next=%2Fs%3FapiKey%3D[REDACTED]%26q%3D1',
+    );
+    const mixedRockRoll = redactSensitiveQueryParams(
+      '/events?next=/s%3FapiKey=INNER%26q%3Drock%2526roll',
+    );
+    const mixedOuterParsed = new URL(mixedRockRoll, 'http://localhost');
+    const mixedInnerNext = mixedOuterParsed.searchParams.get('next');
+    expect(mixedInnerNext).not.toBeNull();
+    const mixedInnerParsed = new URL(mixedInnerNext!, 'http://localhost');
+    expect(mixedInnerParsed.searchParams.get('apiKey')).toBe('[REDACTED]');
+    expect(mixedInnerParsed.searchParams.get('q')).toBe('rock&roll');
+    expect(mixedInnerParsed.searchParams.has('roll')).toBe(false);
+
+    const mixedIdempotent = redactSensitiveQueryParams('/events?next=/s%3FapiKey=[REDACTED]%26q%3D1');
+    expect(mixedIdempotent).toContain('[REDACTED]');
+    expect(mixedIdempotent).toContain('q%3D1');
   });
 
   it('redacts sensitive params in nested exception arrays/objects and generic Error messages', () => {

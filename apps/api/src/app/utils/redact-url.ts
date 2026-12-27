@@ -158,6 +158,26 @@ function redactAmpFreePair(pair: string, remainingLayers: number): string {
     //    remainder of the pair after '='.
     if (sep === '=' && endsWithSensitiveParamName(atom)) {
       const valStart = sepPos + 1;
+      if (
+        atomHasPct &&
+        remainingLayers > 0 &&
+        !isSensitiveParamName(atom) &&
+        pair.indexOf('%', valStart) !== -1
+      ) {
+        const decodedTail = tryDecodeAndRedact(
+          pair.slice(pos),
+          remainingLayers,
+          redactLiteralToken,
+        );
+        if (decodedTail !== null) {
+          parts.push(pair.slice(lastFlush, pos), decodedTail);
+          lastFlush = len;
+          break;
+        }
+        if (pair.slice(valStart).startsWith('[REDACTED]')) {
+          break;
+        }
+      }
       const redactedAtom =
         atomHasPct && remainingLayers > 0
           ? tryDecodeAndRedact(atom, remainingLayers, redactLiteralToken)
