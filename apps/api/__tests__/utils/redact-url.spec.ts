@@ -376,6 +376,26 @@ describe('redactSensitiveQueryParams', () => {
         forbidden: [],
         required: ['[REDACTED]', 'q%3D1'],
       },
+      {
+        url: '/events?next=/s%3FapiKey=%5BREDACTED%5D%26q%3D1',
+        forbidden: [],
+        required: ['%5BREDACTED%5D', 'q%3D1'],
+      },
+      {
+        url: '/events?next=/s%3FapiKey=%5BREDACTED%5D%26q%3Drock%2526roll',
+        forbidden: [],
+        required: ['%5BREDACTED%5D', 'q%3Drock%2526roll'],
+      },
+      {
+        url: '/events?next=/s%253FapiKey=%255BREDACTED%255D%2526q%253D1',
+        forbidden: [],
+        required: ['%255BREDACTED%255D', 'q%253D1'],
+      },
+      {
+        url: '/events?next=/s%3FapiKey=%5BREDACTED%5DLEAK%26q%3D1',
+        forbidden: ['LEAK'],
+        required: ['[REDACTED]', 'q%3D1'],
+      },
     ];
 
     for (const c of cases) {
@@ -450,6 +470,7 @@ describe('redactSensitiveQueryParams', () => {
       '/events?next=/s%3FapiKey=INNER%26q%3Drock%2526roll',
       '/events?next=/s%3FapiKey=INNER%26token%3DOTHER%26q%3D1',
       '/events?next=/s%3FapiKey=[REDACTED]%26q%3D1',
+      '/events?next=/s%3FapiKey=%5BREDACTED%5DLEAK%26q%3D1',
     ]) {
       logSpy.mockClear();
       let finishCb: (() => void) | undefined;
@@ -467,7 +488,7 @@ describe('redactSensitiveQueryParams', () => {
       const mwLogged = logSpy.mock.calls[0]?.[0] as string;
       expect(mwLogged).not.toContain('INNER');
       expect(mwLogged).not.toContain('OUTER');
-      for (const secret of ['Bearer', 'foo', 'MARKER', 'OTHER', 'PLAIN_SECRET']) {
+      for (const secret of ['Bearer', 'foo', 'MARKER', 'OTHER', 'PLAIN_SECRET', 'LEAK']) {
         if (url.includes(secret)) {
           expect(mwLogged).not.toContain(secret);
         }
@@ -572,6 +593,65 @@ describe('redactSensitiveQueryParams', () => {
     const mixedIdempotent = redactSensitiveQueryParams('/events?next=/s%3FapiKey=[REDACTED]%26q%3D1');
     expect(mixedIdempotent).toContain('[REDACTED]');
     expect(mixedIdempotent).toContain('q%3D1');
+
+    // Encoded redaction markers must also preserve sibling nested params across all 5 outputs.
+    for (const { url, required, forbidden } of [
+      {
+        url: '/events?next=/s%3FapiKey=%5BREDACTED%5D%26q%3D1',
+        required: ['%5BREDACTED%5D', 'q%3D1'],
+        forbidden: [] as string[],
+      },
+      {
+        url: '/events?next=/s%3FapiKey=%5BREDACTED%5D%26q%3Drock%2526roll',
+        required: ['%5BREDACTED%5D', 'q%3Drock%2526roll'],
+        forbidden: [] as string[],
+      },
+      {
+        url: '/events?next=/s%253FapiKey=%255BREDACTED%255D%2526q%253D1',
+        required: ['%255BREDACTED%255D', 'q%253D1'],
+        forbidden: [] as string[],
+      },
+    ]) {
+      logSpy.mockClear();
+      let finishCb: (() => void) | undefined;
+      mw.use(
+        { method: 'GET', originalUrl: url } as Request,
+        {
+          statusCode: 404,
+          on: (ev: string, cb: () => void) => {
+            if (ev === 'finish') finishCb = cb;
+          },
+        } as unknown as Response,
+        jest.fn() as NextFunction,
+      );
+      finishCb?.();
+      const mwLogged = logSpy.mock.calls[0]?.[0] as string;
+      for (const tok of required) expect(mwLogged).toContain(tok);
+      for (const secret of forbidden) expect(mwLogged).not.toContain(secret);
+    }
+
+    const encRedacted = redactSensitiveQueryParams('/events?next=/s%3FapiKey=%5BREDACTED%5D%26q%3D1');
+    const encRedactedNext = new URL(encRedacted, 'http://localhost').searchParams.get('next');
+    expect(encRedactedNext).not.toBeNull();
+    const encRedactedInner = new URL(encRedactedNext!, 'http://localhost');
+    expect(encRedactedInner.searchParams.get('apiKey')).toBe('[REDACTED]');
+    expect(encRedactedInner.searchParams.get('q')).toBe('1');
+
+    const encRedactedRockRoll = redactSensitiveQueryParams(
+      '/events?next=/s%3FapiKey=%5BREDACTED%5D%26q%3Drock%2526roll',
+    );
+    const encRockRollNext = new URL(encRedactedRockRoll, 'http://localhost').searchParams.get('next');
+    expect(encRockRollNext).not.toBeNull();
+    const encRockRollInner = new URL(encRockRollNext!, 'http://localhost');
+    expect(encRockRollInner.searchParams.get('q')).toBe('rock&roll');
+    expect(encRockRollInner.searchParams.has('roll')).toBe(false);
+
+    const encRedactedLeak = redactSensitiveQueryParams(
+      '/events?next=/s%3FapiKey=%5BREDACTED%5DLEAK%26q%3D1',
+    );
+    expect(encRedactedLeak).not.toContain('LEAK');
+    expect(encRedactedLeak).toContain('[REDACTED]');
+    expect(encRedactedLeak).toContain('q%3D1');
   });
 
   it('redacts sensitive params in nested exception arrays/objects and generic Error messages', () => {

@@ -164,17 +164,14 @@ function redactAmpFreePair(pair: string, remainingLayers: number): string {
         !isSensitiveParamName(atom) &&
         pair.indexOf('%', valStart) !== -1
       ) {
-        const decodedTail = tryDecodeAndRedact(
-          pair.slice(pos),
-          remainingLayers,
-          redactLiteralToken,
-        );
-        if (decodedTail !== null) {
-          parts.push(pair.slice(lastFlush, pos), decodedTail);
-          lastFlush = len;
-          break;
-        }
-        if (pair.slice(valStart).startsWith('[REDACTED]')) {
+        const tail = pair.slice(pos);
+        const decoded = tolerantDecodeURIComponent(tail);
+        if (decoded !== tail) {
+          const redacted = redactLiteralToken(decoded, remainingLayers - 1);
+          if (redacted !== decoded) {
+            parts.push(pair.slice(lastFlush, pos), encodePreservingRedacted(redacted));
+            lastFlush = len;
+          }
           break;
         }
       }
