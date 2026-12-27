@@ -64,6 +64,37 @@ function isSensitiveParamName(rawKey: string): boolean {
   return false;
 }
 
+function hasMultiEncodedSensitivePrefix(segment: string): string | null {
+  if (!segment.includes('%25')) {
+    return null;
+  }
+  let candidate = segment;
+  for (let layer = 0; layer < MAX_ENCODED_LAYERS; layer += 1) {
+    const decoded = tolerantDecodeURIComponent(candidate);
+    if (decoded === candidate) {
+      break;
+    }
+    candidate = decoded;
+    let kEnd = 0;
+    while (kEnd < candidate.length) {
+      if (
+        matchEqualsLen(candidate, kEnd) > 0 ||
+        matchQueryDelimLen(candidate, kEnd) > 0 ||
+        candidate.charCodeAt(kEnd) === 35 ||
+        isEncodedFragOrAmp(candidate, kEnd)
+      ) {
+        break;
+      }
+      kEnd += 1;
+    }
+    if (kEnd > 0 && kEnd < candidate.length && matchEqualsLen(candidate, kEnd) > 0) {
+      const candidateKey = candidate.slice(0, kEnd);
+      return isSensitiveParamName(candidateKey) ? candidateKey : null;
+    }
+  }
+  return null;
+}
+
 function tryRedactMultiEncodedSegment(
   raw: string,
   decodeDepth: number,
@@ -130,6 +161,36 @@ function redactToken(tok: string, decodeDepth: number): string {
     }
 
     const eqLen = keyEnd < len ? matchEqualsLen(tok, keyEnd) : 0;
+    if (keyEnd > i + delimLen) {
+      const multiSensitiveKey = hasMultiEncodedSensitivePrefix(tok.slice(i + delimLen, keyEnd));
+      if (multiSensitiveKey !== null) {
+        let valEnd = keyEnd;
+        while (valEnd < len) {
+          const code = tok.charCodeAt(valEnd);
+          if (
+            code === 38 || // '&'
+            code === 35 || // '#'
+            isEncodedFragOrAmp(tok, valEnd)
+          ) {
+            break;
+          }
+          valEnd += 1;
+        }
+        const encodedRedacted = tryRedactMultiEncodedSegment(
+          tok.slice(i, valEnd),
+          decodeDepth,
+          delimLen === 1 ? tok[i]! : '',
+        );
+        parts.push(
+          tok.slice(lastFlush, i),
+          encodedRedacted ?? `${tok.slice(i, i + delimLen)}${multiSensitiveKey}=[REDACTED]`,
+        );
+        lastFlush = valEnd;
+        i = valEnd;
+        continue;
+      }
+    }
+
     if (keyEnd > i + delimLen && eqLen > 0) {
       const rawKey = tok.slice(i + delimLen, keyEnd);
       const valStart = keyEnd + eqLen;
