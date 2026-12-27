@@ -151,6 +151,9 @@ export interface PluginManifest {
       | 'dossier-panel'
       | 'investigation-action'
       | 'monitor-card-action'
+      | 'globe-layer'
+      | 'evidence-renderer'
+      | 'sitrep-section'
     >;
   };
   backend?: {
@@ -158,6 +161,11 @@ export interface PluginManifest {
     controllers?: string[];
     services?: string[];
     queueProcessors?: string[];
+    signalAdapters?: string[];
+    evidenceAdapters?: string[];
+    connectors?: string[];
+    mcpTools?: string[];
+    capabilityProviders?: string[];
   };
 }
 
@@ -1294,6 +1302,19 @@ export interface SystemCapabilities {
       source: string;
     };
   };
+  plugins?: Record<
+    string,
+    {
+      pluginId: string;
+      key: string;
+      available: boolean;
+      source?: string;
+      status?: 'live' | 'degraded' | 'unavailable';
+      detail?: string;
+      missingEnv?: string[];
+      metadata?: Record<string, unknown>;
+    }
+  >;
   searchModes: string[];
   timeRangeFormats: string[];
 }

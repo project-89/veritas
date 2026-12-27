@@ -1,10 +1,16 @@
-import { Controller, Get } from '@nestjs/common';
+import { Controller, Get, Inject, Optional } from '@nestjs/common';
 import {
   geminiChatModel,
   geminiReasoningModel,
   GLOBAL_EVENT_SIGNAL_SOURCES,
+  GlobalEventAggregationService,
 } from '@veritas/analysis';
 import { getAllFeeds, IngestionService, WebSearchService } from '@veritas/ingestion';
+import {
+  PLUGIN_CAPABILITY_PROVIDERS,
+  type VeritasPluginCapabilityEntry,
+  type VeritasPluginCapabilityProvider,
+} from '@veritas/shared/types';
 
 /**
  * Runtime capability report — what THIS deployment can actually do.
@@ -20,13 +26,48 @@ export class CapabilitiesController {
   constructor(
     private readonly ingestionService: IngestionService,
     private readonly webSearch: WebSearchService,
+    @Optional()
+    @Inject(PLUGIN_CAPABILITY_PROVIDERS)
+    private readonly pluginCapabilityProviders: VeritasPluginCapabilityProvider[] = [],
+    @Optional()
+    private readonly globalEvents?: GlobalEventAggregationService,
   ) {}
 
   @Get()
-  getCapabilities() {
+  async getCapabilities() {
     const feeds = getAllFeeds();
     const tier1 = feeds.filter((f) => f.tier === 1);
     const llmAvailable = Boolean(process.env['GEMINI_API_KEY']);
+
+    const plugins: Record<string, VeritasPluginCapabilityEntry> = {};
+    for (const provider of this.pluginCapabilityProviders) {
+      try {
+        const raw = await provider.getCapabilities();
+        const entries = Array.isArray(raw) ? raw : [raw];
+        for (const entry of entries) {
+          if (!entry || typeof entry.key !== 'string') continue;
+          const mapKey = Object.prototype.hasOwnProperty.call(plugins, entry.key)
+            ? `${entry.pluginId}:${entry.key}`
+            : entry.key;
+          plugins[mapKey] = entry;
+        }
+      } catch {
+        const fallbackKey = Object.prototype.hasOwnProperty.call(plugins, provider.pluginId)
+          ? `${provider.pluginId}:error`
+          : provider.pluginId;
+        plugins[fallbackKey] = {
+          pluginId: provider.pluginId,
+          key: provider.pluginId,
+          available: false,
+          status: 'unavailable',
+          detail: 'Capability check failed',
+        };
+      }
+    }
+
+    const signals = this.globalEvents
+      ? this.globalEvents.getRegisteredSignalSources()
+      : GLOBAL_EVENT_SIGNAL_SOURCES;
 
     return {
       connectors: this.ingestionService.getConnectorCapability(),
@@ -38,7 +79,7 @@ export class CapabilitiesController {
         domesticAudience: feeds.filter((f) => f.audience === 'domestic').length,
         languages: [...new Set(feeds.map((f) => f.language))].sort(),
       },
-      signals: GLOBAL_EVENT_SIGNAL_SOURCES,
+      signals,
       analysis: {
         llm: {
           available: llmAvailable,
@@ -78,6 +119,7 @@ export class CapabilitiesController {
           source: 'AISStream (chokepoint cargo + tankers)',
         },
       },
+      plugins,
       searchModes: ['topic', 'claim', 'person'],
       timeRangeFormats: ['<n>h', '<n>d', '<n>m', 'YYYY-MM-DD_YYYY-MM-DD'],
     };

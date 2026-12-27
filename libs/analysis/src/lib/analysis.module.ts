@@ -21,6 +21,8 @@ import { NarrativeGenealogyService } from './services/genealogy.service';
 import {
   GLOBAL_EVENT_RSS_FEEDS,
   GlobalEventAggregationService,
+  PLUGIN_SIGNAL_ADAPTERS,
+  type PluginSignalAdapterRegistration,
   type RssFeedEntry,
 } from './services/global-event-aggregation.service';
 import { GraphBotDetectionService } from './services/graph-bot-detection.service';
@@ -128,11 +130,19 @@ export class AnalysisModule {
    * imports both) passes it in. Without this the service's @Optional() feed
    * injection silently defaults to [] and no RSS events are ever produced.
    */
-  static forRoot(options: { rssFeeds?: RssFeedEntry[] } = {}): DynamicModule {
+  static forRoot(
+    options: {
+      rssFeeds?: RssFeedEntry[];
+      pluginSignalAdapters?: PluginSignalAdapterRegistration[];
+    } = {},
+  ): DynamicModule {
     return {
       module: AnalysisModule,
-      providers: [{ provide: GLOBAL_EVENT_RSS_FEEDS, useValue: options.rssFeeds ?? [] }],
-      exports: [GLOBAL_EVENT_RSS_FEEDS],
+      providers: [
+        { provide: GLOBAL_EVENT_RSS_FEEDS, useValue: options.rssFeeds ?? [] },
+        { provide: PLUGIN_SIGNAL_ADAPTERS, useValue: options.pluginSignalAdapters ?? [] },
+      ],
+      exports: [GLOBAL_EVENT_RSS_FEEDS, PLUGIN_SIGNAL_ADAPTERS],
     };
   }
 }

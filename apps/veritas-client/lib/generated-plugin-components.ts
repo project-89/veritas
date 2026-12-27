@@ -4,17 +4,16 @@ import { AtlasInvestigationPanel as pluginInvestigationPanel0_0 } from '@veritas
 import { MagiIdentityPanel as pluginIdentityPanel1_0 } from '@veritas/plugin-magi';
 
 import type { ComponentType } from 'react';
+import type {
+  VeritasPluginContext,
+  VeritasPluginEvidenceRendererSlotProps,
+  VeritasPluginGlobeLayerSlotProps,
+  VeritasPluginResultsTabSlotProps,
+  VeritasPluginSitRepSectionSlotProps,
+} from '@veritas/shared/types';
 import type { IdentityRecord, Investigation, InvestigationEvidenceSeed, MagiProfileMode, MentalModel } from './api';
 
-type GeneratedAtlasPageProps = {
-  api: {
-    fetchAtlasLenses: typeof import('./api').fetchAtlasLenses;
-    fetchInvestigation: typeof import('./api').fetchInvestigation;
-    createOrGetInvestigation: typeof import('./api').createOrGetInvestigation;
-    addInvestigationEvidenceSeed: typeof import('./api').addInvestigationEvidenceSeed;
-    buildMentalModel: typeof import('./api').buildMentalModel;
-  };
-};
+export type VeritasPluginPageProps = VeritasPluginContext<Partial<typeof import('./api')>>;
 
 type GeneratedInvestigationPanelProps = {
   investigationRecord?: Investigation | null;
@@ -34,14 +33,40 @@ type GeneratedIdentityPanelProps = {
   onGenerateProfile?: (id: string, mode: MagiProfileMode) => void;
 };
 
-export const GENERATED_PAGE_ROUTE_COMPONENTS: Record<string, ComponentType<GeneratedAtlasPageProps>> = {
-  '/atlas': pluginRoute0_0 as ComponentType<GeneratedAtlasPageProps>,
+export const GENERATED_PAGE_ROUTE_COMPONENTS: Record<string, ComponentType<VeritasPluginPageProps>> = {
+  "/atlas": pluginRoute0_0 as ComponentType<VeritasPluginPageProps>,
 };
 
 export const GENERATED_INVESTIGATION_PANEL_COMPONENTS: Record<string, ComponentType<GeneratedInvestigationPanelProps>> = {
-  'atlas-lenses': pluginInvestigationPanel0_0 as ComponentType<GeneratedInvestigationPanelProps>,
+  "atlas-lenses": pluginInvestigationPanel0_0 as ComponentType<GeneratedInvestigationPanelProps>,
 };
 
 export const GENERATED_IDENTITY_PANEL_COMPONENTS: Record<string, ComponentType<GeneratedIdentityPanelProps>> = {
-  'magi-profiles': pluginIdentityPanel1_0 as ComponentType<GeneratedIdentityPanelProps>,
+  "magi-profiles": pluginIdentityPanel1_0 as ComponentType<GeneratedIdentityPanelProps>,
+};
+
+export const GENERATED_GLOBE_LAYER_COMPONENTS: Record<string, ComponentType<VeritasPluginGlobeLayerSlotProps>> = {
+
+};
+
+export const GENERATED_RESULTS_TAB_COMPONENTS: Record<string, ComponentType<VeritasPluginResultsTabSlotProps>> = {
+
+};
+
+export const GENERATED_EVIDENCE_RENDERER_COMPONENTS: Record<string, ComponentType<VeritasPluginEvidenceRendererSlotProps>> = {
+
+};
+
+export const GENERATED_SITREP_SECTION_COMPONENTS: Record<string, ComponentType<VeritasPluginSitRepSectionSlotProps>> = {
+
+};
+
+export const GENERATED_PLUGIN_SLOTS = {
+  'page-route': GENERATED_PAGE_ROUTE_COMPONENTS,
+  'investigation-panel': GENERATED_INVESTIGATION_PANEL_COMPONENTS,
+  'identity-panel': GENERATED_IDENTITY_PANEL_COMPONENTS,
+  'globe-layer': GENERATED_GLOBE_LAYER_COMPONENTS,
+  'results-tab': GENERATED_RESULTS_TAB_COMPONENTS,
+  'evidence-renderer': GENERATED_EVIDENCE_RENDERER_COMPONENTS,
+  'sitrep-section': GENERATED_SITREP_SECTION_COMPONENTS,
 };

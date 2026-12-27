@@ -85,41 +85,78 @@ The manifest is metadata only. It does not itself load code. The runtime loader 
 
 Plugins do not inject arbitrary UI. They contribute to named slots.
 
-Initial slot set:
+Supported slot set:
 
 - `top-nav`
-- `page-route`
-- `results-tab`
-- `investigation-panel`
-- `identity-panel`
+- `page-route` (props typed via `VeritasPluginContext<TApi>`)
+- `results-tab` (`client.resultsTabs`)
+- `investigation-panel` (`client.investigationPanels`)
+- `identity-panel` (`client.identityPanels`)
 - `dossier-panel`
 - `investigation-action`
 - `monitor-card-action`
+- `globe-layer` (`client.globeLayers`)
+- `evidence-renderer` (`client.evidenceRenderers`)
+- `sitrep-section` (`client.sitrepSections`)
 
 Examples:
 
 - `ATLAS`
   - `top-nav`
   - `page-route`
-  - `investigation-action`
+  - `investigation-panel`
 - `MAGI`
   - `identity-panel`
-  - `investigation-action`
 
 This keeps the UI stable and predictable while still making it extensible.
 
 ## Backend Slot Model
 
-Plugins should attach through explicit contribution points:
+Plugins attach through compile-time generated arrays wired to NestJS DI multi-provider tokens (`Symbol.for(...)` in `@veritas/shared/types`):
 
-- controllers/routes
-- analysis enrichers
-- investigation actions
-- dossier enrichers
-- queue processors
-- connector registrations
+- `controllersSymbol` → `GENERATED_PLUGIN_CONTROLLERS`
+- `providersSymbol` → `GENERATED_PLUGIN_APP_PROVIDERS`
+- `signalAdaptersSymbol` → `PLUGIN_SIGNAL_ADAPTERS` (`GlobalEventAggregationService`)
+- `evidenceAdaptersSymbol` → `PLUGIN_EVIDENCE_ADAPTERS`
+- `connectorsSymbol` → `PLUGIN_CONNECTORS`
+- `mcpToolsSymbol` → `PLUGIN_MCP_TOOLS`
+- `capabilityProviderSymbol` → `PLUGIN_CAPABILITY_PROVIDERS` (single provider or array, merged dynamically into `GET /capabilities` under `plugins` and reflected in `signals`)
 
 The core should not special-case plugin features once they are extracted.
+
+### Example `plugin.json`
+
+```json
+{
+  "id": "veritas.plugin.example-int",
+  "manifest": {
+    "entry": "src/manifest.ts",
+    "symbol": "exampleIntManifest"
+  },
+  "client": {
+    "routes": [{ "path": "/example", "entry": "src/index.ts", "symbol": "ExamplePage" }],
+    "globeLayers": [{ "id": "example-layer", "entry": "src/index.ts", "symbol": "ExampleGlobeLayer" }],
+    "resultsTabs": [{ "id": "example-tab", "entry": "src/index.ts", "symbol": "ExampleResultsTab" }],
+    "evidenceRenderers": [{ "id": "example-seed", "entry": "src/index.ts", "symbol": "ExampleEvidenceRenderer" }],
+    "sitrepSections": [{ "id": "example-sitrep", "entry": "src/index.ts", "symbol": "ExampleSitRepSection" }]
+  },
+  "backend": {
+    "entry": "src/backend/index.ts",
+    "controllersSymbol": "EXAMPLE_CONTROLLERS",
+    "providersSymbol": "EXAMPLE_PROVIDERS",
+    "signalAdaptersSymbol": "EXAMPLE_SIGNAL_ADAPTERS",
+    "evidenceAdaptersSymbol": "EXAMPLE_EVIDENCE_ADAPTERS",
+    "connectorsSymbol": "EXAMPLE_CONNECTORS",
+    "mcpToolsSymbol": "EXAMPLE_MCP_TOOLS",
+    "capabilityProviderSymbol": "EXAMPLE_CAPABILITY_PROVIDER"
+  }
+}
+```
+
+Run `pnpm plugins:sync` after adding or updating a plugin manifest to regenerate:
+- `libs/shared/src/lib/plugins/generated-plugin-manifests.ts`
+- `apps/veritas-client/lib/generated-plugin-components.ts`
+- `apps/api/src/app/generated-plugin-backend.ts`
 
 ## Packaging Model
 

@@ -8,6 +8,7 @@ import {
 } from '@nestjs/common';
 import { ModuleRef } from '@nestjs/core';
 import { TranslationService } from '@veritas/content-classification/llm';
+import { PLUGIN_SIGNAL_ADAPTERS } from '@veritas/shared/types';
 import { conditionalFeedFetch, type FeedValidators, type FoldEvent } from '@veritas/shared/utils';
 import { globalEventToFold } from './fold-emit/global-event-to-fold';
 import { Observable, Subject } from 'rxjs';
@@ -20,7 +21,7 @@ import { GdacsAdapter } from './signal-adapters/gdacs.adapter';
 import { GdeltAdapter } from './signal-adapters/gdelt.adapter';
 import { GfwMaritimeAdapter } from './signal-adapters/gfw-maritime.adapter';
 import { NwsAdapter } from './signal-adapters/nws.adapter';
-import type { ExternalSignal } from './signal-adapters/signal-adapter.interface';
+import type { ExternalSignal, SignalAdapter } from './signal-adapters/signal-adapter.interface';
 import { UsgsAdapter } from './signal-adapters/usgs.adapter';
 import { WeatherAdapter } from './signal-adapters/weather.adapter';
 import { contentTokens, overlapCoefficient, sameLocation } from './utils/dedupe-global-events';
@@ -39,6 +40,36 @@ export interface FoldJournalSink {
   append(events: FoldEvent[]): Promise<number>;
 }
 export const GLOBAL_EVENT_RSS_FEEDS = Symbol('GLOBAL_EVENT_RSS_FEEDS');
+export { PLUGIN_SIGNAL_ADAPTERS };
+
+export interface PluginSignalAdapterRegistration {
+  pluginId: string;
+  name: string;
+  kind: string;
+  intervalMinutes: number;
+  initialDelayMs?: number;
+  available?: () => boolean;
+  adapter: SignalAdapter;
+  normalize?: (signal: ExternalSignal) => GlobalEvent | null;
+  windowHours?: number;
+  keywords?: string[];
+}
+
+export interface RegisteredSignalSource {
+  name: string;
+  kind: string;
+  intervalMinutes: number;
+  pluginId?: string;
+  available?: boolean;
+}
+
+const CORE_EVENT_CATEGORIES = new Set<EventCategory>([
+  'environmental',
+  'political',
+  'economic',
+  'media',
+  'maritime',
+]);
 
 export interface RssFeedEntry {
   name: string;
@@ -228,6 +259,7 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
   private gfwInterval: ReturnType<typeof setInterval> | null = null;
   private weatherInterval: ReturnType<typeof setInterval> | null = null;
   private rssInterval: ReturnType<typeof setInterval> | null = null;
+  private pluginIntervals: Array<ReturnType<typeof setInterval>> = [];
 
   // Deduplication: eventId → timestamp (ms)
   private readonly seen = new Map<string, number>();
@@ -254,6 +286,9 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
     @Optional() @Inject(FOLD_JOURNAL_SINK) private foldJournal?: FoldJournalSink,
     @Optional() @Inject(GLOBAL_EVENT_RSS_FEEDS) private readonly rssFeeds: RssFeedEntry[] = [],
     @Optional() private readonly translator?: TranslationService,
+    @Optional()
+    @Inject(PLUGIN_SIGNAL_ADAPTERS)
+    private pluginSignalAdapters: PluginSignalAdapterRegistration[] = [],
   ) {}
 
   // ---------------------------------------------------------------------------
@@ -340,6 +375,118 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
     this.nwsInterval.unref?.();
     this.rssInterval = setInterval(() => void this.pollRss(), RSS_INTERVAL_MS);
     this.rssInterval.unref?.();
+
+    // Plugin-contributed signal adapters registered via PLUGIN_SIGNAL_ADAPTERS DI token.
+    if (this.pluginSignalAdapters.length === 0) {
+      try {
+        const resolved = this.moduleRef.get<PluginSignalAdapterRegistration[]>(
+          PLUGIN_SIGNAL_ADAPTERS,
+          { strict: false },
+        );
+        if (Array.isArray(resolved)) {
+          this.pluginSignalAdapters = resolved;
+        }
+      } catch {
+        // No plugin signal adapters bound in this module graph.
+      }
+    }
+    this.pluginSignalAdapters.forEach((reg, index) => {
+      if (!this.isPluginAdapterAvailable(reg)) {
+        this.logger.log(`Plugin signal adapter ${reg.pluginId}/${reg.name} disabled`);
+        return;
+      }
+      const intervalMs = Math.max(
+        60_000,
+        Math.floor((Number.isFinite(reg.intervalMinutes) ? reg.intervalMinutes : 30) * 60_000),
+      );
+      const initialDelayMs = Math.max(0, reg.initialDelayMs ?? 60_000 + index * 5_000);
+      this.scheduleInitialPoll(() => void this.pollPluginAdapter(reg), initialDelayMs);
+      const handle = setInterval(() => void this.pollPluginAdapter(reg), intervalMs);
+      handle.unref?.();
+      this.pluginIntervals.push(handle);
+    });
+  }
+
+  /**
+   * Returns both core and plugin-registered signal sources so /capabilities
+   * reflects the actual running adapter set with zero hardcoded plugin lists.
+   */
+  getRegisteredSignalSources(): RegisteredSignalSource[] {
+    const pluginSources: RegisteredSignalSource[] = this.pluginSignalAdapters.map((reg) => ({
+      name: reg.name,
+      kind: reg.kind,
+      intervalMinutes: reg.intervalMinutes,
+      pluginId: reg.pluginId,
+      available: this.isPluginAdapterAvailable(reg),
+    }));
+    return [...GLOBAL_EVENT_SIGNAL_SOURCES, ...pluginSources];
+  }
+
+  private isPluginAdapterAvailable(reg: PluginSignalAdapterRegistration): boolean {
+    if (!reg.available) return true;
+    try {
+      return Boolean(reg.available());
+    } catch {
+      return false;
+    }
+  }
+
+  private async pollPluginAdapter(reg: PluginSignalAdapterRegistration): Promise<void> {
+    if (!this.isPluginAdapterAvailable(reg)) return;
+    try {
+      const now = new Date();
+      const windowHours =
+        Number.isFinite(reg.windowHours) && (reg.windowHours ?? 0) > 0
+          ? (reg.windowHours as number)
+          : 6;
+      const signals = await reg.adapter.fetchSignals({
+        keywords: reg.keywords ?? [],
+        startDate: new Date(now.getTime() - windowHours * 60 * 60 * 1000).toISOString(),
+        endDate: now.toISOString(),
+      });
+      const events = signals
+        .map((signal) =>
+          reg.normalize ? reg.normalize(signal) : this.normalizePluginSignal(reg, signal),
+        )
+        .filter((e): e is GlobalEvent => e !== null);
+      await this.processEvents(events);
+      this.logger.debug(`Plugin poll ${reg.pluginId}/${reg.name}: ${events.length} events`);
+    } catch (err) {
+      this.logger.error(`Plugin poll error (${reg.pluginId}/${reg.name}): ${err}`);
+    }
+  }
+
+  private normalizePluginSignal(
+    reg: PluginSignalAdapterRegistration,
+    signal: ExternalSignal,
+  ): GlobalEvent | null {
+    const coords = signal.metadata?.['coordinates'] as
+      | { latitude?: number; longitude?: number }
+      | undefined;
+    if (!Number.isFinite(coords?.latitude) || !Number.isFinite(coords?.longitude)) {
+      return null;
+    }
+    const lat = coords?.latitude ?? 0;
+    const lng = coords?.longitude ?? 0;
+    const rawCat = signal.metadata?.['category'] as EventCategory | undefined;
+    const category: EventCategory =
+      rawCat && CORE_EVENT_CATEGORIES.has(rawCat) ? rawCat : 'political';
+    const label =
+      (typeof signal.metadata?.['place'] === 'string' && signal.metadata['place'].trim()) ||
+      `${Math.abs(lat).toFixed(1)}°${lat >= 0 ? 'N' : 'S'} ${Math.abs(lng).toFixed(1)}°${lng >= 0 ? 'E' : 'W'}`;
+    return {
+      id: signal.id,
+      source: signal.source || reg.name,
+      category,
+      severity: this.magnitudeSeverity(signal.magnitude),
+      title: signal.title,
+      description: this.getEventDescription(signal.description, signal.title, reg.name),
+      timestamp: signal.timestamp,
+      location: { lat, lng, label },
+      magnitude: signal.magnitude,
+      metadata: { ...signal.metadata, pluginId: reg.pluginId },
+      expiresAt: new Date(Date.now() + DEFAULT_EVENT_TTL_MS).toISOString(),
+    };
   }
 
   onModuleDestroy(): void {
@@ -357,6 +504,10 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
     if (this.gfwInterval) clearInterval(this.gfwInterval);
     if (this.weatherInterval) clearInterval(this.weatherInterval);
     if (this.nwsInterval) clearInterval(this.nwsInterval);
+    this.pluginIntervals.forEach((handle) => {
+      clearInterval(handle);
+    });
+    this.pluginIntervals = [];
     this.subject.complete();
     this.logger.log('Global event aggregation stopped');
   }

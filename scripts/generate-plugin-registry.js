@@ -1,11 +1,17 @@
 const fs = require('node:fs');
 const path = require('node:path');
 
-const ROOT = process.cwd();
-const PLUGIN_ROOTS = [path.join(ROOT, 'packages'), path.join(ROOT, 'private-plugins', 'packages')];
-const SHARED_OUTPUT = path.join(ROOT, 'libs/shared/src/lib/plugins/generated-plugin-manifests.ts');
-const CLIENT_OUTPUT = path.join(ROOT, 'apps/veritas-client/lib/generated-plugin-components.ts');
-const API_OUTPUT = path.join(ROOT, 'apps/api/src/app/generated-plugin-backend.ts');
+const DEFAULT_ROOT = process.cwd();
+const VALID_IDENTIFIER = /^[A-Za-z_$][A-Za-z0-9_$]*$/;
+
+function getDefaultPaths(rootDir = DEFAULT_ROOT) {
+  return {
+    pluginRoots: [path.join(rootDir, 'packages'), path.join(rootDir, 'private-plugins', 'packages')],
+    sharedOutput: path.join(rootDir, 'libs/shared/src/lib/plugins/generated-plugin-manifests.ts'),
+    clientOutput: path.join(rootDir, 'apps/veritas-client/lib/generated-plugin-components.ts'),
+    apiOutput: path.join(rootDir, 'apps/api/src/app/generated-plugin-backend.ts'),
+  };
+}
 
 function toPosix(value) {
   return value.split(path.sep).join('/');
@@ -15,6 +21,13 @@ function relativeImport(fromFile, toFile) {
   const rel = path.relative(path.dirname(fromFile), toFile);
   const withoutExt = rel.replace(/\.[^.]+$/, '');
   return toPosix(withoutExt.startsWith('.') ? withoutExt : `./${withoutExt}`);
+}
+
+function assertValidIdentifier(symbol, context) {
+  if (typeof symbol !== 'string' || !VALID_IDENTIFIER.test(symbol)) {
+    throw new Error(`Invalid export symbol ${JSON.stringify(symbol)} for ${context}`);
+  }
+  return symbol;
 }
 
 function readPackageName(pluginRoot) {
@@ -38,10 +51,10 @@ function resolvePluginImport(plugin, entry) {
   return plugin.packageName;
 }
 
-function readPluginConfigs() {
+function readPluginConfigs(pluginRoots = getDefaultPaths().pluginRoots) {
   const discovered = [];
 
-  for (const packagesDir of PLUGIN_ROOTS) {
+  for (const packagesDir of pluginRoots) {
     if (!fs.existsSync(packagesDir)) continue;
 
     const pluginEntries = fs
@@ -66,21 +79,28 @@ function readPluginConfigs() {
 
   const dedupedById = new Map();
   for (const plugin of discovered) {
+    if (!plugin.id || typeof plugin.id !== 'string') {
+      throw new Error(`Plugin at ${plugin.root} is missing a valid string id`);
+    }
     dedupedById.set(plugin.id, plugin);
   }
 
-  return Array.from(dedupedById.values());
+  return Array.from(dedupedById.values()).sort((a, b) => a.id.localeCompare(b.id));
 }
 
-function buildSharedOutput(plugins) {
+function buildSharedOutput(plugins, sharedOutput = getDefaultPaths().sharedOutput) {
   const imports = [];
   const symbols = [];
 
   plugins.forEach((plugin, index) => {
+    const manifestSymbol = assertValidIdentifier(
+      plugin.manifest?.symbol,
+      `${plugin.id}.manifest.symbol`,
+    );
     const alias = `pluginManifest${index}`;
     imports.push(
-      `import { ${plugin.manifest.symbol} as ${alias} } from '${relativeImport(
-        SHARED_OUTPUT,
+      `import { ${manifestSymbol} as ${alias} } from '${relativeImport(
+        sharedOutput,
         path.join(plugin.root, plugin.manifest.entry),
       )}';`,
     );
@@ -100,50 +120,114 @@ function buildClientOutput(plugins) {
   const routeEntries = [];
   const investigationPanelEntries = [];
   const identityPanelEntries = [];
+  const globeLayerEntries = [];
+  const resultsTabEntries = [];
+  const evidenceRendererEntries = [];
+  const sitrepSectionEntries = [];
+
+  const registerSlot = (items, prefix, targetEntries, slotName, keyFn, typeName, plugin, pluginIndex) => {
+    (items ?? []).forEach((item, itemIndex) => {
+      const symbol = assertValidIdentifier(item.symbol, `${plugin.id}.client.${slotName}[${itemIndex}].symbol`);
+      const rawKey = keyFn(item);
+      if (!rawKey || typeof rawKey !== 'string') {
+        throw new Error(`Missing slot key for ${plugin.id}.client.${slotName}[${itemIndex}]`);
+      }
+      const alias = `${prefix}${pluginIndex}_${itemIndex}`;
+      imports.push(
+        `import { ${symbol} as ${alias} } from '${resolvePluginImport(plugin, item.entry)}';`,
+      );
+      targetEntries.push(`  ${JSON.stringify(rawKey)}: ${alias} as ComponentType<${typeName}>,`);
+    });
+  };
 
   plugins.forEach((plugin, index) => {
     const client = plugin.client ?? {};
-
-    (client.routes ?? []).forEach((route, routeIndex) => {
-      const alias = `pluginRoute${index}_${routeIndex}`;
-      imports.push(
-        `import { ${route.symbol} as ${alias} } from '${resolvePluginImport(plugin, route.entry)}';`,
-      );
-      routeEntries.push(`  '${route.path}': ${alias},`);
-    });
-
-    (client.investigationPanels ?? []).forEach((panel, panelIndex) => {
-      const alias = `pluginInvestigationPanel${index}_${panelIndex}`;
-      imports.push(
-        `import { ${panel.symbol} as ${alias} } from '${resolvePluginImport(plugin, panel.entry)}';`,
-      );
-      investigationPanelEntries.push(`  '${panel.capability}': ${alias},`);
-    });
-
-    (client.identityPanels ?? []).forEach((panel, panelIndex) => {
-      const alias = `pluginIdentityPanel${index}_${panelIndex}`;
-      imports.push(
-        `import { ${panel.symbol} as ${alias} } from '${resolvePluginImport(plugin, panel.entry)}';`,
-      );
-      identityPanelEntries.push(`  '${panel.capability}': ${alias},`);
-    });
+    registerSlot(
+      client.routes,
+      'pluginRoute',
+      routeEntries,
+      'routes',
+      (r) => r.path,
+      'VeritasPluginPageProps',
+      plugin,
+      index,
+    );
+    registerSlot(
+      client.investigationPanels,
+      'pluginInvestigationPanel',
+      investigationPanelEntries,
+      'investigationPanels',
+      (p) => p.capability ?? p.id ?? p.key,
+      'GeneratedInvestigationPanelProps',
+      plugin,
+      index,
+    );
+    registerSlot(
+      client.identityPanels,
+      'pluginIdentityPanel',
+      identityPanelEntries,
+      'identityPanels',
+      (p) => p.capability ?? p.id ?? p.key,
+      'GeneratedIdentityPanelProps',
+      plugin,
+      index,
+    );
+    registerSlot(
+      client.globeLayers,
+      'pluginGlobeLayer',
+      globeLayerEntries,
+      'globeLayers',
+      (l) => l.id ?? l.capability ?? l.key,
+      'VeritasPluginGlobeLayerSlotProps',
+      plugin,
+      index,
+    );
+    registerSlot(
+      client.resultsTabs,
+      'pluginResultsTab',
+      resultsTabEntries,
+      'resultsTabs',
+      (t) => t.id ?? t.capability ?? t.key,
+      'VeritasPluginResultsTabSlotProps',
+      plugin,
+      index,
+    );
+    registerSlot(
+      client.evidenceRenderers,
+      'pluginEvidenceRenderer',
+      evidenceRendererEntries,
+      'evidenceRenderers',
+      (r) => r.id ?? r.capability ?? r.key,
+      'VeritasPluginEvidenceRendererSlotProps',
+      plugin,
+      index,
+    );
+    registerSlot(
+      client.sitrepSections,
+      'pluginSitRepSection',
+      sitrepSectionEntries,
+      'sitrepSections',
+      (s) => s.id ?? s.capability ?? s.key,
+      'VeritasPluginSitRepSectionSlotProps',
+      plugin,
+      index,
+    );
   });
 
   return `/* eslint-disable @nx/enforce-module-boundaries -- generated plugin imports are intentionally resolved from installed plugin packages */
 ${imports.join('\n')}
 
 import type { ComponentType } from 'react';
+import type {
+  VeritasPluginContext,
+  VeritasPluginEvidenceRendererSlotProps,
+  VeritasPluginGlobeLayerSlotProps,
+  VeritasPluginResultsTabSlotProps,
+  VeritasPluginSitRepSectionSlotProps,
+} from '@veritas/shared/types';
 import type { IdentityRecord, Investigation, InvestigationEvidenceSeed, MagiProfileMode, MentalModel } from './api';
 
-type GeneratedAtlasPageProps = {
-  api: {
-    fetchAtlasLenses: typeof import('./api').fetchAtlasLenses;
-    fetchInvestigation: typeof import('./api').fetchInvestigation;
-    createOrGetInvestigation: typeof import('./api').createOrGetInvestigation;
-    addInvestigationEvidenceSeed: typeof import('./api').addInvestigationEvidenceSeed;
-    buildMentalModel: typeof import('./api').buildMentalModel;
-  };
-};
+export type VeritasPluginPageProps = VeritasPluginContext<Partial<typeof import('./api')>>;
 
 type GeneratedInvestigationPanelProps = {
   investigationRecord?: Investigation | null;
@@ -163,22 +247,42 @@ type GeneratedIdentityPanelProps = {
   onGenerateProfile?: (id: string, mode: MagiProfileMode) => void;
 };
 
-export const GENERATED_PAGE_ROUTE_COMPONENTS: Record<string, ComponentType<GeneratedAtlasPageProps>> = {
-${routeEntries
-  .map((entry) => entry.replace(/,$/, ' as ComponentType<GeneratedAtlasPageProps>,'))
-  .join('\n')}
+export const GENERATED_PAGE_ROUTE_COMPONENTS: Record<string, ComponentType<VeritasPluginPageProps>> = {
+${routeEntries.join('\n')}
 };
 
 export const GENERATED_INVESTIGATION_PANEL_COMPONENTS: Record<string, ComponentType<GeneratedInvestigationPanelProps>> = {
-${investigationPanelEntries
-  .map((entry) => entry.replace(/,$/, ' as ComponentType<GeneratedInvestigationPanelProps>,'))
-  .join('\n')}
+${investigationPanelEntries.join('\n')}
 };
 
 export const GENERATED_IDENTITY_PANEL_COMPONENTS: Record<string, ComponentType<GeneratedIdentityPanelProps>> = {
-${identityPanelEntries
-  .map((entry) => entry.replace(/,$/, ' as ComponentType<GeneratedIdentityPanelProps>,'))
-  .join('\n')}
+${identityPanelEntries.join('\n')}
+};
+
+export const GENERATED_GLOBE_LAYER_COMPONENTS: Record<string, ComponentType<VeritasPluginGlobeLayerSlotProps>> = {
+${globeLayerEntries.join('\n')}
+};
+
+export const GENERATED_RESULTS_TAB_COMPONENTS: Record<string, ComponentType<VeritasPluginResultsTabSlotProps>> = {
+${resultsTabEntries.join('\n')}
+};
+
+export const GENERATED_EVIDENCE_RENDERER_COMPONENTS: Record<string, ComponentType<VeritasPluginEvidenceRendererSlotProps>> = {
+${evidenceRendererEntries.join('\n')}
+};
+
+export const GENERATED_SITREP_SECTION_COMPONENTS: Record<string, ComponentType<VeritasPluginSitRepSectionSlotProps>> = {
+${sitrepSectionEntries.join('\n')}
+};
+
+export const GENERATED_PLUGIN_SLOTS = {
+  'page-route': GENERATED_PAGE_ROUTE_COMPONENTS,
+  'investigation-panel': GENERATED_INVESTIGATION_PANEL_COMPONENTS,
+  'identity-panel': GENERATED_IDENTITY_PANEL_COMPONENTS,
+  'globe-layer': GENERATED_GLOBE_LAYER_COMPONENTS,
+  'results-tab': GENERATED_RESULTS_TAB_COMPONENTS,
+  'evidence-renderer': GENERATED_EVIDENCE_RENDERER_COMPONENTS,
+  'sitrep-section': GENERATED_SITREP_SECTION_COMPONENTS,
 };
 `;
 }
@@ -187,20 +291,37 @@ function buildApiOutput(plugins) {
   const imports = [];
   const providerSymbols = [];
   const controllerSymbols = [];
+  const signalAdapterSymbols = [];
+  const evidenceAdapterSymbols = [];
+  const connectorSymbols = [];
+  const mcpToolSymbols = [];
+  const capabilityProviderSymbols = [];
 
   plugins.forEach((plugin, index) => {
     if (!plugin.backend) return;
     const importNames = [];
-    if (plugin.backend.controllersSymbol) {
-      const alias = `pluginControllers${index}`;
-      importNames.push(`${plugin.backend.controllersSymbol} as ${alias}`);
-      controllerSymbols.push(alias);
-    }
-    if (plugin.backend.providersSymbol) {
-      const alias = `pluginProviders${index}`;
-      importNames.push(`${plugin.backend.providersSymbol} as ${alias}`);
-      providerSymbols.push(alias);
-    }
+    const registerBackendSymbol = (field, aliasPrefix, targetList, wrapArray = false) => {
+      const symbolName = plugin.backend[field];
+      if (!symbolName) return;
+      assertValidIdentifier(symbolName, `${plugin.id}.backend.${field}`);
+      const alias = `${aliasPrefix}${index}`;
+      importNames.push(`${symbolName} as ${alias}`);
+      targetList.push(wrapArray ? `...(Array.isArray(${alias}) ? ${alias} : [${alias}])` : `...${alias}`);
+    };
+
+    registerBackendSymbol('controllersSymbol', 'pluginControllers', controllerSymbols);
+    registerBackendSymbol('providersSymbol', 'pluginProviders', providerSymbols);
+    registerBackendSymbol('signalAdaptersSymbol', 'pluginSignalAdapters', signalAdapterSymbols);
+    registerBackendSymbol('evidenceAdaptersSymbol', 'pluginEvidenceAdapters', evidenceAdapterSymbols);
+    registerBackendSymbol('connectorsSymbol', 'pluginConnectors', connectorSymbols);
+    registerBackendSymbol('mcpToolsSymbol', 'pluginMcpTools', mcpToolSymbols);
+    registerBackendSymbol(
+      'capabilityProviderSymbol',
+      'pluginCapabilityProvider',
+      capabilityProviderSymbols,
+      true,
+    );
+
     if (importNames.length === 0) return;
     imports.push(
       `import { ${importNames.join(', ')} } from '${resolvePluginImport(plugin, plugin.backend.entry)}';`,
@@ -208,10 +329,26 @@ function buildApiOutput(plugins) {
   });
 
   return `${imports.join('\n')}
+import type { EvidenceAdapter, PluginSignalAdapterRegistration } from '@veritas/analysis';
+import type {
+  VeritasPluginCapabilityProvider,
+  VeritasPluginConnectorDescriptor,
+  VeritasPluginMcpToolDescriptor,
+} from '@veritas/shared/types';
 
-export const GENERATED_PLUGIN_APP_PROVIDERS = [${providerSymbols.map((symbol) => `...${symbol}`).join(', ')}];
+export const GENERATED_PLUGIN_APP_PROVIDERS = [${providerSymbols.join(', ')}];
 
-export const GENERATED_PLUGIN_CONTROLLERS = [${controllerSymbols.map((symbol) => `...${symbol}`).join(', ')}];
+export const GENERATED_PLUGIN_CONTROLLERS = [${controllerSymbols.join(', ')}];
+
+export const GENERATED_PLUGIN_SIGNAL_ADAPTERS: PluginSignalAdapterRegistration[] = [${signalAdapterSymbols.join(', ')}];
+
+export const GENERATED_PLUGIN_EVIDENCE_ADAPTERS: EvidenceAdapter[] = [${evidenceAdapterSymbols.join(', ')}];
+
+export const GENERATED_PLUGIN_CONNECTORS: VeritasPluginConnectorDescriptor[] = [${connectorSymbols.join(', ')}];
+
+export const GENERATED_PLUGIN_MCP_TOOLS: VeritasPluginMcpToolDescriptor[] = [${mcpToolSymbols.join(', ')}];
+
+export const GENERATED_PLUGIN_CAPABILITY_PROVIDERS: VeritasPluginCapabilityProvider[] = [${capabilityProviderSymbols.join(', ')}];
 `;
 }
 
@@ -220,9 +357,30 @@ function writeFile(filePath, content) {
   fs.writeFileSync(filePath, `${content.trim()}\n`, 'utf8');
 }
 
-const plugins = readPluginConfigs();
-writeFile(SHARED_OUTPUT, buildSharedOutput(plugins));
-writeFile(CLIENT_OUTPUT, buildClientOutput(plugins));
-writeFile(API_OUTPUT, buildApiOutput(plugins));
+function generatePluginRegistries(options = {}) {
+  const defaults = getDefaultPaths(options.rootDir);
+  const pluginRoots = options.pluginRoots ?? defaults.pluginRoots;
+  const sharedOutput = options.sharedOutput ?? defaults.sharedOutput;
+  const clientOutput = options.clientOutput ?? defaults.clientOutput;
+  const apiOutput = options.apiOutput ?? defaults.apiOutput;
 
-console.log(`Generated plugin registries for ${plugins.length} plugin(s).`);
+  const plugins = readPluginConfigs(pluginRoots);
+  writeFile(sharedOutput, buildSharedOutput(plugins, sharedOutput));
+  writeFile(clientOutput, buildClientOutput(plugins));
+  writeFile(apiOutput, buildApiOutput(plugins));
+
+  return plugins;
+}
+
+if (require.main === module) {
+  const plugins = generatePluginRegistries();
+  console.log(`Generated plugin registries for ${plugins.length} plugin(s).`);
+}
+
+module.exports = {
+  readPluginConfigs,
+  buildSharedOutput,
+  buildClientOutput,
+  buildApiOutput,
+  generatePluginRegistries,
+};
