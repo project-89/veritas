@@ -2,6 +2,7 @@ import { Logger } from '@nestjs/common';
 import type { ExternalSignal, SignalAdapter } from './signal-adapter.interface';
 
 const USER_AGENT = 'veritas-osint/2.0 (+https://github.com/project-89/veritas)';
+const MAX_ALERTS = 150;
 
 const SEVERITY_MAGNITUDE: Record<string, number> = {
   Extreme: 0.95,
@@ -34,7 +35,6 @@ export class NwsAdapter implements SignalAdapter {
     url.searchParams.set('status', 'actual');
     url.searchParams.set('message_type', 'alert');
     url.searchParams.set('severity', 'Extreme,Severe');
-    url.searchParams.set('limit', '150');
 
     for (let attempt = 0; attempt < 2; attempt++) {
       try {
@@ -63,6 +63,7 @@ export class NwsAdapter implements SignalAdapter {
   private map(data: NwsResponse): ExternalSignal[] {
     const out: ExternalSignal[] = [];
     for (const f of data.features ?? []) {
+      if (out.length >= MAX_ALERTS) break;
       const point = this.centroid(f.geometry);
       if (!point) continue; // zone-only alerts with no geometry can't be placed
       const p = f.properties ?? {};

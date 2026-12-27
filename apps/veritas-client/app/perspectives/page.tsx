@@ -1,28 +1,17 @@
 'use client';
 
 import { useCallback, useEffect, useMemo, useState } from 'react';
+import {
+  type DivergenceStoryCluster,
+  fetchNarrativeDivergence,
+  type PerspectiveClass,
+} from '../../lib/api';
 import type { GlobalEvent } from '../../lib/global-event.types';
 import { EVENT_COLORS } from '../../lib/global-event.types';
 
-const API_BASE = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:3000';
 const REFRESH_MS = 5 * 60 * 1000;
 
-type PerspectiveClass =
-  | 'state-domestic'
-  | 'state-international'
-  | 'public-broadcaster'
-  | 'independent';
-
-interface StoryCluster {
-  id: string;
-  title: string;
-  category: GlobalEvent['category'];
-  location: GlobalEvent['location'];
-  earliest: string;
-  latest: string;
-  events: GlobalEvent[];
-  perspectives: PerspectiveClass[];
-}
+type StoryCluster = DivergenceStoryCluster;
 
 const PERSPECTIVE_ORDER: PerspectiveClass[] = [
   'state-domestic',
@@ -262,9 +251,8 @@ export default function PerspectivesPage() {
 
   const load = useCallback(async (hours: number) => {
     try {
-      const res = await fetch(`${API_BASE}/events/divergence?limit=50&windowHours=${hours}`);
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      setStories((await res.json()) as StoryCluster[]);
+      const data = await fetchNarrativeDivergence(hours, 50);
+      setStories(data);
       setError(null);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));

@@ -13,8 +13,7 @@ export interface EventGlobeProps {
 
 const SEVERITY_SIZE: Record<string, number> = { critical: 1.5, high: 1.0, medium: 0.7, low: 0.4 };
 const NERV_COLORS = { bgDeep: 0x0a0a0f, orange: 0xff6b2b };
-const COUNTRIES_URL =
-  'https://raw.githubusercontent.com/nvkelso/natural-earth-vector/master/geojson/ne_110m_admin_0_countries.geojson';
+const COUNTRIES_URL = '/geo/ne_110m_admin_0_countries.geojson';
 const LABEL_HEIGHT = 34;
 const LABEL_SPACING = 8;
 const SIDE_WIDTH = 340;
@@ -743,7 +742,7 @@ export function EventGlobe({ events, onEventClick, focusLocation }: EventGlobePr
     const globe = globeRef.current as { pointsData: (d: GlobePointData[]) => void } | null;
     if (!globe || !loaded) return;
     globe.pointsData(pointsRef.current);
-  }, [loaded]);
+  }, [events, loaded]);
 
   // Fly-to: rotate the globe to bring a searched location to the front, then
   // hand control back to auto-rotate after a pause.

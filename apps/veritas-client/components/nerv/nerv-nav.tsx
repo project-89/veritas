@@ -3,10 +3,25 @@
 import Link from 'next/link';
 import { usePathname } from 'next/navigation';
 import { useEffect, useState } from 'react';
+import { fetchHealth } from '../../lib/api';
 import { getTopNavItemsFromPlugins, usePluginManifest } from '../../lib/plugins';
 import { prefetchRecentEvents } from '../../lib/use-event-stream';
 import { NervStatus } from './nerv-status';
 import { NotificationBell } from './notification-bell';
+
+const HEALTH_POLL_MS = 30_000;
+
+type SystemHealthState = 'checking' | 'ok' | 'degraded' | 'offline';
+
+const HEALTH_DISPLAY: Record<
+  SystemHealthState,
+  { status: 'online' | 'warning' | 'offline'; label: string }
+> = {
+  checking: { status: 'offline', label: 'SYS:CHECKING' },
+  ok: { status: 'online', label: 'SYS:ONLINE' },
+  degraded: { status: 'warning', label: 'SYS:DEGRADED' },
+  offline: { status: 'offline', label: 'SYS:OFFLINE' },
+};
 
 const DEFAULT_NAV_LINKS: ReadonlyArray<{ href: string; label: string }> = [
   { href: '/', label: 'Command' },
@@ -59,6 +74,37 @@ export function NervNav() {
   const pathname = usePathname();
   const { theme, toggle: toggleTheme } = useTheme();
   const { plugins } = usePluginManifest();
+  const [healthState, setHealthState] = useState<SystemHealthState>('checking');
+
+  useEffect(() => {
+    let cancelled = false;
+    let activeController: AbortController | null = null;
+
+    const checkHealth = async () => {
+      activeController?.abort();
+      const controller = new AbortController();
+      activeController = controller;
+      try {
+        const report = await fetchHealth(controller.signal);
+        if (cancelled || controller.signal.aborted) return;
+        setHealthState(report?.status === 'ok' ? 'ok' : 'degraded');
+      } catch {
+        if (cancelled || controller.signal.aborted) return;
+        setHealthState('offline');
+      }
+    };
+
+    void checkHealth();
+    const interval = window.setInterval(() => {
+      void checkHealth();
+    }, HEALTH_POLL_MS);
+
+    return () => {
+      cancelled = true;
+      activeController?.abort();
+      window.clearInterval(interval);
+    };
+  }, []);
 
   // Plugin nav items EXTEND the core links, they don't replace them — a core
   // link missing from the plugin manifest (or a failed manifest fetch) must
@@ -170,9 +216,9 @@ export function NervNav() {
           </button>
           <div className="w-px h-4 bg-nerv-border hidden sm:block" />
           <div className="hidden sm:flex items-center gap-1.5">
-            <NervStatus status="online" size="sm" />
+            <NervStatus status={HEALTH_DISPLAY[healthState].status} size="sm" />
             <span className="text-[13px] font-mono uppercase tracking-[0.18em] text-nerv-text-secondary">
-              SYS:ONLINE
+              {HEALTH_DISPLAY[healthState].label}
             </span>
           </div>
           <div className="w-px h-4 bg-nerv-border hidden sm:block" />

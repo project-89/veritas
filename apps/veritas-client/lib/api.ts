@@ -1,3 +1,4 @@
+import type { GlobalEvent } from './global-event.types';
 // API service for the Veritas veritas-client app.
 // Provides a fetch-based client for narrative search, insights, and trends.
 
@@ -295,10 +296,29 @@ class ApiError extends Error {
   }
 }
 
+export const API_BASE_URL = process.env['NEXT_PUBLIC_API_URL'] || 'http://localhost:3000';
+
 // Sent as x-api-key when the backend enforces VERITAS_API_KEY. NEXT_PUBLIC_
 // values are baked into the browser bundle — this gates casual access for
 // self-hosted deployments, it is not a substitute for real user auth.
 const API_KEY = process.env['NEXT_PUBLIC_VERITAS_API_KEY'];
+
+/**
+ * Build the SSE stream URL for live global events. EventSource cannot send
+ * custom headers, so ApiKeyGuard accepts ?apiKey= for SSE connections.
+ */
+export function buildEventStreamUrl(options?: {
+  categories?: string[];
+  regions?: string[];
+}): string {
+  const params = new URLSearchParams();
+  if (options?.categories?.length) params.set('categories', options.categories.join(','));
+  if (options?.regions?.length) params.set('regions', options.regions.join(','));
+  const apiKey = process.env['NEXT_PUBLIC_VERITAS_API_KEY'];
+  if (apiKey) params.set('apiKey', apiKey);
+  const qs = params.toString();
+  return `${API_BASE_URL}/events/stream${qs ? `?${qs}` : ''}`;
+}
 
 // Default per-request timeout. A hung backend/connector must not leave the UI
 // waiting forever; callers can override via options.signal or the timeoutMs arg.
@@ -330,7 +350,15 @@ async function request<T>(url: string, options?: RequestInit & { timeoutMs?: num
       throw new ApiError(`API request failed: ${res.status} ${res.statusText}`, res.status, body);
     }
 
-    return res.json() as Promise<T>;
+    if (res.status === 204 || res.status === 205) {
+      return undefined as T;
+    }
+
+    const text = await res.text();
+    if (!text) {
+      return undefined as T;
+    }
+    return JSON.parse(text) as T;
   } catch (err) {
     if (
       err instanceof DOMException &&
@@ -1017,6 +1045,47 @@ export interface SurgeZone {
  *  store has enough history to make "anomalous" an honest claim). */
 export async function fetchSurgeZones(): Promise<SurgeZone[]> {
   return request<SurgeZone[]>('/api/events/surge');
+}
+
+export async function fetchRecentEventsApi(limit = 500): Promise<GlobalEvent[]> {
+  return request<GlobalEvent[]>(`/api/events/recent?limit=${limit}`);
+}
+
+export type PerspectiveClass =
+  | 'state-domestic'
+  | 'state-international'
+  | 'public-broadcaster'
+  | 'independent';
+
+export interface DivergenceStoryCluster {
+  id: string;
+  title: string;
+  category: GlobalEvent['category'];
+  location: GlobalEvent['location'];
+  earliest: string;
+  latest: string;
+  events: GlobalEvent[];
+  perspectives: PerspectiveClass[];
+}
+
+export async function fetchNarrativeDivergence(
+  windowHours = 48,
+  limit = 50,
+): Promise<DivergenceStoryCluster[]> {
+  return request<DivergenceStoryCluster[]>(
+    `/api/events/divergence?limit=${limit}&windowHours=${windowHours}`,
+  );
+}
+
+export interface SystemHealthReport {
+  status: 'ok' | 'degraded';
+  timestamp: string;
+  uptimeSeconds: number;
+  mongo: 'connected' | 'disconnected' | 'unknown';
+}
+
+export async function fetchHealth(signal?: AbortSignal): Promise<SystemHealthReport> {
+  return request<SystemHealthReport>('/api/health', { timeoutMs: 8000, signal });
 }
 
 // ---------------------------------------------------------------------------

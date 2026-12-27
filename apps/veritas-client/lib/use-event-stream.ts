@@ -1,8 +1,8 @@
 import { useEffect, useRef, useState } from 'react';
+import { buildEventStreamUrl, fetchRecentEventsApi } from './api';
 import type { GlobalEvent } from './global-event.types';
 
 const MAX_EVENTS = 500;
-const API_BASE = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:3000';
 const RECENT_EVENTS_CACHE_KEY = 'veritas:worldmap:recent-events';
 const RECENT_EVENTS_CACHE_TTL_MS = 5 * 60 * 1000;
 
@@ -310,10 +310,9 @@ async function fetchRecentEvents(force = false): Promise<GlobalEvent[]> {
   // 500, not 200: the environmental layer (EONET) is high-volume, and at 200
   // the newest-first cut starved whole categories — every non-crypto economic
   // event ranked below the cutoff and the world map showed ECON 0.
-  recentEventsInFlight = fetch(`${API_BASE}/events/recent?limit=500`)
-    .then((r) => r.json())
+  recentEventsInFlight = fetchRecentEventsApi(500)
     .then((data) => {
-      const normalized = Array.isArray(data) ? writeRecentEventsCache(data as GlobalEvent[]) : [];
+      const normalized = Array.isArray(data) ? writeRecentEventsCache(data) : [];
       return normalized;
     })
     .finally(() => {
@@ -353,11 +352,10 @@ export function useEventStream(options?: { categories?: string[]; regions?: stri
       .catch(() => undefined);
 
     // 2. Open SSE connection
-    const params = new URLSearchParams();
-    if (categoriesKey) params.set('categories', categoriesKey);
-    if (regionsKey) params.set('regions', regionsKey);
-
-    const url = `${API_BASE}/events/stream${params.toString() ? `?${params}` : ''}`;
+    const url = buildEventStreamUrl({
+      categories: categoriesKey ? categoriesKey.split(',') : undefined,
+      regions: regionsKey ? regionsKey.split(',') : undefined,
+    });
     const es = new EventSource(url);
     eventSourceRef.current = es;
 

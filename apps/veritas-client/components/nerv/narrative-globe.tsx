@@ -31,8 +31,7 @@ const NERV_COLORS = {
 };
 
 // GeoJSON URL for country polygons (Natural Earth 110m simplified)
-const COUNTRIES_GEOJSON_URL =
-  'https://raw.githubusercontent.com/nvkelso/natural-earth-vector/master/geojson/ne_110m_admin_0_countries.geojson';
+const COUNTRIES_GEOJSON_URL = '/geo/ne_110m_admin_0_countries.geojson';
 
 // ---------------------------------------------------------------------------
 // Component (dynamically imported — no SSR)
