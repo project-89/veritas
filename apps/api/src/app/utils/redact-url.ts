@@ -1,5 +1,6 @@
 const SENSITIVE_QUERY_PARAM = /^(x[-_]?)?(api[-_]?key|token|access[-_]?token|secret|key)$/i;
 const MAX_DECODE_LAYERS = 4;
+const REDACTED_SUFFIX = '=[REDACTED]';
 
 function tolerantDecodeURIComponent(value: string): string {
   return value.replace(/(?:%[0-9a-fA-F]{2})+/g, (seq) => {
@@ -95,27 +96,29 @@ function endsWithOpenRedactedSensitiveParam(rawAtom: string, remainingLayers: nu
   }
   let candidate = rawAtom;
   for (let layer = 1; layer <= remainingLayers; layer += 1) {
+    if (!candidate.includes('%')) {
+      break;
+    }
     const decoded = tolerantDecodeURIComponent(candidate);
     if (decoded === candidate) {
       break;
     }
     candidate = decoded;
-    const lastSegStart = Math.max(candidate.lastIndexOf('&'), candidate.lastIndexOf('#')) + 1;
-    const lastSeg = candidate.slice(lastSegStart);
-    let pos = 0;
-    while (pos < lastSeg.length) {
-      const qIdx = lastSeg.indexOf('?', pos);
-      const eqIdx = lastSeg.indexOf('=', pos);
-      if (eqIdx === -1) break;
-      if (qIdx !== -1 && qIdx < eqIdx) {
-        pos = qIdx + 1;
-        continue;
+    if (!candidate.endsWith(REDACTED_SUFFIX)) {
+      continue;
+    }
+    const eqIdx = candidate.length - REDACTED_SUFFIX.length;
+    let keyStart = eqIdx;
+    while (keyStart > 0) {
+      const ch = candidate.charCodeAt(keyStart - 1);
+      if (ch === 38 /* & */ || ch === 35 /* # */ || ch === 63 /* ? */ || ch === 61 /* = */) {
+        break;
       }
-      const key = lastSeg.slice(pos, eqIdx);
-      if (endsWithSensitiveParamName(key)) {
-        return lastSeg.slice(eqIdx + 1) === '[REDACTED]';
-      }
-      pos = qIdx !== -1 ? qIdx + 1 : eqIdx + 1;
+      keyStart -= 1;
+    }
+    const key = candidate.slice(keyStart, eqIdx);
+    if (endsWithSensitiveParamName(key)) {
+      return true;
     }
   }
   return false;
@@ -273,32 +276,32 @@ export function redactSensitiveQueryParams(rawUrl: string): string {
   try {
     const parsed = new URL(preRedacted, 'http://localhost');
     let changed = false;
-    for (const key of Array.from(new Set(parsed.searchParams.keys()))) {
-      const values = parsed.searchParams.getAll(key);
+    const nextEntries: Array<[string, string]> = [];
+    for (const [key, value] of parsed.searchParams.entries()) {
       if (isSensitiveParamName(key)) {
-        if (values.some((v) => v !== '[REDACTED]')) {
-          parsed.searchParams.delete(key);
-          for (let i = 0; i < values.length; i += 1) {
-            parsed.searchParams.append(key, '[REDACTED]');
-          }
+        if (value !== '[REDACTED]') {
+          nextEntries.push([key, '[REDACTED]']);
           changed = true;
+        } else {
+          nextEntries.push([key, value]);
         }
       } else {
-        const nextValues = values.map((v) => redactLiteralToken(v, MAX_DECODE_LAYERS));
-        if (nextValues.some((v, idx) => v !== values[idx])) {
-          parsed.searchParams.delete(key);
-          for (const nextVal of nextValues) {
-            parsed.searchParams.append(key, nextVal);
-          }
+        const nextVal = redactLiteralToken(value, MAX_DECODE_LAYERS);
+        if (nextVal !== value) {
+          nextEntries.push([key, nextVal]);
           changed = true;
+        } else {
+          nextEntries.push([key, value]);
         }
       }
     }
     if (!changed) {
       return preRedacted;
     }
-    const query = parsed.search.replace(/%5BREDACTED%5D/gi, '[REDACTED]');
-    return `${parsed.pathname}${query}${parsed.hash}`;
+    const nextSearch = new URLSearchParams(nextEntries)
+      .toString()
+      .replace(/%5BREDACTED%5D/gi, '[REDACTED]');
+    return `${parsed.pathname}${nextSearch ? `?${nextSearch}` : ''}${parsed.hash}`;
   } catch {
     return preRedacted;
   }

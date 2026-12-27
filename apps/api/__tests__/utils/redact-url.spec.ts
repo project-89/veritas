@@ -336,6 +336,26 @@ describe('redactSensitiveQueryParams', () => {
         forbidden: ['INNER', 'OUTER'],
         required: ['[REDACTED]'],
       },
+      {
+        url: '/events?next=apiKey%253D[REDACTED]?INNER&token=OUTER',
+        forbidden: ['INNER', 'OUTER'],
+        required: ['[REDACTED]'],
+      },
+      {
+        url: '/events?next=next%3D%2Fstream%253FapiKey%3D[REDACTED]?INNER&token=OUTER',
+        forbidden: ['INNER', 'OUTER'],
+        required: ['[REDACTED]'],
+      },
+      {
+        url: `/events?next=${'a%3D'.repeat(16000)}apiKey%3DSECRET?flag`,
+        forbidden: ['SECRET'],
+        required: ['[REDACTED]'],
+      },
+      {
+        url: `/events?${Array.from({ length: 4000 }, (_, i) => `k${i}=1`).join('&')}&apiKey=SECRET`,
+        forbidden: ['SECRET'],
+        required: ['apiKey=[REDACTED]', 'k0=1', 'k3999=1'],
+      },
     ];
 
     for (const c of cases) {
@@ -404,6 +424,8 @@ describe('redactSensitiveQueryParams', () => {
       '/events?%6Eext=/s?next=apiKey%3DMARKER%26token%3DOTHER?flag',
       '/events?%6Eext=apiKey=MARKER',
       '/events?next=apiKey%3D[REDACTED]?INNER&token=OUTER',
+      '/events?next=apiKey%253D[REDACTED]?INNER&token=OUTER',
+      '/events?next=next%3D%2Fstream%253FapiKey%3D[REDACTED]?INNER&token=OUTER',
     ]) {
       logSpy.mockClear();
       let finishCb: (() => void) | undefined;
@@ -493,6 +515,20 @@ describe('redactSensitiveQueryParams', () => {
     expect(encodedKeyAssignmentPreserved.startsWith('/events?')).toBe(true);
     expect(encodedKeyAssignmentPreserved).not.toContain('MARKER');
     expect(encodedKeyAssignmentPreserved).not.toContain('OTHER');
+
+    const encodedChainPreserved = redactSensitiveQueryParams(
+      `/events?next=${'a%3D'.repeat(16000)}apiKey%3DSECRET?flag`,
+    );
+    expect(encodedChainPreserved.startsWith('/events?next=')).toBe(true);
+    expect(encodedChainPreserved).not.toContain('SECRET');
+    expect(encodedChainPreserved).toContain('[REDACTED]');
+
+    const manyKeysPreserved = redactSensitiveQueryParams(
+      `/events?${Array.from({ length: 4000 }, (_, i) => `k${i}=1`).join('&')}&apiKey=SECRET`,
+    );
+    expect(manyKeysPreserved.startsWith('/events?k0=1&')).toBe(true);
+    expect(manyKeysPreserved).toContain('k3999=1&apiKey=[REDACTED]');
+    expect(manyKeysPreserved).not.toContain('SECRET');
   });
 
   it('redacts sensitive params in nested exception arrays/objects and generic Error messages', () => {
