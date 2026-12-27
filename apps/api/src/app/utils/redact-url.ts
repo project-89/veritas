@@ -1,20 +1,50 @@
 const SENSITIVE_QUERY_PARAM = /^(x[-_]?)?(api[-_]?key|token|access[-_]?token|secret|key)$/i;
 const MAX_ENCODED_LAYERS = 3;
 
-function safeDecodeComponent(value: string): string | null {
-  try {
-    return decodeURIComponent(value);
-  } catch {
-    return null;
+function tolerantDecodeURIComponent(value: string): string {
+  return value.replace(/(?:%[0-9a-fA-F]{2})+/g, (seq) => {
+    try {
+      return decodeURIComponent(seq);
+    } catch {
+      return seq.replace(/%[0-7][0-9a-fA-F]/g, (asciiHex) =>
+        String.fromCharCode(parseInt(asciiHex.slice(1), 16)),
+      );
+    }
+  });
+}
+
+function matchQueryDelimLen(text: string, i: number): number {
+  const ch = text[i];
+  if (ch === '?' || ch === '&') return 1;
+  if (ch === '%' && i + 2 < text.length) {
+    const c1 = text[i + 1];
+    const c2 = text[i + 2];
+    if (c1 === '3' && (c2 === 'f' || c2 === 'F')) return 3;
+    if (c1 === '2' && c2 === '6') return 3;
   }
+  return 0;
+}
+
+function matchEqualsLen(text: string, i: number): number {
+  const ch = text[i];
+  if (ch === '=') return 1;
+  if (ch === '%' && i + 2 < text.length) {
+    const c1 = text[i + 1];
+    const c2 = text[i + 2];
+    if (c1 === '3' && (c2 === 'd' || c2 === 'D')) return 3;
+  }
+  return 0;
+}
+
+function isEncodedFragOrAmp(text: string, i: number): boolean {
+  if (text[i] !== '%' || i + 2 >= text.length) return false;
+  const c1 = text[i + 1];
+  const c2 = text[i + 2];
+  return c1 === '2' && (c2 === '6' || c2 === '3');
 }
 
 function safeDecodeParamName(rawKey: string): string {
-  try {
-    return decodeURIComponent(rawKey.replace(/\+/g, ' '));
-  } catch {
-    return rawKey;
-  }
+  return tolerantDecodeURIComponent(rawKey.replace(/\+/g, ' '));
 }
 
 function isSensitiveParamName(rawKey: string): boolean {
@@ -28,7 +58,7 @@ function isSensitiveParamName(rawKey: string): boolean {
  * credentials are never written to HTTP logs or echoed back in error payloads.
  */
 export function redactSensitiveQueryParams(rawUrl: string): string {
-  if (!rawUrl || (!rawUrl.includes('?') && !rawUrl.includes('&'))) {
+  if (!rawUrl || (!rawUrl.includes('?') && !rawUrl.includes('&') && !rawUrl.includes('%'))) {
     return rawUrl;
   }
 
@@ -77,7 +107,7 @@ export function redactSensitiveQueryParams(rawUrl: string): string {
  * a single-pass iterative scanner (O(n) time, O(1) stack).
  */
 export function redactSensitiveText(text: string, decodeDepth = 0): string {
-  if (!text || (!text.includes('?') && !text.includes('&'))) {
+  if (!text || (!text.includes('?') && !text.includes('&') && !text.includes('%'))) {
     return text;
   }
 
@@ -87,60 +117,64 @@ export function redactSensitiveText(text: string, decodeDepth = 0): string {
   let i = 0;
 
   while (i < len) {
-    const ch = text[i];
-    if (ch !== '?' && ch !== '&') {
+    const delimLen = matchQueryDelimLen(text, i);
+    if (delimLen === 0) {
       i += 1;
       continue;
     }
 
-    let keyEnd = i + 1;
+    let keyEnd = i + delimLen;
     while (keyEnd < len) {
       const code = text.charCodeAt(keyEnd);
       if (
-        code === 61 || // '='
-        code === 63 || // '?'
-        code === 38 || // '&'
         code === 35 || // '#'
         code <= 32 ||
-        (code >= 128 && /\s/.test(text[keyEnd]!))
+        (code >= 128 && /\s/.test(text[keyEnd]!)) ||
+        matchEqualsLen(text, keyEnd) > 0 ||
+        matchQueryDelimLen(text, keyEnd) > 0 ||
+        isEncodedFragOrAmp(text, keyEnd)
       ) {
         break;
       }
       keyEnd += 1;
     }
 
-    if (keyEnd > i + 1 && keyEnd < len && text.charCodeAt(keyEnd) === 61) {
-      const rawKey = text.slice(i + 1, keyEnd);
+    const eqLen = keyEnd < len ? matchEqualsLen(text, keyEnd) : 0;
+    if (keyEnd > i + delimLen && eqLen > 0) {
+      const rawKey = text.slice(i + delimLen, keyEnd);
+      const valStart = keyEnd + eqLen;
       if (isSensitiveParamName(rawKey)) {
-        let valEnd = keyEnd + 1;
+        const isEncodedPair = delimLen === 3 || eqLen === 3;
+        let valEnd = valStart;
         while (valEnd < len) {
           const code = text.charCodeAt(valEnd);
           if (
             code === 38 || // '&'
             code === 35 || // '#'
             code <= 32 ||
-            (code >= 128 && /\s/.test(text[valEnd]!))
+            (code >= 128 && /\s/.test(text[valEnd]!)) ||
+            (isEncodedPair && isEncodedFragOrAmp(text, valEnd))
           ) {
             break;
           }
           valEnd += 1;
         }
-        parts.push(text.slice(lastFlush, keyEnd + 1), '[REDACTED]');
+        parts.push(text.slice(lastFlush, valStart), '[REDACTED]');
         lastFlush = valEnd;
         i = valEnd;
         continue;
       }
 
-      // Non-sensitive param: scan disjoint segment up to the next ?, &, #, or whitespace.
-      let valEnd = keyEnd + 1;
+      // Non-sensitive param: scan disjoint segment up to the next literal or encoded ?, &, #, or whitespace.
+      let valEnd = valStart;
       while (valEnd < len) {
         const code = text.charCodeAt(valEnd);
         if (
-          code === 63 || // '?'
-          code === 38 || // '&'
           code === 35 || // '#'
           code <= 32 ||
-          (code >= 128 && /\s/.test(text[valEnd]!))
+          (code >= 128 && /\s/.test(text[valEnd]!)) ||
+          matchQueryDelimLen(text, valEnd) > 0 ||
+          isEncodedFragOrAmp(text, valEnd)
         ) {
           break;
         }
@@ -148,23 +182,29 @@ export function redactSensitiveText(text: string, decodeDepth = 0): string {
       }
 
       if (decodeDepth < MAX_ENCODED_LAYERS) {
-        const rawVal = text.slice(keyEnd + 1, valEnd);
-        if (rawVal.includes('%')) {
+        const rawVal = text.slice(valStart, valEnd);
+        if (rawVal.includes('%25')) {
           let candidate = rawVal;
           for (let layer = 0; layer < MAX_ENCODED_LAYERS - decodeDepth; layer += 1) {
-            const decoded = safeDecodeComponent(candidate);
-            if (decoded === null || decoded === candidate) {
+            const decoded = tolerantDecodeURIComponent(candidate);
+            if (decoded === candidate) {
               break;
             }
             candidate = decoded;
-            if (candidate.includes('?') || candidate.includes('&')) {
+            if (
+              candidate.includes('?') ||
+              candidate.includes('&') ||
+              candidate.includes('%3f') ||
+              candidate.includes('%3F') ||
+              candidate.includes('%26')
+            ) {
               const redactedCandidate = redactSensitiveText(candidate, decodeDepth + 1);
               if (redactedCandidate !== candidate) {
                 const encodedRedacted = encodeURIComponent(redactedCandidate).replace(
                   /%5BREDACTED%5D/gi,
                   '[REDACTED]',
                 );
-                parts.push(text.slice(lastFlush, keyEnd + 1), encodedRedacted);
+                parts.push(text.slice(lastFlush, valStart), encodedRedacted);
                 lastFlush = valEnd;
               }
               break;
@@ -177,7 +217,7 @@ export function redactSensitiveText(text: string, decodeDepth = 0): string {
       continue;
     }
 
-    i += 1;
+    i += delimLen;
   }
 
   if (lastFlush === 0) {
