@@ -47,53 +47,68 @@ function tryDecodeAndRedact(
     return null;
   }
   let candidate = raw;
+  let anyChanged = false;
   for (let layer = 1; layer <= remainingLayers; layer += 1) {
+    if (!candidate.includes('%')) {
+      break;
+    }
     const decoded = tolerantDecodeURIComponent(candidate);
     if (decoded === candidate) {
       break;
     }
     candidate = decoded;
-    const redacted = redactFn(candidate, remainingLayers - layer);
+    const redacted = redactFn(candidate, 0);
     if (redacted !== candidate) {
-      return encodePreservingRedacted(redacted);
+      candidate = redacted;
+      anyChanged = true;
     }
   }
-  return null;
+  return anyChanged ? encodePreservingRedacted(candidate) : null;
 }
 
 function redactLiteralQueryString(query: string, remainingLayers: number): string {
   const prefixes: string[] = [];
   let current = query;
-  let triedWholeChainDecode = false;
 
   while (true) {
     if (!current.includes('&')) {
       const eqIdx = current.indexOf('=');
       if (eqIdx > 0) {
         const rawKey = current.slice(0, eqIdx);
+        const keyQIdx = rawKey.indexOf('?');
+        if (keyQIdx !== -1) {
+          prefixes.push(current.slice(0, keyQIdx + 1));
+          current = current.slice(keyQIdx + 1);
+          continue;
+        }
         const rawVal = current.slice(eqIdx + 1);
         if (isSensitiveParamName(rawKey)) {
           prefixes.push(`${rawKey}=[REDACTED]`);
           return prefixes.join('');
         }
-        if (rawVal.includes('%') && !triedWholeChainDecode) {
-          const decodedRedacted = tryDecodeAndRedact(rawVal, remainingLayers, redactLiteralToken);
-          if (decodedRedacted !== null) {
-            prefixes.push(`${rawKey}=${decodedRedacted}`);
-            return prefixes.join('');
+        if (rawVal.includes('#')) {
+          let nextVal = redactLiteralToken(rawVal, remainingLayers);
+          if (nextVal.includes('%')) {
+            const decoded = tryDecodeAndRedact(nextVal, remainingLayers, redactLiteralToken);
+            if (decoded !== null) {
+              nextVal = decoded;
+            }
           }
-          triedWholeChainDecode = true;
+          prefixes.push(`${rawKey}=${nextVal}`);
+          return prefixes.join('');
         }
-        if (rawVal.includes('?') && !rawVal.includes('#')) {
+        if (rawVal.includes('?')) {
           const qIdx = rawVal.indexOf('?');
           prefixes.push(`${rawKey}=${rawVal.slice(0, qIdx + 1)}`);
           current = rawVal.slice(qIdx + 1);
           continue;
         }
-        if (rawVal.includes('#')) {
-          const nextVal = redactLiteralToken(rawVal, remainingLayers);
-          prefixes.push(`${rawKey}=${nextVal}`);
-          return prefixes.join('');
+        if (rawVal.includes('%')) {
+          const decodedRedacted = tryDecodeAndRedact(rawVal, remainingLayers, redactLiteralToken);
+          if (decodedRedacted !== null) {
+            prefixes.push(`${rawKey}=${decodedRedacted}`);
+            return prefixes.join('');
+          }
         }
         if (rawKey.includes('%')) {
           const decodedPair = tryDecodeAndRedact(current, remainingLayers, redactLiteralQueryString);
@@ -104,6 +119,12 @@ function redactLiteralQueryString(query: string, remainingLayers: number): strin
         }
         prefixes.push(current);
         return prefixes.join('');
+      }
+      const qIdx = current.indexOf('?');
+      if (qIdx !== -1) {
+        prefixes.push(current.slice(0, qIdx + 1));
+        current = current.slice(qIdx + 1);
+        continue;
       }
       if (current.includes('%')) {
         const decodedPair = tryDecodeAndRedact(current, remainingLayers, redactLiteralQueryString);
@@ -121,19 +142,22 @@ function redactLiteralQueryString(query: string, remainingLayers: number): strin
       const eqIdx = pair.indexOf('=');
       if (eqIdx > 0) {
         const rawKey = pair.slice(0, eqIdx);
+        if (rawKey.includes('?')) {
+          return redactLiteralQueryString(pair, remainingLayers);
+        }
         const rawVal = pair.slice(eqIdx + 1);
         if (isSensitiveParamName(rawKey)) {
           return `${rawKey}=[REDACTED]`;
         }
         let nextVal = rawVal;
-        if (rawVal.includes('%')) {
-          const decodedRedacted = tryDecodeAndRedact(rawVal, remainingLayers, redactLiteralToken);
-          if (decodedRedacted !== null) {
-            return `${rawKey}=${decodedRedacted}`;
-          }
-        }
         if (rawVal.includes('?') || rawVal.includes('#')) {
           nextVal = redactLiteralToken(rawVal, remainingLayers);
+        }
+        if (nextVal.includes('%')) {
+          const decodedRedacted = tryDecodeAndRedact(nextVal, remainingLayers, redactLiteralToken);
+          if (decodedRedacted !== null) {
+            nextVal = decodedRedacted;
+          }
         }
         if (nextVal !== rawVal) {
           return `${rawKey}=${nextVal}`;
@@ -145,6 +169,9 @@ function redactLiteralQueryString(query: string, remainingLayers: number): strin
           }
         }
         return pair;
+      }
+      if (pair.includes('?')) {
+        return redactLiteralQueryString(pair, remainingLayers);
       }
       if (pair.includes('%')) {
         const decodedPair = tryDecodeAndRedact(pair, remainingLayers, redactLiteralQueryString);
@@ -160,53 +187,51 @@ function redactLiteralQueryString(query: string, remainingLayers: number): strin
   }
 }
 
+function redactLiteralSegment(seg: string, remainingLayers: number): string {
+  if (!seg || (!seg.includes('?') && !seg.includes('&') && !seg.includes('%'))) {
+    return seg;
+  }
+  const qIdx = seg.indexOf('?');
+  if (qIdx !== -1) {
+    const query = seg.slice(qIdx + 1);
+    const nextQuery = redactLiteralQueryString(query, remainingLayers);
+    const literalRedacted = nextQuery !== query ? `${seg.slice(0, qIdx + 1)}${nextQuery}` : seg;
+    if (literalRedacted.includes('%')) {
+      const decoded = tryDecodeAndRedact(literalRedacted, remainingLayers, redactLiteralToken);
+      if (decoded !== null) {
+        return decoded;
+      }
+    }
+    return literalRedacted;
+  }
+  if (seg.includes('&')) {
+    const nextQuery = redactLiteralQueryString(seg, remainingLayers);
+    if (nextQuery.includes('%')) {
+      const decoded = tryDecodeAndRedact(nextQuery, remainingLayers, redactLiteralToken);
+      if (decoded !== null) {
+        return decoded;
+      }
+    }
+    return nextQuery;
+  }
+  return tryDecodeAndRedact(seg, remainingLayers, redactLiteralToken) ?? seg;
+}
+
 function redactLiteralToken(tok: string, remainingLayers: number): string {
   if (!tok || (!tok.includes('?') && !tok.includes('&') && !tok.includes('%'))) {
     return tok;
   }
-
-  const hashIdx = tok.indexOf('#');
-  const mainPart = hashIdx === -1 ? tok : tok.slice(0, hashIdx);
-  const hashPart = hashIdx === -1 ? '' : tok.slice(hashIdx + 1);
-
-  let nextMain = mainPart;
-  const qIdx = mainPart.indexOf('?');
-  if (qIdx !== -1) {
-    const query = mainPart.slice(qIdx + 1);
-    const nextQuery = redactLiteralQueryString(query, remainingLayers);
-    if (nextQuery !== query) {
-      nextMain = `${mainPart.slice(0, qIdx + 1)}${nextQuery}`;
-    } else if (mainPart.includes('%')) {
-      const decodedMain = tryDecodeAndRedact(mainPart, remainingLayers, redactLiteralToken);
-      if (decodedMain !== null) {
-        nextMain = decodedMain;
-      }
-    }
-  } else if (mainPart.includes('&')) {
-    const nextQuery = redactLiteralQueryString(mainPart, remainingLayers);
-    if (nextQuery !== mainPart) {
-      nextMain = nextQuery;
-    } else if (mainPart.includes('%')) {
-      const decodedMain = tryDecodeAndRedact(mainPart, remainingLayers, redactLiteralToken);
-      if (decodedMain !== null) {
-        nextMain = decodedMain;
-      }
-    }
-  } else if (mainPart.includes('%')) {
-    const decodedMain = tryDecodeAndRedact(mainPart, remainingLayers, redactLiteralToken);
-    if (decodedMain !== null) {
-      nextMain = decodedMain;
-    }
+  if (!tok.includes('#')) {
+    return redactLiteralSegment(tok, remainingLayers);
   }
-
-  if (hashIdx === -1) {
-    return nextMain;
-  }
-  const nextHash =
-    hashPart.includes('?') || hashPart.includes('&') || hashPart.includes('%')
-      ? redactLiteralToken(hashPart, remainingLayers)
-      : hashPart;
-  return `${nextMain}#${nextHash}`;
+  const parts = tok.split('#');
+  let changed = false;
+  const nextParts = parts.map((part) => {
+    const next = redactLiteralSegment(part, remainingLayers);
+    if (next !== part) changed = true;
+    return next;
+  });
+  return changed ? nextParts.join('#') : tok;
 }
 
 /**
@@ -260,7 +285,7 @@ export function redactSensitiveQueryParams(rawUrl: string): string {
  * Redacts sensitive query parameter values embedded inside arbitrary strings
  * such as NestJS NotFoundException messages or stack traces. Tokenizes prose
  * on whitespace first, then applies bounded layer-by-layer literal query
- * redaction to each token with iterative `?`-chain peeling.
+ * redaction to each token with iterative `?`-chain and `#`-fragment handling.
  */
 export function redactSensitiveText(text: string): string {
   if (!text || (!text.includes('?') && !text.includes('&') && !text.includes('%'))) {
