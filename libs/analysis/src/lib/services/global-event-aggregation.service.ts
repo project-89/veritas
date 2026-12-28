@@ -70,6 +70,21 @@ export interface RegisteredSignalSource {
   available?: boolean;
 }
 
+interface ParsedPluginRegistration {
+  pluginId: string;
+  name: string;
+  kind: string;
+  namespaceBase: string;
+  intervalMs: number;
+  initialDelayMs: number;
+  fetchTimeoutMs: number;
+  windowHours: number;
+  keywords: string[];
+  availableFn?: () => boolean;
+  normalizeFn?: (signal: ExternalSignal) => GlobalEvent | null;
+  fetchSignalsFn: SignalAdapter['fetchSignals'];
+}
+
 const CORE_EVENT_CATEGORY_SET = new Set<EventCategory>(CORE_EVENT_CATEGORIES);
 
 export interface RssFeedEntry {
@@ -458,9 +473,19 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
     }
     this.pluginNamespaceKeys.clear();
     const seenBaseCounts = new Map<string, number>();
-    this.pluginSignalAdapters.forEach((reg, index) => {
+    const adapters = Array.isArray(this.pluginSignalAdapters) ? this.pluginSignalAdapters : [];
+    for (let index = 0; index < adapters.length; index++) {
+      let reg: PluginSignalAdapterRegistration;
+      try {
+        reg = adapters[index] as PluginSignalAdapterRegistration;
+      } catch (err) {
+        this.logger.warn(
+          `Skipping malformed plugin signal registration at index ${index}: ${formatUnknownError(err)}`,
+        );
+        continue;
+      }
       const parsed = this.parsePluginRegistration(reg, index);
-      if (!parsed) return;
+      if (!parsed) continue;
       const baseKey = parsed.namespaceBase;
       const count = (seenBaseCounts.get(baseKey) ?? 0) + 1;
       seenBaseCounts.set(baseKey, count);
@@ -471,12 +496,7 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
       }
       this.pluginNamespaceKeys.set(index, count === 1 ? baseKey : `${baseKey}#${count}`);
 
-      const intervalMs = resolvePluginIntervalMs(reg.intervalMinutes);
-      const initialDelayMs = resolvePluginInitialDelayMs(
-        reg.initialDelayMs,
-        60_000 + index * 5_000,
-      );
-      const initialAvailable = this.isPluginAdapterAvailable(reg);
+      const initialAvailable = this.isPluginAdapterAvailable(parsed);
       this.pluginAvailabilityState.set(index, initialAvailable);
       if (!initialAvailable) {
         this.logger.log(
@@ -487,15 +507,15 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
         if (this.destroyed) return;
         const handle = setTimeout(() => {
           this.pluginPollTimeouts.delete(index);
-          void this.pollPluginAdapter(reg, index, parsed).finally(() => {
-            scheduleNext(intervalMs);
+          void this.pollPluginAdapter(parsed, index).finally(() => {
+            scheduleNext(parsed.intervalMs);
           });
         }, delayMs);
         handle.unref?.();
         this.pluginPollTimeouts.set(index, handle);
       };
-      scheduleNext(initialDelayMs);
-    });
+      scheduleNext(parsed.initialDelayMs);
+    }
   }
 
   /**
@@ -504,24 +524,31 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
    */
   getRegisteredSignalSources(): RegisteredSignalSource[] {
     const pluginSources: RegisteredSignalSource[] = [];
-    this.pluginSignalAdapters.forEach((reg, index) => {
+    const adapters = Array.isArray(this.pluginSignalAdapters) ? this.pluginSignalAdapters : [];
+    for (let index = 0; index < adapters.length; index++) {
+      let reg: PluginSignalAdapterRegistration;
+      try {
+        reg = adapters[index] as PluginSignalAdapterRegistration;
+      } catch {
+        continue;
+      }
       const parsed = this.parsePluginRegistration(reg, index, true);
-      if (!parsed) return;
+      if (!parsed) continue;
       pluginSources.push({
         name: parsed.name,
         kind: parsed.kind,
-        intervalMinutes: resolvePluginIntervalMs(reg.intervalMinutes) / 60_000,
+        intervalMinutes: parsed.intervalMs / 60_000,
         pluginId: parsed.pluginId,
-        available: this.isPluginAdapterAvailable(reg),
+        available: this.isPluginAdapterAvailable(parsed),
       });
-    });
+    }
     return [...GLOBAL_EVENT_SIGNAL_SOURCES, ...pluginSources];
   }
 
-  private isPluginAdapterAvailable(reg: PluginSignalAdapterRegistration): boolean {
-    if (!reg.available) return true;
+  private isPluginAdapterAvailable(parsed: ParsedPluginRegistration): boolean {
+    if (!parsed.availableFn) return true;
     try {
-      return Boolean(reg.available());
+      return Boolean(parsed.availableFn());
     } catch {
       return false;
     }
@@ -531,7 +558,7 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
     reg: PluginSignalAdapterRegistration,
     index: number,
     silent = false,
-  ): { pluginId: string; name: string; kind: string; namespaceBase: string } | null {
+  ): ParsedPluginRegistration | null {
     try {
       if (!reg || typeof reg !== 'object') {
         if (!silent) {
@@ -558,7 +585,8 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
         }
         return null;
       }
-      if (!reg.adapter || typeof reg.adapter !== 'object' || typeof reg.adapter.fetchSignals !== 'function') {
+      const adapter = reg.adapter;
+      if (!adapter || typeof adapter !== 'object' || typeof adapter.fetchSignals !== 'function') {
         if (!silent) {
           this.logger.warn(
             `Skipping malformed plugin signal registration "${pluginId}" at index ${index} (missing adapter.fetchSignals())`,
@@ -566,15 +594,59 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
         }
         return null;
       }
+      const rawAvailable = reg.available;
+      if (rawAvailable !== undefined && typeof rawAvailable !== 'function') {
+        if (!silent) {
+          this.logger.warn(
+            `Skipping malformed plugin signal registration "${pluginId}" at index ${index} (available must be a function)`,
+          );
+        }
+        return null;
+      }
+      const rawNormalize = reg.normalize;
+      if (rawNormalize !== undefined && typeof rawNormalize !== 'function') {
+        if (!silent) {
+          this.logger.warn(
+            `Skipping malformed plugin signal registration "${pluginId}" at index ${index} (normalize must be a function)`,
+          );
+        }
+        return null;
+      }
       const regName = typeof reg.name === 'string' && reg.name.trim() ? reg.name.trim() : '';
       const adapterName =
-        typeof reg.adapter.name === 'string' && reg.adapter.name.trim()
-          ? reg.adapter.name.trim()
-          : '';
+        typeof adapter.name === 'string' && adapter.name.trim() ? adapter.name.trim() : '';
       const name = regName || adapterName || 'adapter';
       const kind = typeof reg.kind === 'string' && reg.kind.trim() ? reg.kind.trim() : 'plugin';
       const namespaceBase = `${encodeURIComponent(pluginId)}:${encodeURIComponent(name)}`;
-      return { pluginId, name, kind, namespaceBase };
+      const intervalMs = resolvePluginIntervalMs(reg.intervalMinutes);
+      const initialDelayMs = resolvePluginInitialDelayMs(
+        reg.initialDelayMs,
+        60_000 + index * 5_000,
+      );
+      const fetchTimeoutMs = resolvePluginFetchTimeoutMs(reg.fetchTimeoutMs);
+      const rawWindowHours = reg.windowHours;
+      const windowHours =
+        typeof rawWindowHours === 'number' && Number.isFinite(rawWindowHours) && rawWindowHours > 0
+          ? rawWindowHours
+          : 6;
+      const rawKeywords = reg.keywords;
+      const keywords = Array.isArray(rawKeywords)
+        ? rawKeywords.filter((k): k is string => typeof k === 'string')
+        : [];
+      return {
+        pluginId,
+        name,
+        kind,
+        namespaceBase,
+        intervalMs,
+        initialDelayMs,
+        fetchTimeoutMs,
+        windowHours,
+        keywords,
+        availableFn: rawAvailable ? rawAvailable.bind(reg) : undefined,
+        normalizeFn: rawNormalize ? rawNormalize.bind(reg) : undefined,
+        fetchSignalsFn: adapter.fetchSignals.bind(adapter),
+      };
     } catch (err) {
       if (!silent) {
         this.logger.warn(
@@ -586,12 +658,11 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
   }
 
   private async pollPluginAdapter(
-    reg: PluginSignalAdapterRegistration,
+    parsed: ParsedPluginRegistration,
     index: number,
-    parsed: { pluginId: string; name: string; kind: string; namespaceBase: string },
   ): Promise<void> {
     if (this.destroyed || this.pluginInFlight.has(index)) return;
-    const available = this.isPluginAdapterAvailable(reg);
+    const available = this.isPluginAdapterAvailable(parsed);
     const prevAvailable = this.pluginAvailabilityState.get(index);
     if (prevAvailable !== available) {
       this.pluginAvailabilityState.set(index, available);
@@ -603,20 +674,16 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
     }
     if (!available) return;
 
-    const timeoutMs = resolvePluginFetchTimeoutMs(reg.fetchTimeoutMs);
+    const timeoutMs = parsed.fetchTimeoutMs;
     const abortController = new AbortController();
     this.pluginAbortControllers.add(abortController);
     this.pluginInFlight.add(index);
     try {
       const now = new Date();
-      const windowHours =
-        Number.isFinite(reg.windowHours) && (reg.windowHours ?? 0) > 0
-          ? (reg.windowHours as number)
-          : 6;
       const fetchPromise = Promise.resolve().then(() =>
-        reg.adapter.fetchSignals({
-          keywords: reg.keywords ?? [],
-          startDate: new Date(now.getTime() - windowHours * 60 * 60 * 1000).toISOString(),
+        parsed.fetchSignalsFn({
+          keywords: [...parsed.keywords],
+          startDate: new Date(now.getTime() - parsed.windowHours * 60 * 60 * 1000).toISOString(),
           endDate: now.toISOString(),
           signal: abortController.signal,
         }),
@@ -653,21 +720,22 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
       const validEvents: GlobalEvent[] = [];
       let droppedCount = 0;
 
-      for (const signal of signals) {
+      for (let i = 0; i < signals.length; i++) {
         if (this.destroyed) return;
-        if (!signal || typeof signal !== 'object') {
-          droppedCount += 1;
-          continue;
-        }
         try {
-          const candidate = reg.normalize
-            ? reg.normalize(signal)
-            : this.normalizePluginSignal(reg, signal);
+          const signal = signals[i];
+          if (!signal || typeof signal !== 'object') {
+            droppedCount += 1;
+            continue;
+          }
+          const candidate = parsed.normalizeFn
+            ? parsed.normalizeFn(signal)
+            : this.normalizePluginSignal(parsed, signal);
           if (candidate == null) {
             droppedCount += 1;
             continue;
           }
-          const validated = this.validateAndNamespacePluginEvent(reg, candidate, index, parsed);
+          const validated = this.validateAndNamespacePluginEvent(parsed, candidate, index);
           if (!validated) {
             droppedCount += 1;
             continue;
@@ -717,7 +785,7 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
   }
 
   private normalizePluginSignal(
-    reg: PluginSignalAdapterRegistration,
+    parsed: ParsedPluginRegistration,
     signal: ExternalSignal,
   ): GlobalEvent | null {
     if (!signal || typeof signal !== 'object') return null;
@@ -762,11 +830,12 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
       `${Math.abs(lat).toFixed(1)}°${lat >= 0 ? 'N' : 'S'} ${Math.abs(lng).toFixed(1)}°${lng >= 0 ? 'E' : 'W'}`;
     return {
       id: typeof signal.id === 'string' ? signal.id : '',
-      source: typeof signal.source === 'string' && signal.source.trim() ? signal.source : reg.name,
+      source:
+        typeof signal.source === 'string' && signal.source.trim() ? signal.source : parsed.name,
       category,
       severity: this.magnitudeSeverity(magnitude),
       title,
-      description: this.getEventDescription(description, title, reg.name),
+      description: this.getEventDescription(description, title, parsed.name),
       timestamp: typeof signal.timestamp === 'string' ? signal.timestamp : '',
       location: { lat, lng, label },
       magnitude,
@@ -779,10 +848,9 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
   }
 
   private validateAndNamespacePluginEvent(
-    reg: PluginSignalAdapterRegistration,
+    parsed: ParsedPluginRegistration,
     event: GlobalEvent,
     index: number,
-    parsed: { pluginId: string; name: string; kind: string; namespaceBase: string },
   ): GlobalEvent | null {
     if (!event || typeof event !== 'object') return null;
     if (typeof event.id !== 'string' || !event.id.trim()) return null;
@@ -814,7 +882,7 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
     }
 
     const source =
-      typeof event.source === 'string' && event.source.trim() ? event.source.trim() : reg.name;
+      typeof event.source === 'string' && event.source.trim() ? event.source.trim() : parsed.name;
     const title = event.title.trim();
     const description = this.getEventDescription(
       typeof event.description === 'string' ? event.description : undefined,
@@ -851,15 +919,22 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
       event.metadata && typeof event.metadata === 'object' && !Array.isArray(event.metadata)
         ? event.metadata
         : {};
-    let serializedMeta: Record<string, unknown>;
+    let parsedMeta: unknown;
     try {
-      serializedMeta = JSON.parse(JSON.stringify(existingMeta)) as Record<string, unknown>;
+      parsedMeta = JSON.parse(JSON.stringify(existingMeta));
     } catch (err) {
       this.logger.warn(
         `Plugin signal metadata is not JSON-serializable (${parsed.pluginId}/${parsed.name}, id=${rawId}): ${formatUnknownError(err)}`,
       );
       return null;
     }
+    if (!parsedMeta || typeof parsedMeta !== 'object' || Array.isArray(parsedMeta)) {
+      this.logger.warn(
+        `Plugin signal metadata must serialize to a JSON object (${parsed.pluginId}/${parsed.name}, id=${rawId})`,
+      );
+      return null;
+    }
+    const serializedMeta = parsedMeta as Record<string, unknown>;
     const incomingSourceEventId = serializedMeta['sourceEventId'];
     const metadata: Record<string, unknown> = {
       ...serializedMeta,
@@ -871,7 +946,6 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
     };
 
     const result: GlobalEvent = {
-      ...event,
       id: namespacedId,
       source,
       category: event.category as EventCategory,

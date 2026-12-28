@@ -95,71 +95,93 @@ export class CapabilitiesController {
       ? this.pluginCapabilityProviders
       : [];
 
-    const results = await Promise.all(
-      providers.map(async (provider, index) => {
-        let pluginId = `unknown-plugin-${index}`;
-        let getCapabilitiesFn: VeritasPluginCapabilityProvider['getCapabilities'];
-        try {
-          if (
-            provider &&
-            typeof provider === 'object' &&
-            typeof provider.pluginId === 'string' &&
-            provider.pluginId.trim()
-          ) {
-            pluginId = provider.pluginId.trim();
-          }
-          if (
-            !provider ||
-            typeof provider !== 'object' ||
-            typeof provider.getCapabilities !== 'function'
-          ) {
+    const providerTasks: Array<
+      Promise<
+        | { kind: 'ok'; pluginId: string; raw: VeritasPluginCapabilityEntry | VeritasPluginCapabilityEntry[] }
+        | { kind: 'error'; pluginId: string; detail: string }
+      >
+    > = [];
+    for (let index = 0; index < providers.length; index++) {
+      let provider: VeritasPluginCapabilityProvider;
+      try {
+        provider = providers[index] as VeritasPluginCapabilityProvider;
+      } catch (err) {
+        const pluginId = `unknown-plugin-${index}`;
+        this.logger.warn(
+          `Capability provider "${pluginId}" failed during array access: ${formatUnknownError(err)}`,
+        );
+        providerTasks.push(
+          Promise.resolve({ kind: 'error' as const, pluginId, detail: 'Capability check failed' }),
+        );
+        continue;
+      }
+      providerTasks.push(
+        (async () => {
+          let pluginId = `unknown-plugin-${index}`;
+          let getCapabilitiesFn: VeritasPluginCapabilityProvider['getCapabilities'];
+          try {
+            if (
+              provider &&
+              typeof provider === 'object' &&
+              typeof provider.pluginId === 'string' &&
+              provider.pluginId.trim()
+            ) {
+              pluginId = provider.pluginId.trim();
+            }
+            if (
+              !provider ||
+              typeof provider !== 'object' ||
+              typeof provider.getCapabilities !== 'function'
+            ) {
+              this.logger.warn(
+                `Capability provider "${pluginId}" is invalid (expected object with getCapabilities())`,
+              );
+              return { kind: 'error' as const, pluginId, detail: 'Capability check failed' };
+            }
+            getCapabilitiesFn = provider.getCapabilities.bind(provider);
+          } catch (err) {
             this.logger.warn(
-              `Capability provider "${pluginId}" is invalid (expected object with getCapabilities())`,
+              `Capability provider "${pluginId}" failed during inspection: ${formatUnknownError(err)}`,
             );
             return { kind: 'error' as const, pluginId, detail: 'Capability check failed' };
           }
-          getCapabilitiesFn = provider.getCapabilities.bind(provider);
-        } catch (err) {
-          this.logger.warn(
-            `Capability provider "${pluginId}" failed during inspection: ${formatUnknownError(err)}`,
-          );
-          return { kind: 'error' as const, pluginId, detail: 'Capability check failed' };
-        }
 
-        const invoke = Promise.resolve().then(() => getCapabilitiesFn());
-        invoke.catch(() => undefined);
-        let timer: ReturnType<typeof setTimeout> | undefined;
-        try {
-          const timeoutPromise = new Promise<never>((_, reject) => {
-            timer = setTimeout(() => reject(new CapabilityTimeoutError()), timeoutMs);
-            timer.unref?.();
-          });
-          const raw = await Promise.race([invoke, timeoutPromise]);
-          return { kind: 'ok' as const, pluginId, raw };
-        } catch (err) {
-          if (err instanceof CapabilityTimeoutError) {
+          const invoke = Promise.resolve().then(() => getCapabilitiesFn());
+          invoke.catch(() => undefined);
+          let timer: ReturnType<typeof setTimeout> | undefined;
+          try {
+            const timeoutPromise = new Promise<never>((_, reject) => {
+              timer = setTimeout(() => reject(new CapabilityTimeoutError()), timeoutMs);
+              timer.unref?.();
+            });
+            const raw = await Promise.race([invoke, timeoutPromise]);
+            return { kind: 'ok' as const, pluginId, raw };
+          } catch (err) {
+            if (err instanceof CapabilityTimeoutError) {
+              this.logger.warn(
+                `Capability provider "${pluginId}" timed out after ${timeoutMs}ms`,
+              );
+              return {
+                kind: 'error' as const,
+                pluginId,
+                detail: 'Capability check timed out',
+              };
+            }
             this.logger.warn(
-              `Capability provider "${pluginId}" timed out after ${timeoutMs}ms`,
+              `Capability provider "${pluginId}" failed: ${formatUnknownError(err)}`,
             );
             return {
               kind: 'error' as const,
               pluginId,
-              detail: 'Capability check timed out',
+              detail: 'Capability check failed',
             };
+          } finally {
+            if (timer) clearTimeout(timer);
           }
-          this.logger.warn(
-            `Capability provider "${pluginId}" failed: ${formatUnknownError(err)}`,
-          );
-          return {
-            kind: 'error' as const,
-            pluginId,
-            detail: 'Capability check failed',
-          };
-        } finally {
-          if (timer) clearTimeout(timer);
-        }
-      }),
-    );
+        })(),
+      );
+    }
+    const results = await Promise.all(providerTasks);
 
     const pluginMap = new Map<string, VeritasPluginCapabilityEntry>();
     const recordError = (pluginId: string, detail: string) => {
@@ -244,11 +266,32 @@ export class CapabilitiesController {
       }
 
       if (Array.isArray(result.raw)) {
-        if (result.raw.length === 0) continue;
+        let rawLength: number;
+        try {
+          rawLength = result.raw.length;
+        } catch (err) {
+          this.logger.warn(
+            `Capability entry array for "${result.pluginId}" failed during inspection: ${formatUnknownError(err)}`,
+          );
+          recordError(result.pluginId, 'Capability payload not JSON-serializable');
+          continue;
+        }
+        if (rawLength === 0) continue;
         let validCount = 0;
         let errorCount = 0;
         let invalidCount = 0;
-        for (const entry of result.raw) {
+        for (let i = 0; i < rawLength; i++) {
+          let entry: VeritasPluginCapabilityEntry;
+          try {
+            entry = result.raw[i] as VeritasPluginCapabilityEntry;
+          } catch (err) {
+            this.logger.warn(
+              `Capability entry [${i}] for "${result.pluginId}" threw during access: ${formatUnknownError(err)}`,
+            );
+            recordError(result.pluginId, 'Capability payload not JSON-serializable');
+            errorCount += 1;
+            continue;
+          }
           const outcome = serializeAndStore(result.pluginId, entry);
           if (outcome === 'ok') validCount += 1;
           else if (outcome === 'unserializable') errorCount += 1;
