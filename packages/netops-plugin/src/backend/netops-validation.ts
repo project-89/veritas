@@ -8,8 +8,9 @@ const MAX_ASN = 4_294_967_295;
 const DOMAIN_LABEL_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
 const IPV4_RE = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/;
 const ASN_TOKEN_RE = /\bAS(\d{1,10})\b/gi;
+const MAX_EXTRACT_CHARS = 65_536;
 const IPV4_TOKEN_RE = /\b(?:\d{1,3}\.){3}\d{1,3}\b/g;
-const HOST_CANDIDATE_RE = /[a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)+/g;
+const TOKEN_RUN_RE = /[a-zA-Z0-9._-]+/g;
 const URL_TOKEN_RE = /https?:\/\/[^\s"'<>)\]]+/gi;
 
 /**
@@ -280,7 +281,8 @@ export function extractNetOpsTargets(
   const countryCodes = new Set<string>();
 
   const parts = [claim, ...entities].filter((s): s is string => typeof s === 'string' && s.trim().length > 0);
-  const haystack = parts.join(' ');
+  const rawHaystack = parts.join(' ');
+  const haystack = rawHaystack.length > MAX_EXTRACT_CHARS ? rawHaystack.slice(0, MAX_EXTRACT_CHARS) : rawHaystack;
 
   for (const match of haystack.matchAll(ASN_TOKEN_RE)) {
     const asn = normalizeAsn(match[1]);
@@ -313,36 +315,36 @@ export function extractNetOpsTargets(
     if (entityDomain) domains.add(entityDomain);
   }
 
-  // Mask explicit URLs before bare-text domain matching so URL hostnames keep fromUrl: true.
-  let remainingText = haystack;
-  for (const match of haystack.matchAll(URL_TOKEN_RE)) {
-    const cleaned = match[0].replace(/[.,)]+$/, '');
+  // Mask explicit URLs in one linear pass so URL hostnames keep fromUrl: true.
+  const withoutUrls = haystack.replace(URL_TOKEN_RE, (rawUrl) => {
+    const cleaned = rawUrl.replace(/[.,)]+$/, '');
     const normalized = normalizeDomain(cleaned, { fromUrl: true });
     if (normalized) domains.add(normalized);
-    remainingText = remainingText.replace(match[0], ' ');
-  }
+    return ' ';
+  });
 
-  for (const match of remainingText.matchAll(HOST_CANDIDATE_RE)) {
-    const rawToken = match[0];
-    if (!rawToken || rawToken.length > 253) continue;
-    const startIdx = match.index ?? 0;
-    const endIdx = startIdx + rawToken.length;
-    const prev = startIdx > 0 ? remainingText[startIdx - 1] ?? '' : '';
-    const next = endIdx < remainingText.length ? remainingText[endIdx] ?? '' : '';
-    if (/[a-zA-Z0-9_.-]/.test(prev) || /[a-zA-Z0-9_-]/.test(next)) {
-      continue;
+  // Consume each candidate token run once (O(n), zero backtracking) and strip valid domains
+  // before free-text country scanning (so e.g. bbc.co.uk does not inject GB).
+  const withoutDomains = withoutUrls.replace(TOKEN_RUN_RE, (rawRun) => {
+    const trimmedRun = rawRun.replace(/^\.+|\.+$/g, '');
+    if (!trimmedRun || trimmedRun.length > 253 || !trimmedRun.includes('.') || trimmedRun.includes('_')) {
+      return rawRun;
     }
-    const lastDot = rawToken.lastIndexOf('.');
-    const rawTld = lastDot >= 0 ? rawToken.slice(lastDot + 1) : '';
+    const lastDot = trimmedRun.lastIndexOf('.');
+    const rawTld = lastDot >= 0 ? trimmedRun.slice(lastDot + 1) : '';
     const isPunycodeTld = /^xn--[a-z0-9-]{2,59}$/i.test(rawTld);
     if (!rawTld || (!isPunycodeTld && rawTld !== rawTld.toLowerCase() && rawTld !== rawTld.toUpperCase())) {
-      continue;
+      return rawRun;
     }
-    const normalized = normalizeDomain(rawToken, { fromUrl: false });
-    if (normalized) domains.add(normalized);
-  }
+    const normalized = normalizeDomain(trimmedRun, { fromUrl: false });
+    if (normalized) {
+      domains.add(normalized);
+      return ' ';
+    }
+    return rawRun;
+  });
 
-  for (const code of extractMentionedCountryCodes(haystack)) {
+  for (const code of extractMentionedCountryCodes(withoutDomains)) {
     countryCodes.add(code);
   }
 

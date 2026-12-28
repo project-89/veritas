@@ -828,55 +828,105 @@ Rules:
     return result;
   }
 
+  private isOppositeStance(
+    side: 'supporting' | 'contradicting',
+    stance?: RetrievedSnippet['stance'],
+  ): boolean {
+    return side === 'supporting' ? stance === 'contradicts' : stance === 'supports';
+  }
+
+  private sourcesMatch(citedSource: string, snippetSource: string): boolean {
+    const a = this.normalizeForGrounding(citedSource);
+    const b = this.normalizeForGrounding(snippetSource);
+    if (!a || !b) return false;
+    return a === b || b.startsWith(a) || a.startsWith(b) || b.includes(a) || a.includes(b);
+  }
+
   private checkAndLogGrounding(
     item: EvidenceItem,
     side: 'supporting' | 'contradicting',
     sentSnippets: RetrievedSnippet[],
   ): boolean {
-    const eligibleTexts = sentSnippets
-      .filter((s) =>
-        side === 'supporting' ? s.stance !== 'contradicts' : s.stance !== 'supports',
-      )
-      .map((s) => s.text);
-    const grounded = this.isExcerptGrounded(item.excerpt, eligibleTexts);
-    if (!grounded) {
-      this.logger.debug(
-        `Dropping ungrounded ${side} citation from "${item.source}": excerpt not found in eligible retrieved evidence ("${item.excerpt.slice(0, 100)}")`,
-      );
+    const normalizedExcerpt = this.normalizeForGrounding(item.excerpt);
+    if (normalizedExcerpt.length === 0) {
+      this.logger.debug(`Dropping empty ${side} citation from "${item.source}"`);
+      return false;
     }
-    return grounded;
-  }
 
-  /**
-   * An excerpt is grounded if, after whitespace/case/punctuation
-   * normalization, it occurs verbatim inside one of the snippets sent to the
-   * LLM — or if a single snippet contains >= GROUNDING_OVERLAP_THRESHOLD of
-   * its content tokens (tolerates minor elision, not fabrication).
-   */
-  private isExcerptGrounded(excerpt: string, sentSnippets: string[]): boolean {
-    const normalizedExcerpt = this.normalizeForGrounding(excerpt);
-    if (normalizedExcerpt.length === 0) return false;
-
-    const excerptTokens = new Set(this.tokenize(excerpt));
+    const excerptTokens = new Set(this.tokenize(item.excerpt));
+    const matches: Array<{
+      snippet: RetrievedSnippet;
+      verbatim: boolean;
+      overlap: number;
+      sourceMatches: boolean;
+    }> = [];
 
     for (const snippet of sentSnippets) {
-      if (this.normalizeForGrounding(snippet).includes(normalizedExcerpt)) {
-        return true;
-      }
-
-      if (excerptTokens.size > 0) {
-        const snippetTokens = new Set(this.tokenize(snippet));
+      const verbatim = this.normalizeForGrounding(snippet.text).includes(normalizedExcerpt);
+      let overlap = verbatim ? 1 : 0;
+      if (!verbatim && excerptTokens.size > 0) {
+        const snippetTokens = new Set(this.tokenize(snippet.text));
         let shared = 0;
         for (const token of excerptTokens) {
           if (snippetTokens.has(token)) shared++;
         }
-        if (shared / excerptTokens.size >= GROUNDING_OVERLAP_THRESHOLD) {
-          return true;
-        }
+        overlap = shared / excerptTokens.size;
+      }
+      if (verbatim || (excerptTokens.size > 0 && overlap >= GROUNDING_OVERLAP_THRESHOLD)) {
+        matches.push({
+          snippet,
+          verbatim,
+          overlap,
+          sourceMatches: this.sourcesMatch(item.source, snippet.source),
+        });
       }
     }
 
-    return false;
+    if (matches.length === 0) {
+      this.logger.debug(
+        `Dropping ungrounded ${side} citation from "${item.source}": excerpt not found in retrieved evidence ("${item.excerpt.slice(0, 100)}")`,
+      );
+      return false;
+    }
+
+    // Match against ALL snippets first (verbatim precedence, then source attribution,
+    // then highest lexical overlap) so an opposite-stance quote cannot slip through via
+    // fuzzy overlap with a neutral sibling snippet.
+    const verbatimMatches = matches.filter((m) => m.verbatim);
+    if (verbatimMatches.length > 0) {
+      const sourceVerbatim = verbatimMatches.filter((m) => m.sourceMatches);
+      const best = sourceVerbatim.length > 0 ? sourceVerbatim : verbatimMatches;
+      if (best.some((m) => this.isOppositeStance(side, m.snippet.stance))) {
+        this.logger.debug(
+          `Dropping opposite-stance ${side} citation from "${item.source}": matched snippet contradicts requested side`,
+        );
+        return false;
+      }
+      return true;
+    }
+
+    const sourceMatches = matches.filter((m) => m.sourceMatches);
+    if (sourceMatches.length > 0) {
+      const bestOverlap = Math.max(...sourceMatches.map((m) => m.overlap));
+      const best = sourceMatches.filter((m) => m.overlap >= bestOverlap - 1e-9);
+      if (best.some((m) => this.isOppositeStance(side, m.snippet.stance))) {
+        this.logger.debug(
+          `Dropping opposite-stance ${side} citation from "${item.source}": attributed snippet contradicts requested side`,
+        );
+        return false;
+      }
+      return true;
+    }
+
+    const bestOverlap = Math.max(...matches.map((m) => m.overlap));
+    const best = matches.filter((m) => m.overlap >= bestOverlap - 1e-9);
+    if (best.some((m) => this.isOppositeStance(side, m.snippet.stance))) {
+      this.logger.debug(
+        `Dropping opposite-stance ${side} citation from "${item.source}": best matching snippet contradicts requested side`,
+      );
+      return false;
+    }
+    return true;
   }
 
   /** Lowercase, strip punctuation, collapse whitespace. */

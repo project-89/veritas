@@ -429,6 +429,11 @@ export class InfraPivotEvidenceAdapter implements EvidenceAdapter {
         cacheTtlMs: PIVOT_CACHE_TTL_MS,
         maxRedirects: 3,
         signal,
+        validate: (p) => {
+          if (!p || typeof p !== 'object' || Array.isArray(p)) {
+            throw new NetOpsHttpError('RDAP returned non-object JSON payload', 200, 'rdap');
+          }
+        },
       }),
     ]);
 
@@ -536,6 +541,11 @@ export class InfraPivotEvidenceAdapter implements EvidenceAdapter {
         cacheTtlMs: PIVOT_CACHE_TTL_MS,
         maxRedirects: 3,
         signal,
+        validate: (p) => {
+          if (!p || typeof p !== 'object' || Array.isArray(p)) {
+            throw new NetOpsHttpError('RDAP returned non-object JSON payload', 200, 'rdap');
+          }
+        },
       }),
     ]);
 
@@ -648,6 +658,11 @@ export class InfraPivotEvidenceAdapter implements EvidenceAdapter {
         cacheTtlMs: PIVOT_CACHE_TTL_MS,
         maxRedirects: 3,
         signal,
+        validate: (p) => {
+          if (!p || typeof p !== 'object' || Array.isArray(p)) {
+            throw new NetOpsHttpError('RDAP returned non-object JSON payload', 200, 'rdap');
+          }
+        },
       }),
     ]);
 

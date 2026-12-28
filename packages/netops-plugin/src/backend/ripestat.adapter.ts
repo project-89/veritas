@@ -6,7 +6,7 @@ import type {
   SignalAdapter,
 } from '@veritas/analysis';
 import type { TelemetryProvenance } from '@veritas/shared/types';
-import { resolveCountryCentroid } from './country-centroids';
+import { getCountryNamesForCode, resolveCountryCentroid } from './country-centroids';
 import type { NetOpsAdapterHealth } from './ioda.adapter';
 import { isAbortError, NetOpsHttpClient, NetOpsHttpError } from './netops-http';
 import { extractNetOpsTargets } from './netops-validation';
@@ -22,36 +22,38 @@ const DEFAULT_ASN_DROP_THRESHOLD_PCT = 10;
 const RIPESTAT_POLL_BUDGET_MS = 38_000;
 
 const COUNTRY_OUTAGE_CLAIM_RE =
-  /\b(internet\s+(?:outage|blackout|shutdown|disruption|cut\s*off)|bgp\s+(?:drop|outage|withdrawal|route\s+leak|hijack)|routing\s+(?:drop|outage|disruption)|network\s+(?:outage|blackout|shutdown)|connectivity\s+(?:outage|blackout|drop|loss)|country[- ]wide\s+(?:outage|blackout|shutdown)|nationwide\s+(?:outage|blackout|shutdown))\b/i;
+  /\b(internet\s+(?:outages?|blackouts?|shutdowns?|disruptions?|cut\s*off)|bgp\s+(?:drops?|outages?|withdrawals?|route\s+leaks?|hijacks?)|routing\s+(?:drops?|outages?|disruptions?)|network\s+(?:outages?|blackouts?|shutdowns?)|connectivity\s+(?:outages?|blackouts?|drops?|losses?)|country[- ]wide\s+(?:outages?|blackouts?|shutdowns?)|nationwide\s+(?:outages?|blackouts?|shutdowns?))\b/i;
 
 const NEGATION_RE =
-  /\b(?:\w+n't|no|none|nothing|neither|nor|not|without|never|deny|denied|denies|refutes?|false(?:\s+alarm)?|fake|hoax|rumou?rs?|rumou?red|debunked|unconfirmed|resolved|restored|recovered|recovery|ended|ends|over|lifted|back\s+(?:online|up)|averted|avoided|prevented|unlikely|cannot|no\s+evidence\s+of)\b/i;
+  /\b(?:\w+n't|isnt|arent|wasnt|werent|hasnt|havent|hadnt|doesnt|dont|didnt|wont|wouldnt|couldnt|cant|shouldnt|mustnt|no|none|nothing|neither|nor|not|without|never|deny|denied|denies|refutes?|reject(?:s|ed|ing)?|dismiss(?:es|ed|ing)?|disput(?:e|es|ed|ing)|ruled\s+out|rules?\s+out|false(?:\s+alarm)?|untrue|fake|hoax|myth|rumou?rs?|rumou?red|debunked|unconfirmed|resolved|restored|recovered|recovery|fixed|stopped|ended|ends|over|lifted|back\s+(?:online|up)|averted|avoided|prevented|unlikely|cannot|no\s+evidence\s+of)\b/i;
 
 const QUESTION_RE =
   /\?|^\s*(?:is|are|was|were|did|do|does|has|have|had|will|would|could|can|may|might|whether)\b/i;
 
 const SPECULATIVE_RE =
-  /\b(?:might|may|could|would|will|should|potential(?:ly)?|risk(?:s|ing)?\s+of|at\s+risk\s+of|threat(?:s|en(?:s|ed|ing)?)?|warn(?:s|ed|ing)?\s+(?:of|about)|fear(?:s|ed|ing)?\s+(?:of|a|an)|imminent|looming|planned|propos(?:ed|ing)|consider(?:s|ing)|mull(?:s|ing)|weigh(?:s|ing)|prepar(?:es?|ing)\s+to|about\s+to|whether|hypothetical(?:ly)?|speculat(?:ion|ing|ed)|alleged(?:ly)?|likely\s+to|possible|possibly|expected\s+to|plans?\s+to|tomorrow|next\s+(?:week|month|year)|upcoming|soon|if)\b/i;
+  /\b(?:might|may|could|would|will|should|potential(?:ly)?|risk(?:s|ing)?|threat(?:s|en(?:s|ed|ing)?)?|warn(?:s|ed|ing)?|fear(?:s|ed|ing)?|imminent|looming|planned|plan(?:s|ned|ning)?|propos(?:e|es|ed|ing)|consider(?:s|ed|ing)|mull(?:s|ed|ing)|weigh(?:s|ed|ing)|prepar(?:e|es|ed|ing)(?:\s+(?:to|for))?|about\s+to|whether|hypothetical(?:ly)?|speculat(?:ion|ing|ed|es)|alleged(?:ly)?|likely|possible|possibly|expected|tomorrow|next\s+(?:week|month|year)|upcoming|soon|if)\b/i;
 
 const PAST_TENSE_RE =
   /\b(?:last\s+(?:week|month|year|night|monday|tuesday|wednesday|thursday|friday|saturday|sunday)|yesterday|ago|previously|formerly|earlier\s+(?:this|last)\s+(?:week|month|year)|in\s+(?:january|february|march|april|may|june|july|august|september|october|november|december)\s+(?:199\d|20[012]\d)|was|were|had|did|occurred|happened|suffered|experienced|endured|faced|imposed|ordered|struck|hit|lasted|ended|went\s+(?:down|offline|dark))\b/i;
 
-const PRESENT_AFFIRMATIVE_RE =
-  /\b(?:is|are|has|have|experiencing|suffering|facing|faces|undergoing|ongoing|underway|continues|continuing|active|currently|now|today|hits|strikes|affects|affecting|disrupts|disrupting|cuts?\s+off|shuts?\s+down|blocks?|blocking|confirmed|detected|observed|reported|in\s+progress)\b/i;
-
-const PAST_AFFIRMATIVE_RE =
-  /\b(?:was|were|had|suffered|experienced|endured|occurred|happened|hit|struck|imposed|ordered|went\s+(?:down|offline|dark))\b/i;
-
-const AFFIRMATIVE_OUTAGE_SCOPE_RE =
-  /\b(internet\s+(?:outage|blackout|shutdown)|bgp\s+(?:drop|outage|withdrawal)|network\s+(?:outage|blackout|shutdown)|nationwide\s+(?:outage|blackout|shutdown))\b/i;
+const OUTAGE_NOUN_PAT =
+  '(?:(?:major|widespread|massive|severe|total|complete|ongoing|current|nationwide|country[- ]wide)\\s+)*(?:internet\\s+(?:outages?|blackouts?|shutdowns?)|bgp\\s+(?:drops?|outages?|withdrawals?)|network\\s+(?:outages?|blackouts?|shutdowns?)|(?:nationwide|country[- ]wide)\\s+(?:outages?|blackouts?|shutdowns?))';
 
 const HISTORICAL_YEAR_RE = /\b(199\d|20[01]\d|202\d)\b/g;
+
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
 
 function normalizeClaimForStance(claim: string): string {
   return claim
     .normalize('NFKD')
     .replace(/[\u0300-\u036f]/g, '')
-    .replace(/[\u2018\u2019\u201A\u201B\u02BC\u2032`]/g, "'");
+    .replace(/[\u2018\u2019\u201A\u201B\u02BC\u2032`]/g, "'")
+    .toLowerCase()
+    .replace(/(?:^|\s)'+|'+(?=\s|$)/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
 }
 
 export interface RipeStatEnvelope<T> {
@@ -170,23 +172,64 @@ export function classifyCountryRoutingStance(
 ): EvidenceSource['stance'] {
   if (!health.isAnomaly) return 'neutral';
   const normalized = normalizeClaimForStance(claim);
-  if (!AFFIRMATIVE_OUTAGE_SCOPE_RE.test(normalized)) return 'neutral';
+  if (!normalized) return 'neutral';
   if (QUESTION_RE.test(normalized)) return 'neutral';
   if (NEGATION_RE.test(normalized)) return 'neutral';
   if (SPECULATIVE_RE.test(normalized)) return 'neutral';
-  if (!hasExplicitTimeRange) {
-    if (referencesHistoricalYear(normalized, nowMs) || PAST_TENSE_RE.test(normalized)) {
-      return 'neutral';
-    }
-    if (!PRESENT_AFFIRMATIVE_RE.test(normalized)) {
-      return 'neutral';
-    }
-    return 'supports';
-  }
-  if (!PRESENT_AFFIRMATIVE_RE.test(normalized) && !PAST_AFFIRMATIVE_RE.test(normalized)) {
+  if (!hasExplicitTimeRange && (referencesHistoricalYear(normalized, nowMs) || PAST_TENSE_RE.test(normalized))) {
     return 'neutral';
   }
-  return 'supports';
+
+  const countryNames = getCountryNamesForCode(health.countryCode);
+  if (countryNames.length === 0) return 'neutral';
+  const countryPat = countryNames.map(escapeRegExp).join('|');
+
+  const presentCountrySubjectRe = new RegExp(
+    `\\b(?:${countryPat})\\s+(?:is\\s+(?:currently\\s+)?(?:experiencing|suffering(?:\\s+from)?|undergoing|facing|under)|has|faces)(?:\\s+(?:an?|the))?\\s+${OUTAGE_NOUN_PAT}\\b`,
+    'i',
+  );
+  const presentPossessiveRe = new RegExp(
+    `\\b(?:${countryPat})(?:'s|-wide)?\\s+${OUTAGE_NOUN_PAT}\\s+(?:continues|is\\s+(?:currently\\s+)?(?:ongoing|underway|active|continuing|worsening))\\b`,
+    'i',
+  );
+  const presentThereIsRe = new RegExp(
+    `(?:^|[.;,]\\s*)there\\s+is\\s+(?:currently\\s+)?(?:an?\\s+)?${OUTAGE_NOUN_PAT}\\s+(?:in|across)\\s+(?:${countryPat})\\b`,
+    'i',
+  );
+  const presentLocatedOutageRe = new RegExp(
+    `(?:^|[.;,]\\s*)(?:an?\\s+|the\\s+)?${OUTAGE_NOUN_PAT}\\s+(?:(?:is\\s+(?:currently\\s+)?(?:ongoing|underway|occurring|happening|active|affecting)|has\\s+been\\s+(?:confirmed|detected|observed|reported)|(?:reported|confirmed|detected|observed))\\s+(?:in|across)\\s+(?:${countryPat})|(?:in|across)\\s+(?:${countryPat})\\s+(?:is\\s+(?:currently\\s+)?(?:ongoing|underway|active|continuing)|continues))\\b`,
+    'i',
+  );
+  const presentHitsCountryRe = new RegExp(
+    `\\b${OUTAGE_NOUN_PAT}\\s+(?:hits|strikes|affects|disrupts|cuts?\\s+off)\\s+(?:${countryPat})\\b`,
+    'i',
+  );
+
+  if (
+    presentCountrySubjectRe.test(normalized) ||
+    presentPossessiveRe.test(normalized) ||
+    presentThereIsRe.test(normalized) ||
+    presentLocatedOutageRe.test(normalized) ||
+    presentHitsCountryRe.test(normalized)
+  ) {
+    return 'supports';
+  }
+
+  if (hasExplicitTimeRange) {
+    const pastCountrySubjectRe = new RegExp(
+      `\\b(?:${countryPat})\\s+(?:experienced|suffered|had|endured|was\\s+(?:under|experiencing))\\s+(?:an?\\s+|the\\s+)?${OUTAGE_NOUN_PAT}\\b`,
+      'i',
+    );
+    const pastThereWasRe = new RegExp(
+      `(?:^|[.;,]\\s*)there\\s+was\\s+(?:an?\\s+)?${OUTAGE_NOUN_PAT}\\s+(?:in|across)\\s+(?:${countryPat})\\b`,
+      'i',
+    );
+    if (pastCountrySubjectRe.test(normalized) || pastThereWasRe.test(normalized)) {
+      return 'supports';
+    }
+  }
+
+  return 'neutral';
 }
 
 export function analyzeCountryRoutingHealth(
@@ -604,9 +647,15 @@ export class RipeStatEvidenceAdapter implements EvidenceAdapter {
         }
       }
 
-      const overview =
+      const rawOverview =
         overviewRes.status === 'fulfilled' && isRipeStatOk(overviewRes.value)
           ? overviewRes.value.data
+          : undefined;
+      const overview =
+        rawOverview &&
+        ((typeof rawOverview.holder === 'string' && rawOverview.holder.trim().length > 0) ||
+          typeof rawOverview.announced === 'boolean')
+          ? rawOverview
           : undefined;
       const countsOk = countsRes.status === 'fulfilled' && isRipeStatOk(countsRes.value);
       const v4Count =
@@ -631,7 +680,7 @@ export class RipeStatEvidenceAdapter implements EvidenceAdapter {
 
       const holder = overview?.holder?.trim() || 'Unknown holder';
       const announced = overview?.announced;
-      const degradedMode = !overview || totalPrefixCount === null;
+      const degradedMode = overviewFailed || countsFailed;
       const prefixClause =
         totalPrefixCount !== null
           ? `${totalPrefixCount} visible originating prefixes in RIPE RIS (v4=${v4Count ?? 0}, v6=${v6Count ?? 0})`

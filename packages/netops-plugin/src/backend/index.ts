@@ -10,7 +10,10 @@ const PLUGIN_ID = 'veritas.plugin.netops';
 
 const sharedHttp = new NetOpsHttpClient();
 
-export const iodaSignalAdapter = new IodaSignalAdapter({ http: sharedHttp });
+export const iodaSignalAdapter = new IodaSignalAdapter({
+  http: sharedHttp,
+  backgroundBackfill: true,
+});
 export const cloudflareRadarSignalAdapter = new CloudflareRadarSignalAdapter({ http: sharedHttp });
 export const ripeStatSignalAdapter = new RipeStatSignalAdapter({ http: sharedHttp });
 export const ripeStatEvidenceAdapter = new RipeStatEvidenceAdapter({ http: sharedHttp });
@@ -77,10 +80,21 @@ export function buildNetOpsCapabilities(): VeritasPluginCapabilityEntry[] {
       detail: iodaHealth.degraded
         ? `IODA degraded: ${iodaHealth.lastError ?? 'recent fetch failed'}`
         : iodaHealth.unlocatedCount && iodaHealth.unlocatedCount > 0
-          ? `Keyless regional and ASN outage alerts (${iodaHealth.unlocatedCount} unlocated active alert(s) omitted).`
-          : 'Keyless regional and ASN internet outage alerts.',
-      ...(iodaHealth.unlocatedCount !== undefined
-        ? { metadata: { unlocatedCount: iodaHealth.unlocatedCount } }
+          ? `Keyless regional and ASN outage alerts (${iodaHealth.unlocatedCount} unlocated active alert(s) omitted${iodaHealth.backfillPending ? ', ASN backfill in progress' : ''}).`
+          : iodaHealth.backfillPending
+            ? 'Keyless regional and ASN internet outage alerts (ASN backfill in progress).'
+            : 'Keyless regional and ASN internet outage alerts.',
+      ...(iodaHealth.unlocatedCount !== undefined || iodaHealth.backfillPending !== undefined
+        ? {
+            metadata: {
+              ...(iodaHealth.unlocatedCount !== undefined
+                ? { unlocatedCount: iodaHealth.unlocatedCount }
+                : {}),
+              ...(iodaHealth.backfillPending !== undefined
+                ? { backfillPending: iodaHealth.backfillPending }
+                : {}),
+            },
+          }
         : {}),
     },
     {

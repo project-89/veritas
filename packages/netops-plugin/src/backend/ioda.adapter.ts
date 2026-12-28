@@ -18,7 +18,9 @@ const IODA_PAGE_LIMIT = 500;
 const IODA_MAX_PAGES = 3;
 const MAX_ASN_COUNTRY_LOOKUPS = 25;
 const MAX_ASN_CACHE_ENTRIES = 2048;
-const ASN_ENRICHMENT_BUDGET_MS = 8_000;
+const ASN_ENRICHMENT_BUDGET_MS = 12_000;
+const ASN_ENRICHMENT_CONCURRENCY = 2;
+const MAX_BACKGROUND_BACKFILL = 60;
 const IODA_POLL_BUDGET_MS = 20_000;
 const IODA_RAW_REF = 'https://ioda.inetintel.cc.gatech.edu/';
 
@@ -59,6 +61,7 @@ export interface NetOpsAdapterHealth {
   lastError: string | null;
   lastSuccessAt: string | null;
   unlocatedCount?: number;
+  backfillPending?: boolean;
 }
 
 function resolveIodaLocation(
@@ -283,6 +286,8 @@ export interface IodaSignalAdapterOptions {
   maxAsnLookups?: number;
   enrichmentBudgetMs?: number;
   pollBudgetMs?: number;
+  backgroundBackfill?: boolean;
+  maxBackgroundBackfill?: number;
 }
 
 function validateIodaEnvelope(payload: IodaAlertsResponse): void {
@@ -316,12 +321,17 @@ export class IodaSignalAdapter implements SignalAdapter {
   private readonly maxAsnLookups: number;
   private readonly enrichmentBudgetMs: number;
   private readonly pollBudgetMs: number;
+  private readonly backgroundBackfill: boolean;
+  private readonly maxBackgroundBackfill: number;
   private readonly resolvedAsnCountries = new Map<string, { cc: string | null; expiresAt: number }>();
+  private backfillInFlight: Promise<void> | null = null;
+  private backfillAbort: AbortController | null = null;
   private health: NetOpsAdapterHealth = {
     degraded: false,
     lastError: null,
     lastSuccessAt: null,
     unlocatedCount: 0,
+    backfillPending: false,
   };
 
   constructor(options: IodaSignalAdapterOptions = {}) {
@@ -333,10 +343,17 @@ export class IodaSignalAdapter implements SignalAdapter {
     this.maxAsnLookups = options.maxAsnLookups ?? MAX_ASN_COUNTRY_LOOKUPS;
     this.enrichmentBudgetMs = options.enrichmentBudgetMs ?? ASN_ENRICHMENT_BUDGET_MS;
     this.pollBudgetMs = options.pollBudgetMs ?? IODA_POLL_BUDGET_MS;
+    this.backgroundBackfill = options.backgroundBackfill ?? false;
+    this.maxBackgroundBackfill = options.maxBackgroundBackfill ?? MAX_BACKGROUND_BACKFILL;
   }
 
   getHealth(): NetOpsAdapterHealth {
     return { ...this.health };
+  }
+
+  stopBackgroundBackfill(): void {
+    this.backfillAbort?.abort();
+    this.backfillAbort = null;
   }
 
   private getCachedAsnCountry(asn: string, nowMs: number): { hit: boolean; cc: string | null } {
@@ -351,7 +368,7 @@ export class IodaSignalAdapter implements SignalAdapter {
     return { hit: true, cc: entry.cc };
   }
 
-  private rememberAsnCountry(asn: string, cc: string | null, nowMs: number): void {
+  private rememberAsnCountry(asn: string, cc: string | null, resolvedAtMs: number): void {
     if (this.resolvedAsnCountries.has(asn)) {
       this.resolvedAsnCountries.delete(asn);
     }
@@ -361,26 +378,133 @@ export class IodaSignalAdapter implements SignalAdapter {
       this.resolvedAsnCountries.delete(oldest);
     }
     const ttlMs = cc ? ASN_COUNTRY_CACHE_TTL_MS : ASN_COUNTRY_NEGATIVE_TTL_MS;
-    this.resolvedAsnCountries.set(asn, { cc, expiresAt: nowMs + ttlMs });
+    this.resolvedAsnCountries.set(asn, { cc, expiresAt: resolvedAtMs + ttlMs });
+  }
+
+  private collectCachedAsnCountries(
+    alerts: ReadonlyArray<IodaAlert>,
+    nowMs: number,
+  ): Record<string, string> {
+    const map: Record<string, string> = {};
+    for (const alert of selectActiveIodaAlerts(alerts)) {
+      const entity = alert.entity;
+      if (!entity || String(entity.type ?? '').toLowerCase() !== 'asn') continue;
+      const asn = normalizeAsn(entity.code);
+      if (!asn || resolveIodaLocation(entity)) continue;
+      const cached = this.getCachedAsnCountry(asn, nowMs);
+      if (cached.hit && cached.cc) {
+        map[asn] = cached.cc;
+      }
+    }
+    return map;
+  }
+
+  private async lookupSingleAsnCountry(
+    asn: string,
+    signal: AbortSignal,
+    timeoutMs: number,
+  ): Promise<string | null> {
+    const url = `${RIPESTAT_RIR_COUNTRY_URL}?resource=AS${encodeURIComponent(asn)}&sourceapp=veritas-osint`;
+    // No HTTP-layer cacheTtlMs here: `resolvedAsnCountries` is the single cache owner
+    // (24h positive, 1h negative), preventing double-TTL renewal across two caches.
+    const payload = await this.http.getJson<RipeStatRirCountryResponse>({
+      platform: 'ripestat',
+      url,
+      cacheKey: `ripestat:rir-country:${asn}`,
+      timeoutMs,
+      maxWaitMs: timeoutMs,
+      signal,
+      validate: (p) => {
+        if (
+          !p ||
+          typeof p !== 'object' ||
+          p.status !== 'ok' ||
+          p.status_code !== 200 ||
+          !p.data ||
+          typeof p.data !== 'object' ||
+          !Array.isArray(p.data.located_resources)
+        ) {
+          throw new NetOpsHttpError(
+            'ripestat rir-stats-country returned invalid or error envelope',
+            200,
+            'ripestat',
+          );
+        }
+        for (const entry of p.data.located_resources) {
+          if (
+            !entry ||
+            typeof entry !== 'object' ||
+            typeof entry.resource !== 'string' ||
+            typeof entry.location !== 'string' ||
+            entry.location.trim().length === 0 ||
+            normalizeAsn(entry.resource) !== asn
+          ) {
+            throw new NetOpsHttpError(
+              'ripestat rir-stats-country returned malformed or mismatched located_resources entry',
+              200,
+              'ripestat',
+            );
+          }
+        }
+      },
+    });
+    const cc = payload.data!.located_resources![0]?.location;
+    const validCc =
+      typeof cc === 'string' && resolveCountryCentroid(cc) ? cc.trim().toUpperCase() : null;
+    this.rememberAsnCountry(asn, validCc, this.nowFn());
+    return validCc;
+  }
+
+  private startBackgroundBackfill(asns: ReadonlyArray<string>): void {
+    if (this.backfillInFlight || asns.length === 0) return;
+    const batch = asns.slice(0, this.maxBackgroundBackfill);
+    const controller = new AbortController();
+    this.backfillAbort = controller;
+
+    const run = async () => {
+      try {
+        for (const asn of batch) {
+          if (controller.signal.aborted) break;
+          if (this.getCachedAsnCountry(asn, this.nowFn()).hit) continue;
+          try {
+            await this.lookupSingleAsnCountry(asn, controller.signal, 3_000);
+          } catch (err) {
+            if (isAbortError(err) || controller.signal.aborted) break;
+            this.logger.debug(
+              `IODA background ASN backfill failed for AS${asn}: ${err instanceof Error ? err.message : String(err)}`,
+            );
+          }
+        }
+      } finally {
+        if (this.backfillAbort === controller) {
+          this.backfillAbort = null;
+        }
+        this.backfillInFlight = null;
+      }
+    };
+
+    // Detach from poll lifecycle without risking unhandled rejections.
+    this.backfillInFlight = run().catch(() => undefined);
+    const yieldTimer = setTimeout(() => undefined, 0);
+    yieldTimer.unref?.();
   }
 
   private async resolveMissingAsnCountries(
     alerts: ReadonlyArray<IodaAlert>,
     nowMs: number,
     budgetMs: number,
-    parentSignal?: AbortSignal,
+    pollSignal: AbortSignal,
   ): Promise<{
     map: Record<string, string>;
     enrichmentTimedOut: boolean;
+    enrichmentResolved: number;
+    inlineCount: number;
+    remainingUnresolved: string[];
     enrichmentFailures: number;
     lastEnrichmentError: string | null;
   }> {
-    if (parentSignal?.aborted) {
-      throw new DOMException('The operation was aborted.', 'AbortError');
-    }
-
     const map: Record<string, string> = {};
-    const unresolved: string[] = [];
+    const allUnresolved: string[] = [];
     const seenUnresolved = new Set<string>();
 
     for (const alert of selectActiveIodaAlerts(alerts)) {
@@ -395,25 +519,34 @@ export class IodaSignalAdapter implements SignalAdapter {
         if (cached.cc) map[asn] = cached.cc;
         continue;
       }
-      if (!seenUnresolved.has(asn) && unresolved.length < this.maxAsnLookups) {
+      if (!seenUnresolved.has(asn)) {
         seenUnresolved.add(asn);
-        unresolved.push(asn);
+        allUnresolved.push(asn);
       }
     }
 
-    if (unresolved.length === 0) {
+    const inlineUnresolved = allUnresolved.slice(0, this.maxAsnLookups);
+    const overflowUnresolved = allUnresolved.slice(this.maxAsnLookups);
+
+    if (inlineUnresolved.length === 0) {
       return {
         map,
         enrichmentTimedOut: false,
+        enrichmentResolved: 0,
+        inlineCount: 0,
+        remainingUnresolved: overflowUnresolved,
         enrichmentFailures: 0,
         lastEnrichmentError: null,
       };
     }
 
-    if (budgetMs <= 0) {
+    if (pollSignal.aborted || budgetMs <= 0) {
       return {
         map,
-        enrichmentTimedOut: true,
+        enrichmentTimedOut: !pollSignal.aborted && budgetMs <= 0,
+        enrichmentResolved: 0,
+        inlineCount: inlineUnresolved.length,
+        remainingUnresolved: allUnresolved,
         enrichmentFailures: 0,
         lastEnrichmentError: null,
       };
@@ -421,67 +554,46 @@ export class IodaSignalAdapter implements SignalAdapter {
 
     const enrichController = new AbortController();
     let timedOut = false;
+    let enrichmentResolved = 0;
     let enrichmentFailures = 0;
     let lastEnrichmentError: string | null = null;
-    const onParentAbort = () => {
+    const completedOrAttempted = new Set<string>();
+
+    const onPollAbort = () => {
       enrichController.abort(new DOMException('The operation was aborted.', 'AbortError'));
     };
-    parentSignal?.addEventListener('abort', onParentAbort, { once: true });
+    pollSignal.addEventListener('abort', onPollAbort, { once: true });
     const timer = setTimeout(() => {
       timedOut = true;
       enrichController.abort(new DOMException('ASN enrichment budget elapsed', 'TimeoutError'));
     }, budgetMs);
     timer.unref?.();
 
-    try {
-      for (const asn of unresolved) {
-        if (parentSignal?.aborted) {
-          throw new DOMException('The operation was aborted.', 'AbortError');
-        }
-        if (timedOut || enrichController.signal.aborted) {
-          return { map, enrichmentTimedOut: true, enrichmentFailures, lastEnrichmentError };
-        }
+    const perLookupTimeoutMs = Math.min(4_000, budgetMs);
+    let nextIdx = 0;
+    const workerCount = Math.min(ASN_ENRICHMENT_CONCURRENCY, inlineUnresolved.length);
+
+    const worker = async () => {
+      for (;;) {
+        if (pollSignal.aborted || timedOut || enrichController.signal.aborted) break;
+        const idx = nextIdx++;
+        if (idx >= inlineUnresolved.length) break;
+        const asn = inlineUnresolved[idx]!;
+        completedOrAttempted.add(asn);
         try {
-          const url = `${RIPESTAT_RIR_COUNTRY_URL}?resource=AS${encodeURIComponent(asn)}&sourceapp=veritas-osint`;
-          const payload = await this.http.getJson<RipeStatRirCountryResponse>({
-            platform: 'ripestat',
-            url,
-            cacheKey: `ripestat:rir-country:${asn}`,
-            cacheTtlMs: ASN_COUNTRY_NEGATIVE_TTL_MS,
-            timeoutMs: Math.min(4_000, budgetMs),
-            maxWaitMs: Math.min(4_000, budgetMs),
-            signal: enrichController.signal,
-            validate: (p) => {
-              if (
-                !p ||
-                typeof p !== 'object' ||
-                (p.status !== undefined && p.status !== 'ok') ||
-                (p.status_code !== undefined && p.status_code !== 200) ||
-                !p.data ||
-                typeof p.data !== 'object' ||
-                !Array.isArray(p.data.located_resources)
-              ) {
-                throw new NetOpsHttpError(
-                  'ripestat rir-stats-country returned invalid or error envelope',
-                  200,
-                  'ripestat',
-                );
-              }
-            },
-          });
-          const cc = payload.data!.located_resources![0]?.location;
-          const validCc =
-            typeof cc === 'string' && resolveCountryCentroid(cc) ? cc.trim().toUpperCase() : null;
-          this.rememberAsnCountry(asn, validCc, nowMs);
+          const validCc = await this.lookupSingleAsnCountry(
+            asn,
+            enrichController.signal,
+            perLookupTimeoutMs,
+          );
+          enrichmentResolved += 1;
           if (validCc) {
             map[asn] = validCc;
           }
         } catch (err) {
-          if (parentSignal?.aborted) {
-            throw err;
-          }
-          if (timedOut || enrichController.signal.aborted) {
-            return { map, enrichmentTimedOut: true, enrichmentFailures, lastEnrichmentError };
+          if (pollSignal.aborted || timedOut || enrichController.signal.aborted) {
+            completedOrAttempted.delete(asn);
+            break;
           }
           enrichmentFailures += 1;
           const errMsg = err instanceof Error ? err.message : String(err);
@@ -491,14 +603,24 @@ export class IodaSignalAdapter implements SignalAdapter {
           this.logger.debug(`RIPEstat rir-stats-country lookup failed for AS${asn}: ${errMsg}`);
         }
       }
+    };
+
+    try {
+      await Promise.all(Array.from({ length: workerCount }, () => worker()));
     } finally {
       clearTimeout(timer);
-      parentSignal?.removeEventListener('abort', onParentAbort);
+      pollSignal.removeEventListener('abort', onPollAbort);
     }
+
+    const unattemptedInline = inlineUnresolved.filter((asn) => !completedOrAttempted.has(asn));
+    const remainingUnresolved = [...unattemptedInline, ...overflowUnresolved];
 
     return {
       map,
       enrichmentTimedOut: timedOut,
+      enrichmentResolved,
+      inlineCount: inlineUnresolved.length,
+      remainingUnresolved,
       enrichmentFailures,
       lastEnrichmentError,
     };
@@ -551,102 +673,150 @@ export class IodaSignalAdapter implements SignalAdapter {
     let failedRequests = 0;
     let truncatedPages = false;
     let lastError: unknown = null;
+    let pollAborted = false;
+    let budgetElapsed = false;
 
-    for (const entityType of ['country', 'asn'] as const) {
-      for (let page = 0; page < this.maxPages; page++) {
-        if (params.signal?.aborted) {
+    const pollController = new AbortController();
+    const onParentAbort = () => {
+      pollController.abort(new DOMException('The operation was aborted.', 'AbortError'));
+    };
+    params.signal?.addEventListener('abort', onParentAbort, { once: true });
+    const budgetTimer = setTimeout(() => {
+      budgetElapsed = true;
+      pollController.abort(new DOMException('IODA poll budget elapsed', 'TimeoutError'));
+    }, this.pollBudgetMs);
+    budgetTimer.unref?.();
+
+    let asnCountries: Record<string, string> = {};
+    let enrichmentTimedOut = false;
+    let enrichmentResolved = 0;
+    let inlineCount = 0;
+    let remainingUnresolved: string[] = [];
+    let enrichmentFailures = 0;
+    let lastEnrichmentError: string | null = null;
+
+    try {
+      paginationLoop: for (const entityType of ['country', 'asn'] as const) {
+        for (let page = 0; page < this.maxPages; page++) {
+          if (params.signal?.aborted || pollController.signal.aborted || budgetElapsed) {
+            pollAborted = true;
+            break paginationLoop;
+          }
+          const url = new URL(IODA_ALERTS_URL);
+          url.searchParams.set('from', String(fromSec));
+          url.searchParams.set('until', String(untilSec));
+          url.searchParams.set('entityType', entityType);
+          url.searchParams.set('limit', String(this.pageLimit));
+          if (page > 0) {
+            url.searchParams.set('page', String(page));
+          }
+
+          try {
+            const payload = await this.http.getJson<IodaAlertsResponse>({
+              platform: 'ioda',
+              url: url.toString(),
+              cacheKey: `ioda:alerts:${entityType}:${Math.floor(fromSec / 300)}:${Math.floor(untilSec / 300)}:p${page}:l${this.pageLimit}`,
+              cacheTtlMs: IODA_CACHE_TTL_MS,
+              signal: pollController.signal,
+              validate: validateIodaEnvelope,
+            });
+            succeededRequests += 1;
+            const batch = payload.data ?? [];
+            alerts.push(...batch);
+            if (batch.length < this.pageLimit) break;
+            if (page === this.maxPages - 1) {
+              truncatedPages = true;
+              this.logger.warn(
+                `IODA ${entityType} alerts hit maxPages=${this.maxPages} with full page (${batch.length}); newest alerts may be truncated`,
+              );
+            }
+          } catch (err) {
+            if (
+              isAbortError(err) ||
+              params.signal?.aborted ||
+              pollController.signal.aborted ||
+              budgetElapsed
+            ) {
+              pollAborted = true;
+              break paginationLoop;
+            }
+            failedRequests += 1;
+            if (!lastError || (err instanceof Error && err.name !== 'RateLimitCooldownError')) {
+              lastError = err;
+            }
+            const msg = err instanceof Error ? err.message : String(err);
+            this.logger.warn(`IODA ${entityType} alerts fetch failed (page ${page}): ${msg}`);
+            break;
+          }
+        }
+      }
+
+      if (pollAborted) {
+        if (succeededRequests === 0) {
+          const abortMsg = budgetElapsed
+            ? 'IODA poll budget elapsed before receiving alert pages'
+            : 'IODA poll timed out or aborted';
           this.health = {
             ...this.health,
             degraded: true,
-            lastError: 'IODA poll timed out or aborted',
+            lastError: abortMsg,
           };
-          throw new DOMException('The operation was aborted.', 'AbortError');
-        }
-        const url = new URL(IODA_ALERTS_URL);
-        url.searchParams.set('from', String(fromSec));
-        url.searchParams.set('until', String(untilSec));
-        url.searchParams.set('entityType', entityType);
-        url.searchParams.set('limit', String(this.pageLimit));
-        if (page > 0) {
-          url.searchParams.set('page', String(page));
-        }
-
-        try {
-          const payload = await this.http.getJson<IodaAlertsResponse>({
-            platform: 'ioda',
-            url: url.toString(),
-            cacheKey: `ioda:alerts:${entityType}:${Math.floor(fromSec / 300)}:${Math.floor(untilSec / 300)}:p${page}:l${this.pageLimit}`,
-            cacheTtlMs: IODA_CACHE_TTL_MS,
-            signal: params.signal,
-            validate: validateIodaEnvelope,
-          });
-          succeededRequests += 1;
-          const batch = payload.data ?? [];
-          alerts.push(...batch);
-          if (batch.length < this.pageLimit) break;
-          if (page === this.maxPages - 1) {
-            truncatedPages = true;
-            this.logger.warn(
-              `IODA ${entityType} alerts hit maxPages=${this.maxPages} with full page (${batch.length}); newest alerts may be truncated`,
-            );
+          if (params.signal?.aborted) {
+            throw new DOMException('The operation was aborted.', 'AbortError');
           }
-        } catch (err) {
-          if (isAbortError(err) || params.signal?.aborted) {
-            this.health = {
-              ...this.health,
-              degraded: true,
-              lastError: 'IODA poll timed out or aborted',
-            };
-            throw err;
-          }
-          failedRequests += 1;
-          if (!lastError || (err instanceof Error && err.name !== 'RateLimitCooldownError')) {
-            lastError = err;
-          }
-          const msg = err instanceof Error ? err.message : String(err);
-          this.logger.warn(`IODA ${entityType} alerts fetch failed (page ${page}): ${msg}`);
-          break;
+          throw new DOMException(abortMsg, 'TimeoutError');
         }
+        asnCountries = this.collectCachedAsnCountries(alerts, nowMs);
+        const { signals: mapped, unlocatedCount } = mapIodaAlertsWithStats(
+          alerts,
+          ingestedAt,
+          asnCountries,
+        );
+        this.health = {
+          degraded: true,
+          lastError: budgetElapsed
+            ? 'IODA poll budget elapsed before completing alert pagination'
+            : 'IODA poll timed out or aborted during pagination',
+          lastSuccessAt: ingestedAt,
+          unlocatedCount,
+          backfillPending: this.health.backfillPending,
+        };
+        return mapped;
       }
-    }
 
-    if (succeededRequests === 0 && failedRequests > 0) {
-      const errorMsg = lastError instanceof Error ? lastError.message : String(lastError);
-      this.health = {
-        degraded: true,
-        lastError: errorMsg,
-        lastSuccessAt: this.health.lastSuccessAt,
-        unlocatedCount: this.health.unlocatedCount,
-      };
-      throw lastError instanceof Error ? lastError : new Error(errorMsg);
-    }
+      if (succeededRequests === 0 && failedRequests > 0) {
+        const errorMsg = lastError instanceof Error ? lastError.message : String(lastError);
+        this.health = {
+          degraded: true,
+          lastError: errorMsg,
+          lastSuccessAt: this.health.lastSuccessAt,
+          unlocatedCount: this.health.unlocatedCount,
+          backfillPending: this.health.backfillPending,
+        };
+        throw lastError instanceof Error ? lastError : new Error(errorMsg);
+      }
 
-    const remainingPollMs = Math.max(0, this.pollBudgetMs - (Date.now() - pollWallStart));
-    const effectiveBudgetMs = Math.min(this.enrichmentBudgetMs, remainingPollMs);
-    let asnCountries: Record<string, string>;
-    let enrichmentTimedOut: boolean;
-    let enrichmentFailures: number;
-    let lastEnrichmentError: string | null;
-    try {
+      const remainingPollMs = Math.max(0, this.pollBudgetMs - (Date.now() - pollWallStart));
+      const effectiveBudgetMs = Math.min(this.enrichmentBudgetMs, remainingPollMs);
       const enriched = await this.resolveMissingAsnCountries(
         alerts,
         nowMs,
         effectiveBudgetMs,
-        params.signal,
+        pollController.signal,
       );
       asnCountries = enriched.map;
       enrichmentTimedOut = enriched.enrichmentTimedOut;
+      enrichmentResolved = enriched.enrichmentResolved;
+      inlineCount = enriched.inlineCount;
+      remainingUnresolved = enriched.remainingUnresolved;
       enrichmentFailures = enriched.enrichmentFailures;
       lastEnrichmentError = enriched.lastEnrichmentError;
-    } catch (err) {
-      if (isAbortError(err) || params.signal?.aborted) {
-        this.health = {
-          ...this.health,
-          degraded: true,
-          lastError: 'IODA poll timed out or aborted during ASN enrichment',
-        };
+      if (params.signal?.aborted || pollController.signal.aborted || budgetElapsed) {
+        pollAborted = true;
       }
-      throw err;
+    } finally {
+      clearTimeout(budgetTimer);
+      params.signal?.removeEventListener('abort', onParentAbort);
     }
 
     const { signals: mapped, unlocatedCount } = mapIodaAlertsWithStats(
@@ -658,13 +828,23 @@ export class IodaSignalAdapter implements SignalAdapter {
       this.logger.debug(`IODA dropped ${unlocatedCount} unlocated active alert(s)`);
     }
 
+    const enrichmentStalled = enrichmentTimedOut && enrichmentResolved === 0 && inlineCount > 0;
+    const backfillPending =
+      remainingUnresolved.length > 0 || (enrichmentTimedOut && enrichmentResolved > 0);
     const degraded =
-      failedRequests > 0 || truncatedPages || enrichmentTimedOut || enrichmentFailures > 0;
-    const degradedReason =
-      failedRequests > 0
+      pollAborted ||
+      failedRequests > 0 ||
+      truncatedPages ||
+      enrichmentFailures > 0 ||
+      enrichmentStalled;
+    const degradedReason = pollAborted
+      ? budgetElapsed
+        ? 'IODA poll budget elapsed during ASN enrichment'
+        : 'IODA poll timed out or aborted during ASN enrichment'
+      : failedRequests > 0
         ? (lastError instanceof Error ? lastError.message : String(lastError))
-        : enrichmentTimedOut
-          ? 'ASN country enrichment budget elapsed'
+        : enrichmentStalled
+          ? 'ASN country enrichment budget elapsed with no lookups completed'
           : enrichmentFailures > 0
             ? (lastEnrichmentError ?? 'ASN country enrichment failed')
             : truncatedPages
@@ -676,7 +856,12 @@ export class IodaSignalAdapter implements SignalAdapter {
       lastError: degradedReason,
       lastSuccessAt: ingestedAt,
       unlocatedCount,
+      backfillPending,
     };
+
+    if (this.backgroundBackfill && remainingUnresolved.length > 0 && !degraded) {
+      this.startBackgroundBackfill(remainingUnresolved);
+    }
 
     if (this.cacheStore && mapped.length > 0) {
       try {

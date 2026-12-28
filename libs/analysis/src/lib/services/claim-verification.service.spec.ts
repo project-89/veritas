@@ -808,5 +808,122 @@ describe('ClaimVerificationService', () => {
       expect(oppRes.evidence.supporting).toHaveLength(0);
       expect(oppRes.droppedUngroundedCitations).toBe(1);
     });
+
+    it('should block opposite-stance citations even when a neutral sibling snippet shares high lexical overlap', async () => {
+      // Case 1: Observer (supports) + News (neutral negation sharing words).
+      const mixedAdapter = {
+        name: 'Mixed Stance Adapter',
+        sourceType: 'network' as const,
+        claimDomains: ['internet'],
+        canVerify: () => true,
+        fetchEvidence: async () => [
+          {
+            source: 'Observer',
+            sourceType: 'network' as const,
+            credibilityScore: 0.9,
+            data: {},
+            excerpt: 'Iran is experiencing an internet outage affecting nationwide connectivity.',
+            relevance: 0.9,
+            freshness: 0.95,
+            stance: 'supports' as const,
+            retrievedAt: '2026-12-28T05:00:00.000Z',
+          },
+          {
+            source: 'News',
+            sourceType: 'network' as const,
+            credibilityScore: 0.85,
+            data: {},
+            excerpt: 'Iran is not experiencing an internet outage affecting nationwide connectivity.',
+            relevance: 0.9,
+            freshness: 0.95,
+            stance: 'neutral' as const,
+            retrievedAt: '2026-12-28T05:00:00.000Z',
+          },
+        ],
+      };
+
+      const case1 = new ClaimVerificationService(makeConfigService('test-key'), undefined, undefined, [mixedAdapter]);
+      installMockLlm(case1, {
+        status: 'false',
+        confidence: 0.92,
+        supporting: [],
+        contradicting: [
+          {
+            source: 'Observer',
+            excerpt: 'Iran is experiencing an internet outage affecting nationwide connectivity.',
+            credibility: 'high',
+          },
+        ],
+        reasoning: 'Misattributed opposite-stance quote.',
+        caveats: [],
+      });
+      mockEvidenceFetch(fetchSpy, [], []);
+      const res1 = await case1.verifySingleClaim(
+        makeClaim({ claim: 'Iran is experiencing an internet outage' }),
+      );
+      expect(res1.status).toBe('unverified');
+      expect(res1.evidence.contradicting).toHaveLength(0);
+      expect(res1.droppedUngroundedCitations).toBe(1);
+
+      // Case 2: Template-sharing RIPEstat sibling excerpts (IR supports, IQ neutral).
+      const irExcerpt =
+        'Iran (IR) RIS routing health as of 2026-12-28T05:00:00.000Z: 4000 IPv4 prefixes (baseline 8000, 50% drop), 250 ASNs (baseline 500, 50% drop).';
+      const iqExcerpt =
+        'Iraq (IQ) RIS routing health as of 2026-12-28T05:00:00.000Z: 2000 IPv4 prefixes (baseline 2000, 0% drop), 150 ASNs (baseline 150, 0% drop).';
+      const siblingAdapter = {
+        name: 'RIPEstat Sibling Adapter',
+        sourceType: 'network' as const,
+        claimDomains: ['internet'],
+        canVerify: () => true,
+        fetchEvidence: async () => [
+          {
+            source: 'RIPEstat Country Routing: IR',
+            sourceType: 'network' as const,
+            credibilityScore: 0.92,
+            data: {},
+            excerpt: irExcerpt,
+            relevance: 0.85,
+            freshness: 0.92,
+            stance: 'supports' as const,
+            retrievedAt: '2026-12-28T05:00:00.000Z',
+          },
+          {
+            source: 'RIPEstat Country Routing: IQ',
+            sourceType: 'network' as const,
+            credibilityScore: 0.92,
+            data: {},
+            excerpt: iqExcerpt,
+            relevance: 0.85,
+            freshness: 0.92,
+            stance: 'neutral' as const,
+            retrievedAt: '2026-12-28T05:00:00.000Z',
+          },
+        ],
+      };
+
+      const case2 = new ClaimVerificationService(makeConfigService('test-key'), undefined, undefined, [siblingAdapter]);
+      installMockLlm(case2, {
+        status: 'false',
+        confidence: 0.9,
+        supporting: [],
+        contradicting: [
+          {
+            source: 'RIPEstat Country Routing: IR',
+            excerpt: irExcerpt,
+            credibility: 'high',
+          },
+        ],
+        reasoning: 'Opposite-stance RIPEstat excerpt must be blocked.',
+        caveats: [],
+      });
+      const res2 = await case2.verifySingleClaim(
+        makeClaim({
+          claim: 'Iran is experiencing a nationwide internet shutdown while neighbouring Iraq stays online',
+        }),
+      );
+      expect(res2.status).toBe('unverified');
+      expect(res2.evidence.contradicting).toHaveLength(0);
+      expect(res2.droppedUngroundedCitations).toBe(1);
+    });
   });
 });

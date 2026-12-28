@@ -270,6 +270,7 @@ const COUNTRY_NAME_ALIASES: Readonly<Record<string, string>> = {
   england: 'GB',
   'czech republic': 'CZ',
   turkiye: 'TR',
+  uae: 'AE',
   'ivory coast': 'CI',
   drc: 'CD',
   'dr congo': 'CD',
@@ -381,25 +382,47 @@ const AMBIGUOUS_FREE_TEXT_PHRASES = [
   'georgia us',
 ];
 
+const MAX_COUNTRY_SCAN_CHARS = 65_536;
+
 const SORTED_FREE_TEXT_COUNTRY_ENTRIES = [...NORMALIZED_NAME_TO_CODE.entries()]
   .filter(
     ([name]) =>
-      name !== 'georgia' && (name.length >= 4 || name === 'usa' || name === 'uk' || name === 'drc'),
+      name !== 'georgia' &&
+      (name.length >= 4 || name === 'usa' || name === 'uk' || name === 'drc' || name === 'uae'),
   )
   .sort((a, b) => b[0].length - a[0].length);
 
+const CODE_TO_FREE_TEXT_NAMES = new Map<string, string[]>();
+for (const [name, code] of SORTED_FREE_TEXT_COUNTRY_ENTRIES) {
+  const existing = CODE_TO_FREE_TEXT_NAMES.get(code);
+  if (existing) {
+    existing.push(name);
+  } else {
+    CODE_TO_FREE_TEXT_NAMES.set(code, [name]);
+  }
+}
+
+export function getCountryNamesForCode(countryCode: string): string[] {
+  const upper = countryCode.trim().toUpperCase();
+  return [...(CODE_TO_FREE_TEXT_NAMES.get(upper) ?? [])];
+}
+
 export function extractMentionedCountryCodes(text: string): string[] {
   const found = new Set<string>();
-  let remaining = ` ${normalizeCountryText(text)
+  const bounded = text.length > MAX_COUNTRY_SCAN_CHARS ? text.slice(0, MAX_COUNTRY_SCAN_CHARS) : text;
+  let remaining = ` ${normalizeCountryText(bounded)
+    .replace(/\b([a-z]+)-wide\b/g, '$1')
     .replace(/\b([a-z]+)'s\b/g, '$1')
+    .replace(/\b([a-z]+s)'(?=\s|$|[^a-z])/g, '$1')
     .replace(/[^a-z'\s-]/g, ' ')
+    .replace(/(?:^|\s)'+|'+(?=\s|$)/g, ' ')
     .replace(/\s+/g, ' ')} `;
 
   // Mask ambiguous sub-national / US-state phrases before matching countries.
   for (const phrase of AMBIGUOUS_FREE_TEXT_PHRASES) {
     const token = ` ${phrase} `;
-    while (remaining.includes(token)) {
-      remaining = remaining.replace(token, ' ');
+    if (remaining.includes(token)) {
+      remaining = remaining.split(token).join(' ');
     }
   }
 
@@ -409,9 +432,7 @@ export function extractMentionedCountryCodes(text: string): string[] {
     const token = ` ${name} `;
     if (remaining.includes(token)) {
       found.add(code);
-      while (remaining.includes(token)) {
-        remaining = remaining.replace(token, ' ');
-      }
+      remaining = remaining.split(token).join(' ');
     }
   }
 
