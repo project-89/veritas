@@ -5,7 +5,12 @@ import {
   GLOBAL_EVENT_SIGNAL_SOURCES,
   GlobalEventAggregationService,
 } from '@veritas/analysis';
-import { getAllFeeds, IngestionService, WebSearchService } from '@veritas/ingestion';
+import {
+  getAllFeeds,
+  IngestionService,
+  SidecarIngestService,
+  WebSearchService,
+} from '@veritas/ingestion';
 import {
   PLUGIN_CAPABILITY_PROVIDERS,
   type VeritasPluginCapabilityEntry,
@@ -88,6 +93,8 @@ export class CapabilitiesController {
     @Optional()
     @Inject(CAPABILITY_PROVIDER_TIMEOUT_MS)
     private readonly providerTimeoutMs: number = DEFAULT_CAPABILITY_PROVIDER_TIMEOUT_MS,
+    @Optional()
+    private readonly sidecarIngest?: SidecarIngestService,
   ) {}
 
   @Get()
@@ -358,6 +365,7 @@ export class CapabilitiesController {
     const signals = this.globalEvents
       ? this.globalEvents.getRegisteredSignalSources()
       : GLOBAL_EVENT_SIGNAL_SOURCES;
+    const sidecarNodes = this.sidecarIngest ? this.sidecarIngest.getNodeStatuses() : [];
 
     return {
       connectors: this.ingestionService.getConnectorCapability(),
@@ -410,6 +418,12 @@ export class CapabilitiesController {
         },
       },
       plugins,
+      sidecarIngest: {
+        available: sidecarNodes.length > 0,
+        totalNodes: sidecarNodes.length,
+        onlineNodes: sidecarNodes.filter((n) => n.status === 'online').length,
+        nodes: sidecarNodes,
+      },
       searchModes: ['topic', 'claim', 'person'],
       timeRangeFormats: ['<n>h', '<n>d', '<n>m', 'YYYY-MM-DD_YYYY-MM-DD'],
     };

@@ -3,5 +3,6 @@
 
 export * from './globe-layer-types';
 export * from './plugin-types';
+export * from './sidecar-types';
 export * from './telemetry-types';
 export * from './types';

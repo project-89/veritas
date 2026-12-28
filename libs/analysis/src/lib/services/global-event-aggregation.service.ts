@@ -1488,19 +1488,38 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
   // Processing
   // ---------------------------------------------------------------------------
 
-  private async processEvents(events: GlobalEvent[]): Promise<void> {
-    if (this.destroyed) return;
+  /**
+   * Public ingest entry point for authenticated external push sources (e.g.
+   * sidecar webhooks) so they share identical sanitization, dedup, live SSE
+   * emission, persistence, and Fold journal behavior with internal pollers.
+   */
+  async ingestExternalEvents(
+    events: GlobalEvent[],
+  ): Promise<{ accepted: number; deduplicated: number }> {
+    if (this.destroyed) {
+      return { accepted: 0, deduplicated: 0 };
+    }
     this.pruneDedup();
 
+    let accepted = 0;
+    let deduplicated = 0;
+
     for (const event of events) {
-      if (this.destroyed) return;
+      if (this.destroyed) break;
       const normalizedEvent = this.sanitizeEvent(event);
 
-      if (this.isDuplicate(normalizedEvent.id)) continue;
-      if (this.isContentDuplicate(normalizedEvent)) continue;
+      if (this.isDuplicate(normalizedEvent.id)) {
+        deduplicated += 1;
+        continue;
+      }
+      if (this.isContentDuplicate(normalizedEvent)) {
+        deduplicated += 1;
+        continue;
+      }
 
       this.seen.set(normalizedEvent.id, Date.now());
       this.subject.next(normalizedEvent);
+      accepted += 1;
 
       // Persist if repository is available
       if (this.eventRepo && !this.destroyed) {
@@ -1521,6 +1540,12 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
         }
       }
     }
+
+    return { accepted, deduplicated };
+  }
+
+  private async processEvents(events: GlobalEvent[]): Promise<void> {
+    await this.ingestExternalEvents(events);
   }
 
   // ---------------------------------------------------------------------------

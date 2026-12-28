@@ -1,5 +1,16 @@
-import { CanActivate, ExecutionContext, Injectable, UnauthorizedException } from '@nestjs/common';
+import {
+  CanActivate,
+  ExecutionContext,
+  Injectable,
+  Optional,
+  SetMetadata,
+  UnauthorizedException,
+} from '@nestjs/common';
+import { Reflector } from '@nestjs/core';
 import type { Request } from 'express';
+
+export const SIDECAR_NODE_AUTH_KEY = 'veritas:sidecarNodeAuth';
+export const SidecarNodeAuth = () => SetMetadata(SIDECAR_NODE_AUTH_KEY, true);
 
 /**
  * Global API-key guard.
@@ -10,10 +21,22 @@ import type { Request } from 'express';
  * production without a key.
  *
  * /health stays open so orchestrators can probe liveness without secrets.
+ * Routes marked `@SidecarNodeAuth()` delegate auth to `SidecarNodeAuthGuard`.
  */
 @Injectable()
 export class ApiKeyGuard implements CanActivate {
+  constructor(@Optional() private readonly reflector?: Reflector) {}
+
   canActivate(context: ExecutionContext): boolean {
+    if (
+      this.reflector?.getAllAndOverride<boolean>(SIDECAR_NODE_AUTH_KEY, [
+        context.getHandler(),
+        context.getClass(),
+      ])
+    ) {
+      return true;
+    }
+
     const expected = process.env['VERITAS_API_KEY'];
     if (!expected) {
       return true;

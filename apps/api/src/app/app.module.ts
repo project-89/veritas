@@ -43,6 +43,7 @@ import { HealthController } from './controllers/health.controller';
 import { InvestigationController } from './controllers/investigation.controller';
 import { MonitorController } from './controllers/monitor.controller';
 import { PluginsController } from './controllers/plugins.controller';
+import { SidecarIngestController } from './controllers/sidecar-ingest.controller';
 import {
   PLUGIN_CAPABILITY_PROVIDERS,
   PLUGIN_CONNECTORS,
@@ -60,6 +61,7 @@ import {
   GENERATED_PLUGIN_SIGNAL_ADAPTERS,
 } from './generated-plugin-backend';
 import { ApiKeyGuard } from './guards/api-key.guard';
+import { SidecarNodeAuthGuard } from './guards/sidecar-node-auth.guard';
 import { LoggingMiddleware } from './middleware/logging.middleware';
 import { LoggingService } from './services/logging.service';
 import { RefreshService } from './services/refresh.service';
@@ -139,6 +141,7 @@ import { SchedulerService } from './services/scheduler.service';
     // refuses to start production without it)
     { provide: APP_GUARD, useClass: ApiKeyGuard },
     { provide: APP_GUARD, useClass: ThrottlerGuard },
+    SidecarNodeAuthGuard,
     LoggingService,
     RefreshService,
     SchedulerService,
@@ -184,6 +187,7 @@ import { SchedulerService } from './services/scheduler.service';
     WebSearchController,
     MaritimeController,
     PluginsController,
+    SidecarIngestController,
     ...GENERATED_PLUGIN_CONTROLLERS,
   ],
   exports: ['MONGODB_SERVICE'],

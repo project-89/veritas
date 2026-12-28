@@ -63,6 +63,7 @@ import { ProjectDossierService } from './services/project-dossier.service';
 import { RedditFreeConnector } from './services/reddit-free.connector';
 import { RSSConnector } from './services/rss.connector';
 import { ScanEventsService } from './services/scan-events.service';
+import { SidecarIngestService } from './services/sidecar-ingest.service';
 import { TelegramFreeConnector } from './services/telegram-free.connector';
 import { TransformOnIngestService } from './services/transform/transform-on-ingest.service';
 import { TruthSocialFreeConnector } from './services/truthsocial-free.connector';
@@ -233,6 +234,7 @@ export class IngestionModule {
       LlmResponseCacheRepository,
       BaseRateRepository,
       FoldJournalRepository,
+      SidecarIngestService,
     ];
 
     // Configure repository
@@ -349,6 +351,7 @@ export class IngestionModule {
       // Exported so the API module can bind it to FOLD_JOURNAL_SINK.
       FoldJournalRepository,
       BaseRateRepository,
+      SidecarIngestService,
       BullModule,
       // Only export EmbeddingsService if it's enabled
       ...(options?.enableEmbeddings ? [EmbeddingsService] : []),

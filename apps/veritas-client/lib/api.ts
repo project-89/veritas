@@ -1,7 +1,11 @@
-import type { EvidenceSeedKind, TelemetryProvenance } from '@veritas/shared/types';
+import type {
+  EvidenceSeedKind,
+  SidecarNodeStatus,
+  TelemetryProvenance,
+} from '@veritas/shared/types';
 import type { GlobalEvent } from './global-event.types';
 
-export type { EvidenceSeedKind, TelemetryProvenance };
+export type { EvidenceSeedKind, SidecarNodeStatus, TelemetryProvenance };
 // API service for the Veritas veritas-client app.
 // Provides a fetch-based client for narrative search, insights, and trends.
 
@@ -1317,6 +1321,12 @@ export interface SystemCapabilities {
       metadata?: Record<string, unknown>;
     }
   >;
+  sidecarIngest?: {
+    available: boolean;
+    totalNodes: number;
+    onlineNodes: number;
+    nodes: SidecarNodeStatus[];
+  };
   searchModes: string[];
   timeRangeFormats: string[];
 }

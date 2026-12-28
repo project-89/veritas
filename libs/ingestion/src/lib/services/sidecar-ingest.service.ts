@@ -1,0 +1,690 @@
+import {
+  BadRequestException,
+  ForbiddenException,
+  HttpException,
+  HttpStatus,
+  Inject,
+  Injectable,
+  Logger,
+  NotFoundException,
+  Optional,
+  ServiceUnavailableException,
+  UnauthorizedException,
+} from '@nestjs/common';
+import type { GlobalEvent } from '@veritas/analysis';
+import {
+  CORE_EVENT_CATEGORIES,
+  EVIDENCE_SEED_KINDS,
+  OBSERVATION_TYPES,
+  PRIVACY_SCOPES,
+  SIDECAR_INGEST_SCOPES,
+  SOURCE_TIERS,
+  normalizeIsoTimestamp,
+  type PrivacyScope,
+  type SidecarCollectorGeo,
+  type SidecarCollectorProvenance,
+  type SidecarIngestScope,
+  type SidecarNodeConfig,
+  type SidecarNodeStatus,
+  type TelemetryProvenance,
+} from '@veritas/shared/types';
+import { createHash, randomUUID, timingSafeEqual } from 'crypto';
+import { z } from 'zod';
+import { InvestigationRepository } from '../repositories/investigation.repository';
+import type { EvidenceSeed } from '../schemas/investigation.schema';
+import { InvestigationEvidenceService } from './investigation-evidence.service';
+
+export const SIDECAR_NODES_CONFIG = Symbol.for('veritas.sidecar.nodesConfig');
+
+const DEFAULT_EVENT_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+const DEFAULT_RATE_LIMIT_PER_MIN = 120;
+const RATE_LIMIT_WINDOW_MS = 60 * 1000;
+const ONLINE_THRESHOLD_MS = 5 * 60 * 1000;
+const REPLAY_TTL_MS = 24 * 60 * 60 * 1000;
+const MAX_REPLAY_KEYS = 50_000;
+
+const isoTimestampSchema = z
+  .string()
+  .min(1)
+  .refine((value) => normalizeIsoTimestamp(value) !== null, {
+    message: 'Must be a valid ISO-8601 timestamp',
+  });
+
+export const sidecarGeoSchema = z
+  .object({
+    lat: z.number().finite().min(-90).max(90),
+    lng: z.number().finite().min(-180).max(180),
+    label: z.string().trim().min(1).max(200).optional(),
+    altitudeM: z.number().finite().optional(),
+  })
+  .strict();
+
+export const sidecarProvenanceInputSchema = z
+  .object({
+    sourceTier: z.enum(SOURCE_TIERS).optional(),
+    observationType: z.enum(OBSERVATION_TYPES).optional(),
+    observedAt: isoTimestampSchema.optional(),
+    ingestedAt: isoTimestampSchema.optional(),
+    rawRef: z.string().trim().min(1).max(500).optional(),
+    degradedMode: z.boolean().optional(),
+    privacyScope: z.enum(PRIVACY_SCOPES).optional(),
+  })
+  .strict();
+
+export const sidecarEventItemSchema = z
+  .object({
+    id: z.string().trim().min(1).max(200),
+    source: z.string().trim().min(1).max(200).optional(),
+    category: z.enum(CORE_EVENT_CATEGORIES),
+    severity: z.enum(['low', 'medium', 'high', 'critical']),
+    title: z.string().trim().min(1).max(500),
+    description: z.string().max(4000).optional(),
+    timestamp: isoTimestampSchema,
+    location: z
+      .object({
+        lat: z.number().finite().min(-90).max(90),
+        lng: z.number().finite().min(-180).max(180),
+        label: z.string().trim().min(1).max(300),
+        countryCode: z.string().trim().min(1).max(8).optional(),
+        region: z.string().trim().min(1).max(100).optional(),
+      })
+      .strict(),
+    magnitude: z.number().finite().min(0).max(1).optional(),
+    metadata: z.record(z.string(), z.unknown()).optional(),
+    expiresAt: isoTimestampSchema.optional(),
+    privacyScope: z.enum(PRIVACY_SCOPES).optional(),
+    collectorGeo: sidecarGeoSchema.optional(),
+    provenance: sidecarProvenanceInputSchema.optional(),
+    idempotencyKey: z.string().trim().min(1).max(200).optional(),
+  })
+  .strict();
+
+export const sidecarEventsBatchSchema = z
+  .object({
+    batchId: z.string().trim().min(1).max(200).optional(),
+    collectorGeo: sidecarGeoSchema.optional(),
+    events: z.array(sidecarEventItemSchema).min(1).max(100),
+  })
+  .strict();
+
+export const sidecarEvidenceSeedItemSchema = z
+  .object({
+    kind: z.enum(EVIDENCE_SEED_KINDS),
+    value: z.string().trim().min(1).max(4000),
+    label: z.string().max(300).optional(),
+    notes: z.string().max(4000).nullable().optional(),
+    metadata: z.record(z.string(), z.unknown()).optional(),
+    extractedEntities: z
+      .array(
+        z
+          .object({
+            type: z.string().trim().min(1).max(100),
+            value: z.string().trim().min(1).max(500),
+          })
+          .strict(),
+      )
+      .optional(),
+    privacyScope: z.enum(PRIVACY_SCOPES).optional(),
+    collectorGeo: sidecarGeoSchema.optional(),
+    provenance: sidecarProvenanceInputSchema.optional(),
+    idempotencyKey: z.string().trim().min(1).max(200).optional(),
+  })
+  .strict();
+
+export const sidecarEvidenceSeedsBatchSchema = z
+  .object({
+    investigationId: z.string().trim().min(1).max(200),
+    batchId: z.string().trim().min(1).max(200).optional(),
+    collectorGeo: sidecarGeoSchema.optional(),
+    seeds: z.array(sidecarEvidenceSeedItemSchema).min(1).max(50),
+  })
+  .strict();
+
+export const sidecarHeartbeatSchema = z
+  .object({
+    status: z.enum(['ok', 'degraded']).optional(),
+    collectorGeo: sidecarGeoSchema.optional(),
+    detail: z.string().trim().max(500).optional(),
+    metrics: z.record(z.string(), z.unknown()).optional(),
+  })
+  .strict();
+
+interface InternalSidecarNodeState {
+  nodeId: string;
+  tokenDigest: Buffer;
+  name: string;
+  collectorType: string;
+  enabled: boolean;
+  allowedScopes: SidecarIngestScope[];
+  defaultPrivacyScope: PrivacyScope;
+  collectorGeo?: SidecarCollectorGeo;
+  rateLimitPerMinute: number;
+  requestTimestamps: number[];
+  lastSeenAt: number | null;
+  lastHeartbeatAt: number | null;
+  eventsIngested: number;
+  seedsIngested: number;
+  duplicatesSkipped: number;
+  rateLimitedCount: number;
+  detail?: string;
+}
+
+const VALID_SCOPE_SET = new Set<string>(SIDECAR_INGEST_SCOPES);
+const VALID_PRIVACY_SET = new Set<string>(PRIVACY_SCOPES);
+
+function sha256Digest(value: string): Buffer {
+  return createHash('sha256').update(value, 'utf8').digest();
+}
+
+function sha256Hex(value: string): string {
+  return createHash('sha256').update(value, 'utf8').digest('hex');
+}
+
+function formatZodIssues(error: z.ZodError): string {
+  return error.issues
+    .slice(0, 5)
+    .map((issue) => `${issue.path.join('.') || 'body'}: ${issue.message}`)
+    .join('; ');
+}
+
+function clonePlainObject(raw: Record<string, unknown> | undefined): Record<string, unknown> {
+  if (!raw) return {};
+  try {
+    const parsed: unknown = JSON.parse(JSON.stringify(raw));
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      return parsed as Record<string, unknown>;
+    }
+  } catch {
+    throw new BadRequestException('Metadata must be JSON-serializable');
+  }
+  return {};
+}
+
+@Injectable()
+export class SidecarIngestService {
+  private readonly logger = new Logger(SidecarIngestService.name);
+  private readonly nodes = new Map<string, InternalSidecarNodeState>();
+  private readonly replayKeys = new Map<string, number>();
+
+  constructor(
+    @Optional()
+    private readonly investigationRepository?: InvestigationRepository,
+    @Optional()
+    private readonly investigationEvidenceService?: InvestigationEvidenceService,
+    @Optional()
+    @Inject(SIDECAR_NODES_CONFIG)
+    injectedNodes?: SidecarNodeConfig[],
+  ) {
+    const rawConfigs = injectedNodes ?? this.parseNodesFromEnv();
+    for (const cfg of rawConfigs) {
+      this.registerNodeConfig(cfg);
+    }
+  }
+
+  private parseNodesFromEnv(): SidecarNodeConfig[] {
+    const raw = process.env['VERITAS_SIDECAR_NODES'];
+    if (!raw || !raw.trim()) return [];
+    try {
+      const parsed: unknown = JSON.parse(raw);
+      if (!Array.isArray(parsed)) {
+        this.logger.warn('VERITAS_SIDECAR_NODES must be a JSON array');
+        return [];
+      }
+      return parsed.filter((item): item is SidecarNodeConfig => Boolean(item && typeof item === 'object'));
+    } catch (err) {
+      this.logger.warn(
+        `Failed to parse VERITAS_SIDECAR_NODES: ${err instanceof Error ? err.message : 'invalid JSON'}`,
+      );
+      return [];
+    }
+  }
+
+  private registerNodeConfig(cfg: SidecarNodeConfig): void {
+    const nodeId = typeof cfg.nodeId === 'string' ? cfg.nodeId.trim() : '';
+    const token = typeof cfg.token === 'string' ? cfg.token.trim() : '';
+    const collectorType = typeof cfg.collectorType === 'string' ? cfg.collectorType.trim() : '';
+    if (!nodeId || !token || !collectorType) {
+      this.logger.warn('Skipping invalid sidecar node config (missing nodeId, token, or collectorType)');
+      return;
+    }
+
+    const allowedScopes = Array.isArray(cfg.allowedScopes)
+      ? cfg.allowedScopes.filter((s): s is SidecarIngestScope => VALID_SCOPE_SET.has(s))
+      : [...SIDECAR_INGEST_SCOPES];
+
+    const defaultPrivacyScope: PrivacyScope =
+      typeof cfg.defaultPrivacyScope === 'string' && VALID_PRIVACY_SET.has(cfg.defaultPrivacyScope)
+        ? cfg.defaultPrivacyScope
+        : 'local-only';
+
+    const rateLimitPerMinute =
+      typeof cfg.rateLimitPerMinute === 'number' &&
+      Number.isFinite(cfg.rateLimitPerMinute) &&
+      cfg.rateLimitPerMinute > 0
+        ? Math.floor(cfg.rateLimitPerMinute)
+        : DEFAULT_RATE_LIMIT_PER_MIN;
+
+    let collectorGeo: SidecarCollectorGeo | undefined;
+    if (cfg.collectorGeo) {
+      const geoCheck = sidecarGeoSchema.safeParse(cfg.collectorGeo);
+      if (geoCheck.success) collectorGeo = geoCheck.data;
+    }
+
+    this.nodes.set(nodeId, {
+      nodeId,
+      tokenDigest: sha256Digest(token),
+      name: typeof cfg.name === 'string' && cfg.name.trim() ? cfg.name.trim() : nodeId,
+      collectorType,
+      enabled: cfg.enabled !== false,
+      allowedScopes,
+      defaultPrivacyScope,
+      collectorGeo,
+      rateLimitPerMinute,
+      requestTimestamps: [],
+      lastSeenAt: null,
+      lastHeartbeatAt: null,
+      eventsIngested: 0,
+      seedsIngested: 0,
+      duplicatesSkipped: 0,
+      rateLimitedCount: 0,
+    });
+  }
+
+  authenticateAndCheckRateLimit(
+    authHeader: string | string[] | undefined,
+    nodeIdHeader: string | string[] | undefined,
+    requiredScope: SidecarIngestScope,
+    nowMs = Date.now(),
+  ): { nodeId: string; collectorType: string } {
+    const rawAuth = typeof authHeader === 'string' ? authHeader.trim() : '';
+    const bearerMatch = /^Bearer\s+(\S+)$/i.exec(rawAuth);
+    const token = bearerMatch?.[1];
+    if (!token) {
+      throw new UnauthorizedException('Missing or invalid bearer token');
+    }
+
+    const presentedDigest = sha256Digest(token);
+    const globalApiKey = process.env['VERITAS_API_KEY'];
+    if (globalApiKey && timingSafeEqual(presentedDigest, sha256Digest(globalApiKey))) {
+      throw new ForbiddenException('Global API key cannot be used for sidecar node ingest');
+    }
+
+    if (this.nodes.size === 0) {
+      throw new ForbiddenException('No sidecar ingest nodes configured');
+    }
+
+    // Compare against all configured nodes without early short-circuit.
+    let matched: InternalSidecarNodeState | null = null;
+    for (const node of this.nodes.values()) {
+      if (timingSafeEqual(presentedDigest, node.tokenDigest)) {
+        matched = node;
+      }
+    }
+    if (!matched) {
+      throw new UnauthorizedException('Invalid sidecar node token');
+    }
+
+    const rawNodeHeader = typeof nodeIdHeader === 'string' ? nodeIdHeader.trim() : '';
+    if (rawNodeHeader && rawNodeHeader !== matched.nodeId) {
+      throw new ForbiddenException('Sidecar node ID mismatch');
+    }
+
+    if (!matched.enabled) {
+      throw new ForbiddenException('Sidecar node is disabled');
+    }
+
+    if (!matched.allowedScopes.includes(requiredScope)) {
+      throw new ForbiddenException(`Sidecar node not authorized for scope: ${requiredScope}`);
+    }
+
+    const windowStart = nowMs - RATE_LIMIT_WINDOW_MS;
+    matched.requestTimestamps = matched.requestTimestamps.filter((ts) => ts > windowStart);
+    if (matched.requestTimestamps.length >= matched.rateLimitPerMinute) {
+      matched.rateLimitedCount += 1;
+      throw new HttpException('Sidecar node rate limit exceeded', HttpStatus.TOO_MANY_REQUESTS);
+    }
+
+    matched.requestTimestamps.push(nowMs);
+    matched.lastSeenAt = nowMs;
+    return { nodeId: matched.nodeId, collectorType: matched.collectorType };
+  }
+
+  private getNodeOrThrow(nodeId: string): InternalSidecarNodeState {
+    const node = this.nodes.get(nodeId);
+    if (!node) {
+      throw new UnauthorizedException('Unknown sidecar node');
+    }
+    return node;
+  }
+
+  private pruneReplayKeys(nowMs: number): void {
+    const cutoff = nowMs - REPLAY_TTL_MS;
+    for (const [key, ts] of this.replayKeys) {
+      if (ts < cutoff) {
+        this.replayKeys.delete(key);
+      }
+    }
+    if (this.replayKeys.size > MAX_REPLAY_KEYS) {
+      const overflow = this.replayKeys.size - MAX_REPLAY_KEYS;
+      let removed = 0;
+      for (const key of this.replayKeys.keys()) {
+        this.replayKeys.delete(key);
+        removed += 1;
+        if (removed >= overflow) break;
+      }
+    }
+  }
+
+  private stampSidecarMetadata(
+    incoming: Record<string, unknown> | undefined,
+    stamp: SidecarCollectorProvenance,
+    extra: Record<string, unknown> = {},
+  ): Record<string, unknown> {
+    const cloned = clonePlainObject(incoming);
+    return {
+      ...cloned,
+      ...extra,
+      collectorNodeId: stamp.collectorNodeId,
+      collectorType: stamp.collectorType,
+      ...(stamp.collectorGeo ? { collectorGeo: stamp.collectorGeo } : {}),
+      privacyScope: stamp.privacyScope,
+      sidecar: {
+        collectorNodeId: stamp.collectorNodeId,
+        collectorType: stamp.collectorType,
+        ...(stamp.collectorGeo ? { collectorGeo: stamp.collectorGeo } : {}),
+        privacyScope: stamp.privacyScope,
+      },
+    };
+  }
+
+  async ingestEvents(
+    nodeId: string,
+    rawBody: unknown,
+    emitFn: (events: GlobalEvent[]) => Promise<{ accepted: number; deduplicated: number }>,
+  ): Promise<{ accepted: number; deduplicated: number; eventIds: string[] }> {
+    const node = this.getNodeOrThrow(nodeId);
+    const parsedResult = sidecarEventsBatchSchema.safeParse(rawBody);
+    if (!parsedResult.success) {
+      throw new BadRequestException(`Invalid events payload: ${formatZodIssues(parsedResult.error)}`);
+    }
+
+    const batch = parsedResult.data;
+    const nowMs = Date.now();
+    const nowIso = new Date(nowMs).toISOString();
+    this.pruneReplayKeys(nowMs);
+
+    const batchKey = batch.batchId ? `${node.nodeId}:batch:events:${batch.batchId}` : null;
+    if (batchKey && this.replayKeys.has(batchKey)) {
+      node.duplicatesSkipped += batch.events.length;
+      node.lastSeenAt = nowMs;
+      return { accepted: 0, deduplicated: batch.events.length, eventIds: [] };
+    }
+
+    const eventsToEmit: GlobalEvent[] = [];
+    const pendingItemKeys: string[] = [];
+    let replayDeduped = 0;
+
+    for (const item of batch.events) {
+      const itemKey = `${node.nodeId}:event:${item.idempotencyKey ?? item.id}`;
+      if (this.replayKeys.has(itemKey) || pendingItemKeys.includes(itemKey)) {
+        replayDeduped += 1;
+        continue;
+      }
+
+      const collectorGeo = item.collectorGeo ?? batch.collectorGeo ?? node.collectorGeo;
+      const privacyScope: PrivacyScope =
+        item.privacyScope ?? item.provenance?.privacyScope ?? node.defaultPrivacyScope ?? 'local-only';
+      const canonicalTimestamp = normalizeIsoTimestamp(item.timestamp) ?? nowIso;
+      const canonicalExpiresAt =
+        (item.expiresAt ? normalizeIsoTimestamp(item.expiresAt) : null) ??
+        new Date(nowMs + DEFAULT_EVENT_TTL_MS).toISOString();
+      const observedAt =
+        (item.provenance?.observedAt ? normalizeIsoTimestamp(item.provenance.observedAt) : null) ??
+        canonicalTimestamp;
+      const ingestedAt =
+        (item.provenance?.ingestedAt ? normalizeIsoTimestamp(item.provenance.ingestedAt) : null) ??
+        nowIso;
+
+      const provenance: TelemetryProvenance = {
+        sourceTier: item.provenance?.sourceTier ?? 'tier-2',
+        observationType: item.provenance?.observationType ?? 'sensor',
+        observedAt,
+        ingestedAt,
+        degradedMode: item.provenance?.degradedMode ?? false,
+        privacyScope,
+        ...(item.provenance?.rawRef ? { rawRef: item.provenance.rawRef } : {}),
+      };
+
+      const stamp: SidecarCollectorProvenance = {
+        collectorNodeId: node.nodeId,
+        collectorType: node.collectorType,
+        collectorGeo,
+        privacyScope,
+      };
+      const source = item.source ?? node.name;
+      const namespacedId = `sidecar:${node.nodeId}:${item.id}`;
+
+      eventsToEmit.push({
+        id: namespacedId,
+        source,
+        category: item.category,
+        severity: item.severity,
+        title: item.title,
+        description: item.description?.trim() || `${source}: ${item.title}`,
+        timestamp: canonicalTimestamp,
+        location: item.location,
+        magnitude: item.magnitude ?? 0.5,
+        metadata: this.stampSidecarMetadata(item.metadata, stamp, { sourceEventId: item.id }),
+        expiresAt: canonicalExpiresAt,
+        provenance,
+      });
+      pendingItemKeys.push(itemKey);
+    }
+
+    const emitResult =
+      eventsToEmit.length > 0 ? await emitFn(eventsToEmit) : { accepted: 0, deduplicated: 0 };
+
+    for (const key of pendingItemKeys) {
+      this.replayKeys.set(key, nowMs);
+    }
+    if (batchKey) {
+      this.replayKeys.set(batchKey, nowMs);
+    }
+
+    const totalDeduped = replayDeduped + emitResult.deduplicated;
+    node.eventsIngested += emitResult.accepted;
+    node.duplicatesSkipped += totalDeduped;
+    node.lastSeenAt = nowMs;
+
+    return {
+      accepted: emitResult.accepted,
+      deduplicated: totalDeduped,
+      eventIds: eventsToEmit.map((ev) => ev.id),
+    };
+  }
+
+  async ingestEvidenceSeeds(
+    nodeId: string,
+    rawBody: unknown,
+  ): Promise<{
+    investigationId: string;
+    accepted: number;
+    deduplicated: number;
+    seedIds: string[];
+  }> {
+    const node = this.getNodeOrThrow(nodeId);
+    const parsedResult = sidecarEvidenceSeedsBatchSchema.safeParse(rawBody);
+    if (!parsedResult.success) {
+      throw new BadRequestException(
+        `Invalid evidence-seeds payload: ${formatZodIssues(parsedResult.error)}`,
+      );
+    }
+
+    if (!this.investigationRepository || !this.investigationEvidenceService) {
+      throw new ServiceUnavailableException('Investigation evidence ingestion is unavailable');
+    }
+
+    const batch = parsedResult.data;
+    const investigation = await this.investigationRepository.findById(batch.investigationId);
+    if (!investigation) {
+      throw new NotFoundException(`Investigation not found: ${batch.investigationId}`);
+    }
+
+    const nowMs = Date.now();
+    const now = new Date(nowMs);
+    const nowIso = now.toISOString();
+    this.pruneReplayKeys(nowMs);
+
+    const batchKey = batch.batchId
+      ? `${node.nodeId}:batch:evidence-seeds:${batch.investigationId}:${batch.batchId}`
+      : null;
+    if (batchKey && this.replayKeys.has(batchKey)) {
+      node.duplicatesSkipped += batch.seeds.length;
+      node.lastSeenAt = nowMs;
+      return {
+        investigationId: batch.investigationId,
+        accepted: 0,
+        deduplicated: batch.seeds.length,
+        seedIds: [],
+      };
+    }
+
+    let accepted = 0;
+    let deduplicated = 0;
+    const seedIds: string[] = [];
+    const seenInBatch = new Set<string>();
+
+    for (const item of batch.seeds) {
+      const dedupSuffix =
+        item.idempotencyKey ?? sha256Hex(`${item.kind}|${item.value.trim()}`);
+      const itemKey = `${node.nodeId}:seed:${batch.investigationId}:${dedupSuffix}`;
+      if (this.replayKeys.has(itemKey) || seenInBatch.has(itemKey)) {
+        deduplicated += 1;
+        continue;
+      }
+      seenInBatch.add(itemKey);
+
+      const collectorGeo = item.collectorGeo ?? batch.collectorGeo ?? node.collectorGeo;
+      const privacyScope: PrivacyScope =
+        item.privacyScope ?? item.provenance?.privacyScope ?? node.defaultPrivacyScope ?? 'local-only';
+      const observedAt =
+        (item.provenance?.observedAt ? normalizeIsoTimestamp(item.provenance.observedAt) : null) ??
+        nowIso;
+      const ingestedAt =
+        (item.provenance?.ingestedAt ? normalizeIsoTimestamp(item.provenance.ingestedAt) : null) ??
+        nowIso;
+
+      const provenance: TelemetryProvenance = {
+        sourceTier: item.provenance?.sourceTier ?? 'tier-2',
+        observationType: item.provenance?.observationType ?? 'sensor',
+        observedAt,
+        ingestedAt,
+        degradedMode: item.provenance?.degradedMode ?? false,
+        privacyScope,
+        ...(item.provenance?.rawRef ? { rawRef: item.provenance.rawRef } : {}),
+      };
+
+      const stamp: SidecarCollectorProvenance = {
+        collectorNodeId: node.nodeId,
+        collectorType: node.collectorType,
+        collectorGeo,
+        privacyScope,
+      };
+
+      const seedId = randomUUID();
+      const prepared = await this.investigationEvidenceService.prepareSeed({
+        id: seedId,
+        kind: item.kind,
+        value: item.value,
+        label: item.label?.trim() ?? '',
+        status: 'pending',
+        notes: item.notes ?? null,
+        metadata: this.stampSidecarMetadata(item.metadata, stamp),
+        extractedEntities: item.extractedEntities ?? [],
+        provenance,
+        createdAt: now,
+        updatedAt: now,
+      } satisfies EvidenceSeed);
+
+      await this.investigationRepository.addEvidenceSeed(batch.investigationId, prepared);
+      this.replayKeys.set(itemKey, nowMs);
+      accepted += 1;
+      seedIds.push(prepared.id);
+    }
+
+    if (batchKey) {
+      this.replayKeys.set(batchKey, nowMs);
+    }
+
+    node.seedsIngested += accepted;
+    node.duplicatesSkipped += deduplicated;
+    node.lastSeenAt = nowMs;
+
+    return { investigationId: batch.investigationId, accepted, deduplicated, seedIds };
+  }
+
+  recordHeartbeat(nodeId: string, rawBody: unknown): SidecarNodeStatus {
+    const node = this.getNodeOrThrow(nodeId);
+    const parsedResult = sidecarHeartbeatSchema.safeParse(rawBody ?? {});
+    if (!parsedResult.success) {
+      throw new BadRequestException(
+        `Invalid heartbeat payload: ${formatZodIssues(parsedResult.error)}`,
+      );
+    }
+
+    const nowMs = Date.now();
+    const hb = parsedResult.data;
+    node.lastSeenAt = nowMs;
+    node.lastHeartbeatAt = nowMs;
+    if (hb.collectorGeo) {
+      node.collectorGeo = hb.collectorGeo;
+    }
+    if (hb.detail !== undefined) {
+      node.detail = hb.detail;
+    } else if (hb.status === 'degraded') {
+      node.detail = 'degraded';
+    } else if (hb.status === 'ok') {
+      node.detail = undefined;
+    }
+
+    return this.toNodeStatus(node, nowMs);
+  }
+
+  getNodeStatuses(nowMs = Date.now()): SidecarNodeStatus[] {
+    return Array.from(this.nodes.values())
+      .sort((a, b) => a.nodeId.localeCompare(b.nodeId))
+      .map((node) => this.toNodeStatus(node, nowMs));
+  }
+
+  private toNodeStatus(node: InternalSidecarNodeState, nowMs: number): SidecarNodeStatus {
+    let status: SidecarNodeStatus['status'];
+    if (!node.enabled) {
+      status = 'disabled';
+    } else if (node.lastSeenAt === null) {
+      status = 'offline';
+    } else if (nowMs - node.lastSeenAt <= ONLINE_THRESHOLD_MS) {
+      status = 'online';
+    } else {
+      status = 'stale';
+    }
+
+    return {
+      nodeId: node.nodeId,
+      name: node.name,
+      collectorType: node.collectorType,
+      enabled: node.enabled,
+      status,
+      allowedScopes: [...node.allowedScopes],
+      defaultPrivacyScope: node.defaultPrivacyScope,
+      ...(node.collectorGeo ? { collectorGeo: node.collectorGeo } : {}),
+      lastSeenAt: node.lastSeenAt !== null ? new Date(node.lastSeenAt).toISOString() : null,
+      lastHeartbeatAt:
+        node.lastHeartbeatAt !== null ? new Date(node.lastHeartbeatAt).toISOString() : null,
+      eventsIngested: node.eventsIngested,
+      seedsIngested: node.seedsIngested,
+      duplicatesSkipped: node.duplicatesSkipped,
+      rateLimitedCount: node.rateLimitedCount,
+      ...(node.detail ? { detail: node.detail } : {}),
+    };
+  }
+}

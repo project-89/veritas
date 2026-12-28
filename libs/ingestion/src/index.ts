@@ -96,3 +96,14 @@ export { FoldJournalRepository } from './lib/repositories/fold-journal.repositor
 export type { FoldCursor, FoldReadOptions } from './lib/repositories/fold-journal.repository';
 
 export { BaseRateRepository } from './lib/repositories/base-rate.repository';
+export {
+  SIDECAR_NODES_CONFIG,
+  SidecarIngestService,
+  sidecarEventItemSchema,
+  sidecarEventsBatchSchema,
+  sidecarEvidenceSeedItemSchema,
+  sidecarEvidenceSeedsBatchSchema,
+  sidecarGeoSchema,
+  sidecarHeartbeatSchema,
+  sidecarProvenanceInputSchema,
+} from './lib/services/sidecar-ingest.service';
