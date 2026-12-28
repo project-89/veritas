@@ -1,0 +1,498 @@
+import { Logger } from '@nestjs/common';
+import type { EvidenceAdapter, EvidenceSource } from '@veritas/analysis';
+import type { TelemetryProvenance } from '@veritas/shared/types';
+import { NetOpsHttpClient } from './netops-http';
+import { extractNetOpsTargets } from './netops-validation';
+import type {
+  RipeStatAsOverviewData,
+  RipeStatEnvelope,
+  RipeStatNetworkInfoData,
+} from './ripestat.adapter';
+
+const RIPESTAT_BASE = 'https://stat.ripe.net/data';
+const CRTSH_URL = 'https://crt.sh/';
+const RDAP_BASE = 'https://rdap.org';
+const SOURCE_APP = 'veritas-osint';
+const PIVOT_CACHE_TTL_MS = 60 * 60 * 1000;
+const CRTSH_MAX_BYTES = 2 * 1024 * 1024;
+const MAX_SUBDOMAINS = 25;
+const MAX_ISSUERS = 10;
+
+export interface CrtShRecord {
+  id?: number;
+  issuer_name?: string;
+  common_name?: string;
+  name_value?: string;
+  not_before?: string;
+  not_after?: string;
+  serial_number?: string;
+}
+
+export interface CrtShSummary {
+  domain: string;
+  certificateCount: number;
+  subdomains: string[];
+  issuers: string[];
+  earliestNotBefore: string | null;
+  latestNotAfter: string | null;
+}
+
+export interface RdapEntity {
+  handle?: string;
+  roles?: string[];
+  vcardArray?: unknown;
+  entities?: RdapEntity[];
+}
+
+export interface RdapRecord {
+  objectClassName?: string;
+  handle?: string;
+  ldhName?: string;
+  name?: string;
+  country?: string;
+  startAddress?: string;
+  endAddress?: string;
+  startAutnum?: number;
+  endAutnum?: number;
+  status?: string[];
+  events?: Array<{ eventAction?: string; eventDate?: string }>;
+  nameservers?: Array<{ ldhName?: string }>;
+  entities?: RdapEntity[];
+  links?: Array<{ rel?: string; href?: string }>;
+}
+
+export interface RdapSummary {
+  objectClassName: string | null;
+  handle: string | null;
+  name: string | null;
+  country: string | null;
+  range: string | null;
+  registrarOrOrg: string | null;
+  status: string[];
+  nameservers: string[];
+  registeredAt: string | null;
+  lastChangedAt: string | null;
+  expiresAt: string | null;
+  selfUrl: string | null;
+}
+
+function normalizeDateIso(raw: unknown): string | null {
+  if (typeof raw !== 'string' || !raw.trim()) return null;
+  const normalized = /[Z+-]\d{2}:\d{2}$|Z$/i.test(raw) ? raw : `${raw}Z`;
+  const ms = Date.parse(normalized);
+  return Number.isFinite(ms) ? new Date(ms).toISOString() : null;
+}
+
+export function summarizeCrtShRecords(
+  domain: string,
+  records: ReadonlyArray<CrtShRecord>,
+): CrtShSummary {
+  const subdomains = new Set<string>();
+  const issuers = new Set<string>();
+  let earliestMs = Number.POSITIVE_INFINITY;
+  let latestMs = Number.NEGATIVE_INFINITY;
+  let earliestNotBefore: string | null = null;
+  let latestNotAfter: string | null = null;
+
+  for (const rec of records) {
+    if (!rec || typeof rec !== 'object') continue;
+    if (typeof rec.issuer_name === 'string' && rec.issuer_name.trim()) {
+      issuers.add(rec.issuer_name.trim());
+    }
+    const candidates: string[] = [];
+    if (typeof rec.common_name === 'string') candidates.push(rec.common_name);
+    if (typeof rec.name_value === 'string') candidates.push(...rec.name_value.split(/\r?\n/));
+    for (const rawName of candidates) {
+      const cleaned = rawName.trim().toLowerCase().replace(/^\*\./, '');
+      if (cleaned && cleaned.length <= 253) {
+        subdomains.add(cleaned);
+      }
+    }
+    const nbIso = normalizeDateIso(rec.not_before);
+    if (nbIso) {
+      const ms = Date.parse(nbIso);
+      if (ms < earliestMs) {
+        earliestMs = ms;
+        earliestNotBefore = nbIso;
+      }
+    }
+    const naIso = normalizeDateIso(rec.not_after);
+    if (naIso) {
+      const ms = Date.parse(naIso);
+      if (ms > latestMs) {
+        latestMs = ms;
+        latestNotAfter = naIso;
+      }
+    }
+  }
+
+  return {
+    domain,
+    certificateCount: records.length,
+    subdomains: [...subdomains].sort().slice(0, MAX_SUBDOMAINS),
+    issuers: [...issuers].sort().slice(0, MAX_ISSUERS),
+    earliestNotBefore,
+    latestNotAfter,
+  };
+}
+
+function extractVcardFn(entity: RdapEntity | undefined): string | null {
+  if (!entity || !Array.isArray(entity.vcardArray)) return null;
+  const props = entity.vcardArray[1];
+  if (!Array.isArray(props)) return null;
+  for (const prop of props) {
+    if (!Array.isArray(prop) || prop[0] !== 'fn') continue;
+    const val = prop[3];
+    if (typeof val === 'string' && val.trim()) return val.trim();
+  }
+  return null;
+}
+
+function findEntityNameByRole(
+  entities: ReadonlyArray<RdapEntity> | undefined,
+  preferredRoles: ReadonlyArray<string>,
+): string | null {
+  if (!Array.isArray(entities)) return null;
+  for (const role of preferredRoles) {
+    for (const entity of entities) {
+      if (Array.isArray(entity.roles) && entity.roles.includes(role)) {
+        const fn = extractVcardFn(entity);
+        if (fn) return fn;
+      }
+    }
+  }
+  for (const entity of entities) {
+    const fn = extractVcardFn(entity);
+    if (fn) return fn;
+  }
+  return null;
+}
+
+export function summarizeRdapRecord(record: RdapRecord): RdapSummary {
+  const events = Array.isArray(record.events) ? record.events : [];
+  const getEventDate = (action: string): string | null => {
+    const match = events.find((e) => e.eventAction?.toLowerCase() === action.toLowerCase());
+    return match ? normalizeDateIso(match.eventDate) : null;
+  };
+
+  let range: string | null = null;
+  if (record.startAddress && record.endAddress) {
+    range = `${record.startAddress} - ${record.endAddress}`;
+  } else if (typeof record.startAutnum === 'number' && typeof record.endAutnum === 'number') {
+    range = `AS${record.startAutnum} - AS${record.endAutnum}`;
+  }
+
+  const selfLink = Array.isArray(record.links)
+    ? record.links.find((l) => l.rel === 'self' && typeof l.href === 'string')?.href ?? null
+    : null;
+
+  return {
+    objectClassName: typeof record.objectClassName === 'string' ? record.objectClassName : null,
+    handle: typeof record.handle === 'string' ? record.handle : null,
+    name:
+      (typeof record.ldhName === 'string' && record.ldhName.trim()) ||
+      (typeof record.name === 'string' && record.name.trim()) ||
+      null,
+    country: typeof record.country === 'string' ? record.country.trim().toUpperCase() : null,
+    range,
+    registrarOrOrg: findEntityNameByRole(record.entities, ['registrar', 'registrant', 'administrative']),
+    status: Array.isArray(record.status)
+      ? record.status.filter((s): s is string => typeof s === 'string').slice(0, 10)
+      : [],
+    nameservers: Array.isArray(record.nameservers)
+      ? record.nameservers
+          .map((n) => n.ldhName)
+          .filter((n): n is string => typeof n === 'string' && n.length > 0)
+          .slice(0, 10)
+      : [],
+    registeredAt: getEventDate('registration'),
+    lastChangedAt: getEventDate('last changed'),
+    expiresAt: getEventDate('expiration'),
+    selfUrl: selfLink,
+  };
+}
+
+export interface InfraPivotAdapterOptions {
+  http?: NetOpsHttpClient;
+  nowFn?: () => number;
+}
+
+export class InfraPivotEvidenceAdapter implements EvidenceAdapter {
+  readonly name = 'NetOps Infrastructure Pivot';
+  readonly sourceType = 'network' as const;
+  readonly claimDomains = ['domain', 'ip', 'asn', 'infrastructure', 'hosting', 'certificate', 'rdap'];
+
+  private readonly logger = new Logger(InfraPivotEvidenceAdapter.name);
+  private readonly http: NetOpsHttpClient;
+  private readonly nowFn: () => number;
+
+  constructor(options: InfraPivotAdapterOptions = {}) {
+    this.http = options.http ?? new NetOpsHttpClient({ nowFn: options.nowFn });
+    this.nowFn = options.nowFn ?? Date.now;
+  }
+
+  canVerify(claim: string, entities: string[]): boolean {
+    const targets = extractNetOpsTargets(claim, entities);
+    return targets.domains.length > 0 || targets.ips.length > 0 || targets.asns.length > 0;
+  }
+
+  async fetchEvidence(params: {
+    claim: string;
+    entities: string[];
+    timeRange?: { start: string; end: string };
+  }): Promise<EvidenceSource[]> {
+    const targets = extractNetOpsTargets(params.claim, params.entities);
+    const retrievedAt = new Date(this.nowFn()).toISOString();
+    const out: EvidenceSource[] = [];
+
+    for (const domain of targets.domains.slice(0, 2)) {
+      const ev = await this.pivotDomain(domain, retrievedAt);
+      if (ev) out.push(ev);
+    }
+
+    for (const ip of targets.ips.slice(0, 2)) {
+      const ev = await this.pivotIp(ip, retrievedAt);
+      if (ev) out.push(ev);
+    }
+
+    for (const asn of targets.asns.slice(0, 2)) {
+      const ev = await this.pivotAsn(asn, retrievedAt);
+      if (ev) out.push(ev);
+    }
+
+    return out;
+  }
+
+  private async pivotDomain(domain: string, retrievedAt: string): Promise<EvidenceSource | null> {
+    const crtUrl = new URL(CRTSH_URL);
+    crtUrl.searchParams.set('q', domain);
+    crtUrl.searchParams.set('exclude', 'expired');
+    crtUrl.searchParams.set('deduplicate', 'Y');
+    crtUrl.searchParams.set('output', 'json');
+
+    const rdapUrl = `${RDAP_BASE}/domain/${encodeURIComponent(domain)}`;
+
+    const [crtRes, rdapRes] = await Promise.allSettled([
+      this.http.getJson<CrtShRecord[]>({
+        platform: 'crtsh',
+        url: crtUrl.toString(),
+        cacheKey: `crtsh:domain:${domain}`,
+        cacheTtlMs: PIVOT_CACHE_TTL_MS,
+        maxBytes: CRTSH_MAX_BYTES,
+        timeoutMs: 12_000,
+      }),
+      this.http.getJson<RdapRecord>({
+        platform: 'rdap',
+        url: rdapUrl,
+        cacheKey: `rdap:domain:${domain}`,
+        cacheTtlMs: PIVOT_CACHE_TTL_MS,
+        maxRedirects: 3,
+      }),
+    ]);
+
+    const crtSummary =
+      crtRes.status === 'fulfilled' && Array.isArray(crtRes.value)
+        ? summarizeCrtShRecords(domain, crtRes.value)
+        : null;
+    const rdapSummary =
+      rdapRes.status === 'fulfilled' && rdapRes.value && typeof rdapRes.value === 'object'
+        ? summarizeRdapRecord(rdapRes.value)
+        : null;
+
+    if (crtRes.status === 'rejected') {
+      this.logger.warn(`crt.sh pivot failed for ${domain}: ${crtRes.reason instanceof Error ? crtRes.reason.message : String(crtRes.reason)}`);
+    }
+    if (rdapRes.status === 'rejected') {
+      this.logger.warn(`RDAP domain pivot failed for ${domain}: ${rdapRes.reason instanceof Error ? rdapRes.reason.message : String(rdapRes.reason)}`);
+    }
+
+    if (!crtSummary && !rdapSummary) return null;
+
+    const degradedMode = crtRes.status === 'rejected' || rdapRes.status === 'rejected';
+    const refUrl = rdapSummary?.selfUrl ?? `https://crt.sh/?q=${encodeURIComponent(domain)}`;
+    const excerptParts: string[] = [];
+    if (rdapSummary) {
+      excerptParts.push(
+        `RDAP ${domain}: registrar/org=${rdapSummary.registrarOrOrg ?? 'unknown'}` +
+          (rdapSummary.registeredAt ? `, registered=${rdapSummary.registeredAt.slice(0, 10)}` : '') +
+          (rdapSummary.expiresAt ? `, expires=${rdapSummary.expiresAt.slice(0, 10)}` : ''),
+      );
+    }
+    if (crtSummary) {
+      excerptParts.push(
+        `crt.sh CT logs: ${crtSummary.certificateCount} active certs, ${crtSummary.subdomains.length} unique hostnames`,
+      );
+    }
+
+    const provenance: TelemetryProvenance = {
+      sourceTier: 'tier-1',
+      observationType: 'registry',
+      observedAt: rdapSummary?.lastChangedAt ?? crtSummary?.latestNotAfter ?? retrievedAt,
+      ingestedAt: retrievedAt,
+      rawRef: refUrl,
+      degradedMode,
+      privacyScope: 'shareable',
+    };
+
+    return {
+      source: `Infra Pivot (Domain): ${domain}`,
+      sourceType: 'network',
+      credibilityScore: 0.88,
+      url: refUrl,
+      data: {
+        domain,
+        crtsh: crtSummary,
+        rdap: rdapSummary,
+        provenance,
+      },
+      excerpt: excerptParts.join('; '),
+      relevance: 0.85,
+      freshness: 0.9,
+      stance: 'neutral',
+      retrievedAt,
+    };
+  }
+
+  private async pivotIp(ip: string, retrievedAt: string): Promise<EvidenceSource | null> {
+    const ripeUrl = `${RIPESTAT_BASE}/network-info/data.json?resource=${encodeURIComponent(ip)}&sourceapp=${SOURCE_APP}`;
+    const rdapUrl = `${RDAP_BASE}/ip/${encodeURIComponent(ip)}`;
+
+    const [ripeRes, rdapRes] = await Promise.allSettled([
+      this.http.getJson<RipeStatEnvelope<RipeStatNetworkInfoData>>({
+        platform: 'ripestat',
+        url: ripeUrl,
+        cacheKey: `ripestat:network-info:${ip}`,
+        cacheTtlMs: PIVOT_CACHE_TTL_MS,
+      }),
+      this.http.getJson<RdapRecord>({
+        platform: 'rdap',
+        url: rdapUrl,
+        cacheKey: `rdap:ip:${ip}`,
+        cacheTtlMs: PIVOT_CACHE_TTL_MS,
+        maxRedirects: 3,
+      }),
+    ]);
+
+    const ripeData = ripeRes.status === 'fulfilled' ? ripeRes.value?.data : undefined;
+    const rdapSummary =
+      rdapRes.status === 'fulfilled' && rdapRes.value && typeof rdapRes.value === 'object'
+        ? summarizeRdapRecord(rdapRes.value)
+        : null;
+
+    if (!ripeData && !rdapSummary) return null;
+
+    const degradedMode = ripeRes.status === 'rejected' || rdapRes.status === 'rejected';
+    const refUrl = rdapSummary?.selfUrl ?? `https://stat.ripe.net/${encodeURIComponent(ip)}`;
+    const excerptParts: string[] = [];
+    if (ripeData?.prefix) {
+      excerptParts.push(
+        `RIPEstat: prefix ${ripeData.prefix}, ASNs ${ripeData.asns?.map((a) => `AS${a}`).join(', ') || 'none'}`,
+      );
+    }
+    if (rdapSummary) {
+      excerptParts.push(
+        `RDAP: ${rdapSummary.name ?? rdapSummary.handle ?? ip}` +
+          (rdapSummary.country ? ` (${rdapSummary.country})` : '') +
+          (rdapSummary.range ? ` [${rdapSummary.range}]` : ''),
+      );
+    }
+
+    const provenance: TelemetryProvenance = {
+      sourceTier: 'tier-1',
+      observationType: 'registry',
+      observedAt: rdapSummary?.lastChangedAt ?? retrievedAt,
+      ingestedAt: retrievedAt,
+      rawRef: refUrl,
+      degradedMode,
+      privacyScope: 'shareable',
+    };
+
+    return {
+      source: `Infra Pivot (IP): ${ip}`,
+      sourceType: 'network',
+      credibilityScore: 0.9,
+      url: refUrl,
+      data: {
+        ip,
+        ripestat: ripeData ?? null,
+        rdap: rdapSummary,
+        provenance,
+      },
+      excerpt: excerptParts.join('; '),
+      relevance: 0.87,
+      freshness: 0.92,
+      stance: 'neutral',
+      retrievedAt,
+    };
+  }
+
+  private async pivotAsn(asn: string, retrievedAt: string): Promise<EvidenceSource | null> {
+    const ripeUrl = `${RIPESTAT_BASE}/as-overview/data.json?resource=AS${encodeURIComponent(asn)}&sourceapp=${SOURCE_APP}`;
+    const rdapUrl = `${RDAP_BASE}/autnum/${encodeURIComponent(asn)}`;
+
+    const [ripeRes, rdapRes] = await Promise.allSettled([
+      this.http.getJson<RipeStatEnvelope<RipeStatAsOverviewData>>({
+        platform: 'ripestat',
+        url: ripeUrl,
+        cacheKey: `ripestat:as-overview:${asn}`,
+        cacheTtlMs: PIVOT_CACHE_TTL_MS,
+      }),
+      this.http.getJson<RdapRecord>({
+        platform: 'rdap',
+        url: rdapUrl,
+        cacheKey: `rdap:autnum:${asn}`,
+        cacheTtlMs: PIVOT_CACHE_TTL_MS,
+        maxRedirects: 3,
+      }),
+    ]);
+
+    const ripeData = ripeRes.status === 'fulfilled' ? ripeRes.value?.data : undefined;
+    const rdapSummary =
+      rdapRes.status === 'fulfilled' && rdapRes.value && typeof rdapRes.value === 'object'
+        ? summarizeRdapRecord(rdapRes.value)
+        : null;
+
+    if (!ripeData && !rdapSummary) return null;
+
+    const degradedMode = ripeRes.status === 'rejected' || rdapRes.status === 'rejected';
+    const refUrl = rdapSummary?.selfUrl ?? `https://stat.ripe.net/AS${asn}`;
+    const excerptParts: string[] = [];
+    if (ripeData?.holder) {
+      excerptParts.push(`RIPEstat: AS${asn} ${ripeData.holder} (announced=${ripeData.announced ?? 'unknown'})`);
+    }
+    if (rdapSummary) {
+      excerptParts.push(
+        `RDAP: ${rdapSummary.name ?? rdapSummary.handle ?? `AS${asn}`}` +
+          (rdapSummary.registrarOrOrg ? ` — ${rdapSummary.registrarOrOrg}` : ''),
+      );
+    }
+
+    const provenance: TelemetryProvenance = {
+      sourceTier: 'tier-1',
+      observationType: 'registry',
+      observedAt: rdapSummary?.lastChangedAt ?? retrievedAt,
+      ingestedAt: retrievedAt,
+      rawRef: refUrl,
+      degradedMode,
+      privacyScope: 'shareable',
+    };
+
+    return {
+      source: `Infra Pivot (ASN): AS${asn}`,
+      sourceType: 'network',
+      credibilityScore: 0.9,
+      url: refUrl,
+      data: {
+        asn: `AS${asn}`,
+        ripestat: ripeData ?? null,
+        rdap: rdapSummary,
+        provenance,
+      },
+      excerpt: excerptParts.join('; '),
+      relevance: 0.88,
+      freshness: 0.92,
+      stance: 'neutral',
+      retrievedAt,
+    };
+  }
+}

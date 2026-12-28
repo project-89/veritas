@@ -1,0 +1,304 @@
+import {
+  extractMentionedCountryCodes,
+  resolveCountryCentroid,
+} from './country-centroids';
+
+const MAX_ASN = 4_294_967_295;
+const DOMAIN_LABEL_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
+const IPV4_RE = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/;
+const ASN_TOKEN_RE = /\bAS(\d{1,10})\b/gi;
+const IPV4_TOKEN_RE = /\b(?:\d{1,3}\.){3}\d{1,3}\b/g;
+const DOMAIN_TOKEN_RE = /\b((?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,24})\b/gi;
+const URL_TOKEN_RE = /https?:\/\/[^\s"'<>)\]]+/gi;
+
+const NON_DOMAIN_TLDS = new Set([
+  'js',
+  'ts',
+  'tsx',
+  'jsx',
+  'mjs',
+  'cjs',
+  'py',
+  'md',
+  'txt',
+  'json',
+  'sol',
+  'yaml',
+  'yml',
+  'png',
+  'jpg',
+  'jpeg',
+  'svg',
+  'pdf',
+  'csv',
+  'zip',
+  'local',
+  'internal',
+  'localhost',
+  'arpa',
+  'home',
+  'lan',
+  'test',
+  'invalid',
+]);
+
+const RESERVED_HOSTNAMES = new Set(['localhost', 'localhost.localdomain', 'metadata.google.internal']);
+
+export function normalizeAsn(raw: unknown): string | null {
+  if (typeof raw === 'number') {
+    if (!Number.isSafeInteger(raw) || raw < 1 || raw > MAX_ASN) return null;
+    return String(raw);
+  }
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  const match = /^(?:AS)?(\d{1,10})$/i.exec(trimmed);
+  if (!match || !match[1]) return null;
+  const num = Number(match[1]);
+  if (!Number.isSafeInteger(num) || num < 1 || num > MAX_ASN) return null;
+  return String(num);
+}
+
+function parseIpv4Octets(ip: string): [number, number, number, number] | null {
+  const match = IPV4_RE.exec(ip);
+  if (!match) return null;
+  const octets = [Number(match[1]), Number(match[2]), Number(match[3]), Number(match[4])];
+  if (octets.some((o) => !Number.isInteger(o) || o < 0 || o > 255)) return null;
+  return [octets[0]!, octets[1]!, octets[2]!, octets[3]!];
+}
+
+function isPrivateOrReservedIpv4Octets(o: [number, number, number, number]): boolean {
+  const [a, b, c] = o;
+  if (a === 0) return true; // 0.0.0.0/8 "this network"
+  if (a === 10) return true; // RFC1918
+  if (a === 100 && b >= 64 && b <= 127) return true; // CGNAT 100.64.0.0/10
+  if (a === 127) return true; // loopback
+  if (a === 169 && b === 254) return true; // link-local / cloud metadata
+  if (a === 172 && b >= 16 && b <= 31) return true; // RFC1918
+  if (a === 192 && b === 0 && c === 0) return true; // IETF protocol assignments
+  if (a === 192 && b === 0 && c === 2) return true; // TEST-NET-1
+  if (a === 192 && b === 168) return true; // RFC1918
+  if (a === 198 && (b === 18 || b === 19)) return true; // benchmarking
+  if (a === 198 && b === 51 && c === 100) return true; // TEST-NET-2
+  if (a === 203 && b === 0 && c === 113) return true; // TEST-NET-3
+  if (a >= 224) return true; // multicast & reserved
+  return false;
+}
+
+export function isPublicIpv4(raw: string): boolean {
+  const octets = parseIpv4Octets(raw.trim());
+  if (!octets) return false;
+  return !isPrivateOrReservedIpv4Octets(octets);
+}
+
+function expandIpv6(raw: string): number[] | null {
+  const cleaned = raw.trim().toLowerCase().replace(/^\[|\]$/g, '');
+  if (!cleaned || !cleaned.includes(':') || cleaned.includes('%')) return null;
+
+  let working = cleaned;
+  // Handle trailing dotted-quad IPv4-mapped form (e.g. ::ffff:192.0.2.1)
+  const lastColon = working.lastIndexOf(':');
+  if (lastColon !== -1 && working.slice(lastColon + 1).includes('.')) {
+    const octets = parseIpv4Octets(working.slice(lastColon + 1));
+    if (!octets) return null;
+    const hi = ((octets[0] << 8) | octets[1]).toString(16);
+    const lo = ((octets[2] << 8) | octets[3]).toString(16);
+    working = `${working.slice(0, lastColon + 1)}${hi}:${lo}`;
+  }
+
+  const parts = working.split('::');
+  if (parts.length > 2) return null;
+  const left = parts[0] ? parts[0].split(':') : [];
+  const right = parts.length === 2 && parts[1] ? parts[1].split(':') : [];
+
+  if (parts.length === 1 && left.length !== 8) return null;
+  if (parts.length === 2 && left.length + right.length >= 8) return null;
+
+  const parseGroup = (g: string): number | null => {
+    if (!/^[0-9a-f]{1,4}$/.test(g)) return null;
+    return parseInt(g, 16);
+  };
+
+  const out: number[] = [];
+  for (const g of left) {
+    const val = parseGroup(g);
+    if (val === null) return null;
+    out.push(val);
+  }
+  const missing = 8 - left.length - right.length;
+  for (let i = 0; i < missing; i++) out.push(0);
+  for (const g of right) {
+    const val = parseGroup(g);
+    if (val === null) return null;
+    out.push(val);
+  }
+  return out.length === 8 ? out : null;
+}
+
+export function isPublicIpv6(raw: string): boolean {
+  const g = expandIpv6(raw);
+  if (!g) return false;
+  const [g0, g1, g2, g3, g4, g5, g6, g7] = g as [
+    number,
+    number,
+    number,
+    number,
+    number,
+    number,
+    number,
+    number,
+  ];
+  const allZeroPrefix = g0 === 0 && g1 === 0 && g2 === 0 && g3 === 0 && g4 === 0;
+  if (allZeroPrefix && g5 === 0 && g6 === 0 && (g7 === 0 || g7 === 1)) return false; // :: or ::1
+  if (allZeroPrefix && g5 === 0xffff) {
+    const octets: [number, number, number, number] = [
+      (g6 >> 8) & 0xff,
+      g6 & 0xff,
+      (g7 >> 8) & 0xff,
+      g7 & 0xff,
+    ];
+    return !isPrivateOrReservedIpv4Octets(octets);
+  }
+  if ((g0 & 0xfe00) === 0xfc00) return false; // ULA fc00::/7
+  if ((g0 & 0xffc0) === 0xfe80) return false; // link-local fe80::/10
+  if ((g0 & 0xff00) === 0xff00) return false; // multicast ff00::/8
+  if (g0 === 0x2001 && g1 === 0x0db8) return false; // documentation 2001:db8::/32
+  return true;
+}
+
+export function isPublicIp(raw: string): boolean {
+  const trimmed = raw.trim().replace(/^\[|\]$/g, '');
+  if (!trimmed) return false;
+  return trimmed.includes(':') ? isPublicIpv6(trimmed) : isPublicIpv4(trimmed);
+}
+
+export function normalizeDomain(raw: string): string | null {
+  if (typeof raw !== 'string') return null;
+  let candidate = raw.trim().toLowerCase();
+  if (!candidate) return null;
+
+  if (candidate.startsWith('http://') || candidate.startsWith('https://')) {
+    try {
+      candidate = new URL(candidate).hostname.toLowerCase();
+    } catch {
+      return null;
+    }
+  }
+  candidate = candidate.replace(/\.+$/, '');
+  if (!candidate || candidate.length > 253) return null;
+  if (candidate.startsWith('[') || IPV4_RE.test(candidate)) return null;
+  if (RESERVED_HOSTNAMES.has(candidate)) return null;
+
+  const labels = candidate.split('.');
+  if (labels.length < 2) return null;
+  for (const label of labels) {
+    if (!DOMAIN_LABEL_RE.test(label)) return null;
+  }
+  const tld = labels[labels.length - 1] ?? '';
+  if (!/^[a-z]{2,24}$/.test(tld)) return null;
+  if (NON_DOMAIN_TLDS.has(tld)) return null;
+  return candidate;
+}
+
+export interface NetOpsTargets {
+  asns: string[];
+  ips: string[];
+  domains: string[];
+  countryCodes: string[];
+}
+
+export function extractNetOpsTargets(
+  claim: string,
+  entities: ReadonlyArray<string>,
+): NetOpsTargets {
+  const asns = new Set<string>();
+  const ips = new Set<string>();
+  const domains = new Set<string>();
+  const countryCodes = new Set<string>();
+
+  const parts = [claim, ...entities].filter((s): s is string => typeof s === 'string' && s.trim().length > 0);
+  const haystack = parts.join(' ');
+
+  for (const match of haystack.matchAll(ASN_TOKEN_RE)) {
+    const asn = normalizeAsn(match[1]);
+    if (asn) asns.add(asn);
+  }
+
+  for (const match of haystack.matchAll(IPV4_TOKEN_RE)) {
+    const ip = match[0];
+    if (isPublicIpv4(ip)) ips.add(ip);
+  }
+
+  // Check explicit entity items for IPv6 literals, bare ASNs, and country codes
+  for (const entity of entities) {
+    if (typeof entity !== 'string') continue;
+    const trimmed = entity.trim();
+    if (trimmed.includes(':') && isPublicIpv6(trimmed)) {
+      ips.add(trimmed.replace(/^\[|\]$/g, '').toLowerCase());
+      continue;
+    }
+    if (/^[A-Za-z]{2}$/.test(trimmed)) {
+      const resolved = resolveCountryCentroid(trimmed);
+      if (resolved) countryCodes.add(resolved.code);
+    }
+    const bareAsn = /^AS\d{1,10}$/i.test(trimmed) ? normalizeAsn(trimmed) : null;
+    if (bareAsn) asns.add(bareAsn);
+  }
+
+  for (const match of haystack.matchAll(URL_TOKEN_RE)) {
+    const normalized = normalizeDomain(match[0].replace(/[.,)]+$/, ''));
+    if (normalized) domains.add(normalized);
+  }
+  for (const match of haystack.matchAll(DOMAIN_TOKEN_RE)) {
+    const normalized = normalizeDomain(match[1] ?? '');
+    if (normalized) domains.add(normalized);
+  }
+
+  for (const code of extractMentionedCountryCodes(haystack)) {
+    countryCodes.add(code);
+  }
+
+  return {
+    asns: [...asns].slice(0, 4),
+    ips: [...ips].slice(0, 4),
+    domains: [...domains].slice(0, 4),
+    countryCodes: [...countryCodes].slice(0, 4),
+  };
+}
+
+export function assertSafeHttpsUrl(rawUrl: string): URL {
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    throw new Error(`Invalid URL: ${rawUrl}`);
+  }
+  if (parsed.protocol !== 'https:') {
+    throw new Error(`Blocked non-HTTPS URL scheme: ${parsed.protocol}`);
+  }
+  if (parsed.port && parsed.port !== '443') {
+    throw new Error(`Blocked non-standard HTTPS port: ${parsed.port}`);
+  }
+  if (parsed.username || parsed.password) {
+    throw new Error('Blocked URL containing embedded credentials');
+  }
+  const host = parsed.hostname.toLowerCase().replace(/\.+$/, '');
+  if (!host || RESERVED_HOSTNAMES.has(host)) {
+    throw new Error(`Blocked reserved host: ${host || '(empty)'}`);
+  }
+  if (
+    host.endsWith('.local') ||
+    host.endsWith('.internal') ||
+    host.endsWith('.localhost') ||
+    host.endsWith('.arpa')
+  ) {
+    throw new Error(`Blocked local/internal hostname: ${host}`);
+  }
+  const bareHost = host.replace(/^\[|\]$/g, '');
+  if (IPV4_RE.test(bareHost) && !isPublicIpv4(bareHost)) {
+    throw new Error(`Blocked non-public IPv4 target: ${bareHost}`);
+  }
+  if (bareHost.includes(':') && !isPublicIpv6(bareHost)) {
+    throw new Error(`Blocked non-public IPv6 target: ${bareHost}`);
+  }
+  return parsed;
+}

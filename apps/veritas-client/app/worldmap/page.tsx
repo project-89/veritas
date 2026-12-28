@@ -359,13 +359,21 @@ export default function WorldMapPage() {
     [events],
   );
 
-  const handleRegisterPluginLayer = useCallback((layer: GlobeLayerDefinition | null) => {
-    if (!layer) return;
-    setPluginLayers((prev) => {
-      if (prev[layer.id] === layer) return prev;
-      return { ...prev, [layer.id]: layer };
-    });
-  }, []);
+  const handleRegisterPluginLayer = useCallback(
+    (slotKey: string, layer: GlobeLayerDefinition | null) => {
+      setPluginLayers((prev) => {
+        if (!layer) {
+          if (!(slotKey in prev)) return prev;
+          const next = { ...prev };
+          delete next[slotKey];
+          return next;
+        }
+        if (prev[slotKey] === layer) return prev;
+        return { ...prev, [slotKey]: layer };
+      });
+    },
+    [],
+  );
 
   const globeLayers = useMemo<GlobeLayerDefinition[]>(() => {
     const maritimeLayer = createMaritimeVesselsLayerDefinition({
@@ -461,13 +469,13 @@ export default function WorldMapPage() {
                 <LayerComponent
                   key={slotKey}
                   capabilities={capabilitiesSnapshot?.plugins}
-                  active={layerEnabledOverrides[slotKey] ?? true}
+                  active={layerEnabledOverrides[slotKey] ?? false}
                   onSelectObject={(item) => {
                     if (item && typeof item === 'object' && 'layerId' in item && 'objectId' in item) {
                       handleObjectClick(item as GlobeObjectSelection);
                     }
                   }}
-                  onRegisterLayer={handleRegisterPluginLayer}
+                  onRegisterLayer={(layer) => handleRegisterPluginLayer(slotKey, layer)}
                 />
               ))}
             </div>

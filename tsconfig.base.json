@@ -37,6 +37,8 @@
       "@veritas/ingestion/internal/repositories/*": ["libs/ingestion/src/lib/repositories/*"],
       "@veritas/ingestion/internal/schemas/*": ["libs/ingestion/src/lib/schemas/*"],
       "@veritas/plugin-atlas": ["packages/atlas-plugin/src/index.ts"],
+      "@veritas/plugin-netops": ["packages/netops-plugin/src/index.ts"],
+      "@veritas/plugin-netops/backend": ["packages/netops-plugin/src/backend/index.ts"],
       "@veritas/plugin-magi": ["private-plugins/packages/magi-plugin/src/index.ts"],
       "@veritas/plugin-magi/backend": ["private-plugins/packages/magi-plugin/src/backend/index.ts"],
       "@veritas/shared": ["libs/shared/types/src/index.ts"],

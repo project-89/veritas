@@ -9,6 +9,7 @@ import {
   LlmBudgetExceededError,
   LlmGateway,
 } from '@veritas/content-classification/llm';
+import { PLUGIN_EVIDENCE_ADAPTERS } from '@veritas/shared/types';
 import { DexScreenerEvidenceAdapter } from './evidence-adapters/dexscreener.evidence-adapter';
 import { EtherscanEvidenceAdapter } from './evidence-adapters/etherscan.evidence-adapter';
 import type {
@@ -233,6 +234,9 @@ export class ClaimVerificationService {
     @Optional()
     @Inject('IDENTITY_RECORD_REPOSITORY')
     identityRepo?: IdentityRecordLookup,
+    @Optional()
+    @Inject(PLUGIN_EVIDENCE_ADAPTERS)
+    pluginEvidenceAdapters?: EvidenceAdapter[],
   ) {
     const geminiKey =
       this.configService.get<string>('GEMINI_API_KEY') || process.env['GEMINI_API_KEY'];
@@ -259,6 +263,23 @@ export class ClaimVerificationService {
 
     if (identityRepo) {
       this.evidenceAdapters.push(new SocialGraphEvidenceAdapter(identityRepo));
+    }
+
+    if (Array.isArray(pluginEvidenceAdapters)) {
+      for (const adapter of pluginEvidenceAdapters) {
+        if (
+          adapter &&
+          typeof adapter === 'object' &&
+          typeof adapter.name === 'string' &&
+          adapter.name.trim().length > 0 &&
+          typeof adapter.canVerify === 'function' &&
+          typeof adapter.fetchEvidence === 'function'
+        ) {
+          this.evidenceAdapters.push(adapter);
+        } else {
+          this.logger.warn('Ignoring invalid plugin evidence adapter registration');
+        }
+      }
     }
 
     this.logger.log(
@@ -364,9 +385,15 @@ export class ClaimVerificationService {
     // Gather targeted evidence from adapters
     const entities = this.extractEntities(claim.claim);
     const entityValues = entities.map((e) => e.value);
-    const matchingAdapters = this.evidenceAdapters.filter((adapter) =>
-      adapter.canVerify(claim.claim, entityValues),
-    );
+    const matchingAdapters = this.evidenceAdapters.filter((adapter) => {
+      try {
+        return Boolean(adapter.canVerify(claim.claim, entityValues));
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        this.logger.warn(`Evidence adapter ${adapter.name} canVerify() threw: ${message}`);
+        return false;
+      }
+    });
 
     const adapterEvidenceSources: EvidenceSource[] = [];
 
@@ -1233,6 +1260,7 @@ Rules:
     const sourceTypeWeights: Record<string, number> = {
       'on-chain': 0.95,
       governmental: 0.95,
+      network: 0.9,
       financial: 0.85,
       journalistic: 0.7,
       social: 0.5,

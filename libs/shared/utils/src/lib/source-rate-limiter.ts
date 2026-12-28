@@ -54,6 +54,12 @@ const PLATFORM_DEFAULTS: Record<string, PlatformRateConfig> = {
   // stricter: spaced probes ~20s apart still returned 429, and a single call
   // takes 11-16s under load. 15s is the empirical floor, not their stated one.
   gdelt: { minIntervalMs: 15_000, maxConcurrent: 1 },
+  // NetOps / CYBINT public telemetry APIs — conservative per-source pacing.
+  ioda: { minIntervalMs: 1500, maxConcurrent: 1 },
+  'cloudflare-radar': { minIntervalMs: 1000, maxConcurrent: 2 },
+  ripestat: { minIntervalMs: 1000, maxConcurrent: 2 },
+  crtsh: { minIntervalMs: 3000, maxConcurrent: 1 },
+  rdap: { minIntervalMs: 1200, maxConcurrent: 2 },
 };
 
 const ENV_OVERRIDE_VAR = 'SOURCE_RATE_LIMITS';

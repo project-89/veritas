@@ -1914,7 +1914,7 @@ export interface EvidenceItem {
 
 export interface EvidenceSource {
   source: string;
-  sourceType: 'on-chain' | 'financial' | 'social' | 'journalistic' | 'governmental';
+  sourceType: 'on-chain' | 'financial' | 'social' | 'journalistic' | 'governmental' | 'network';
   credibilityScore: number;
   url?: string;
   data: Record<string, unknown>;

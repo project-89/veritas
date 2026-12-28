@@ -1,5 +1,6 @@
 import { type DynamicModule, Module } from '@nestjs/common';
 import { ConfigModule } from '@nestjs/config';
+import { PLUGIN_EVIDENCE_ADAPTERS } from '@veritas/shared/types';
 import { AnalysisController } from './analysis.controller';
 import { NarrativeAnalysisController } from './controllers/narrative-analysis.controller';
 import { ANALYSIS_SERVICE } from './interfaces/analysis-service.interface';
@@ -17,6 +18,7 @@ import {
 } from './services/downstream-effects.service';
 import { MongoEmbeddingCacheStore } from './services/embedding-cache.store';
 import { EntityAnalysisService } from './services/entity-analysis.service';
+import type { EvidenceAdapter } from './services/evidence-adapters/evidence-adapter.interface';
 import { NarrativeGenealogyService } from './services/genealogy.service';
 import {
   GLOBAL_EVENT_RSS_FEEDS,
@@ -134,6 +136,7 @@ export class AnalysisModule {
     options: {
       rssFeeds?: RssFeedEntry[];
       pluginSignalAdapters?: PluginSignalAdapterRegistration[];
+      pluginEvidenceAdapters?: EvidenceAdapter[];
     } = {},
   ): DynamicModule {
     return {
@@ -141,8 +144,9 @@ export class AnalysisModule {
       providers: [
         { provide: GLOBAL_EVENT_RSS_FEEDS, useValue: options.rssFeeds ?? [] },
         { provide: PLUGIN_SIGNAL_ADAPTERS, useValue: options.pluginSignalAdapters ?? [] },
+        { provide: PLUGIN_EVIDENCE_ADAPTERS, useValue: options.pluginEvidenceAdapters ?? [] },
       ],
-      exports: [GLOBAL_EVENT_RSS_FEEDS, PLUGIN_SIGNAL_ADAPTERS],
+      exports: [GLOBAL_EVENT_RSS_FEEDS, PLUGIN_SIGNAL_ADAPTERS, PLUGIN_EVIDENCE_ADAPTERS],
     };
   }
 }
