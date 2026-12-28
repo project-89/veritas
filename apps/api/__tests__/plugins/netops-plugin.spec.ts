@@ -2245,6 +2245,74 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
       const singleDe = multiPerCountry.find((s) => s.id === 'cf-outage-single-country-unlocated')!;
       expect(singleDe.metadata['asn']).toBe('3320');
       expect(singleDe.metadata['place']).toContain('DTAG (AS3320');
+
+      // Round 35: duplicate ASN detail entries merge location/name regardless of order (Codex P2-2),
+      // and repeated ASNs across multiple countries retain every explicit country (Claude P2-3).
+      const mergedAsns = mapCloudflareOutages(
+        [
+          {
+            id: 'dup-unlocated-first',
+            startDate: '2026-01-01T00:00:00Z',
+            asnsDetails: [
+              { asn: 64512 },
+              { asn: 64512, name: 'Example', location: { code: 'DE' } },
+            ],
+          },
+          {
+            id: 'dup-located-first',
+            startDate: '2026-01-01T00:00:00Z',
+            asnsDetails: [
+              { asn: 64512, name: 'Example', location: { code: 'DE' } },
+              { asn: 64512 },
+            ],
+          },
+          {
+            id: 'dup-override-inferred',
+            startDate: '2026-01-01T00:00:00Z',
+            asnsDetails: [
+              { asn: 13335 },
+              { asn: 13335, name: 'CF', location: { code: 'DE' } },
+            ],
+          },
+          {
+            id: 'multi-country-same-asn-explicit',
+            startDate: '2026-01-01T00:00:00Z',
+            locations: ['US', 'DE'],
+            asnsDetails: [
+              { asn: 13335, name: 'CF', location: { code: 'US' } },
+              { asn: 13335, name: 'CF', location: { code: 'DE' } },
+            ],
+          },
+          {
+            id: 'multi-country-same-asn-implicit',
+            startDate: '2026-01-01T00:00:00Z',
+            asnsDetails: [
+              { asn: 13335, name: 'CF', location: { code: 'US' } },
+              { asn: 13335, name: 'CF', location: { code: 'DE' } },
+            ],
+          },
+        ],
+        '2026-01-01T00:10:00.000Z',
+      );
+      for (const id of ['cf-outage-dup-unlocated-first', 'cf-outage-dup-located-first']) {
+        const s = mergedAsns.find((x) => x.id === id)!;
+        expect(s.metadata['countryCode']).toBe('DE');
+        expect(s.metadata['asn']).toBe('64512');
+        expect(s.metadata['place']).toContain('Example (AS64512');
+      }
+      const overridden = mergedAsns.find((x) => x.id === 'cf-outage-dup-override-inferred')!;
+      expect(overridden.metadata['countryCode']).toBe('DE');
+      expect(overridden.metadata['asn']).toBe('13335');
+      expect(overridden.metadata['place']).toContain('CF (AS13335');
+
+      for (const prefix of ['cf-outage-multi-country-same-asn-explicit', 'cf-outage-multi-country-same-asn-implicit']) {
+        const us = mergedAsns.find((x) => x.id === `${prefix}-US`)!;
+        const de = mergedAsns.find((x) => x.id === `${prefix}-DE`)!;
+        expect(us.metadata['asn']).toBe('13335');
+        expect(us.metadata['place']).toContain('CF (AS13335');
+        expect(de.metadata['asn']).toBe('13335');
+        expect(de.metadata['place']).toContain('CF (AS13335');
+      }
     });
 
     it('sends bearer auth and redacts token in Logger warnings', async () => {
@@ -5559,6 +5627,62 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
       expect(infShifted.baselineV4Prefixes).toBe(expShifted.baselineV4Prefixes);
       expect(infShifted.prefixDropPct).toBe(expShifted.prefixDropPct);
       expect(infShifted.isAnomaly).toBe(expShifted.isAnomaly);
+
+      // Round 35: repeated 5m/10m sampling gaps with a later missing-data interval (Codex P1-3)
+      // and contiguous exact-grid 5m/10m series (Claude P2-2).
+      const expandPoints = (pairs: ReadonlyArray<readonly [number, number]>) =>
+        pairs.map(([m, v4]) => ({
+          v4_prefixes_ris: v4,
+          asns_ris: Math.round(v4 / 10),
+          timeline: [{ starttime: new Date(consec1mBase + m * 60_000).toISOString(), endtime: new Date(consec1mBase + m * 60_000).toISOString() }],
+        }));
+      const spanSeries = (rows: ReadonlyArray<readonly [number, number, number]>) =>
+        rows.map(([startM, endM, v4]) => ({
+          v4_prefixes_ris: v4,
+          asns_ris: Math.round(v4 / 10),
+          timeline: [{ starttime: new Date(consec1mBase + startM * 60_000).toISOString(), endtime: new Date(consec1mBase + endM * 60_000).toISOString() }],
+        }));
+      const expandRange = (rows: ReadonlyArray<readonly [number, number, number]>, stepM: number) => {
+        const pts: Array<readonly [number, number]> = [];
+        for (const [s, e, v4] of rows) {
+          for (let m = s; m <= e; m += stepM) pts.push([m, v4]);
+        }
+        return expandPoints(pts);
+      };
+      for (const [rows, stepM, res] of [
+        [[[0, 60, 1000], [65, 125, 900], [130, 310, 100], [370, 370, 100]], 5, '5m'],
+        [[[0, 60, 1000], [70, 130, 900], [140, 320, 100], [380, 380, 100]], 10, '10m'],
+      ] as const) {
+        const inf = analyzeCountryRoutingHealth('IR', spanSeries(rows), {})!;
+        const exp = analyzeCountryRoutingHealth('IR', spanSeries(rows), { resolution: res })!;
+        const pts = analyzeCountryRoutingHealth('IR', expandRange(rows, stepM), {})!;
+        expect(inf.baselineV4Prefixes).toBe(100);
+        expect(inf.prefixDropPct).toBe(0);
+        expect(inf.isAnomaly).toBe(false);
+        expect(inf).toEqual(exp);
+        expect(inf.baselineV4Prefixes).toBe(pts.baselineV4Prefixes);
+        expect(inf.prefixDropPct).toBe(pts.prefixDropPct);
+        expect(inf.isAnomaly).toBe(pts.isAnomaly);
+        expect(inf.latestV4Prefixes).toBe(pts.latestV4Prefixes);
+        expect(inf.latestAsns).toBe(pts.latestAsns);
+        expect(inf.latestObservedAt).toBe(pts.latestObservedAt);
+      }
+      for (const [rows, stepM, res] of [
+        [[[0, 55, 1000], [60, 120, 500]], 5, '5m'],
+        [[[0, 50, 1000], [60, 120, 500]], 10, '10m'],
+        [[[0, 60, 1000], [65, 180, 500]], 5, '5m'],
+        [[[0, 120, 1000], [130, 360, 500]], 10, '10m'],
+      ] as const) {
+        const inf = analyzeCountryRoutingHealth('IR', spanSeries(rows), {})!;
+        const exp = analyzeCountryRoutingHealth('IR', spanSeries(rows), { resolution: res })!;
+        const pts = analyzeCountryRoutingHealth('IR', expandRange(rows, stepM), {})!;
+        expect(inf.baselineV4Prefixes).toBe(exp.baselineV4Prefixes);
+        expect(inf.prefixDropPct).toBe(exp.prefixDropPct);
+        expect(inf.isAnomaly).toBe(exp.isAnomaly);
+        expect(inf.baselineV4Prefixes).toBe(pts.baselineV4Prefixes);
+        expect(inf.prefixDropPct).toBe(pts.prefixDropPct);
+        expect(inf.isAnomaly).toBe(pts.isAnomaly);
+      }
     });
   });
 });

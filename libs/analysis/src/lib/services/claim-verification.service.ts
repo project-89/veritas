@@ -283,437 +283,15 @@ const KNOWN_PROVIDER_DOMAINS: ReadonlyArray<{ match: RegExp; domains: ReadonlyAr
 ];
 
 const GROUNDING_TOKEN_RE =
-  /<->|-+>|=>|<-(?!\p{Sc}?(?:\p{Nd}|\.\p{Nd}))|[\u2190-\u2194\u21d0-\u21d4\u27f5-\u27fa]|!=|<=|>=|<>|\u2260|\u2264|\u2265|[\u2248\u2249\u226e-\u2271]|<|>|=|\d{4}-\d{2}-\d{2}(?:t\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:z|[+-]\d{2}:?\d{2})?)?|0x[0-9a-f]+|(?:(?:[0-9a-f]{1,4}:){2,}(?:[0-9a-f:.]*[0-9a-f]|:)?|[0-9a-f]{1,4}::(?:[0-9a-f:.]*[0-9a-f])?|::(?:[0-9a-f:.]*[0-9a-f])?)(?:\/\d{1,3})?|(?:\d{1,3}\.){3}\d{1,3}(?:\/\d{1,2})?|(?:(?<=^|[\s([,:";=<>!/'{^~\u2013\u2014\u201c\u201d\u2190-\u2194\u21d0-\u21d4\u27f5-\u27fa\u2248\u2249\u226e-\u2271\uff08\uff0c\uff1a\uff1b\uff01\uff0f\uff3b\u3001\u300c\u300e\u3010])[-+])?(?:(?:[a-z]{1,3})?\p{Sc})?(?:\p{Nd}+(?:,\p{Nd}{3})*(?:\.\p{Nd}+)?|\.\p{Nd}+)(?:(?:e|\^)[+-]?\p{Nd}+|x10\^[+-]?\p{Nd}+)?(?:%|[\p{L}]+)?|[%\p{Sc}]|[\p{L}][\p{L}\p{N}\p{M}]*(?:['./-][\p{L}\p{N}\p{M}]+)*/giu;
+  /<->|-+>|=>|<-(?!\p{Sc}?(?:\p{Nd}|\.\p{Nd}))|[\u2190-\u2194\u21d0-\u21d4\u27f5-\u27fa]|!=|<=|>=|<>|[\u223c-\u2281\u2a7d-\u2aae]\u0338?|<|>|=|\d{4}-\d{2}-\d{2}(?:t\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:z|[+-]\d{2}:?\d{2})?)?|0x[0-9a-f]+|(?:(?:[0-9a-f]{1,4}:){2,}(?:[0-9a-f:.]*[0-9a-f]|:)?|[0-9a-f]{1,4}::(?:[0-9a-f:.]*[0-9a-f])?|::(?:[0-9a-f:.]*[0-9a-f])?)(?:\/\d{1,3})?|(?:\d{1,3}\.){3}\d{1,3}(?:\/\d{1,2})?|(?:(?<=^|[\s([,:";=<>!/'{^*`_~\u2013\u2014\u201c\u201d\u2190-\u2194\u21d0-\u21d4\u27f5-\u27fa\uff08\uff0c\uff1a\uff1b\uff01\uff0f\uff3b\u3001\u300c\u300e\u3010]|[\u223c-\u2281\u2a7d-\u2aae]\u0338?)[-+])?(?:(?:[a-z]{1,3})?\p{Sc})?(?:\p{Nd}+(?:,\p{Nd}{3})*(?:\.\p{Nd}+)?|\.\p{Nd}+)(?:(?:e|\^)[+-]?\p{Nd}+|x10\^[+-]?\p{Nd}+)?(?:%|[\p{L}]+)?|[%\p{Sc}]|[\p{L}][\p{L}\p{N}\p{M}]*(?:['./-][\p{L}\p{N}\p{M}]+)*/giu;
 
-const COMPARISON_OPERATOR_TOKENS = new Set([
-  '=',
-  '!=',
-  '<',
-  '>',
-  '<=',
-  '>=',
-  '<>',
-  '\u2248',
-  '\u2249',
-  '\u226e',
-  '\u226f',
-  '\u2270',
-  '\u2271',
-]);
+const COMPARISON_OPERATOR_TOKENS = new Set(['=', '!=', '<', '>', '<=', '>=', '<>']);
 
-const ASN_STATIC_LABEL_NOUNS = new Set([
-  'overview',
-  'summary',
-  'report',
-  'reports',
-  'data',
-  'stats',
-  'statistics',
-  'info',
-  'status',
-  'health',
-  'lookup',
-  'list',
-  'lists',
-  'table',
-  'map',
-  'graph',
-  'chart',
-  'telemetry',
-  'analysis',
-  'details',
-  'metrics',
-  'count',
-  'counts',
-  'history',
-  'log',
-  'logs',
-  'feed',
-  'records',
-  'alert',
-  'alerts',
-  'monitor',
-  'monitoring',
-  'routing',
-  'peering',
-  'originating',
-  'bgp',
-  'rpki',
-  'ris',
-  'whois',
-  'rdap',
-  'llc',
-  'inc',
-  'corp',
-  'ltd',
-  'gmbh',
-  'plc',
-  'sa',
-  'bv',
-  'ag',
-  'and',
-  'or',
-  'vs',
-  'versus',
-  'for',
-  'with',
-  'from',
-  'via',
-  'by',
-  'of',
-  'in',
-  'on',
-  'at',
-  'to',
-]);
+const UNICODE_RELATIONAL_OP_RE = /^[\u223c-\u2281\u2a7d-\u2aae]\u0338?$/;
 
-const ASN_CLAUSE_PREDICATE_WORDS = new Set([
-  'are',
-  'were',
-  'have',
-  'had',
-  'will',
-  'would',
-  'can',
-  'could',
-  'may',
-  'might',
-  'must',
-  'shall',
-  'should',
-  'do',
-  'did',
-  'get',
-  'got',
-  'go',
-  'goes',
-  'went',
-  'gone',
-  'fall',
-  'fell',
-  'fallen',
-  'drop',
-  'drops',
-  'plunge',
-  'plunges',
-  'crash',
-  'crashes',
-  'fail',
-  'fails',
-  'vanish',
-  'vanishes',
-  'disappear',
-  'disappears',
-  'leave',
-  'leaves',
-  'left',
-  'lose',
-  'loses',
-  'lost',
-  'cut',
-  'hit',
-  'struck',
-  'shut',
-  'down',
-  'offline',
-  'dark',
-  'out',
-  'silent',
-  'remain',
-  'remains',
-  'stay',
-  'stays',
-  'become',
-  'becomes',
-  'became',
-  'seem',
-  'seems',
-  'appear',
-  'appears',
-  'continue',
-  'continues',
-  'begin',
-  'began',
-  'start',
-  'starts',
-  'stop',
-  'stops',
-  'keep',
-  'kept',
-  'face',
-  'faces',
-  'see',
-  'saw',
-  'suffer',
-  'suffers',
-  'experience',
-  'experiences',
-  'recover',
-  'recovers',
-  'restore',
-  'restores',
-  'return',
-  'returns',
-  'surge',
-  'surges',
-  'spike',
-  'spikes',
-  'rise',
-  'rises',
-  'rose',
-  'soar',
-  'soars',
-  'shrink',
-  'shrinks',
-  'shrank',
-  'grow',
-  'grew',
-  'sink',
-  'sank',
-  'sunk',
-  'halt',
-  'halts',
-  'stall',
-  'stalls',
-  'freeze',
-  'freezes',
-  'froze',
-  'expire',
-  'expires',
-  'die',
-  'dies',
-  'dead',
-  'burn',
-  'burns',
-  'flood',
-  'floods',
-  'collapse',
-  'collapses',
-  'tumble',
-  'tumbles',
-  'slump',
-  'slumps',
-  'struggle',
-  'struggles',
-  'rebound',
-  'rebounds',
-  'switch',
-  'switches',
-  'reroute',
-  'reroutes',
-  'disconnect',
-  'disconnects',
-  'isolate',
-  'isolates',
-  'block',
-  'blocks',
-  'filter',
-  'filters',
-  'throttle',
-  'throttles',
-  'disrupt',
-  'disrupts',
-  'degrade',
-  'degrades',
-  'affect',
-  'affects',
-  'impact',
-  'impacts',
-  'withdraw',
-  'withdraws',
-  'withdrew',
-  'retract',
-  'retracts',
-  'hijack',
-  'hijacks',
-  'leak',
-  'leaks',
-  'close',
-  'closes',
-  'open',
-  'opens',
-  'vote',
-  'votes',
-  'protest',
-  'protests',
-  'rally',
-  'rallies',
-  'strike',
-  'strikes',
-  'warn',
-  'warns',
-  'fear',
-  'fears',
-  'claim',
-  'claims',
-  'say',
-  'says',
-  'said',
-  'tell',
-  'tells',
-  'told',
-  'seek',
-  'seeks',
-  'hold',
-  'holds',
-  'held',
-  'run',
-  'runs',
-  'ran',
-  'stand',
-  'stands',
-  'stood',
-  'wait',
-  'waits',
-  'turn',
-  'turns',
-  'move',
-  'moves',
-  'shift',
-  'shifts',
-  'push',
-  'pushes',
-  'pull',
-  'pulls',
-  'break',
-  'breaks',
-  'broke',
-  'broken',
-  'take',
-  'takes',
-  'took',
-  'taken',
-  'make',
-  'makes',
-  'made',
-  'give',
-  'gives',
-  'gave',
-  'given',
-  'come',
-  'comes',
-  'came',
-  'show',
-  'shows',
-  'shown',
-  'find',
-  'finds',
-  'found',
-  'set',
-  'put',
-  'let',
-  'pay',
-  'pays',
-  'paid',
-  'meet',
-  'meets',
-  'met',
-  'lead',
-  'leads',
-  'led',
-  'build',
-  'builds',
-  'built',
-  'send',
-  'sends',
-  'sent',
-  'spend',
-  'spends',
-  'spent',
-  'win',
-  'wins',
-  'won',
-  'bring',
-  'brings',
-  'brought',
-  'buy',
-  'buys',
-  'bought',
-  'catch',
-  'catches',
-  'caught',
-  'fight',
-  'fights',
-  'fought',
-  'teach',
-  'taught',
-  'think',
-  'thought',
-  'bear',
-  'bore',
-  'born',
-  'wear',
-  'wore',
-  'worn',
-  'tear',
-  'tore',
-  'torn',
-  'draw',
-  'drew',
-  'drawn',
-  'fly',
-  'flew',
-  'flown',
-  'know',
-  'knew',
-  'known',
-  'throw',
-  'threw',
-  'thrown',
-  'blow',
-  'blew',
-  'blown',
-  'choose',
-  'chose',
-  'chosen',
-  'speak',
-  'spoke',
-  'spoken',
-  'steal',
-  'stole',
-  'stolen',
-  'wake',
-  'woke',
-  'woken',
-  'drive',
-  'drove',
-  'driven',
-  'ride',
-  'rode',
-  'ridden',
-  'write',
-  'wrote',
-  'written',
-  'bite',
-  'bit',
-  'bitten',
-  'hide',
-  'hid',
-  'hidden',
-  'beat',
-  'beaten',
-  'eat',
-  'ate',
-  'eaten',
-  'shake',
-  'shook',
-  'shaken',
-  'drink',
-  'drank',
-  'drunk',
-  'ring',
-  'rang',
-  'rung',
-  'sing',
-  'sang',
-  'sung',
-  'spring',
-  'sprang',
-  'sprung',
-  'swim',
-  'swam',
-  'swum',
-]);
+const isComparisonOperatorToken = (tok: string): boolean =>
+  COMPARISON_OPERATOR_TOKENS.has(tok) || UNICODE_RELATIONAL_OP_RE.test(tok);
+
 
 const LEFT_ASSIGNMENT_ARROW_TOKENS = new Set(['<-', '\u2190', '\u21d0', '\u27f5', '\u27f8']);
 
@@ -2161,7 +1739,23 @@ Rules:
           urlRe.lastIndex = i;
           const urlMatch = urlRe.exec(para);
           if (urlMatch) {
-            i += urlMatch[0].length;
+            let urlEnd = i + urlMatch[0].length;
+            while (urlEnd > i) {
+              const tailCh = para[urlEnd - 1]!;
+              if ((tailCh === '*' || tailCh === '_') && openerCount[tailCh] > 0) {
+                urlEnd--;
+              } else if (
+                tailCh === '~' &&
+                urlEnd - 2 >= i &&
+                para[urlEnd - 2] === '~' &&
+                openerCount['~'] > 0
+              ) {
+                urlEnd -= 2;
+              } else {
+                break;
+              }
+            }
+            i = urlEnd;
             continue;
           }
         }
@@ -2256,7 +1850,6 @@ Rules:
         .replace(/\u00b3/g, '3')
         .replace(/[\u2074-\u2079]/g, (ch) => String(ch.charCodeAt(0) - 0x2070));
     const preNormalized = text
-      .replace(/<(https?:\/\/[^\s<>]+)>/gi, ' $1 ')
       .replace(/\uff1c/g, '<')
       .replace(/\uff1e/g, '>')
       .replace(/\uff1d/g, '=')
@@ -2264,6 +1857,7 @@ Rules:
       .replace(/[\u2267\u2a7e]/g, '\u2265')
       .normalize('NFC');
     const normalized = this.stripMarkdownEmphasis(preNormalized)
+      .replace(/<(https?:\/\/[^\s<>]+)>/gi, ' $1 ')
       .replace(/\uff01=/g, '!=')
       .replace(/[\u2260\u2262]/g, '!=')
       .replace(/\u2264/g, '<=')
@@ -2285,15 +1879,15 @@ Rules:
       )
       .replace(/(?<=\p{Nd})[\t\p{Zs}]*[\u00d7\u00b7\u22c5x][\t\p{Zs}]*(?=10\^[+-]?\p{Nd}+)/giu, 'x')
       .replace(
-        /(?<=^|[\s([,:";=<>!/'{^~\u2013\u2014\u201c\u201d\u2190-\u2194\u21d0-\u21d4\u27f5-\u27fa\u2248\u2249\u226e-\u2271\uff08\uff0c\uff1a\uff1b\uff01\uff0f\uff3b\u3001\u300c\u300e\u3010])((?:[a-z]{1,3})?\p{Sc})\s*([-+])\s*(?=\p{Nd}|\.\p{Nd})/giu,
+        /(?<=^|[\s([,:";=<>!/'{^*`_~\u2013\u2014\u201c\u201d\u2190-\u2194\u21d0-\u21d4\u27f5-\u27fa\uff08\uff0c\uff1a\uff1b\uff01\uff0f\uff3b\u3001\u300c\u300e\u3010]|[\u223c-\u2281\u2a7d-\u2aae]\u0338?)((?:[a-z]{1,3})?\p{Sc})\s*([-+])\s*(?=\p{Nd}|\.\p{Nd})/giu,
         '$2$1',
       )
       .replace(
-        /(?<=^|[\s([,:";=<>!/'{^~\u2014\u201c\u201d\u2190-\u2194\u21d0-\u21d4\u27f5-\u27fa\u2248\u2249\u226e-\u2271\uff08\uff0c\uff1a\uff1b\uff01\uff0f\uff3b\u3001\u300c\u300e\u3010])-\s+(?=(?:[a-z]{1,3})?\p{Sc}\s*(?:\p{Nd}|\.\p{Nd}))/giu,
+        /(?<=^|[\s([,:";=<>!/'{^*`_~\u2014\u201c\u201d\u2190-\u2194\u21d0-\u21d4\u27f5-\u27fa\uff08\uff0c\uff1a\uff1b\uff01\uff0f\uff3b\u3001\u300c\u300e\u3010]|[\u223c-\u2281\u2a7d-\u2aae]\u0338?)-\s+(?=(?:[a-z]{1,3})?\p{Sc}\s*(?:\p{Nd}|\.\p{Nd}))/giu,
         '-',
       )
       .replace(
-        /(?<=[:=(,[<>^~\u2190-\u2194\u21d0-\u21d4\u27f5-\u27fa\u2248\u2249\u226e-\u2271\uff1a\uff08\uff0c\uff3b][\t\p{Zs}]*|\b(?:was|were|is|are|be|been|equals?|at|by|of|to|from|minus)[\t\p{Zs}]+)-\s+(?!\d{4}-\d{2}-\d{2})(?=\p{Nd}|\.\p{Nd})/giu,
+        /(?<=(?:[:=(,[<>^~\u2190-\u2194\u21d0-\u21d4\u27f5-\u27fa\uff1a\uff08\uff0c\uff3b]|[\u223c-\u2281\u2a7d-\u2aae]\u0338?)[\t\p{Zs}]*(?:[*_`~]+[\t\p{Zs}]*)?|\b(?:was|were|is|are|be|been|equals?|at|by|of|to|from|minus)[\t\p{Zs}]+(?:[*_`~]+[\t\p{Zs}]*)?)-\s+(?!\d{4}-\d{2}-\d{2})(?=\p{Nd}|\.\p{Nd})/giu,
         '-',
       )
       .replace(/((?:[a-z]{1,3})?\p{Sc})\s+(?=\p{Nd}|\.\p{Nd})/giu, '$1')
@@ -2542,8 +2136,8 @@ Rules:
     return Boolean(
       after &&
         after.sentenceIdx === last.sentenceIdx &&
-        (COMPARISON_OPERATOR_TOKENS.has(after.value) ||
-          COMPARISON_OPERATOR_TOKENS.has(last.value) ||
+        (isComparisonOperatorToken(after.value) ||
+          isComparisonOperatorToken(last.value) ||
           LEFT_ASSIGNMENT_ARROW_TOKENS.has(after.value) ||
           TRAILING_ARROW_TOKENS.has(last.value) ||
           /^-+>$/.test(last.value)),
@@ -2925,29 +2519,46 @@ Rules:
           /^(.*?)\s*(?:([,;|&+\-\u2013\u2014]|<->|-+>|=>|<-|[\u2190-\u2194\u21d0-\u21d4\u27f5-\u27fa])|\b(?:and|or|vs\.?|versus))\s*$/i.exec(
             before,
           );
-        const beforeDelimHead = beforeDelimMatch ? beforeDelimMatch[1]!.trim().toLowerCase() : '';
+        const beforeDelimHeadRaw = beforeDelimMatch ? beforeDelimMatch[1]!.trim() : '';
+        const beforeDelimHead = beforeDelimHeadRaw.toLowerCase();
         const isUpperAs = /^AS\s/.test(fullTok);
         const isAllCapsText = /[A-Z]/.test(text) && !/[a-z]/.test(text);
-        const isExplicitUpperAsn = isUpperAs && !isAllCapsText;
         const hasExplicitAsnPrefixBefore = /\b(?:asn|autonomous\s+system|whois|rpki)\s*[:(#=-]?\s*$/i.test(
           before,
         );
         const beforeDelimAsnMatch =
           /\basn?\s*\d{1,10}(?:\s*\([^()]{1,40}\)|((?:\s+[a-z0-9][a-z0-9.&-]{0,24}){1,2}))?\s*$/i.exec(
-            beforeDelimHead,
+            beforeDelimHeadRaw,
           );
         const beforeDelimAsnWords = (beforeDelimAsnMatch?.[1] ?? '')
           .trim()
           .split(/\s+/)
           .filter(Boolean);
         const hasStatusEventWord = beforeDelimAsnWords.some((w) =>
-          /^(?:outages?|offline|online|down|up|fails?|failed|falling|fell|drops?|dropped|shrinks?|grows?|vanish(?:es|ed)?|disrupt(?:ed|ion)?|degraded|unreachable|blackout|goes|went|cut|dark|loses|lost|hit|faces|reacts|leak(?:s|ed|ing)?|hijack(?:s|ed|ing)?|collaps(?:es?|ed|ing)|plung(?:es?|ed|ing)|surg(?:es?|ed|ing)|spik(?:es?|ed|ing)|crash(?:es|ed|ing)?|slump(?:s|ed|ing)?|tumbl(?:es?|ed|ing)|sever(?:s|ed|ing)?|affect(?:s|ed|ing)?|impact(?:s|ed|ing)?)$/i.test(
+          /^(?:traffic|outages?|offline|online|down|up|fails?|failed|falling|fell|drops?|dropped|shrinks?|grows?|vanish(?:es|ed)?|disrupt(?:ed|ion)?|degraded|unreachable|blackout|goes|went|cut|dark|loses|lost|hit|faces|reacts|leak(?:s|ed|ing)?|hijack(?:s|ed|ing)?|collaps(?:es?|ed|ing)|plung(?:es?|ed|ing)|surg(?:es?|ed|ing)|spik(?:es?|ed|ing)|crash(?:es|ed|ing)?|slump(?:s|ed|ing)?|tumbl(?:es?|ed|ing)|sever(?:s|ed|ing)?|affect(?:s|ed|ing)?|impact(?:s|ed|ing)?)$/i.test(
             w,
           ),
         );
+        const hasValidBeforeDelimHolder =
+          beforeDelimAsnWords.length === 0
+            ? true
+            : hasStatusEventWord
+              ? false
+              : !isAllCapsText
+                ? beforeDelimAsnWords.every((w) => /^[A-Z0-9]/.test(w)) ||
+                  (beforeDelimAsnWords.length === 1 &&
+                    /^(?:routes?|prefixes?|peers?|network|routers?|routing|peering|isp|bgp|rpki|whois|rdap|overview|status|info|data|stats|telemetry|health|lookup)$/i.test(
+                      beforeDelimAsnWords[0]!,
+                    ))
+                : beforeDelimAsnWords.length === 1 ||
+                  beforeDelimAsnWords.some((w) =>
+                    /^(?:llc|inc|corp|ltd|gmbh|plc|sa|bv|ag|telecom|communications)$/i.test(w),
+                  ) ||
+                  knownProviders.some((kp) => kp && beforeDelimHead.endsWith(kp.toLowerCase())) ||
+                  RESERVED_PROVIDER_PHRASES.some((rp) => beforeDelimHead.endsWith(rp));
         const hasStructuredIdBeforeDelim =
           Boolean(beforeDelimHead) &&
-          ((Boolean(beforeDelimAsnMatch) && !hasStatusEventWord) ||
+          ((Boolean(beforeDelimAsnMatch) && hasValidBeforeDelimHolder) ||
             /\b(?:\d{1,3}\.){3}\d{1,3}\s*$/i.test(beforeDelimHead) ||
             knownProviders.some((kp) => kp && beforeDelimHead.endsWith(kp.toLowerCase())) ||
             RESERVED_PROVIDER_PHRASES.some((rp) => beforeDelimHead.endsWith(rp)));
@@ -2978,25 +2589,39 @@ Rules:
         ) {
           continue;
         }
-        const pluralPredMatch =
-          /^\s*(?:people|users|customers|citizens|subscribers|residents|victims|provinces|regions|districts|countries|nations|states|cities|homes|sites|companies|firms|banks|workers|troops|soldiers|ships|planes|vessels|protesters|officials|stations|plants|ports|airports|hospitals|schools|bridges|roads|buildings|bases|drones|missiles|rockets|tanks|boats|satellites|points|shares|cables|operators|links|fibers|lines|towers|servers|nodes|routers|networks|carriers|providers|isps|prefixes|routes|domains|hosts|endpoints|peers|circuits|datacenters|systems|services|zones)\s+(?:(?:in|across|of|on|at|near|from|to)\s+[a-z][a-z0-9'-]{1,20}\s+)?([a-z]{2,})\b/i.exec(
-            after,
-          );
-        const predWord = pluralPredMatch?.[1]?.toLowerCase() ?? '';
-        const isPluralNounPredicateAfter =
-          Boolean(predWord) &&
-          !ASN_STATIC_LABEL_NOUNS.has(predWord) &&
-          (ASN_CLAUSE_PREDICATE_WORDS.has(predWord) || /^[a-z]{3,}(?:ed|ing)$/.test(predWord));
-        if (!isExplicitUpperAsn && !hasExplicitAsnPrefixBefore && isPluralNounPredicateAfter) {
-          continue;
-        }
-        if (
-          isUpperAs &&
-          isAllCapsText &&
-          !hasStrictAsnContextBefore &&
-          /^\s*(?:dead|died|killed|injured|arrested)\b/i.test(after)
-        ) {
-          continue;
+        if (isUpperAs && isAllCapsText) {
+          const isAllCapsHeadlineNonNetOpsCount =
+            /^\s*(?:(?:more|other|new|additional|at\s+least|over|nearly|about|around)\s+)?(?:people|users|citizens|subscribers|residents|victims|provinces?|regions?|districts?|countries|nations?|states|cities|homes|sites|companies|firms|banks|workers|troops|soldiers|ships|planes|vessels|protesters|officials|dead|died|killed|injured|arrested|stations?|plants?|ports?|airports?|hospitals?|schools?|bridges?|roads?|buildings?|bases?|drones?|missiles?|rockets?|tanks?|boats?|satellites?|points|shares)\b/i.test(
+              after,
+            );
+          const hasCorpOrRegistryCue =
+            /\b(?:llc|inc|corp|ltd|gmbh|plc|telecom|communications)\b/i.test(localClauseBefore) ||
+            /^\s*(?:[a-z0-9.&-]+\s+){0,3}(?:llc|inc|corp|ltd|gmbh|plc|telecom|communications)\b/i.test(
+              after,
+            );
+          const hasPositiveAllCapsAsnAfter =
+            /^\s*(?:$|[,;:|)\]])/.test(after) ||
+            /^\s*(?:network|router|isp|carrier|provider|bgp|rpki|whois|rdap|lookup|overview|status|telemetry|info|peering|transit|origin|hijack|leak|outage)\b/i.test(
+              after,
+            ) ||
+            /^\s*(?:prefixes|routes|routers|peers|customers|networks)\s*(?:$|[,;:|)\]]|(?:overview|summary|report|reports|data|stats|statistics|info|status|health|lookup|list|lists|table|map|graph|chart|telemetry|analysis|details|metrics|count|counts|history|log|logs|feed|records|alert|alerts|monitor|monitoring|ris|bgp|rpki|whois|rdap|announced|withdrawn|unannounced|advertised|originated|originating|hijacked|leaked|routed|rerouted|filtered|blocked)\b)/i.test(
+              after,
+            );
+          const hasPositiveAllCapsAsnEvidence =
+            hasStrictAsnContextBefore ||
+            (/^\s*$/.test(before) &&
+              !isAllCapsHeadlineNonNetOpsCount &&
+              !/^\s*(?:more|other|new|additional|at\s+least|over|nearly|about|around)\s+/i.test(
+                after,
+              )) ||
+            hasCorpOrRegistryCue ||
+            hasPositiveAllCapsAsnAfter;
+          if (isAllCapsHeadlineNonNetOpsCount && !hasExplicitAsnPrefixBefore) {
+            continue;
+          }
+          if (!hasPositiveAllCapsAsnEvidence) {
+            continue;
+          }
         }
         if (
           !isUpperAs &&

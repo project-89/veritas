@@ -481,17 +481,11 @@ export function analyzeCountryRoutingHealth(
           ) {
             return true;
           }
-          if (
-            allRawDursAtLeast30m &&
-            rawDurGcd !== null &&
-            rawDurGcd >= 30 * 60_000 &&
-            coarseGaps.some((cg) => info.gap <= cg / 4 && cg % rawDurGcd === 0) &&
-            nonGridSmallInfos.every((s) => s.prevDur >= 30 * 60_000 && s.currDur >= 30 * 60_000)
-          ) {
-            return true;
-          }
         }
         if (coarseGaps.length === 0 && rawDurs.length >= 2 && allRawDursAtLeast30m) {
+          if (rawDurs.every((d) => d % info.gap === 0) && info.gap % (5 * 60_000) === 0) {
+            return false;
+          }
           if (
             info.gap % (5 * 60_000) !== 0 &&
             rawDurGcd !== null &&
