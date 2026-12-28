@@ -154,6 +154,8 @@ const MAX_PLUGIN_INTERVAL_MINUTES = Math.floor(MAX_TIMEOUT_MS / 60_000);
 const MAX_PLUGIN_INTERVAL_MS = MAX_PLUGIN_INTERVAL_MINUTES * 60_000;
 const DEFAULT_PLUGIN_INTERVAL_MINUTES = 30;
 const DEFAULT_PLUGIN_FETCH_TIMEOUT_MS = 30_000;
+const DEFAULT_PLUGIN_WINDOW_HOURS = 6;
+const MAX_PLUGIN_WINDOW_HOURS = 24 * 365 * 10;
 const VALID_EVENT_SEVERITIES = new Set<EventSeverity>(['low', 'medium', 'high', 'critical']);
 
 class PluginFetchTimeoutError extends Error {
@@ -185,6 +187,13 @@ export function resolvePluginFetchTimeoutMs(timeoutMs?: number): number {
       ? Math.floor(timeoutMs)
       : DEFAULT_PLUGIN_FETCH_TIMEOUT_MS;
   return Math.max(1, Math.min(MAX_TIMEOUT_MS, rawMs));
+}
+
+export function resolvePluginWindowHours(windowHours?: number): number {
+  if (typeof windowHours !== 'number' || !Number.isFinite(windowHours) || windowHours <= 0) {
+    return DEFAULT_PLUGIN_WINDOW_HOURS;
+  }
+  return Math.min(MAX_PLUGIN_WINDOW_HOURS, windowHours);
 }
 
 export function resolvePluginIntervalMs(intervalMinutes: number): number {
@@ -340,6 +349,8 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
   private readonly pluginNamespaceKeys = new Map<number, string>();
   private readonly pluginInFlight = new Set<number>();
   private readonly pluginAvailabilityState = new Map<number, boolean>();
+  private pluginInitialized = false;
+  private parsedPluginRegistrations: ParsedPluginRegistration[] = [];
 
   // Deduplication: eventId → timestamp (ms)
   private readonly seen = new Map<string, number>();
@@ -472,6 +483,7 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
       }
     }
     this.pluginNamespaceKeys.clear();
+    this.parsedPluginRegistrations = [];
     const seenBaseCounts = new Map<string, number>();
     const adapters = Array.isArray(this.pluginSignalAdapters) ? this.pluginSignalAdapters : [];
     for (let index = 0; index < adapters.length; index++) {
@@ -486,6 +498,7 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
       }
       const parsed = this.parsePluginRegistration(reg, index);
       if (!parsed) continue;
+      this.parsedPluginRegistrations.push(parsed);
       const baseKey = parsed.namespaceBase;
       const count = (seenBaseCounts.get(baseKey) ?? 0) + 1;
       seenBaseCounts.set(baseKey, count);
@@ -516,6 +529,7 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
       };
       scheduleNext(parsed.initialDelayMs);
     }
+    this.pluginInitialized = true;
   }
 
   /**
@@ -523,25 +537,31 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
    * reflects the actual running adapter set with zero hardcoded plugin lists.
    */
   getRegisteredSignalSources(): RegisteredSignalSource[] {
-    const pluginSources: RegisteredSignalSource[] = [];
-    const adapters = Array.isArray(this.pluginSignalAdapters) ? this.pluginSignalAdapters : [];
-    for (let index = 0; index < adapters.length; index++) {
-      let reg: PluginSignalAdapterRegistration;
-      try {
-        reg = adapters[index] as PluginSignalAdapterRegistration;
-      } catch {
-        continue;
+    let entries: ParsedPluginRegistration[];
+    if (this.pluginInitialized) {
+      entries = this.parsedPluginRegistrations;
+    } else {
+      entries = [];
+      const adapters = Array.isArray(this.pluginSignalAdapters) ? this.pluginSignalAdapters : [];
+      for (let index = 0; index < adapters.length; index++) {
+        let reg: PluginSignalAdapterRegistration;
+        try {
+          reg = adapters[index] as PluginSignalAdapterRegistration;
+        } catch {
+          continue;
+        }
+        const parsed = this.parsePluginRegistration(reg, index, true);
+        if (!parsed) continue;
+        entries.push(parsed);
       }
-      const parsed = this.parsePluginRegistration(reg, index, true);
-      if (!parsed) continue;
-      pluginSources.push({
-        name: parsed.name,
-        kind: parsed.kind,
-        intervalMinutes: parsed.intervalMs / 60_000,
-        pluginId: parsed.pluginId,
-        available: this.isPluginAdapterAvailable(parsed),
-      });
     }
+    const pluginSources: RegisteredSignalSource[] = entries.map((parsed) => ({
+      name: parsed.name,
+      kind: parsed.kind,
+      intervalMinutes: parsed.intervalMs / 60_000,
+      pluginId: parsed.pluginId,
+      available: this.isPluginAdapterAvailable(parsed),
+    }));
     return [...GLOBAL_EVENT_SIGNAL_SOURCES, ...pluginSources];
   }
 
@@ -624,11 +644,7 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
         60_000 + index * 5_000,
       );
       const fetchTimeoutMs = resolvePluginFetchTimeoutMs(reg.fetchTimeoutMs);
-      const rawWindowHours = reg.windowHours;
-      const windowHours =
-        typeof rawWindowHours === 'number' && Number.isFinite(rawWindowHours) && rawWindowHours > 0
-          ? rawWindowHours
-          : 6;
+      const windowHours = resolvePluginWindowHours(reg.windowHours);
       const rawKeywords = reg.keywords;
       const keywords = Array.isArray(rawKeywords)
         ? rawKeywords.filter((k): k is string => typeof k === 'string')
@@ -853,72 +869,87 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
     index: number,
   ): GlobalEvent | null {
     if (!event || typeof event !== 'object') return null;
-    if (typeof event.id !== 'string' || !event.id.trim()) return null;
-    if (typeof event.title !== 'string' || !event.title.trim()) return null;
-    if (typeof event.timestamp !== 'string' || !Number.isFinite(Date.parse(event.timestamp))) {
+    const rawId = event.id;
+    const rawTitle = event.title;
+    const rawTimestamp = event.timestamp;
+    const rawCategory = event.category;
+    const rawLoc = event.location;
+    const rawSource = event.source;
+    const rawDescription = event.description;
+    const rawMagnitude = event.magnitude;
+    const rawSeverity = event.severity;
+    const rawExpiresAt = event.expiresAt;
+    const rawMeta = event.metadata;
+
+    if (typeof rawId !== 'string' || !rawId.trim()) return null;
+    if (typeof rawTitle !== 'string' || !rawTitle.trim()) return null;
+    if (typeof rawTimestamp !== 'string' || !Number.isFinite(Date.parse(rawTimestamp))) {
       return null;
     }
     if (
-      typeof event.category !== 'string' ||
-      !CORE_EVENT_CATEGORY_SET.has(event.category as EventCategory)
+      typeof rawCategory !== 'string' ||
+      !CORE_EVENT_CATEGORY_SET.has(rawCategory as EventCategory)
     ) {
       return null;
     }
+    const category = rawCategory as EventCategory;
 
-    const loc = event.location;
+    if (!rawLoc || typeof rawLoc !== 'object') {
+      return null;
+    }
+    const lat = rawLoc.lat;
+    const lng = rawLoc.lng;
+    const rawLocLabel = rawLoc.label;
+    const rawCountryCode = rawLoc.countryCode;
+    const rawRegion = rawLoc.region;
     if (
-      !loc ||
-      typeof loc !== 'object' ||
-      typeof loc.lat !== 'number' ||
-      !Number.isFinite(loc.lat) ||
-      loc.lat < -90 ||
-      loc.lat > 90 ||
-      typeof loc.lng !== 'number' ||
-      !Number.isFinite(loc.lng) ||
-      loc.lng < -180 ||
-      loc.lng > 180
+      typeof lat !== 'number' ||
+      !Number.isFinite(lat) ||
+      lat < -90 ||
+      lat > 90 ||
+      typeof lng !== 'number' ||
+      !Number.isFinite(lng) ||
+      lng < -180 ||
+      lng > 180
     ) {
       return null;
     }
 
     const source =
-      typeof event.source === 'string' && event.source.trim() ? event.source.trim() : parsed.name;
-    const title = event.title.trim();
+      typeof rawSource === 'string' && rawSource.trim() ? rawSource.trim() : parsed.name;
+    const title = rawTitle.trim();
     const description = this.getEventDescription(
-      typeof event.description === 'string' ? event.description : undefined,
+      typeof rawDescription === 'string' ? rawDescription : undefined,
       title,
       source,
     );
     const magnitude =
-      typeof event.magnitude === 'number' && Number.isFinite(event.magnitude)
-        ? Math.min(1, Math.max(0, event.magnitude))
+      typeof rawMagnitude === 'number' && Number.isFinite(rawMagnitude)
+        ? Math.min(1, Math.max(0, rawMagnitude))
         : 0;
-    const severity = VALID_EVENT_SEVERITIES.has(event.severity)
-      ? event.severity
+    const severity = VALID_EVENT_SEVERITIES.has(rawSeverity)
+      ? rawSeverity
       : this.magnitudeSeverity(magnitude);
     const expiresAt =
-      typeof event.expiresAt === 'string' && Number.isFinite(Date.parse(event.expiresAt))
-        ? event.expiresAt
+      typeof rawExpiresAt === 'string' && Number.isFinite(Date.parse(rawExpiresAt))
+        ? rawExpiresAt
         : new Date(Date.now() + DEFAULT_EVENT_TTL_MS).toISOString();
 
     const label =
-      (typeof loc.label === 'string' && loc.label.trim()) ||
-      `${Math.abs(loc.lat).toFixed(1)}°${loc.lat >= 0 ? 'N' : 'S'} ${Math.abs(loc.lng).toFixed(1)}°${loc.lng >= 0 ? 'E' : 'W'}`;
+      (typeof rawLocLabel === 'string' && rawLocLabel.trim()) ||
+      `${Math.abs(lat).toFixed(1)}°${lat >= 0 ? 'N' : 'S'} ${Math.abs(lng).toFixed(1)}°${lng >= 0 ? 'E' : 'W'}`;
     const location: GeoLocation = {
-      lat: loc.lat,
-      lng: loc.lng,
+      lat,
+      lng,
       label,
-      ...(typeof loc.countryCode === 'string' ? { countryCode: loc.countryCode } : {}),
-      ...(typeof loc.region === 'string' ? { region: loc.region } : {}),
+      ...(typeof rawCountryCode === 'string' ? { countryCode: rawCountryCode } : {}),
+      ...(typeof rawRegion === 'string' ? { region: rawRegion } : {}),
     };
 
     const namespaceKey = this.pluginNamespaceKeys.get(index) ?? parsed.namespaceBase;
-    const rawId = event.id;
     const namespacedId = `${namespaceKey}:${rawId}`;
     const existingMeta =
-      event.metadata && typeof event.metadata === 'object' && !Array.isArray(event.metadata)
-        ? event.metadata
-        : {};
+      rawMeta && typeof rawMeta === 'object' && !Array.isArray(rawMeta) ? rawMeta : {};
     let parsedMeta: unknown;
     try {
       parsedMeta = JSON.parse(JSON.stringify(existingMeta));
@@ -948,11 +979,11 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
     const result: GlobalEvent = {
       id: namespacedId,
       source,
-      category: event.category as EventCategory,
+      category,
       severity,
       title,
       description,
-      timestamp: event.timestamp,
+      timestamp: rawTimestamp,
       location,
       magnitude,
       metadata,
@@ -1000,6 +1031,8 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
     this.pluginNamespaceKeys.clear();
     this.pluginInFlight.clear();
     this.pluginAvailabilityState.clear();
+    this.pluginInitialized = false;
+    this.parsedPluginRegistrations = [];
     this.subject.complete();
     this.logger.log('Global event aggregation stopped');
   }

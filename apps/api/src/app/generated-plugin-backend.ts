@@ -1,3 +1,4 @@
+import type { Provider, Type } from '@nestjs/common';
 import type { EvidenceAdapter, PluginSignalAdapterRegistration } from '@veritas/analysis';
 import type {
   VeritasPluginCapabilityProvider,
@@ -5,9 +6,9 @@ import type {
   VeritasPluginMcpToolDescriptor,
 } from '@veritas/shared/types';
 
-export const GENERATED_PLUGIN_APP_PROVIDERS = [];
+export const GENERATED_PLUGIN_APP_PROVIDERS: Provider[] = [];
 
-export const GENERATED_PLUGIN_CONTROLLERS = [];
+export const GENERATED_PLUGIN_CONTROLLERS: Type<unknown>[] = [];
 
 export const GENERATED_PLUGIN_SIGNAL_ADAPTERS: PluginSignalAdapterRegistration[] = [];
 

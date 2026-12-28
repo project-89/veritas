@@ -11,6 +11,7 @@ import {
   resolvePluginFetchTimeoutMs,
   resolvePluginInitialDelayMs,
   resolvePluginIntervalMs,
+  resolvePluginWindowHours,
   type GlobalEvent,
   type PluginSignalAdapterRegistration,
 } from '@veritas/analysis';
@@ -275,7 +276,8 @@ describe('VF-03 generalized plugin SDK', () => {
     expect(apiCode).toContain('ZETA_CONNECTORS as pluginConnectors1');
     expect(apiCode).toContain('ZETA_MCP_TOOLS as pluginMcpTools1');
     expect(apiCode).toContain('ZETA_CAPABILITY_PROVIDER as pluginCapabilityProvider1');
-    expect(apiCode).toContain('Array.isArray(pluginCapabilityProvider1)');
+    expect(apiCode).toContain('collectPluginExports<VeritasPluginCapabilityProvider>("capabilityProviders"');
+    expect(apiCode).toContain('allowSingle: true, fallbackOnError: makeUnavailableCapabilityProvider');
     expect(apiCode).toContain('from "@veritas/plugin-zeta/backend"');
   });
 
@@ -2258,6 +2260,459 @@ describe('VF-03 generalized plugin SDK', () => {
       status: 'live',
     });
     expect(warnSpy).toHaveBeenCalledWith(expect.stringContaining('element boom'));
+
+    warnSpy.mockRestore();
+  });
+
+  it('executes generated backend module safely when plugin export arrays contain throwing element getters', async () => {
+    const { tmp, packagesDir } = makeTempPluginWorkspace();
+    writePluginFixture(packagesDir, 'bad-export', '@veritas/plugin-bad-export', {
+      id: 'veritas.plugin.bad-export',
+      manifest: { entry: 'src/manifest.ts', symbol: 'badManifest' },
+      backend: {
+        entry: 'src/backend/index.ts',
+        signalAdaptersSymbol: 'BAD_SIGNAL_ADAPTERS',
+        capabilityProviderSymbol: 'BAD_CAP_PROVIDERS',
+      },
+    });
+    writePluginFixture(packagesDir, 'good-export', '@veritas/plugin-good-export', {
+      id: 'veritas.plugin.good-export',
+      manifest: { entry: 'src/manifest.ts', symbol: 'goodManifest' },
+      backend: {
+        entry: 'src/backend/index.ts',
+        signalAdaptersSymbol: 'GOOD_SIGNAL_ADAPTERS',
+        capabilityProviderSymbol: 'GOOD_SINGLE_CAP_PROVIDER',
+      },
+    });
+
+    const apiOutput = path.join(tmp, 'generated-api.ts');
+    registry.generatePluginRegistries({
+      pluginRoots: [packagesDir],
+      sharedOutput: path.join(tmp, 'shared.ts'),
+      clientOutput: path.join(tmp, 'client.ts'),
+      apiOutput,
+    });
+    const tsSource = fs.readFileSync(apiOutput, 'utf8');
+    const jsOutput = ts.transpileModule(tsSource, {
+      compilerOptions: {
+        module: ts.ModuleKind.CommonJS,
+        target: ts.ScriptTarget.ES2022,
+      },
+    }).outputText;
+
+    const warnSpy = jest.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const badSignalFetch = jest.fn().mockResolvedValue([]);
+    const goodSignalFetch = jest.fn().mockResolvedValue([]);
+
+    const badSignals: PluginSignalAdapterRegistration[] = [];
+    badSignals.length = 2;
+    Object.defineProperty(badSignals, 0, {
+      enumerable: true,
+      get() {
+        throw new Error('signal export index 0 boom');
+      },
+    });
+    badSignals[1] = {
+      pluginId: 'veritas.plugin.bad-export',
+      name: 'BadExportHealthySibling',
+      kind: 'network',
+      intervalMinutes: 1,
+      initialDelayMs: 50,
+      adapter: {
+        domain: 'political',
+        name: 'BadExportHealthySibling',
+        scope: 'global',
+        maxAgeMs: 60_000,
+        fetchSignals: badSignalFetch,
+      },
+    };
+
+    const badCaps: VeritasPluginCapabilityProvider[] = [];
+    badCaps.length = 2;
+    Object.defineProperty(badCaps, 0, {
+      enumerable: true,
+      get() {
+        throw new Error('cap export index 0 boom');
+      },
+    });
+    badCaps[1] = {
+      pluginId: 'veritas.plugin.bad-export',
+      getCapabilities: () => ({
+        pluginId: 'veritas.plugin.bad-export',
+        key: 'bad-export-healthy-cap',
+        available: true,
+        status: 'live',
+      }),
+    };
+
+    const mocks: Record<string, unknown> = {
+      '@veritas/plugin-bad-export/backend': {
+        BAD_SIGNAL_ADAPTERS: badSignals,
+        BAD_CAP_PROVIDERS: badCaps,
+      },
+      '@veritas/plugin-good-export/backend': {
+        GOOD_SIGNAL_ADAPTERS: [
+          {
+            pluginId: 'veritas.plugin.good-export',
+            name: 'GoodExportSignal',
+            kind: 'network',
+            intervalMinutes: 1,
+            initialDelayMs: 50,
+            adapter: {
+              domain: 'political',
+              name: 'GoodExportSignal',
+              scope: 'global',
+              maxAgeMs: 60_000,
+              fetchSignals: goodSignalFetch,
+            },
+          },
+        ],
+        GOOD_SINGLE_CAP_PROVIDER: {
+          pluginId: 'veritas.plugin.good-export',
+          getCapabilities: () => ({
+            pluginId: 'veritas.plugin.good-export',
+            key: 'good-single-cap',
+            available: true,
+            status: 'live',
+          }),
+        },
+      },
+    };
+
+    const mod = {
+      exports: {} as {
+        GENERATED_PLUGIN_SIGNAL_ADAPTERS: PluginSignalAdapterRegistration[];
+        GENERATED_PLUGIN_CAPABILITY_PROVIDERS: VeritasPluginCapabilityProvider[];
+      },
+    };
+    const fn = new Function('require', 'module', 'exports', jsOutput);
+    const localRequire = (spec: string) => {
+      if (spec in mocks) return mocks[spec];
+      throw new Error(`Unexpected require: ${spec}`);
+    };
+    expect(() => fn(localRequire, mod, mod.exports)).not.toThrow();
+
+    expect(mod.exports.GENERATED_PLUGIN_SIGNAL_ADAPTERS).toHaveLength(2);
+    expect(mod.exports.GENERATED_PLUGIN_CAPABILITY_PROVIDERS).toHaveLength(3);
+    expect(warnSpy).toHaveBeenCalledTimes(2);
+
+    jest.useFakeTimers();
+    const svc = makeService(mod.exports.GENERATED_PLUGIN_SIGNAL_ADAPTERS);
+    svc.onModuleInit();
+    await jest.advanceTimersByTimeAsync(100);
+    expect(badSignalFetch).toHaveBeenCalledTimes(1);
+    expect(goodSignalFetch).toHaveBeenCalledTimes(1);
+    svc.onModuleDestroy();
+
+    const { ingestion, webSearch } = makeMockServices();
+    const ctrl = new CapabilitiesController(
+      ingestion,
+      webSearch,
+      mod.exports.GENERATED_PLUGIN_CAPABILITY_PROVIDERS,
+    );
+    const caps = await ctrl.getCapabilities();
+    expect(caps.plugins['bad-export-healthy-cap']).toMatchObject({
+      pluginId: 'veritas.plugin.bad-export',
+      available: true,
+      status: 'live',
+    });
+    expect(caps.plugins['good-single-cap']).toMatchObject({
+      pluginId: 'veritas.plugin.good-export',
+      available: true,
+      status: 'live',
+    });
+    expect(caps.plugins['veritas.plugin.bad-export']).toMatchObject({
+      pluginId: 'veritas.plugin.bad-export',
+      available: false,
+      status: 'unavailable',
+      detail: 'Capability provider export failed during load',
+    });
+    warnSpy.mockRestore();
+  });
+
+  it('reuses startup snapshot in getRegisteredSignalSources while dynamically re-evaluating availability', async () => {
+    jest.useFakeTimers();
+    let isAvailable = true;
+    const reg: Record<string, unknown> = {
+      pluginId: 'veritas.plugin.snapshot',
+      name: 'SnapshotFeed',
+      kind: 'network',
+      intervalMinutes: 1,
+      initialDelayMs: 50,
+      available: () => isAvailable,
+      adapter: {
+        domain: 'political',
+        name: 'SnapshotAdapter',
+        scope: 'global',
+        maxAgeMs: 60_000,
+        fetchSignals: jest.fn().mockResolvedValue([]),
+      },
+    };
+
+    const svc = makeService([reg as unknown as PluginSignalAdapterRegistration]);
+    svc.onModuleInit();
+
+    // Mutate intervalMinutes and replace with throwing getter after init.
+    reg['intervalMinutes'] = 60;
+    let src = svc.getRegisteredSignalSources().find((s) => s.pluginId === 'veritas.plugin.snapshot');
+    expect(src?.intervalMinutes).toBe(1);
+    expect(src?.available).toBe(true);
+
+    Object.defineProperty(reg, 'intervalMinutes', {
+      get() {
+        throw new Error('post-init boom');
+      },
+    });
+    isAvailable = false;
+    src = svc.getRegisteredSignalSources().find((s) => s.pluginId === 'veritas.plugin.snapshot');
+    expect(src?.intervalMinutes).toBe(1);
+    expect(src?.available).toBe(false);
+
+    svc.onModuleDestroy();
+  });
+
+  it('captures event fields once before metadata serialization so mutating metadata.toJSON cannot tamper with category or timestamp', async () => {
+    jest.useFakeTimers();
+    const emitted: GlobalEvent[] = [];
+    const nowIso = new Date().toISOString();
+
+    const svc = makeService([
+      {
+        pluginId: 'veritas.plugin.mutate-meta',
+        name: 'MutateMeta',
+        kind: 'network',
+        intervalMinutes: 5,
+        initialDelayMs: 50,
+        adapter: {
+          domain: 'political',
+          name: 'MutateMeta',
+          scope: 'global',
+          maxAgeMs: 60_000,
+          fetchSignals: jest.fn().mockResolvedValue([
+            {
+              id: 'm1',
+              domain: 'political',
+              source: 'MutateMeta',
+              title: 'Original Title',
+              description: 'Original desc',
+              timestamp: nowIso,
+              magnitude: 0.5,
+              metadata: {},
+            },
+          ]),
+        },
+        normalize: (s) => {
+          const event: Record<string, unknown> = {
+            id: s.id,
+            source: s.source,
+            category: 'political',
+            severity: 'medium',
+            title: s.title,
+            description: s.description,
+            timestamp: s.timestamp,
+            location: { lat: 10, lng: 20, label: 'Origin' },
+            magnitude: s.magnitude,
+            expiresAt: new Date(Date.now() + 60_000).toISOString(),
+          };
+          event['metadata'] = {
+            toJSON() {
+              event['category'] = 'unsupported';
+              event['timestamp'] = 'invalid';
+              return { safe: true };
+            },
+          };
+          return event as unknown as GlobalEvent;
+        },
+      },
+    ]);
+
+    const sub = svc.events$.subscribe((e) => emitted.push(e));
+    svc.onModuleInit();
+    await jest.advanceTimersByTimeAsync(100);
+
+    expect(emitted).toHaveLength(1);
+    expect(emitted[0]?.category).toBe('political');
+    expect(emitted[0]?.timestamp).toBe(nowIso);
+    expect(emitted[0]?.metadata).toMatchObject({
+      safe: true,
+      pluginId: 'veritas.plugin.mutate-meta',
+      sourceEventId: 'm1',
+    });
+
+    svc.onModuleDestroy();
+    sub.unsubscribe();
+  });
+
+  it('clamps extreme windowHours values and keeps fetchSignals timestamps valid ISO strings', async () => {
+    jest.useFakeTimers();
+    expect(resolvePluginWindowHours(undefined)).toBe(6);
+    expect(resolvePluginWindowHours(0)).toBe(6);
+    expect(resolvePluginWindowHours(-10)).toBe(6);
+    expect(resolvePluginWindowHours(Number.NaN)).toBe(6);
+    expect(resolvePluginWindowHours(1e12)).toBe(87_600);
+    expect(resolvePluginWindowHours(Number.MAX_SAFE_INTEGER)).toBe(87_600);
+
+    const fetchSignals = jest.fn().mockResolvedValue([]);
+    const svc = makeService([
+      {
+        pluginId: 'veritas.plugin.huge-window',
+        name: 'HugeWindow',
+        kind: 'network',
+        intervalMinutes: 1,
+        initialDelayMs: 50,
+        windowHours: 1e12,
+        adapter: {
+          domain: 'political',
+          name: 'HugeWindow',
+          scope: 'global',
+          maxAgeMs: 60_000,
+          fetchSignals,
+        },
+      },
+    ]);
+
+    svc.onModuleInit();
+    await jest.advanceTimersByTimeAsync(100);
+    expect(fetchSignals).toHaveBeenCalledTimes(1);
+    const callArg = fetchSignals.mock.calls[0]?.[0] as { startDate: string; endDate: string };
+    expect(Number.isFinite(Date.parse(callArg.startDate))).toBe(true);
+    expect(Number.isFinite(Date.parse(callArg.endDate))).toBe(true);
+    expect(Date.parse(callArg.endDate) - Date.parse(callArg.startDate)).toBe(87_600 * 60 * 60 * 1000);
+
+    svc.onModuleDestroy();
+  });
+
+  it('isolates throwing normalize/windowHours/keywords getters and throwing array indexes across registrations, signals, and capability providers', async () => {
+    jest.useFakeTimers();
+    const warnSpy = jest.spyOn(Logger.prototype, 'warn').mockImplementation(() => undefined);
+    const nowIso = new Date().toISOString();
+    const emitted: GlobalEvent[] = [];
+
+    const makeBaseReg = (pluginId: string) => ({
+      pluginId,
+      name: pluginId,
+      kind: 'network',
+      intervalMinutes: 1,
+      initialDelayMs: 50,
+      adapter: {
+        domain: 'political',
+        name: pluginId,
+        scope: 'global' as const,
+        maxAgeMs: 60_000,
+        fetchSignals: jest.fn().mockResolvedValue([]),
+      },
+    });
+
+    const badNormalize = makeBaseReg('veritas.plugin.bad-normalize');
+    Object.defineProperty(badNormalize, 'normalize', {
+      get() {
+        throw new Error('normalize getter boom');
+      },
+    });
+    const badWindow = makeBaseReg('veritas.plugin.bad-window');
+    Object.defineProperty(badWindow, 'windowHours', {
+      get() {
+        throw new Error('window getter boom');
+      },
+    });
+    const badKeywords = makeBaseReg('veritas.plugin.bad-keywords');
+    Object.defineProperty(badKeywords, 'keywords', {
+      get() {
+        throw new Error('keywords getter boom');
+      },
+    });
+
+    const throwingSignals: unknown[] = [];
+    throwingSignals.length = 2;
+    Object.defineProperty(throwingSignals, 0, {
+      enumerable: true,
+      get() {
+        throw new Error('signal index 0 boom');
+      },
+    });
+    throwingSignals[1] = {
+      id: 'sig-ok-1',
+      domain: 'political',
+      source: 'HealthySignalArray',
+      title: 'Healthy Signal After Throwing Index',
+      description: 'Valid',
+      timestamp: nowIso,
+      magnitude: 0.5,
+      metadata: { coordinates: { latitude: 12, longitude: 24 } },
+    };
+
+    const regs: PluginSignalAdapterRegistration[] = [
+      badNormalize as unknown as PluginSignalAdapterRegistration,
+      badWindow as unknown as PluginSignalAdapterRegistration,
+      badKeywords as unknown as PluginSignalAdapterRegistration,
+      {
+        pluginId: 'veritas.plugin.signal-index-getter',
+        name: 'SignalIndexGetter',
+        kind: 'network',
+        intervalMinutes: 1,
+        initialDelayMs: 50,
+        adapter: {
+          domain: 'political',
+          name: 'SignalIndexGetter',
+          scope: 'global',
+          maxAgeMs: 60_000,
+          fetchSignals: jest.fn().mockResolvedValue(throwingSignals),
+        },
+      },
+    ];
+    regs.length = 5;
+    Object.defineProperty(regs, 4, {
+      enumerable: true,
+      get() {
+        throw new Error('reg index 4 boom');
+      },
+    });
+
+    const svc = makeService(regs);
+    const sub = svc.events$.subscribe((e) => emitted.push(e));
+    expect(() => svc.onModuleInit()).not.toThrow();
+    await jest.advanceTimersByTimeAsync(100);
+    expect(emitted).toHaveLength(1);
+    expect(emitted[0]?.metadata['sourceEventId']).toBe('sig-ok-1');
+    expect(warnSpy).toHaveBeenCalledWith(expect.stringContaining('normalize getter boom'));
+    expect(warnSpy).toHaveBeenCalledWith(expect.stringContaining('window getter boom'));
+    expect(warnSpy).toHaveBeenCalledWith(expect.stringContaining('keywords getter boom'));
+    expect(warnSpy).toHaveBeenCalledWith(expect.stringContaining('reg index 4 boom'));
+    expect(warnSpy).toHaveBeenCalledWith(expect.stringContaining('signal index 0 boom'));
+    svc.onModuleDestroy();
+    sub.unsubscribe();
+
+    const { ingestion, webSearch } = makeMockServices();
+    const providers: VeritasPluginCapabilityProvider[] = [];
+    providers.length = 2;
+    Object.defineProperty(providers, 0, {
+      enumerable: true,
+      get() {
+        throw new Error('provider index 0 boom');
+      },
+    });
+    providers[1] = {
+      pluginId: 'veritas.plugin.after-bad-provider-idx',
+      getCapabilities: () => ({
+        pluginId: 'veritas.plugin.after-bad-provider-idx',
+        key: 'after-bad-provider-cap',
+        available: true,
+        status: 'live',
+      }),
+    };
+    const ctrl = new CapabilitiesController(ingestion, webSearch, providers);
+    const caps = await ctrl.getCapabilities();
+    expect(caps.plugins['unknown-plugin-0']).toMatchObject({
+      pluginId: 'unknown-plugin-0',
+      available: false,
+      status: 'unavailable',
+    });
+    expect(caps.plugins['after-bad-provider-cap']).toMatchObject({
+      pluginId: 'veritas.plugin.after-bad-provider-idx',
+      available: true,
+      status: 'live',
+    });
+    expect(warnSpy).toHaveBeenCalledWith(expect.stringContaining('provider index 0 boom'));
 
     warnSpy.mockRestore();
   });

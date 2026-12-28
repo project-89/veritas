@@ -457,13 +457,13 @@ export const GENERATED_PLUGIN_SLOTS = {
 
 function buildApiOutput(plugins) {
   const imports = [];
-  const providerSymbols = [];
-  const controllerSymbols = [];
-  const signalAdapterSymbols = [];
-  const evidenceAdapterSymbols = [];
-  const connectorSymbols = [];
-  const mcpToolSymbols = [];
-  const capabilityProviderSymbols = [];
+  const providerSources = [];
+  const controllerSources = [];
+  const signalAdapterSources = [];
+  const evidenceAdapterSources = [];
+  const connectorSources = [];
+  const mcpToolSources = [];
+  const capabilityProviderSources = [];
 
   plugins.forEach((plugin, index) => {
     if (!plugin.backend) return;
@@ -474,53 +474,159 @@ function buildApiOutput(plugins) {
       'backend',
     );
     const importNames = [];
-    const registerBackendSymbol = (field, aliasPrefix, targetList, wrapArray = false) => {
+    const registerBackendSymbol = (field, aliasPrefix, targetList) => {
       const symbolName = plugin.backend[field];
       if (!symbolName) return;
       assertValidIdentifier(symbolName, `${plugin.id}.backend.${field}`);
       const alias = `${aliasPrefix}${index}`;
       importNames.push(`${symbolName} as ${alias}`);
-      targetList.push(wrapArray ? `...(Array.isArray(${alias}) ? ${alias} : [${alias}])` : `...${alias}`);
+      targetList.push(`  { pluginId: ${JSON.stringify(plugin.id)}, getValue: () => ${alias} },`);
     };
 
-    registerBackendSymbol('controllersSymbol', 'pluginControllers', controllerSymbols);
-    registerBackendSymbol('providersSymbol', 'pluginProviders', providerSymbols);
-    registerBackendSymbol('signalAdaptersSymbol', 'pluginSignalAdapters', signalAdapterSymbols);
-    registerBackendSymbol('evidenceAdaptersSymbol', 'pluginEvidenceAdapters', evidenceAdapterSymbols);
-    registerBackendSymbol('connectorsSymbol', 'pluginConnectors', connectorSymbols);
-    registerBackendSymbol('mcpToolsSymbol', 'pluginMcpTools', mcpToolSymbols);
+    registerBackendSymbol('controllersSymbol', 'pluginControllers', controllerSources);
+    registerBackendSymbol('providersSymbol', 'pluginProviders', providerSources);
+    registerBackendSymbol('signalAdaptersSymbol', 'pluginSignalAdapters', signalAdapterSources);
+    registerBackendSymbol('evidenceAdaptersSymbol', 'pluginEvidenceAdapters', evidenceAdapterSources);
+    registerBackendSymbol('connectorsSymbol', 'pluginConnectors', connectorSources);
+    registerBackendSymbol('mcpToolsSymbol', 'pluginMcpTools', mcpToolSources);
     registerBackendSymbol(
       'capabilityProviderSymbol',
       'pluginCapabilityProvider',
-      capabilityProviderSymbols,
-      true,
+      capabilityProviderSources,
     );
 
     if (importNames.length === 0) return;
     imports.push(`import { ${importNames.join(', ')} } from ${JSON.stringify(specifier)};`);
   });
 
+  const hasAnyBackend =
+    providerSources.length > 0 ||
+    controllerSources.length > 0 ||
+    signalAdapterSources.length > 0 ||
+    evidenceAdapterSources.length > 0 ||
+    connectorSources.length > 0 ||
+    mcpToolSources.length > 0 ||
+    capabilityProviderSources.length > 0;
+
+  const hasCapabilities = capabilityProviderSources.length > 0;
+  const helpersBlock = hasAnyBackend
+    ? `
+interface PluginExportSource {
+  pluginId: string;
+  getValue: () => unknown;
+}
+
+function collectPluginExports<T>(
+  slot: string,
+  sources: PluginExportSource[],
+  options?: {
+    allowSingle?: boolean;
+    fallbackOnError?: (pluginId: string) => T;
+  },
+): T[] {
+  const out: T[] = [];
+  for (let s = 0; s < sources.length; s++) {
+    const source = sources[s];
+    let value: unknown;
+    try {
+      value = source.getValue();
+    } catch (err) {
+      console.warn(\`[veritas-plugins] Failed reading \${slot} export from "\${source.pluginId}"\`, err);
+      if (options?.fallbackOnError) out.push(options.fallbackOnError(source.pluginId));
+      continue;
+    }
+    let isArr: boolean;
+    try {
+      isArr = Array.isArray(value);
+    } catch (err) {
+      console.warn(\`[veritas-plugins] Failed inspecting \${slot} export from "\${source.pluginId}"\`, err);
+      if (options?.fallbackOnError) out.push(options.fallbackOnError(source.pluginId));
+      continue;
+    }
+    if (!isArr) {
+      if (options?.allowSingle && value !== null && value !== undefined) {
+        out.push(value as T);
+      } else {
+        console.warn(\`[veritas-plugins] Ignoring invalid \${slot} export from "\${source.pluginId}" (expected \${options?.allowSingle ? 'object or array' : 'array'})\`);
+        if (options?.fallbackOnError) out.push(options.fallbackOnError(source.pluginId));
+      }
+      continue;
+    }
+    let length: number;
+    try {
+      length = value.length;
+    } catch (err) {
+      console.warn(\`[veritas-plugins] Failed reading \${slot}.length from "\${source.pluginId}"\`, err);
+      if (options?.fallbackOnError) out.push(options.fallbackOnError(source.pluginId));
+      continue;
+    }
+    for (let i = 0; i < length; i++) {
+      try {
+        out.push((value as unknown[])[i] as T);
+      } catch (err) {
+        console.warn(\`[veritas-plugins] Failed reading \${slot}[\${i}] from "\${source.pluginId}"\`, err);
+        if (options?.fallbackOnError) out.push(options.fallbackOnError(source.pluginId));
+      }
+    }
+  }
+  return out;
+}
+${
+  hasCapabilities
+    ? `
+function makeUnavailableCapabilityProvider(pluginId: string): VeritasPluginCapabilityProvider {
+  return {
+    pluginId,
+    getCapabilities: () => ({
+      pluginId,
+      key: pluginId,
+      available: false,
+      status: 'unavailable',
+      detail: 'Capability provider export failed during load',
+    }),
+  };
+}
+`
+    : ''
+}`
+    : '';
+
+  const formatArrayExport = (name, typeName, slot, sources, extraOptions) => {
+    if (sources.length === 0) {
+      return `export const ${name}: ${typeName}[] = [];`;
+    }
+    const optsArg = extraOptions ? `, ${extraOptions}` : '';
+    return `export const ${name}: ${typeName}[] = collectPluginExports<${typeName}>(${JSON.stringify(slot)}, [\n${sources.join('\n')}\n]${optsArg});`;
+  };
+
   return `${imports.join('\n')}
+import type { Provider, Type } from '@nestjs/common';
 import type { EvidenceAdapter, PluginSignalAdapterRegistration } from '@veritas/analysis';
 import type {
   VeritasPluginCapabilityProvider,
   VeritasPluginConnectorDescriptor,
   VeritasPluginMcpToolDescriptor,
 } from '@veritas/shared/types';
+${helpersBlock}
+${formatArrayExport('GENERATED_PLUGIN_APP_PROVIDERS', 'Provider', 'providers', providerSources)}
 
-export const GENERATED_PLUGIN_APP_PROVIDERS = [${providerSymbols.join(', ')}];
+${formatArrayExport('GENERATED_PLUGIN_CONTROLLERS', 'Type<unknown>', 'controllers', controllerSources)}
 
-export const GENERATED_PLUGIN_CONTROLLERS = [${controllerSymbols.join(', ')}];
+${formatArrayExport('GENERATED_PLUGIN_SIGNAL_ADAPTERS', 'PluginSignalAdapterRegistration', 'signalAdapters', signalAdapterSources)}
 
-export const GENERATED_PLUGIN_SIGNAL_ADAPTERS: PluginSignalAdapterRegistration[] = [${signalAdapterSymbols.join(', ')}];
+${formatArrayExport('GENERATED_PLUGIN_EVIDENCE_ADAPTERS', 'EvidenceAdapter', 'evidenceAdapters', evidenceAdapterSources)}
 
-export const GENERATED_PLUGIN_EVIDENCE_ADAPTERS: EvidenceAdapter[] = [${evidenceAdapterSymbols.join(', ')}];
+${formatArrayExport('GENERATED_PLUGIN_CONNECTORS', 'VeritasPluginConnectorDescriptor', 'connectors', connectorSources)}
 
-export const GENERATED_PLUGIN_CONNECTORS: VeritasPluginConnectorDescriptor[] = [${connectorSymbols.join(', ')}];
+${formatArrayExport('GENERATED_PLUGIN_MCP_TOOLS', 'VeritasPluginMcpToolDescriptor', 'mcpTools', mcpToolSources)}
 
-export const GENERATED_PLUGIN_MCP_TOOLS: VeritasPluginMcpToolDescriptor[] = [${mcpToolSymbols.join(', ')}];
-
-export const GENERATED_PLUGIN_CAPABILITY_PROVIDERS: VeritasPluginCapabilityProvider[] = [${capabilityProviderSymbols.join(', ')}];
+${formatArrayExport(
+  'GENERATED_PLUGIN_CAPABILITY_PROVIDERS',
+  'VeritasPluginCapabilityProvider',
+  'capabilityProviders',
+  capabilityProviderSources,
+  '{ allowSingle: true, fallbackOnError: makeUnavailableCapabilityProvider }',
+)}
 `;
 }
 
