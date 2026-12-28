@@ -6,6 +6,14 @@ import { JinaReaderService } from './utils/jina-reader.service';
 type EvidenceSeedKind = EvidenceSeed['kind'];
 type EvidenceSeedStatus = EvidenceSeed['status'];
 
+const URL_COERCIBLE_KINDS = new Set<EvidenceSeedKind>([
+  'url',
+  'youtube',
+  'article',
+  'post',
+  'document',
+]);
+
 export interface InvestigationEvidenceEntitySource {
   seedId: string;
   kind: EvidenceSeedKind;
@@ -180,7 +188,7 @@ export class InvestigationEvidenceService {
     const parsedUrl = this.tryParseUrl(trimmed);
     if (parsedUrl) {
       const host = parsedUrl.hostname.toLowerCase();
-      if (this.isYouTubeHost(host)) return 'youtube';
+      if (this.isYouTubeHost(host) && URL_COERCIBLE_KINDS.has(kind)) return 'youtube';
       if (kind === 'domain') return 'domain';
       if (kind === 'url' && this.looksLikeArticleUrl(parsedUrl)) return 'article';
       return kind;
@@ -328,6 +336,20 @@ export class InvestigationEvidenceService {
       add('youtube_video', videoId);
     }
 
+    const trimmedRaw = rawValue.trim();
+    if (trimmedRaw) {
+      if (kind === 'asn') add('asn', this.normalizeAsnValue(trimmedRaw));
+      else if (kind === 'ip') add('ip', trimmedRaw.toLowerCase());
+      else if (kind === 'vessel-mmsi') add('vessel_mmsi', trimmedRaw);
+      else if (kind === 'aircraft-icao') add('aircraft_icao', trimmedRaw.toUpperCase());
+      else if (kind === 'satellite-norad') add('satellite_norad', trimmedRaw);
+      else if (kind === 'geo-bbox') add('geo_bbox', trimmedRaw);
+      else if (kind === 'rf-capture') add('rf_capture', trimmedRaw);
+      else if (kind === 'telemetry-packet') add('telemetry_packet', trimmedRaw);
+      else if (kind === 'imagery-scene') add('imagery_scene', trimmedRaw);
+      else if (kind === 'filing') add('filing', trimmedRaw);
+    }
+
     return this.dedupeEntities(entities);
   }
 
@@ -358,6 +380,9 @@ export class InvestigationEvidenceService {
     if (type === 'domain') return trimmed.toLowerCase();
     if (type === 'handle') return `@${trimmed.replace(/^@/, '').toLowerCase()}`;
     if (type === 'telegram') return trimmed.replace(/^@/, '').toLowerCase();
+    if (type === 'asn') return this.normalizeAsnValue(trimmed);
+    if (type === 'aircraft_icao') return trimmed.toUpperCase();
+    if (type === 'ip') return trimmed.toLowerCase();
     if (type === 'url') return trimmed;
     return trimmed;
   }
@@ -371,13 +396,31 @@ export class InvestigationEvidenceService {
     const host = typeof metadata['host'] === 'string' ? metadata['host'].trim() : '';
 
     if (title) return title.slice(0, 140);
+    const trimmed = value.trim();
     if (kind === 'youtube') return host ? `YouTube · ${host}` : 'YouTube evidence';
     if (kind === 'note') return 'Analyst note';
-    if (kind === 'wallet') return value.trim();
-    if (kind === 'contract') return value.trim();
-    if (kind === 'domain') return this.normalizeDomainValue(value) || value.trim();
+    if (kind === 'wallet') return trimmed;
+    if (kind === 'contract') return trimmed;
+    if (kind === 'domain') return this.normalizeDomainValue(value) || trimmed;
+    if (kind === 'asn') return this.normalizeAsnValue(trimmed).slice(0, 140);
+    if (kind === 'ip') return trimmed.slice(0, 140);
+    if (kind === 'vessel-mmsi') return `MMSI ${trimmed}`.slice(0, 140);
+    if (kind === 'aircraft-icao') return `ICAO ${trimmed.toUpperCase()}`.slice(0, 140);
+    if (kind === 'satellite-norad') return `NORAD ${trimmed}`.slice(0, 140);
+    if (kind === 'geo-bbox') return `BBOX ${trimmed}`.slice(0, 140);
+    if (kind === 'rf-capture') return `RF · ${trimmed}`.slice(0, 140);
+    if (kind === 'telemetry-packet') return `Telemetry · ${trimmed}`.slice(0, 140);
+    if (kind === 'imagery-scene') return `Imagery · ${trimmed}`.slice(0, 140);
+    if (kind === 'filing') return `Filing · ${trimmed}`.slice(0, 140);
     if (host) return host;
-    return value.trim().slice(0, 140);
+    return trimmed.slice(0, 140);
+  }
+
+  private normalizeAsnValue(value: string): string {
+    const trimmed = value.trim();
+    if (/^AS\d+$/i.test(trimmed)) return `AS${trimmed.slice(2)}`;
+    if (/^\d+$/.test(trimmed)) return `AS${trimmed}`;
+    return trimmed;
   }
 
   private isFetchableUrlKind(kind: EvidenceSeedKind, value: string): boolean {

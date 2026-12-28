@@ -842,4 +842,55 @@ describe('VF-01 launch hygiene', () => {
     for (const d of dirs) walk(path.join(clientRoot, d));
     expect(hits).toEqual([]);
   });
+
+  it('accepts new INT category events with valid or omitted provenance and drops malformed provenance', async () => {
+    const nowIso = new Date().toISOString();
+    const base = {
+      source: 'NetOps',
+      category: 'network',
+      severity: 'high',
+      title: 'BGP anomaly',
+      description: 'Route leak detected',
+      timestamp: nowIso,
+      location: { lat: 37.77, lng: -122.42, label: 'SF' },
+      magnitude: 0.7,
+      metadata: {},
+      expiresAt: new Date(Date.now() + 86_400_000).toISOString(),
+    };
+
+    render(<StreamProbe categories={['network']} />);
+    const es = FakeEventSource.instances[0]!;
+    act(() => {
+      es.emit('event', { ...base, id: 'net-no-prov' });
+      es.emit('event', {
+        ...base,
+        id: 'net-valid-prov',
+        title: 'ASN hijack',
+        location: { lat: 51.5, lng: -0.1, label: 'London' },
+        provenance: {
+          sourceTier: 'tier-1',
+          observationType: 'sensor',
+          observedAt: nowIso,
+          ingestedAt: nowIso,
+          degradedMode: false,
+          privacyScope: 'shareable',
+        },
+      });
+      es.emit('event', {
+        ...base,
+        id: 'net-bad-prov',
+        title: 'Malformed provenance event',
+        location: { lat: 35.6, lng: 139.6, label: 'Tokyo' },
+        provenance: {
+          sourceTier: 'tier-9',
+          observationType: 'sensor',
+          observedAt: '2026-02-31T00:00:00Z',
+          ingestedAt: nowIso,
+          degradedMode: 'false',
+        },
+      });
+    });
+
+    await waitFor(() => expect(screen.getByTestId('count').textContent).toBe('2'));
+  });
 });

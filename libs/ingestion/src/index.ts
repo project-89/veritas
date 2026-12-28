@@ -59,6 +59,7 @@ export * from './lib/schemas/alert.schema';
 export * from './lib/schemas/analysis-job.schema';
 export * from './lib/schemas/embedding-cache.schema';
 export * from './lib/schemas/global-event.schema';
+export * from './lib/schemas/provenance.schema';
 export * from './lib/schemas/identity-record.schema';
 export * from './lib/schemas/rss-cache.schema';
 export * from './lib/schemas/scan-job.schema';

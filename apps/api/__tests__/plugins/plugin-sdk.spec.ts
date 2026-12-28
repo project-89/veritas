@@ -3684,4 +3684,116 @@ describe('VF-03 generalized plugin SDK', () => {
     errorSpy.mockRestore();
     consoleWarnSpy.mockRestore();
   });
+
+  it('validates and preserves provenance on new INT category plugin events and drops invalid/throwing provenance', async () => {
+    jest.useFakeTimers();
+    const warnSpy = jest.spyOn(Logger.prototype, 'warn').mockImplementation(() => undefined);
+    const emitted: GlobalEvent[] = [];
+    const nowIso = '2026-12-27T12:00:00.000Z';
+
+    const validProvenance = {
+      sourceTier: 'tier-1' as const,
+      observationType: 'sensor' as const,
+      observedAt: '2026-12-27T11:59:00+02:00',
+      ingestedAt: nowIso,
+      rawRef: ' capture://rf/42 ',
+      degradedMode: false,
+      privacyScope: 'local-only' as const,
+    };
+
+    const throwingProv = {};
+    Object.defineProperty(throwingProv, 'sourceTier', {
+      enumerable: true,
+      get() {
+        throw new Error('provenance getter boom');
+      },
+    });
+
+    const svc = makeService([
+      {
+        pluginId: 'veritas.plugin.provenance',
+        name: 'ProvCheck',
+        kind: 'network',
+        intervalMinutes: 1,
+        initialDelayMs: 50,
+        adapter: {
+          domain: 'network',
+          name: 'ProvCheck',
+          scope: 'global',
+          maxAgeMs: 60_000,
+          fetchSignals: jest.fn().mockResolvedValue([
+            {
+              id: 'prov-ok',
+              domain: 'network',
+              source: 'ProvCheck',
+              title: 'Valid network signal',
+              description: 'Valid provenance',
+              timestamp: nowIso,
+              magnitude: 0.6,
+              metadata: {
+                coordinates: { latitude: 37.7, longitude: -122.4 },
+                place: 'SF',
+                provenance: validProvenance,
+              },
+            },
+            {
+              id: 'prov-bad',
+              domain: 'orbital',
+              source: 'ProvCheck',
+              title: 'Bad provenance signal',
+              description: 'Should drop',
+              timestamp: nowIso,
+              magnitude: 0.5,
+              metadata: {
+                coordinates: { latitude: 10, longitude: 20 },
+                place: 'LEO',
+                provenance: {
+                  sourceTier: 'tier-9',
+                  observationType: 'sensor',
+                  observedAt: nowIso,
+                  ingestedAt: nowIso,
+                  degradedMode: 'false',
+                },
+              },
+            },
+            {
+              id: 'prov-throw',
+              domain: 'aviation',
+              source: 'ProvCheck',
+              title: 'Throwing provenance signal',
+              description: 'Should drop',
+              timestamp: nowIso,
+              magnitude: 0.5,
+              metadata: {
+                coordinates: { latitude: 40, longitude: -74 },
+                place: 'NYC',
+                provenance: throwingProv,
+              },
+            },
+          ]),
+        },
+      },
+    ]);
+
+    const sub = svc.events$.subscribe((e) => emitted.push(e));
+    svc.onModuleInit();
+    await jest.advanceTimersByTimeAsync(100);
+
+    expect(emitted).toHaveLength(1);
+    expect(emitted[0]?.category).toBe('network');
+    expect(emitted[0]?.provenance).toEqual({
+      sourceTier: 'tier-1',
+      observationType: 'sensor',
+      observedAt: '2026-12-27T09:59:00.000Z',
+      ingestedAt: nowIso,
+      rawRef: 'capture://rf/42',
+      degradedMode: false,
+      privacyScope: 'local-only',
+    });
+    expect(warnSpy).toHaveBeenCalledWith(expect.stringContaining('provenance is invalid'));
+
+    svc.onModuleDestroy();
+    sub.unsubscribe();
+    warnSpy.mockRestore();
+  });
 });

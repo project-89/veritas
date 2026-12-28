@@ -1,12 +1,19 @@
-export const CORE_EVENT_CATEGORIES = [
-  'environmental',
-  'political',
-  'economic',
-  'media',
-  'maritime',
-] as const;
+import {
+  BASE_RATE_ARCHIVE_CATEGORIES,
+  CORE_EVENT_CATEGORIES,
+  PLUGIN_INT_EVENT_CATEGORIES,
+  type BaseRateArchiveCategory,
+  type CoreEventCategory,
+  type PluginIntEventCategory,
+  type TelemetryProvenance,
+} from './telemetry-types';
 
-export type CoreEventCategory = (typeof CORE_EVENT_CATEGORIES)[number];
+export {
+  BASE_RATE_ARCHIVE_CATEGORIES,
+  CORE_EVENT_CATEGORIES,
+  PLUGIN_INT_EVENT_CATEGORIES,
+};
+export type { BaseRateArchiveCategory, CoreEventCategory, PluginIntEventCategory };
 
 export type VeritasPluginKind = 'core' | 'public-plugin' | 'private-plugin';
 
@@ -133,6 +140,7 @@ export interface VeritasPluginEvidenceRendererSlotProps {
     value: string;
     label?: string;
     metadata?: Record<string, unknown>;
+    provenance?: TelemetryProvenance;
   };
   capabilities?: Record<string, unknown>;
 }

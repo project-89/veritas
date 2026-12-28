@@ -1,4 +1,10 @@
 import { Prop, Schema, SchemaFactory } from '@nestjs/mongoose';
+import {
+  EVIDENCE_SEED_KINDS,
+  type EvidenceSeedKind,
+  type TelemetryProvenance,
+} from '@veritas/shared/types';
+import { rejectNullSubdocument, TelemetryProvenanceEmbed } from './provenance.schema';
 
 // Investigation settings sub-schema (internal Mongoose class)
 @Schema({ _id: false })
@@ -52,18 +58,9 @@ class EvidenceSeedEmbed {
   @Prop({
     required: true,
     type: String,
-    enum: ['url', 'youtube', 'article', 'post', 'wallet', 'contract', 'domain', 'document', 'note'],
+    enum: [...EVIDENCE_SEED_KINDS],
   })
-  kind!:
-    | 'url'
-    | 'youtube'
-    | 'article'
-    | 'post'
-    | 'wallet'
-    | 'contract'
-    | 'domain'
-    | 'document'
-    | 'note';
+  kind!: EvidenceSeedKind;
 
   @Prop({ required: true, type: String })
   value!: string;
@@ -87,6 +84,16 @@ class EvidenceSeedEmbed {
 
   @Prop({ type: [ExtractedEntityEmbed], default: [] })
   extractedEntities!: ExtractedEntityEmbed[];
+
+  @Prop({
+    type: TelemetryProvenanceEmbed,
+    required: false,
+    validate: {
+      validator: rejectNullSubdocument,
+      message: 'provenance cannot be null',
+    },
+  })
+  provenance?: TelemetryProvenanceEmbed;
 
   @Prop({ type: Date, default: () => new Date() })
   createdAt!: Date;
@@ -223,22 +230,14 @@ export interface ExtractedEntity {
 
 export interface EvidenceSeed {
   id: string;
-  kind:
-    | 'url'
-    | 'youtube'
-    | 'article'
-    | 'post'
-    | 'wallet'
-    | 'contract'
-    | 'domain'
-    | 'document'
-    | 'note';
+  kind: EvidenceSeedKind;
   value: string;
   label: string;
   status: 'pending' | 'fetched' | 'processed' | 'error';
   notes: string | null;
   metadata: Record<string, unknown>;
   extractedEntities: ExtractedEntity[];
+  provenance?: TelemetryProvenance;
   createdAt: Date;
   updatedAt: Date;
 }

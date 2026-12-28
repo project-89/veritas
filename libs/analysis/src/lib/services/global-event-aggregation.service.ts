@@ -8,7 +8,11 @@ import {
 } from '@nestjs/common';
 import { ModuleRef } from '@nestjs/core';
 import { TranslationService } from '@veritas/content-classification/llm';
-import { PLUGIN_SIGNAL_ADAPTERS } from '@veritas/shared/types';
+import {
+  PLUGIN_SIGNAL_ADAPTERS,
+  validateTelemetryProvenance,
+  type TelemetryProvenance,
+} from '@veritas/shared/types';
 import { conditionalFeedFetch, type FeedValidators, type FoldEvent } from '@veritas/shared/utils';
 import { globalEventToFold } from './fold-emit/global-event-to-fold';
 import { Observable, Subject } from 'rxjs';
@@ -838,13 +842,18 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
     let category: EventCategory;
     if (typeof rawCat === 'string' && CORE_EVENT_CATEGORY_SET.has(rawCat as EventCategory)) {
       category = rawCat as EventCategory;
-    } else if (signal.domain === 'economic' || signal.domain === 'market') {
+    } else if (
+      typeof signal.domain === 'string' &&
+      CORE_EVENT_CATEGORY_SET.has(signal.domain as EventCategory)
+    ) {
+      category = signal.domain as EventCategory;
+    } else if (signal.domain === 'market') {
       category = 'economic';
-    } else if (signal.domain === 'media') {
-      category = 'media';
     } else {
       category = 'political';
     }
+
+    const rawProvenance = signal.metadata?.['provenance'];
 
     const magnitude =
       typeof signal.magnitude === 'number' && Number.isFinite(signal.magnitude)
@@ -871,6 +880,9 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
           ? { ...signal.metadata }
           : {},
       expiresAt: new Date(Date.now() + DEFAULT_EVENT_TTL_MS).toISOString(),
+      ...(rawProvenance !== undefined
+        ? { provenance: rawProvenance as TelemetryProvenance }
+        : {}),
     };
   }
 
@@ -891,6 +903,7 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
     const rawSeverity = event.severity;
     const rawExpiresAt = event.expiresAt;
     const rawMeta = event.metadata;
+    const rawProvenance = event.provenance;
 
     if (typeof rawId !== 'string' || !rawId.trim()) return null;
     if (typeof rawTitle !== 'string' || !rawTitle.trim()) return null;
@@ -987,6 +1000,18 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
       pluginId: parsed.pluginId,
     };
 
+    let validatedProvenance: TelemetryProvenance | undefined;
+    if (rawProvenance !== undefined) {
+      const provResult = validateTelemetryProvenance(rawProvenance);
+      if (!provResult.ok) {
+        this.logger.warn(
+          `Plugin signal provenance is invalid (${parsed.pluginId}/${parsed.name}, id=${rawId}): ${provResult.error}`,
+        );
+        return null;
+      }
+      validatedProvenance = provResult.value;
+    }
+
     const result: GlobalEvent = {
       id: namespacedId,
       source,
@@ -999,6 +1024,7 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
       magnitude,
       metadata,
       expiresAt,
+      ...(validatedProvenance ? { provenance: validatedProvenance } : {}),
     };
     try {
       JSON.stringify(result);

@@ -10,6 +10,7 @@ import { NervTicker } from '../../components/nerv/nerv-ticker';
 import { VesselDetailFlyout } from '../../components/nerv/vessel-detail-flyout';
 import { fetchCapabilities, fetchMaritimeVessels, type VesselRecord } from '../../lib/api';
 import {
+  CORE_EVENT_CATEGORIES,
   EVENT_COLORS,
   type EventCategory,
   type EventSeverity,
@@ -24,6 +25,11 @@ const CATEGORY_CHIPS: ReadonlyArray<{ key: EventCategory; label: string }> = [
   { key: 'economic', label: 'ECON' },
   { key: 'media', label: 'MEDIA' },
   { key: 'maritime', label: 'SEA' },
+  { key: 'network', label: 'NET' },
+  { key: 'geoint', label: 'GEO' },
+  { key: 'aviation', label: 'AIR' },
+  { key: 'orbital', label: 'ORB' },
+  { key: 'rf-comms', label: 'RF' },
 ];
 const SEVERITY_RANK: Record<EventSeverity, number> = { critical: 3, high: 2, medium: 1, low: 0 };
 
@@ -40,7 +46,7 @@ const TIME_RANGE_MS: Record<string, number> = {
   '7d': 7 * 24 * 60 * 60 * 1000,
 };
 
-const ALL_CATEGORIES = new Set<EventCategory>(['environmental', 'political', 'economic', 'media', 'maritime']);
+const ALL_CATEGORIES = new Set<EventCategory>(CORE_EVENT_CATEGORIES);
 const ALL_SEVERITIES = new Set<EventSeverity>(['low', 'medium', 'high', 'critical']);
 const VESSEL_POLL_MS = 60_000;
 const VESSEL_FETCH_LIMIT = 500;
@@ -243,6 +249,11 @@ export default function WorldMapPage() {
       economic: 0,
       media: 0,
       maritime: 0,
+      network: 0,
+      geoint: 0,
+      aviation: 0,
+      orbital: 0,
+      'rf-comms': 0,
     };
     for (const ev of events) {
       if (!isWorldMapEvent(ev)) continue;
@@ -399,7 +410,7 @@ export default function WorldMapPage() {
               </button>
             </form>
 
-            <div className="flex items-center gap-1.5">
+            <div className="flex flex-wrap items-center gap-1.5">
               {CATEGORY_CHIPS.map((chip) => {
                 const active = filters.categories.has(chip.key);
                 return (

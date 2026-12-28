@@ -163,4 +163,68 @@ describe('InvestigationEvidenceService', () => {
       occurrenceCount: 2,
     });
   });
+
+  it('processes all 10 multi-INT seed kinds without URL fetching while preserving provenance', async () => {
+    const provenance = {
+      sourceTier: 'tier-1' as const,
+      observationType: 'sensor' as const,
+      observedAt: '2026-12-27T12:00:00.000Z',
+      ingestedAt: '2026-12-27T12:00:05.000Z',
+      rawRef: 'ref://sensor-01',
+      degradedMode: false,
+      privacyScope: 'local-only' as const,
+    };
+    const service = buildService();
+    const cases: Array<{
+      kind:
+        | 'asn'
+        | 'ip'
+        | 'vessel-mmsi'
+        | 'aircraft-icao'
+        | 'satellite-norad'
+        | 'geo-bbox'
+        | 'rf-capture'
+        | 'telemetry-packet'
+        | 'imagery-scene'
+        | 'filing';
+      value: string;
+      expectedEntity: { type: string; value: string };
+      expectedLabel: string;
+    }> = [
+      { kind: 'asn', value: 'as13335', expectedEntity: { type: 'asn', value: 'AS13335' }, expectedLabel: 'AS13335' },
+      { kind: 'ip', value: '198.51.100.42', expectedEntity: { type: 'ip', value: '198.51.100.42' }, expectedLabel: '198.51.100.42' },
+      { kind: 'vessel-mmsi', value: '367123456', expectedEntity: { type: 'vessel_mmsi', value: '367123456' }, expectedLabel: 'MMSI 367123456' },
+      { kind: 'aircraft-icao', value: 'a1b2c3', expectedEntity: { type: 'aircraft_icao', value: 'A1B2C3' }, expectedLabel: 'ICAO A1B2C3' },
+      { kind: 'satellite-norad', value: '25544', expectedEntity: { type: 'satellite_norad', value: '25544' }, expectedLabel: 'NORAD 25544' },
+      { kind: 'geo-bbox', value: '-122.6,37.6,-122.2,37.9', expectedEntity: { type: 'geo_bbox', value: '-122.6,37.6,-122.2,37.9' }, expectedLabel: 'BBOX -122.6,37.6,-122.2,37.9' },
+      { kind: 'rf-capture', value: 'capture://144.39MHz/1', expectedEntity: { type: 'rf_capture', value: 'capture://144.39MHz/1' }, expectedLabel: 'RF · capture://144.39MHz/1' },
+      { kind: 'telemetry-packet', value: 'pkt://mesh/01', expectedEntity: { type: 'telemetry_packet', value: 'pkt://mesh/01' }, expectedLabel: 'Telemetry · pkt://mesh/01' },
+      { kind: 'imagery-scene', value: 'https://www.youtube.com/watch?v=keep-kind', expectedEntity: { type: 'imagery_scene', value: 'https://www.youtube.com/watch?v=keep-kind' }, expectedLabel: 'Imagery · https://www.youtube.com/watch?v=keep-kind' },
+      { kind: 'filing', value: 'https://sec.gov/Archives/edgar/data/123', expectedEntity: { type: 'filing', value: 'https://sec.gov/Archives/edgar/data/123' }, expectedLabel: 'Filing · https://sec.gov/Archives/edgar/data/123' },
+    ];
+
+    for (const tc of cases) {
+      const result = await service.prepareSeed({
+        id: `seed-${tc.kind}`,
+        kind: tc.kind,
+        value: tc.value,
+        label: '',
+        status: 'pending',
+        notes: null,
+        metadata: {},
+        extractedEntities: [],
+        provenance,
+        createdAt: new Date('2026-12-27T12:00:00Z'),
+        updatedAt: new Date('2026-12-27T12:00:00Z'),
+      });
+      expect(result.kind).toBe(tc.kind);
+      expect(result.status).toBe('processed');
+      expect(result.label).toBe(tc.expectedLabel);
+      expect(result.provenance).toEqual(provenance);
+      expect(result.extractedEntities).toContainEqual(tc.expectedEntity);
+    }
+
+    expect(mockJinaReader.readUrl).not.toHaveBeenCalled();
+    expect(mockYoutubeConnector.getVideoTranscript).not.toHaveBeenCalled();
+  });
 });

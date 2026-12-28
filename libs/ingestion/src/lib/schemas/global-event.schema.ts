@@ -1,5 +1,6 @@
 import { Prop, Schema, SchemaFactory } from '@nestjs/mongoose';
 import { CORE_EVENT_CATEGORIES } from '@veritas/shared/types';
+import { rejectNullSubdocument, TelemetryProvenanceEmbed } from './provenance.schema';
 
 // ---------------------------------------------------------------------------
 // GeoLocation sub-document
@@ -82,6 +83,17 @@ export class GlobalEventSchema {
   /** TTL index — MongoDB automatically deletes documents after this date */
   @Prop({ type: Date, required: true, index: { expires: 0 } })
   expiresAt!: Date;
+
+  /** Optional multi-INT provenance envelope; omitted on historical records. */
+  @Prop({
+    type: TelemetryProvenanceEmbed,
+    required: false,
+    validate: {
+      validator: rejectNullSubdocument,
+      message: 'provenance cannot be null',
+    },
+  })
+  provenance?: TelemetryProvenanceEmbed;
 }
 
 export const GlobalEventModel = SchemaFactory.createForClass(GlobalEventSchema);

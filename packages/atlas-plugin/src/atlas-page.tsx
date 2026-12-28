@@ -12,7 +12,27 @@ type AtlasSeedKind =
   | 'contract'
   | 'domain'
   | 'document'
-  | 'note';
+  | 'note'
+  | 'asn'
+  | 'ip'
+  | 'vessel-mmsi'
+  | 'aircraft-icao'
+  | 'satellite-norad'
+  | 'geo-bbox'
+  | 'rf-capture'
+  | 'telemetry-packet'
+  | 'imagery-scene'
+  | 'filing';
+
+interface AtlasTelemetryProvenance {
+  sourceTier: 'tier-1' | 'tier-2' | 'tier-3';
+  observationType: 'sensor' | 'registry' | 'media' | 'social';
+  observedAt: string;
+  ingestedAt: string;
+  rawRef?: string;
+  degradedMode: boolean;
+  privacyScope?: 'local-only' | 'shareable';
+}
 
 interface AtlasMentalModel {
   id: string;
@@ -45,6 +65,7 @@ interface AtlasEvidenceSeed {
   label?: string;
   status: 'pending' | 'fetched' | 'processing' | 'processed' | 'error';
   notes?: string | null;
+  provenance?: AtlasTelemetryProvenance;
 }
 
 interface AtlasInvestigation {
@@ -109,6 +130,16 @@ const SEED_KINDS: AtlasSeedKind[] = [
   'domain',
   'document',
   'note',
+  'asn',
+  'ip',
+  'vessel-mmsi',
+  'aircraft-icao',
+  'satellite-norad',
+  'geo-bbox',
+  'rf-capture',
+  'telemetry-packet',
+  'imagery-scene',
+  'filing',
 ];
 
 function AtlasBadge({

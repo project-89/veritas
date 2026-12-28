@@ -1,4 +1,7 @@
+import type { EvidenceSeedKind, TelemetryProvenance } from '@veritas/shared/types';
 import type { GlobalEvent } from './global-event.types';
+
+export type { EvidenceSeedKind, TelemetryProvenance };
 // API service for the Veritas veritas-client app.
 // Provides a fetch-based client for narrative search, insights, and trends.
 
@@ -793,22 +796,14 @@ export interface Investigation {
 
 export interface InvestigationEvidenceSeed {
   id: string;
-  kind:
-    | 'url'
-    | 'youtube'
-    | 'article'
-    | 'post'
-    | 'wallet'
-    | 'contract'
-    | 'domain'
-    | 'document'
-    | 'note';
+  kind: EvidenceSeedKind;
   value: string;
   label: string;
   status: 'pending' | 'fetched' | 'processed' | 'error';
   notes: string | null;
   metadata: Record<string, unknown>;
   extractedEntities: Array<{ type: string; value: string }>;
+  provenance?: TelemetryProvenance;
   createdAt: string;
   updatedAt: string;
 }
@@ -1065,6 +1060,7 @@ export async function addInvestigationEvidenceSeed(
     notes?: string | null;
     metadata?: Record<string, unknown>;
     extractedEntities?: InvestigationEvidenceSeed['extractedEntities'];
+    provenance?: TelemetryProvenance;
   },
 ): Promise<Investigation> {
   const result = await request<{ success: boolean; investigation: Investigation }>(

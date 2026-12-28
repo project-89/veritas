@@ -1,0 +1,224 @@
+export const BASE_RATE_ARCHIVE_CATEGORIES = [
+  'environmental',
+  'political',
+  'economic',
+  'media',
+  'maritime',
+] as const;
+
+export const PLUGIN_INT_EVENT_CATEGORIES = [
+  'network',
+  'geoint',
+  'aviation',
+  'orbital',
+  'rf-comms',
+] as const;
+
+export const CORE_EVENT_CATEGORIES = [
+  ...BASE_RATE_ARCHIVE_CATEGORIES,
+  ...PLUGIN_INT_EVENT_CATEGORIES,
+] as const;
+
+export type BaseRateArchiveCategory = (typeof BASE_RATE_ARCHIVE_CATEGORIES)[number];
+export type PluginIntEventCategory = (typeof PLUGIN_INT_EVENT_CATEGORIES)[number];
+export type CoreEventCategory = (typeof CORE_EVENT_CATEGORIES)[number];
+
+export const LEGACY_EVIDENCE_SEED_KINDS = [
+  'url',
+  'youtube',
+  'article',
+  'post',
+  'wallet',
+  'contract',
+  'domain',
+  'document',
+  'note',
+] as const;
+
+export const MULTI_INT_EVIDENCE_SEED_KINDS = [
+  'asn',
+  'ip',
+  'vessel-mmsi',
+  'aircraft-icao',
+  'satellite-norad',
+  'geo-bbox',
+  'rf-capture',
+  'telemetry-packet',
+  'imagery-scene',
+  'filing',
+] as const;
+
+export const EVIDENCE_SEED_KINDS = [
+  ...LEGACY_EVIDENCE_SEED_KINDS,
+  ...MULTI_INT_EVIDENCE_SEED_KINDS,
+] as const;
+
+export type LegacyEvidenceSeedKind = (typeof LEGACY_EVIDENCE_SEED_KINDS)[number];
+export type MultiIntEvidenceSeedKind = (typeof MULTI_INT_EVIDENCE_SEED_KINDS)[number];
+export type EvidenceSeedKind = (typeof EVIDENCE_SEED_KINDS)[number];
+
+export const SOURCE_TIERS = ['tier-1', 'tier-2', 'tier-3'] as const;
+export type SourceTier = (typeof SOURCE_TIERS)[number];
+
+export const OBSERVATION_TYPES = ['sensor', 'registry', 'media', 'social'] as const;
+export type ObservationType = (typeof OBSERVATION_TYPES)[number];
+
+export const PRIVACY_SCOPES = ['local-only', 'shareable'] as const;
+export type PrivacyScope = (typeof PRIVACY_SCOPES)[number];
+
+export interface TelemetryProvenance {
+  sourceTier: SourceTier;
+  observationType: ObservationType;
+  observedAt: string;
+  ingestedAt: string;
+  rawRef?: string;
+  degradedMode: boolean;
+  privacyScope?: PrivacyScope;
+}
+
+const CORE_EVENT_CATEGORY_SET = new Set<string>(CORE_EVENT_CATEGORIES);
+const EVIDENCE_SEED_KIND_SET = new Set<string>(EVIDENCE_SEED_KINDS);
+const SOURCE_TIER_SET = new Set<string>(SOURCE_TIERS);
+const OBSERVATION_TYPE_SET = new Set<string>(OBSERVATION_TYPES);
+const PRIVACY_SCOPE_SET = new Set<string>(PRIVACY_SCOPES);
+
+const ISO_TIMESTAMP_RE =
+  /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,9}))?(Z|[+-]\d{2}:\d{2})$/;
+
+export function isValidCoreEventCategory(value: unknown): value is CoreEventCategory {
+  return typeof value === 'string' && CORE_EVENT_CATEGORY_SET.has(value);
+}
+
+export function isValidEvidenceSeedKind(value: unknown): value is EvidenceSeedKind {
+  return typeof value === 'string' && EVIDENCE_SEED_KIND_SET.has(value);
+}
+
+export function normalizeIsoTimestamp(value: unknown): string | null {
+  if (value instanceof Date) {
+    const ms = value.getTime();
+    return Number.isFinite(ms) ? value.toISOString() : null;
+  }
+  if (typeof value !== 'string') return null;
+  const match = ISO_TIMESTAMP_RE.exec(value);
+  if (!match) return null;
+
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  const hour = Number(match[4]);
+  const minute = Number(match[5]);
+  const second = Number(match[6]);
+  const offset = match[8];
+
+  if (month < 1 || month > 12 || day < 1 || day > 31) return null;
+  if (hour > 23 || minute > 59 || second > 59) return null;
+
+  const calendarCheck = new Date(0);
+  calendarCheck.setUTCFullYear(year, month - 1, day);
+  if (
+    calendarCheck.getUTCFullYear() !== year ||
+    calendarCheck.getUTCMonth() + 1 !== month ||
+    calendarCheck.getUTCDate() !== day
+  ) {
+    return null;
+  }
+
+  if (offset && offset !== 'Z') {
+    const offH = Number(offset.slice(1, 3));
+    const offM = Number(offset.slice(4, 6));
+    if (offH > 23 || offM > 59) return null;
+  }
+
+  const ms = Date.parse(value);
+  return Number.isFinite(ms) ? new Date(ms).toISOString() : null;
+}
+
+export function validateTelemetryProvenance(
+  value: unknown,
+): { ok: true; value: TelemetryProvenance } | { ok: false; error: string } {
+  try {
+    if (
+      !value ||
+      typeof value !== 'object' ||
+      Array.isArray(value) ||
+      value instanceof Date ||
+      value instanceof RegExp
+    ) {
+      return { ok: false, error: 'provenance must be a plain object' };
+    }
+
+    const record = value as Record<string, unknown>;
+    const sourceTier = record['sourceTier'];
+    const observationType = record['observationType'];
+    const observedAtRaw = record['observedAt'];
+    const ingestedAtRaw = record['ingestedAt'];
+    const rawRefRaw = record['rawRef'];
+    const degradedMode = record['degradedMode'];
+    const privacyScope = record['privacyScope'];
+
+    if (typeof sourceTier !== 'string' || !SOURCE_TIER_SET.has(sourceTier)) {
+      return {
+        ok: false,
+        error: `sourceTier must be one of: ${SOURCE_TIERS.join(', ')}`,
+      };
+    }
+
+    if (typeof observationType !== 'string' || !OBSERVATION_TYPE_SET.has(observationType)) {
+      return {
+        ok: false,
+        error: `observationType must be one of: ${OBSERVATION_TYPES.join(', ')}`,
+      };
+    }
+
+    const observedAt = normalizeIsoTimestamp(observedAtRaw);
+    if (!observedAt) {
+      return { ok: false, error: 'observedAt must be a valid ISO-8601 timestamp' };
+    }
+
+    const ingestedAt = normalizeIsoTimestamp(ingestedAtRaw);
+    if (!ingestedAt) {
+      return { ok: false, error: 'ingestedAt must be a valid ISO-8601 timestamp' };
+    }
+
+    if (typeof degradedMode !== 'boolean') {
+      return { ok: false, error: 'degradedMode must be a boolean' };
+    }
+
+    let rawRef: string | undefined;
+    if (rawRefRaw !== undefined) {
+      if (typeof rawRefRaw !== 'string' || rawRefRaw.trim().length === 0) {
+        return { ok: false, error: 'rawRef must be a non-empty string when provided' };
+      }
+      rawRef = rawRefRaw.trim();
+    }
+
+    let validatedPrivacyScope: PrivacyScope | undefined;
+    if (privacyScope !== undefined) {
+      if (typeof privacyScope !== 'string' || !PRIVACY_SCOPE_SET.has(privacyScope)) {
+        return {
+          ok: false,
+          error: `privacyScope must be one of: ${PRIVACY_SCOPES.join(', ')}`,
+        };
+      }
+      validatedPrivacyScope = privacyScope as PrivacyScope;
+    }
+
+    const normalized: TelemetryProvenance = {
+      sourceTier: sourceTier as SourceTier,
+      observationType: observationType as ObservationType,
+      observedAt,
+      ingestedAt,
+      degradedMode,
+      ...(rawRef !== undefined ? { rawRef } : {}),
+      ...(validatedPrivacyScope !== undefined ? { privacyScope: validatedPrivacyScope } : {}),
+    };
+
+    return { ok: true, value: normalized };
+  } catch (err) {
+    const message =
+      err instanceof Error && typeof err.message === 'string' && err.message
+        ? err.message
+        : 'Error';
+    return { ok: false, error: `Failed to read provenance fields: ${message}` };
+  }
+}

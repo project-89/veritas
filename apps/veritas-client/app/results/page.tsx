@@ -36,6 +36,7 @@ import { TemporalHeatmap } from '../../components/nerv/temporal-heatmap';
 import {
   type AnalyzedNarrative,
   type AnalyzeResult,
+  type InvestigationEvidenceSeed,
   addInvestigationEvidenceSeed,
   analyzeEntities,
   analyzeNarratives,
@@ -1772,16 +1773,7 @@ function InvestigationWorkspace() {
 
   const handleAddEvidenceSeed = useCallback(
     async (seed: {
-      kind:
-        | 'url'
-        | 'youtube'
-        | 'article'
-        | 'post'
-        | 'wallet'
-        | 'contract'
-        | 'domain'
-        | 'document'
-        | 'note';
+      kind: InvestigationEvidenceSeed['kind'];
       value: string;
       notes?: string | null;
     }) => {
