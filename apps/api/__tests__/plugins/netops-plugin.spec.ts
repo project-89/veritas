@@ -2531,6 +2531,74 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
       expect(aIrCode.metadata['countryCode']).toBe('IR');
       expect(aIrCode.metadata['place']).toBe('Iran');
       expect(aIrCode.metadata['asn']).toBeUndefined();
+
+      // Round 41: keep ASN on AS anomalies (Claude P2-5), avoid conflicting locName (Codex P2-11), preserve non-country sub-regions.
+      const round41Anomalies = mapCloudflareAnomalies(
+        [
+          {
+            type: 'AS',
+            status: 'VERIFIED',
+            startDate: '2026-01-01T00:00:00Z',
+            locationDetails: { code: 'DE', name: 'Germany' },
+            asnDetails: { asn: 13335, name: 'Cloudflare', location: { code: 'US' } },
+          },
+          {
+            type: 'AS',
+            status: 'VERIFIED',
+            startDate: '2026-01-01T00:00:00Z',
+            locationDetails: { code: 'DE', name: 'Germany' },
+            asnDetails: { asn: 15169, name: 'Google', location: { code: 'US' } },
+          },
+          {
+            uuid: 'anom-loc-de-bad-name-fr',
+            type: 'LOCATION',
+            status: 'VERIFIED',
+            startDate: '2026-01-01T00:00:00Z',
+            locationDetails: { code: 'DE', name: 'France' },
+            asnDetails: { asn: 3215, name: 'Orange', location: { code: 'FR' } },
+          },
+          {
+            uuid: 'anom-as-de-bad-name-fr',
+            type: 'AS',
+            status: 'VERIFIED',
+            startDate: '2026-01-01T00:00:00Z',
+            locationDetails: { code: 'DE', name: 'France' },
+            asnDetails: { asn: 3215, location: { code: 'FR' } },
+          },
+          {
+            uuid: 'anom-loc-ir-tehran',
+            type: 'LOCATION',
+            status: 'VERIFIED',
+            startDate: '2026-01-01T00:00:00Z',
+            locationDetails: { code: 'IR', name: 'Tehran' },
+          },
+        ],
+        '2026-01-01T00:10:00.000Z',
+      );
+      const r41As1 = round41Anomalies.find((x) => x.metadata['asn'] === '13335')!;
+      const r41As2 = round41Anomalies.find((x) => x.metadata['asn'] === '15169')!;
+      expect(r41As1.metadata['countryCode']).toBe('DE');
+      expect(r41As1.metadata['place']).toBe('Cloudflare (AS13335, Germany)');
+      expect(r41As1.id).not.toBe(r41As2.id);
+      const r41BadLoc = round41Anomalies.find((x) => x.id === 'cf-anomaly-anom-loc-de-bad-name-fr')!;
+      expect(r41BadLoc.metadata['countryCode']).toBe('DE');
+      expect(r41BadLoc.metadata['asn']).toBeUndefined();
+      expect(r41BadLoc.metadata['place']).toBe('Germany');
+      expect(r41BadLoc.title).toContain('Germany');
+      expect(r41BadLoc.title).not.toContain('France');
+      expect(r41BadLoc.description).toContain('Germany');
+      expect(r41BadLoc.description).not.toContain('France');
+      const r41BadAs = round41Anomalies.find((x) => x.id === 'cf-anomaly-anom-as-de-bad-name-fr')!;
+      expect(r41BadAs.metadata['countryCode']).toBe('DE');
+      expect(r41BadAs.metadata['asn']).toBe('3215');
+      expect(r41BadAs.metadata['place']).toBe('Germany');
+      expect(r41BadAs.title).toContain('Germany');
+      expect(r41BadAs.title).not.toContain('France');
+      expect(r41BadAs.description).toContain('Germany');
+      expect(r41BadAs.description).not.toContain('France');
+      const r41Tehran = round41Anomalies.find((x) => x.id === 'cf-anomaly-anom-loc-ir-tehran')!;
+      expect(r41Tehran.metadata['countryCode']).toBe('IR');
+      expect(r41Tehran.metadata['place']).toBe('Tehran');
     });
 
     it('sends bearer auth and redacts token in Logger warnings', async () => {
@@ -6099,6 +6167,97 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         expect(inf.baselineV4Prefixes).toBe(pts.baselineV4Prefixes);
         expect(inf.prefixDropPct).toBe(pts.prefixDropPct);
         expect(inf.isAnomaly).toBe(pts.isAnomaly);
+      }
+
+      // Round 41: preserve repeated genuine cadence gaps (Codex P1-1), collapse asymmetric off-grid singletons
+      // with sparse coarse observations (Codex P1-2), snap sub-minute jitter before thresholds (Codex P1-3),
+      // and avoid letting a single stray sample hide a real drop (Claude P2-4).
+      for (const [scale, stepM, res] of [
+        [0.5, 30, '30m'],
+        [1, 60, '1h'],
+        [4, 240, '4h'],
+        [8, 480, '8h'],
+      ] as const) {
+        const rows: ReadonlyArray<readonly [number, number, number]> = [
+          [0, 720 * scale, 1000],
+          ...([840, 900, 960, 1020, 1080, 1140, 1200, 1320, 1440, 1560] as const).map(
+            (m) => [m * scale, m * scale, 100] as const,
+          ),
+        ];
+        const inf = analyzeCountryRoutingHealth('IR', spanSeries(rows), {})!;
+        const exp = analyzeCountryRoutingHealth('IR', spanSeries(rows), { resolution: res })!;
+        const pts = analyzeCountryRoutingHealth('IR', expandRange(rows, stepM), {})!;
+        expect(inf.baselineV4Prefixes).toBe(1000);
+        expect(inf.prefixDropPct).toBe(90);
+        expect(inf.isAnomaly).toBe(true);
+        expect(inf).toEqual(exp);
+        expect(inf.baselineV4Prefixes).toBe(pts.baselineV4Prefixes);
+        expect(inf.prefixDropPct).toBe(pts.prefixDropPct);
+        expect(inf.isAnomaly).toBe(pts.isAnomaly);
+      }
+      for (const [rows, stepM, res] of [
+        [
+          [
+            [0, 120, 1000],
+            [180, 180, 100],
+            [195, 195, 100],
+            [240, 240, 100],
+            [360, 360, 100],
+            [480, 480, 100],
+            [600, 600, 100],
+          ],
+          60,
+          '1h',
+        ],
+        [
+          [
+            [0, 2880, 1000],
+            [4320, 4320, 100],
+            [4800, 4800, 100],
+            [5760, 5760, 100],
+            [8640, 8640, 100],
+            [11520, 11520, 100],
+            [14400, 14400, 100],
+          ],
+          1440,
+          '1d',
+        ],
+      ] as const) {
+        const inf = analyzeCountryRoutingHealth('IR', spanSeries(rows), {})!;
+        const exp = analyzeCountryRoutingHealth('IR', spanSeries(rows), { resolution: res })!;
+        const pts = analyzeCountryRoutingHealth('IR', expandRange(rows, stepM), {})!;
+        expect(inf.baselineV4Prefixes).toBe(100);
+        expect(inf.prefixDropPct).toBe(0);
+        expect(inf.isAnomaly).toBe(false);
+        expect(inf).toEqual(exp);
+        expect(inf.baselineV4Prefixes).toBe(pts.baselineV4Prefixes);
+        expect(inf.prefixDropPct).toBe(pts.prefixDropPct);
+        expect(inf.isAnomaly).toBe(pts.isAnomaly);
+      }
+      for (const shiftM of [-1 / 60, 0, 1 / 60] as const) {
+        const jitter15mRows: ReadonlyArray<readonly [number, number, number]> = [
+          [0, 120, 100],
+          [240, 360, 900],
+          [375 + shiftM, 495 + shiftM, 800],
+          [615 + shiftM, 855 + shiftM, 100],
+        ];
+        const inf = analyzeCountryRoutingHealth('IR', spanSeries(jitter15mRows), {})!;
+        const exp = analyzeCountryRoutingHealth('IR', spanSeries(jitter15mRows), { resolution: '15m' })!;
+        expect(inf.baselineV4Prefixes).toBe(100);
+        expect(inf.prefixDropPct).toBe(0);
+        expect(inf.isAnomaly).toBe(false);
+        expect(inf).toEqual(exp);
+      }
+      for (const [rows, res] of [
+        [[[0, 2880, 100], [4320, 8640, 800], [10050, 10050, 800], [10080, 12960, 100]], '1d'],
+        [[[0, 480, 800], [540, 540, 800], [960, 1920, 100], [2400, 2400, 100]], '8h'],
+      ] as const) {
+        const inf = analyzeCountryRoutingHealth('IR', spanSeries(rows), {})!;
+        const exp = analyzeCountryRoutingHealth('IR', spanSeries(rows), { resolution: res })!;
+        expect(inf.baselineV4Prefixes).toBe(450);
+        expect(inf.prefixDropPct).toBe(77.8);
+        expect(inf.isAnomaly).toBe(true);
+        expect(inf).toEqual(exp);
       }
     });
   });

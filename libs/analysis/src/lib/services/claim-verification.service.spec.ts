@@ -8718,15 +8718,151 @@ describe('ClaimVerificationService', () => {
         expect((await svc.verifySingleClaim(makeClaim({ claim: `Case 53b accept headline #${idx}` }))).status).toBe('verified');
       }
 
-      // Linear-time guard against quadratic prefix rescanning (Claude P2-3).
+      // Case 54 (R41): signed ISO currency ranges & slash units, tightened PHP version/bullet guards,
+      // dimension-aware ~ ranges vs approximations, whole-segment/immediate-delim ASN rules, and O(N) scan.
+      for (const [idx, [snippet, cited]] of ([
+        ['Net change \u2212 USD 5-10', 'Net change \u2212 USD 5'],
+        ['Net change \u2212 USD 5/day', 'Net change \u2212 USD 5'],
+        ['Net change - PHP 500.00/day', 'Net change PHP 500.00/day'],
+        ['Net change - PHP 5.00/day', 'Net change PHP 5.00/day'],
+        ['Paid ETH 5~ETH 10', 'Paid ETH 5'],
+        ['Paid 5USD~10USD', 'Paid 5USD'],
+        ['Paid 5 USD ~ USD 10', 'Paid 5 USD'],
+        ['Latency 1 s ~ 5000 ms', 'Latency 1 s'],
+        ['Latency 5 ms ~ 10 s', 'Latency 5 ms'],
+        ['Losses 5 million ~ 10 million', 'Losses 5 million'],
+        ['Down 5 hours ~ 10 hours', 'Down 5 hours'],
+        ['Down 5hours~10hours', 'Down 5hours'],
+        ['Paid $5 million ~ $10 million', 'Paid $5 million'],
+      ] as const).entries()) {
+        const svc = new ClaimVerificationService(makeConfigService('test-key'), undefined, undefined, [
+          makeSingleAdapter('Observer', snippet),
+        ]);
+        const cap: { calls?: number } = {};
+        installMockLlm(
+          svc,
+          {
+            status: 'verified',
+            confidence: 0.9,
+            supporting: [{ source: 'Observer', excerpt: cited, credibility: 'high' }],
+            contradicting: [],
+            reasoning: `Case 54a reject #${idx}`,
+            caveats: [],
+          },
+          cap,
+        );
+        expect((await svc.verifySingleClaim(makeClaim({ claim: `Case 54a reject #${idx}` }))).status).toBe('unverified');
+        expect(cap.calls).toBe(1);
+      }
+
+      for (const [idx, [snippet, cited]] of ([
+        ['Raised $5M ~2 years ago', 'Raised $5M'],
+        ['Vendor deployed 5G ~10 days ago', 'Vendor deployed 5G'],
+        ['Latency hit 20ms ~3 hours later', 'Latency hit 20ms'],
+        ['Outage in 2025 ~40 users affected', 'Outage in 2025'],
+        ['Paid USD 5 ~10 days ago', 'Paid USD 5'],
+        ['Requirements:\n- PHP 8 or newer', 'PHP 8 or newer'],
+        ['Stack: - PHP 8.1', 'PHP 8.1'],
+        ['- usd 5 million raised', 'usd 5 million raised'],
+        ['Net change \u2212 USD 5-10', 'Net change \u2212 USD 5-10'],
+        ['Net change \u2212 USD 5/day', 'Net change \u2212 USD 5/day'],
+      ] as const).entries()) {
+        const svc = new ClaimVerificationService(makeConfigService('test-key'), undefined, undefined, [
+          makeSingleAdapter('Observer', snippet),
+        ]);
+        installMockLlm(svc, {
+          status: 'verified',
+          confidence: 0.9,
+          supporting: [{ source: 'Observer', excerpt: cited, credibility: 'high' }],
+          contradicting: [],
+          reasoning: `Case 54a accept #${idx}`,
+          caveats: [],
+        });
+        expect((await svc.verifySingleClaim(makeClaim({ claim: `Case 54a accept #${idx}` }))).status).toBe('verified');
+      }
+
+      for (const [idx, source] of ([
+        'RIPEstat: AS13335 outage, as 15169 Google Networks (US)',
+        'RIPEstat: AS13335 outage, as 15169 Google LLC \u2014 BGP',
+        'GOOGLE CLOUD AS 15169 NETWORKS FAIL',
+        'ORACLE CLOUD AS 31898 USERS OFFLINE',
+        'AS 2025 STARTS ANNOUNCING BGP PREFIXES',
+      ] as const).entries()) {
+        const svc = new ClaimVerificationService(makeConfigService('test-key'), undefined, undefined, [
+          makeSingleAdapter('RIPEstat: AS13335', '300 visible originating prefixes in RIPE RIS', 'https://stat.ripe.net/AS13335'),
+        ]);
+        const cap: { calls?: number } = {};
+        installMockLlm(
+          svc,
+          {
+            status: 'verified',
+            confidence: 0.9,
+            supporting: [
+              {
+                source,
+                excerpt: '300 visible originating prefixes in RIPE RIS',
+                credibility: 'high',
+              },
+            ],
+            contradicting: [],
+            reasoning: `Case 54b reject ASN #${idx}`,
+            caveats: [],
+          },
+          cap,
+        );
+        expect((await svc.verifySingleClaim(makeClaim({ claim: `Case 54b reject ASN #${idx}` }))).status).toBe('unverified');
+        expect(cap.calls).toBe(1);
+      }
+
+      for (const [idx, [adapterSource, adapterUrl, citation]] of ([
+        ['GDELT: reuters.com', 'https://reuters.com/a', { source: 'GDELT: reuters.com', url: '[Storm disrupts Verizon as 40 cities lose service](https://reuters.com/a)' }],
+        ['GDELT: reuters.com', 'https://reuters.com/a', { source: 'GDELT: reuters.com', url: '[EU fines Google as 27 countries agree](https://reuters.com/a)' }],
+        ['GDELT: reuters.com', 'https://reuters.com/a', { source: 'GDELT: reuters.com', url: '[Users abandon Amazon as 500 workers strike](https://reuters.com/a)' }],
+        ['GDELT: reuters.com', 'https://reuters.com/a', { source: 'GDELT: reuters.com', url: '[Layoffs roil Microsoft as 2025 ends](https://reuters.com/a)' }],
+        ['GDELT: reuters.com', 'https://reuters.com/a', { source: 'GDELT: reuters.com', url: '[Customers of Orange as 40 cities go dark](https://reuters.com/a)' }],
+        ['GDELT: reuters.com', 'https://reuters.com/a', { source: 'GDELT: reuters.com', url: '[TRAGEDY AS 12 MISSING IN FLOODS](https://reuters.com/a)' }],
+        ['GDELT: reuters.com', 'https://reuters.com/a', { source: 'GDELT: reuters.com', url: '[TRAGEDY AS 12 DIE](https://reuters.com/a)' }],
+        ['Wikipedia: Floods', 'https://en.wikipedia.org/wiki/Floods', { source: 'Wikipedia: Floods', url: '[TRAGEDY AS 12 DIE](https://en.wikipedia.org/wiki/Floods)' }],
+        ['GDELT: reuters.com', 'https://reuters.com/a', { source: 'GDELT: reuters.com', url: '[FLOODING AS 12 USERS FLEE](https://reuters.com/a)' }],
+        ['RIPEstat: AS13335', 'https://stat.ripe.net/AS13335', { source: 'RIPEstat: AS13335; outage widens as 40 users flee' }],
+        ['RIPEstat: AS13335', 'https://stat.ripe.net/AS13335', { source: 'RIPEstat: AS13335 | outage widens as 12 cities go dark' }],
+        ['RIPEstat: AS13335', 'https://stat.ripe.net/AS13335', { source: 'RIPEstat: AS13335; traffic falls as 2025 ends' }],
+        ['RIPEstat: AS13335', 'https://stat.ripe.net/AS13335', { source: 'RIPEstat: AS13335 outage, as 12 go dark' }],
+        ['RIPEstat: AS13335', 'https://stat.ripe.net/AS13335', { source: 'RIPESTAT: AS13335 OUTAGE AS 40 USERS FLEE' }],
+        ['RIPEstat: AS13335', 'https://stat.ripe.net/AS13335', { source: 'RIPESTAT: AS13335 DOWN AS 12 PROVINCES LOSE POWER' }],
+        ['RIPEstat: AS13335', 'https://stat.ripe.net/AS13335', { source: 'RIPEstat: AS13335 outage, as 12 operators react' }],
+        ['RIPEstat: AS13335', 'https://stat.ripe.net/AS13335', { source: 'RIPEstat: AS13335 outage, as 12 networks fail' }],
+      ] as ReadonlyArray<readonly [string, string, { source: string; url?: string }]>).entries()) {
+        const svc = new ClaimVerificationService(makeConfigService('test-key'), undefined, undefined, [
+          makeSingleAdapter(adapterSource, 'Global outage coverage report.', adapterUrl),
+        ]);
+        installMockLlm(svc, {
+          status: 'verified',
+          confidence: 0.9,
+          supporting: [
+            {
+              source: citation.source,
+              ...(citation.url ? { url: citation.url } : {}),
+              excerpt: 'Global outage coverage report.',
+              credibility: 'high',
+            },
+          ],
+          contradicting: [],
+          reasoning: `Case 54b accept headline #${idx}`,
+          caveats: [],
+        });
+        expect((await svc.verifySingleClaim(makeClaim({ claim: `Case 54b accept headline #${idx}` }))).status).toBe('verified');
+      }
+
+      // Linear-time guard against quadratic prefix rescanning (Codex P2-10, Claude P2-3).
       {
         const perfSvc = new ClaimVerificationService(makeConfigService('test-key'), undefined, undefined, []);
         const start = Date.now();
         (perfSvc as unknown as { extractTechnicalIdentifiers: (s: string, p: string[]) => Set<string> }).extractTechnicalIdentifiers(
-          ' as 12 bgp'.repeat(1000),
+          ' as 12 bgp'.repeat(4000),
           [],
         );
-        expect(Date.now() - start).toBeLessThan(1500);
+        expect(Date.now() - start).toBeLessThan(250);
       }
     });
   });
