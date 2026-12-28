@@ -624,10 +624,46 @@ function validateSignalAdapterIdentity(
     console.warn(\`[veritas-plugins] Rejecting signalAdapters item from "\${declaredPluginId}" with mismatched pluginId\`);
     return { ok: false };
   }
-  const locked = Object.create(raw as object, {
-    pluginId: { value: declaredPluginId, enumerable: true, configurable: true },
-  }) as PluginSignalAdapterRegistration;
-  return { ok: true, value: locked };
+  const target = raw as PluginSignalAdapterRegistration;
+  const wrapper: PluginSignalAdapterRegistration = Object.freeze({
+    pluginId: declaredPluginId,
+    get name() {
+      return target.name;
+    },
+    get kind() {
+      return target.kind;
+    },
+    get intervalMinutes() {
+      return target.intervalMinutes;
+    },
+    get initialDelayMs() {
+      return target.initialDelayMs;
+    },
+    get fetchTimeoutMs() {
+      return target.fetchTimeoutMs;
+    },
+    get windowHours() {
+      return target.windowHours;
+    },
+    get keywords() {
+      return target.keywords;
+    },
+    get adapter() {
+      return target.adapter;
+    },
+    get available() {
+      const fn = target.available;
+      return typeof fn === 'function' ? () => fn.call(target) : fn;
+    },
+    get normalize() {
+      const fn = target.normalize;
+      return typeof fn === 'function'
+        ? (signal: Parameters<NonNullable<PluginSignalAdapterRegistration['normalize']>>[0]) =>
+            fn.call(target, signal)
+        : fn;
+    },
+  });
+  return { ok: true, value: wrapper };
 }
 `
     : ''
@@ -647,10 +683,18 @@ function validateCapabilityProviderIdentity(
     console.warn(\`[veritas-plugins] Rejecting capabilityProviders item from "\${declaredPluginId}" with mismatched pluginId\`);
     return { ok: false };
   }
-  const locked = Object.create(raw as object, {
-    pluginId: { value: declaredPluginId, enumerable: true, configurable: true },
-  }) as VeritasPluginCapabilityProvider;
-  return { ok: true, value: locked };
+  const target = raw as VeritasPluginCapabilityProvider;
+  const wrapper: VeritasPluginCapabilityProvider = Object.freeze({
+    pluginId: declaredPluginId,
+    getCapabilities() {
+      const fn = target.getCapabilities;
+      if (typeof fn !== 'function') {
+        throw new TypeError('Capability provider is missing getCapabilities()');
+      }
+      return fn.call(target);
+    },
+  });
+  return { ok: true, value: wrapper };
 }
 
 function makeUnavailableCapabilityProvider(pluginId: string): VeritasPluginCapabilityProvider {

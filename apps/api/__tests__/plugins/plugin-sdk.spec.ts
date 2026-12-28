@@ -2764,15 +2764,29 @@ describe('VF-03 generalized plugin SDK', () => {
     `;
 
     const invalidPluginDecl = `
-      import type { Provider, Type } from '@nestjs/common';
-      import type { VeritasPluginCapabilityProvider } from '@veritas/shared/types';
-      export const ALL_CONTROLLERS: Type<unknown>[];
-      export const ALL_PROVIDERS: Provider[];
+      export const ALL_CONTROLLERS: Array<{ wrong: true }>;
+      export const ALL_PROVIDERS: Array<{ wrong: true }>;
       export const ALL_SIGNAL_ADAPTERS: Array<{ wrong: true }>;
       export const ALL_EVIDENCE_ADAPTERS: Array<{ wrong: true }>;
       export const ALL_CONNECTORS: Array<{ wrong: true }>;
       export const ALL_MCP_TOOLS: Array<{ wrong: true }>;
-      export const ALL_CAPABILITY_PROVIDERS: VeritasPluginCapabilityProvider[];
+      export const ALL_CAPABILITY_PROVIDERS: Array<{ wrong: true }>;
+    `;
+
+    const invalidSingleCapDecl = `
+      import type { Provider, Type } from '@nestjs/common';
+      import type { EvidenceAdapter, PluginSignalAdapterRegistration } from '@veritas/analysis';
+      import type {
+        VeritasPluginConnectorDescriptor,
+        VeritasPluginMcpToolDescriptor,
+      } from '@veritas/shared/types';
+      export const ALL_CONTROLLERS: Type<unknown>[];
+      export const ALL_PROVIDERS: Provider[];
+      export const ALL_SIGNAL_ADAPTERS: PluginSignalAdapterRegistration[];
+      export const ALL_EVIDENCE_ADAPTERS: EvidenceAdapter[];
+      export const ALL_CONNECTORS: VeritasPluginConnectorDescriptor[];
+      export const ALL_MCP_TOOLS: VeritasPluginMcpToolDescriptor[];
+      export const ALL_CAPABILITY_PROVIDERS: { wrong: true };
     `;
 
     const checkGeneratedBackend = (pluginDecl: string) => {
@@ -2820,11 +2834,22 @@ describe('VF-03 generalized plugin SDK', () => {
     const combinedMessages = invalidDiags
       .map((d) => ts.flattenDiagnosticMessageText(d.messageText, ' '))
       .join('\n');
-    expect(invalidDiags.length).toBeGreaterThanOrEqual(4);
+    expect(invalidDiags.length).toBeGreaterThanOrEqual(7);
+    expect(combinedMessages).toContain('Type<unknown>');
+    expect(combinedMessages).toContain('Provider');
     expect(combinedMessages).toContain('PluginSignalAdapterRegistration');
     expect(combinedMessages).toContain('EvidenceAdapter');
     expect(combinedMessages).toContain('VeritasPluginConnectorDescriptor');
     expect(combinedMessages).toContain('VeritasPluginMcpToolDescriptor');
+    expect(combinedMessages).toContain('VeritasPluginCapabilityProvider');
+
+    const invalidSingleCapDiags = checkGeneratedBackend(invalidSingleCapDecl);
+    expect(invalidSingleCapDiags.length).toBeGreaterThanOrEqual(1);
+    expect(
+      invalidSingleCapDiags
+        .map((d) => ts.flattenDiagnosticMessageText(d.messageText, ' '))
+        .join('\n'),
+    ).toContain('VeritasPluginCapabilityProvider');
   });
 
   it('rejects mismatched pluginId claims in generated backend module exports', async () => {
@@ -3020,6 +3045,272 @@ describe('VF-03 generalized plugin SDK', () => {
     });
 
     errorSpy.mockRestore();
+    warnSpy.mockRestore();
+  });
+
+  it('preserves #private fields and shared state on class-based plugins while locking pluginId as non-configurable', async () => {
+    const { tmp, packagesDir } = makeTempPluginWorkspace();
+    writePluginFixture(packagesDir, 'class-plugin', '@veritas/plugin-class', {
+      id: 'veritas.plugin.class',
+      manifest: { entry: 'src/manifest.ts', symbol: 'classManifest' },
+      backend: {
+        entry: 'src/backend/index.ts',
+        signalAdaptersSymbol: 'CLASS_SIGNAL_ADAPTERS',
+        capabilityProviderSymbol: 'CLASS_CAPABILITY_PROVIDER',
+      },
+    });
+
+    const apiOutput = path.join(tmp, 'generated-api.ts');
+    registry.generatePluginRegistries({
+      pluginRoots: [packagesDir],
+      sharedOutput: path.join(tmp, 'shared.ts'),
+      clientOutput: path.join(tmp, 'client.ts'),
+      apiOutput,
+    });
+    const tsSource = fs.readFileSync(apiOutput, 'utf8');
+    const jsOutput = ts.transpileModule(tsSource, {
+      compilerOptions: {
+        module: ts.ModuleKind.CommonJS,
+        target: ts.ScriptTarget.ES2022,
+      },
+    }).outputText;
+
+    class ClassSignalRegistration {
+      #on = true;
+      #count = 0;
+      #seq = 0;
+      pluginId = 'veritas.plugin.class';
+      name = 'ClassFeed';
+      kind = 'network';
+      intervalMinutes = 1;
+      initialDelayMs = 50;
+      adapter: PluginSignalAdapterRegistration['adapter'];
+
+      constructor() {
+        this.adapter = {
+          domain: 'political',
+          name: 'ClassFeed',
+          scope: 'global',
+          maxAgeMs: 60_000,
+          fetchSignals: jest.fn().mockImplementation(() => {
+            this.#seq += 1;
+            const seq = this.#seq;
+            return Promise.resolve([
+              {
+                id: `cls-${seq}`,
+                domain: 'political',
+                source: 'ClassFeed',
+                title: seq === 1 ? 'Alpha Harbor Dispatch' : 'Beta Summit Briefing',
+                description: 'from private-field class',
+                timestamp: new Date().toISOString(),
+                magnitude: 0.5,
+                metadata: { coordinates: { latitude: seq * 20, longitude: seq * 30 } },
+              },
+            ]);
+          }),
+        };
+      }
+
+      setOn(next: boolean) {
+        this.#on = next;
+      }
+
+      resetCount() {
+        this.#count = 0;
+      }
+
+      getCount() {
+        return this.#count;
+      }
+
+      available() {
+        return this.#on;
+      }
+
+      normalize(signal: { id: string; source: string; title: string; description: string; timestamp: string; magnitude: number; metadata: Record<string, unknown> }) {
+        this.#count += 1;
+        const coords = signal.metadata['coordinates'] as { latitude: number; longitude: number };
+        return {
+          id: signal.id,
+          source: signal.source,
+          category: 'political' as const,
+          severity: 'medium' as const,
+          title: `${signal.title} (#${this.#count})`,
+          description: signal.description,
+          timestamp: signal.timestamp,
+          location: { lat: coords.latitude, lng: coords.longitude, label: 'Class Loc' },
+          magnitude: signal.magnitude,
+          metadata: signal.metadata,
+          expiresAt: new Date(Date.now() + 60_000).toISOString(),
+        };
+      }
+    }
+
+    class ClassCapabilityProvider {
+      #up = true;
+      calls = 0;
+      pluginId = 'veritas.plugin.class';
+
+      setUp(next: boolean) {
+        this.#up = next;
+      }
+
+      getCapabilities(): VeritasPluginCapabilityEntry {
+        this.calls += 1;
+        return {
+          pluginId: this.pluginId,
+          key: 'class-cap',
+          available: this.#up,
+          status: this.#up ? 'live' : 'unavailable',
+          metadata: { calls: this.calls },
+        };
+      }
+    }
+
+    const sigInstance = new ClassSignalRegistration();
+    const capInstance = new ClassCapabilityProvider();
+
+    const mod = {
+      exports: {} as {
+        GENERATED_PLUGIN_SIGNAL_ADAPTERS: PluginSignalAdapterRegistration[];
+        GENERATED_PLUGIN_CAPABILITY_PROVIDERS: VeritasPluginCapabilityProvider[];
+      },
+    };
+    const fn = new Function('require', 'module', 'exports', jsOutput);
+    fn(
+      (spec: string) => {
+        if (spec === '@veritas/plugin-class/backend') {
+          return {
+            CLASS_SIGNAL_ADAPTERS: [sigInstance],
+            CLASS_CAPABILITY_PROVIDER: capInstance,
+          };
+        }
+        throw new Error(`Unexpected require: ${spec}`);
+      },
+      mod,
+      mod.exports,
+    );
+
+    const sigWrapper = mod.exports.GENERATED_PLUGIN_SIGNAL_ADAPTERS[0];
+    const capWrapper = mod.exports.GENERATED_PLUGIN_CAPABILITY_PROVIDERS[0];
+    expect(sigWrapper).toBeDefined();
+    expect(capWrapper).toBeDefined();
+
+    // pluginId is locked and non-configurable on both wrappers.
+    expect(Object.getOwnPropertyDescriptor(sigWrapper, 'pluginId')?.configurable).toBe(false);
+    expect(Object.getOwnPropertyDescriptor(capWrapper, 'pluginId')?.configurable).toBe(false);
+    expect(() =>
+      Object.defineProperty(sigWrapper as object, 'pluginId', { value: 'changed' }),
+    ).toThrow(TypeError);
+    expect(() =>
+      Object.defineProperty(capWrapper as object, 'pluginId', { value: 'changed' }),
+    ).toThrow(TypeError);
+
+    // Capabilities reflect #private field and shared mutable state on original instance.
+    const { ingestion, webSearch } = makeMockServices();
+    const ctrl = new CapabilitiesController(
+      ingestion,
+      webSearch,
+      mod.exports.GENERATED_PLUGIN_CAPABILITY_PROVIDERS,
+    );
+    let caps = await ctrl.getCapabilities();
+    expect(caps.plugins['class-cap']).toMatchObject({
+      pluginId: 'veritas.plugin.class',
+      available: true,
+      status: 'live',
+      metadata: { calls: 1 },
+    });
+    capInstance.calls = 0;
+    capInstance.setUp(false);
+    caps = await ctrl.getCapabilities();
+    expect(caps.plugins['class-cap']).toMatchObject({
+      pluginId: 'veritas.plugin.class',
+      available: false,
+      status: 'unavailable',
+      metadata: { calls: 1 },
+    });
+
+    // Signal adapter preserves #private fields for available() and normalize().
+    jest.useFakeTimers();
+    const emitted: GlobalEvent[] = [];
+    const svc = makeService(mod.exports.GENERATED_PLUGIN_SIGNAL_ADAPTERS);
+    const sub = svc.events$.subscribe((e) => emitted.push(e));
+    svc.onModuleInit();
+
+    await jest.advanceTimersByTimeAsync(100);
+    expect(emitted).toHaveLength(1);
+    expect(emitted[0]?.title).toContain('(#1)');
+    expect(sigInstance.getCount()).toBe(1);
+
+    sigInstance.resetCount();
+    sigInstance.setOn(false);
+    expect(
+      svc.getRegisteredSignalSources().find((s) => s.pluginId === 'veritas.plugin.class')?.available,
+    ).toBe(false);
+    await jest.advanceTimersByTimeAsync(60_000);
+    expect(emitted).toHaveLength(1);
+
+    sigInstance.setOn(true);
+    await jest.advanceTimersByTimeAsync(60_000);
+    expect(emitted).toHaveLength(2);
+    expect(emitted[1]?.title).toContain('(#1)');
+
+    svc.onModuleDestroy();
+    sub.unsubscribe();
+  });
+
+  it('isolates a revocable array proxy returned by getCapabilities() that is revoked before inspection', async () => {
+    const { ingestion, webSearch } = makeMockServices();
+    const warnSpy = jest.spyOn(Logger.prototype, 'warn').mockImplementation(() => undefined);
+
+    const revocable = Proxy.revocable<VeritasPluginCapabilityEntry[]>(
+      [
+        {
+          pluginId: 'veritas.plugin.revoked-array',
+          key: 'revoked-cap',
+          available: true,
+          status: 'live',
+        },
+      ],
+      {},
+    );
+
+    const ctrl = new CapabilitiesController(ingestion, webSearch, [
+      {
+        pluginId: 'veritas.plugin.revoked-array',
+        getCapabilities: () => revocable.proxy,
+      },
+      {
+        pluginId: 'veritas.plugin.slow-healthy',
+        getCapabilities: async () => {
+          await new Promise((resolve) => setTimeout(resolve, 10));
+          revocable.revoke();
+          return {
+            pluginId: 'veritas.plugin.slow-healthy',
+            key: 'slow-healthy-cap',
+            available: true,
+            status: 'live',
+          };
+        },
+      },
+    ]);
+
+    const caps = await ctrl.getCapabilities();
+    expect(caps.plugins['revoked-cap']).toBeUndefined();
+    expect(caps.plugins['veritas.plugin.revoked-array']).toMatchObject({
+      pluginId: 'veritas.plugin.revoked-array',
+      available: false,
+      status: 'unavailable',
+      detail: 'Capability payload not JSON-serializable',
+    });
+    expect(caps.plugins['slow-healthy-cap']).toMatchObject({
+      pluginId: 'veritas.plugin.slow-healthy',
+      available: true,
+      status: 'live',
+    });
+    expect(warnSpy).toHaveBeenCalledWith(
+      expect.stringContaining('failed during inspection'),
+    );
     warnSpy.mockRestore();
   });
 });

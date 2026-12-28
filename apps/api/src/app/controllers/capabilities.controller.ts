@@ -266,10 +266,22 @@ export class CapabilitiesController {
         continue;
       }
 
-      if (Array.isArray(result.raw)) {
+      let isArrayResult: boolean;
+      try {
+        isArrayResult = Array.isArray(result.raw);
+      } catch (err) {
+        this.logger.warn(
+          `Capability result for "${result.pluginId}" failed during inspection: ${formatUnknownError(err)}`,
+        );
+        recordError(result.pluginId, 'Capability payload not JSON-serializable');
+        continue;
+      }
+
+      if (isArrayResult) {
+        const rawEntries = result.raw as VeritasPluginCapabilityEntry[];
         let rawLength: number;
         try {
-          rawLength = result.raw.length;
+          rawLength = rawEntries.length;
         } catch (err) {
           this.logger.warn(
             `Capability entry array for "${result.pluginId}" failed during inspection: ${formatUnknownError(err)}`,
@@ -284,7 +296,7 @@ export class CapabilitiesController {
         for (let i = 0; i < rawLength; i++) {
           let entry: VeritasPluginCapabilityEntry;
           try {
-            entry = result.raw[i] as VeritasPluginCapabilityEntry;
+            entry = rawEntries[i] as VeritasPluginCapabilityEntry;
           } catch (err) {
             this.logger.warn(
               `Capability entry [${i}] for "${result.pluginId}" threw during access: ${formatUnknownError(err)}`,
@@ -309,7 +321,7 @@ export class CapabilitiesController {
         continue;
       }
 
-      const outcome = serializeAndStore(result.pluginId, result.raw);
+      const outcome = serializeAndStore(result.pluginId, result.raw as VeritasPluginCapabilityEntry);
       if (outcome === 'invalid') {
         this.logger.warn(
           `Capability provider "${result.pluginId}" returned an invalid capability entry`,
