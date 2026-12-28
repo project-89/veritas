@@ -18,8 +18,11 @@ const VALID_CAPABILITY_STATUSES = new Set(['live', 'degraded', 'unavailable']);
 
 function formatUnknownError(err: unknown): string {
   try {
-    if (err instanceof Error && typeof err.message === 'string' && err.message) {
-      return err.message;
+    if (err instanceof Error) {
+      const msg: unknown = err.message;
+      if (typeof msg === 'string' && msg) {
+        return msg;
+      }
     }
     return String(err);
   } catch {
@@ -120,25 +123,26 @@ export class CapabilitiesController {
           let pluginId = `unknown-plugin-${index}`;
           let getCapabilitiesFn: VeritasPluginCapabilityProvider['getCapabilities'];
           try {
-            if (
-              provider &&
-              typeof provider === 'object' &&
-              typeof provider.pluginId === 'string' &&
-              provider.pluginId.trim()
-            ) {
-              pluginId = provider.pluginId.trim();
-            }
-            if (
-              !provider ||
-              typeof provider !== 'object' ||
-              typeof provider.getCapabilities !== 'function'
-            ) {
+            if (!provider || typeof provider !== 'object') {
               this.logger.warn(
                 `Capability provider "${pluginId}" is invalid (expected object with getCapabilities())`,
               );
               return { kind: 'error' as const, pluginId, detail: 'Capability check failed' };
             }
-            getCapabilitiesFn = provider.getCapabilities.bind(provider);
+            const rawPluginId: unknown = provider.pluginId;
+            if (typeof rawPluginId === 'string' && rawPluginId.trim()) {
+              pluginId = rawPluginId.trim();
+            }
+            const rawGetCapabilities: unknown = provider.getCapabilities;
+            if (typeof rawGetCapabilities !== 'function') {
+              this.logger.warn(
+                `Capability provider "${pluginId}" is invalid (expected object with getCapabilities())`,
+              );
+              return { kind: 'error' as const, pluginId, detail: 'Capability check failed' };
+            }
+            getCapabilitiesFn = (
+              rawGetCapabilities as VeritasPluginCapabilityProvider['getCapabilities']
+            ).bind(provider);
           } catch (err) {
             this.logger.warn(
               `Capability provider "${pluginId}" failed during inspection: ${formatUnknownError(err)}`,

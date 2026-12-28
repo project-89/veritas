@@ -525,8 +525,11 @@ interface CollectPluginExportsOptions<T> {
 
 function formatPluginLoadError(err: unknown): string {
   try {
-    if (err instanceof Error && typeof err.message === 'string' && err.message) {
-      return err.message;
+    if (err instanceof Error) {
+      const msg: unknown = err.message;
+      if (typeof msg === 'string' && msg) {
+        return msg;
+      }
     }
     return String(err);
   } catch {

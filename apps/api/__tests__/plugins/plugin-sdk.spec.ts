@@ -3461,4 +3461,162 @@ describe('VF-03 generalized plugin SDK', () => {
     warnSpy.mockRestore();
     consoleWarnSpy.mockRestore();
   });
+
+  it('captures err.message once in error formatters so stateful getters returning a Symbol on re-read isolate cleanly', async () => {
+    const makeStatefulMessageError = () => {
+      let reads = 0;
+      return Object.defineProperty(new Error(), 'message', {
+        configurable: true,
+        get: () => (++reads === 1 ? 'first' : Symbol('other')),
+      });
+    };
+
+    const warnSpy = jest.spyOn(Logger.prototype, 'warn').mockImplementation(() => undefined);
+    const errorSpy = jest.spyOn(Logger.prototype, 'error').mockImplementation(() => undefined);
+    const consoleWarnSpy = jest.spyOn(console, 'warn').mockImplementation(() => undefined);
+
+    // 1. Generated backend module initialization (formatPluginLoadError).
+    const { tmp, packagesDir } = makeTempPluginWorkspace();
+    writePluginFixture(packagesDir, 'stateful-bad', '@veritas/plugin-stateful-bad', {
+      id: 'veritas.plugin.stateful-bad',
+      manifest: { entry: 'src/manifest.ts', symbol: 'statefulBadManifest' },
+      backend: {
+        entry: 'src/backend/index.ts',
+        connectorsSymbol: 'STATEFUL_BAD_CONNECTORS',
+      },
+    });
+    writePluginFixture(packagesDir, 'stateful-good', '@veritas/plugin-stateful-good', {
+      id: 'veritas.plugin.stateful-good',
+      manifest: { entry: 'src/manifest.ts', symbol: 'statefulGoodManifest' },
+      backend: {
+        entry: 'src/backend/index.ts',
+        connectorsSymbol: 'STATEFUL_GOOD_CONNECTORS',
+      },
+    });
+
+    const apiOutput = path.join(tmp, 'generated-api.ts');
+    registry.generatePluginRegistries({
+      pluginRoots: [packagesDir],
+      sharedOutput: path.join(tmp, 'shared.ts'),
+      clientOutput: path.join(tmp, 'client.ts'),
+      apiOutput,
+    });
+    const jsOutput = ts.transpileModule(fs.readFileSync(apiOutput, 'utf8'), {
+      compilerOptions: {
+        module: ts.ModuleKind.CommonJS,
+        target: ts.ScriptTarget.ES2022,
+      },
+    }).outputText;
+
+    const badConnectors: unknown[] = [];
+    badConnectors.length = 1;
+    Object.defineProperty(badConnectors, 0, {
+      enumerable: true,
+      get() {
+        throw makeStatefulMessageError();
+      },
+    });
+
+    const mod = {
+      exports: {} as {
+        GENERATED_PLUGIN_CONNECTORS: Array<{ platform: string }>;
+      },
+    };
+    const fn = new Function('require', 'module', 'exports', jsOutput);
+    expect(() =>
+      fn(
+        (spec: string) => {
+          if (spec === '@veritas/plugin-stateful-bad/backend') {
+            return { STATEFUL_BAD_CONNECTORS: badConnectors };
+          }
+          if (spec === '@veritas/plugin-stateful-good/backend') {
+            return { STATEFUL_GOOD_CONNECTORS: [{ platform: 'rss', available: () => true }] };
+          }
+          throw new Error(`Unexpected require: ${spec}`);
+        },
+        mod,
+        mod.exports,
+      ),
+    ).not.toThrow();
+
+    expect(mod.exports.GENERATED_PLUGIN_CONNECTORS).toHaveLength(1);
+    expect(mod.exports.GENERATED_PLUGIN_CONNECTORS[0]?.platform).toBe('rss');
+    expect(consoleWarnSpy).toHaveBeenCalledWith(expect.stringContaining('first'));
+
+    // 2. CapabilitiesController (formatUnknownError).
+    const { ingestion, webSearch } = makeMockServices();
+    const ctrl = new CapabilitiesController(ingestion, webSearch, [
+      {
+        pluginId: 'veritas.plugin.stateful-cap',
+        getCapabilities: async () => {
+          throw makeStatefulMessageError();
+        },
+      },
+      {
+        pluginId: 'veritas.plugin.healthy-cap',
+        getCapabilities: () => ({
+          pluginId: 'veritas.plugin.healthy-cap',
+          key: 'healthy-after-stateful-cap',
+          available: true,
+          status: 'live',
+        }),
+      },
+    ]);
+    const caps = await ctrl.getCapabilities();
+    expect(caps.plugins['veritas.plugin.stateful-cap']).toMatchObject({
+      pluginId: 'veritas.plugin.stateful-cap',
+      available: false,
+      status: 'unavailable',
+      detail: 'Capability check failed',
+    });
+    expect(caps.plugins['healthy-after-stateful-cap']).toMatchObject({
+      pluginId: 'veritas.plugin.healthy-cap',
+      available: true,
+      status: 'live',
+    });
+    expect(warnSpy).toHaveBeenCalledWith(expect.stringContaining('first'));
+
+    // 3. GlobalEventAggregationService poll error handling (formatUnknownError).
+    jest.useFakeTimers();
+    const healthyFetch = jest.fn().mockResolvedValue([]);
+    const svc = makeService([
+      {
+        pluginId: 'veritas.plugin.stateful-poll',
+        name: 'StatefulPoll',
+        kind: 'network',
+        intervalMinutes: 1,
+        initialDelayMs: 50,
+        adapter: {
+          domain: 'political',
+          name: 'StatefulPoll',
+          scope: 'global',
+          maxAgeMs: 60_000,
+          fetchSignals: jest.fn().mockRejectedValue(makeStatefulMessageError()),
+        },
+      },
+      {
+        pluginId: 'veritas.plugin.healthy-poll',
+        name: 'HealthyPoll',
+        kind: 'network',
+        intervalMinutes: 1,
+        initialDelayMs: 50,
+        adapter: {
+          domain: 'political',
+          name: 'HealthyPoll',
+          scope: 'global',
+          maxAgeMs: 60_000,
+          fetchSignals: healthyFetch,
+        },
+      },
+    ]);
+    svc.onModuleInit();
+    await jest.advanceTimersByTimeAsync(100);
+    expect(healthyFetch).toHaveBeenCalledTimes(1);
+    expect(errorSpy).toHaveBeenCalledWith(expect.stringContaining('first'));
+    svc.onModuleDestroy();
+
+    warnSpy.mockRestore();
+    errorSpy.mockRestore();
+    consoleWarnSpy.mockRestore();
+  });
 });
