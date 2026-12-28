@@ -454,7 +454,11 @@ export function analyzeCountryRoutingHealth(
       const hourScaleDeltas = [...significantRawDurs, ...interSpanGaps].filter(
         (d) => d >= 50 * 60_000,
       );
+      const hasSubHourSignificantDelta =
+        significantRawDurs.some((d) => d < 50 * 60_000) ||
+        interSpanGaps.some((g) => g >= 15 * 60_000 && g < 50 * 60_000);
       const roundedHourlyGcdMs =
+        !hasSubHourSignificantDelta &&
         hourScaleDeltas.length > 0 &&
         hourScaleDeltas.every(
           (d) => Math.abs(d - Math.round(d / 3_600_000) * 3_600_000) <= 10 * 60_000,
@@ -466,13 +470,6 @@ export function analyzeCountryRoutingHealth(
         if (medianInterGap === null) return gcdMs >= 60_000;
         if (gcdMs >= medianInterGap / 3) return true;
         if (!medianDividesSpans && gcdMs >= 15 * 60_000) return true;
-        if (
-          gcdMs === 3_600_000 &&
-          minInterGap !== null &&
-          minInterGap <= 6 * 3_600_000
-        ) {
-          return true;
-        }
         return false;
       };
       if (isTrustableGcd(allGcdMs)) {
@@ -514,11 +511,12 @@ export function analyzeCountryRoutingHealth(
     endMs: number;
     observedEndMs: number;
     sampleCount: number;
-    hasSpan: boolean;
+    fromSpan: boolean;
     v4: number;
     asns: number;
   };
   const jitterTol = anyHasSpan || explicitResMs !== null ? stepJitterTolMs(sampleStepMs) : 0;
+  const hasMaxFuture = typeof maxFutureMs === 'number' && Number.isFinite(maxFutureMs);
   let activeSegments: GridSegment[] = [];
   for (const item of rawList) {
     let seg: GridSegment | null = null;
@@ -528,7 +526,7 @@ export function analyzeCountryRoutingHealth(
         endMs: item.observedMs,
         observedEndMs: item.observedMs,
         sampleCount: 1,
-        hasSpan: false,
+        fromSpan: false,
         v4: item.v4,
         asns: item.asns,
       };
@@ -539,9 +537,33 @@ export function analyzeCountryRoutingHealth(
           : 0;
       const isRightClipped = hasMax && maxObservedMs! < item.rawEndMs;
       const endCapMs = isRightClipped ? maxObservedMs! : item.rawEndMs;
-      const kMax = Math.floor(
-        (endCapMs - item.rawStartMs + (isRightClipped ? 0 : jitterTol)) / sampleStepMs,
-      );
+      const rawKMax = Math.floor((endCapMs - item.rawStartMs) / sampleStepMs);
+      let kMax = rawKMax;
+      if (!isRightClipped && jitterTol > 0) {
+        const extMs = item.rawStartMs + (rawKMax + 1) * sampleStepMs;
+        const withinTolerance = extMs <= endCapMs + jitterTol;
+        const withinMax = !hasMax || extMs <= maxObservedMs!;
+        const withinFuture = !hasMaxFuture || extMs <= maxFutureMs!;
+        if (withinTolerance && withinMax && withinFuture) {
+          const coveredByOther = rawList.some((other) => {
+            if (other === item) return false;
+            const otherEndCap =
+              hasMax && maxObservedMs! < other.rawEndMs ? maxObservedMs! : other.rawEndMs;
+            if (other.rawStartMs <= extMs && extMs <= otherEndCap) return true;
+            if (other.rawStartMs > endCapMs && other.rawStartMs <= extMs + jitterTol) return true;
+            if (
+              other.rawEndMs <= other.rawStartMs &&
+              Math.abs(other.observedMs - extMs) <= jitterTol
+            ) {
+              return true;
+            }
+            return false;
+          });
+          if (!coveredByOther) {
+            kMax = rawKMax + 1;
+          }
+        }
+      }
       if (kMax < kMin) continue;
       const sampleCount = kMax - kMin + 1;
       const firstMs = item.rawStartMs + kMin * sampleStepMs;
@@ -551,7 +573,7 @@ export function analyzeCountryRoutingHealth(
         endMs: lastMs,
         observedEndMs: endCapMs,
         sampleCount,
-        hasSpan: sampleCount >= 2,
+        fromSpan: sampleCount >= 2,
         v4: item.v4,
         asns: item.asns,
       };
@@ -560,20 +582,21 @@ export function analyzeCountryRoutingHealth(
     // Last-write-wins overlap subtraction so overlapping intervals never double-count grid samples.
     const nextSegments: GridSegment[] = [];
     for (const ex of activeSegments) {
+      const pairTol = ex.fromSpan && seg.fromSpan ? jitterTol : 0;
       const phaseOffset =
         (((ex.startMs - seg.startMs) % sampleStepMs) + sampleStepMs) % sampleStepMs;
       const phaseDist = Math.min(phaseOffset, sampleStepMs - phaseOffset);
       if (
-        ex.endMs < seg.startMs - jitterTol ||
-        ex.startMs > seg.endMs + jitterTol ||
-        phaseDist > jitterTol
+        ex.endMs < seg.startMs - pairTol ||
+        ex.startMs > seg.endMs + pairTol ||
+        phaseDist > pairTol
       ) {
         nextSegments.push(ex);
         continue;
       }
       if (ex.sampleCount === 1) continue;
       const exMaxK = ex.sampleCount - 1;
-      const kLeft = Math.floor((seg.startMs - jitterTol - 1 - ex.startMs) / sampleStepMs);
+      const kLeft = Math.floor((seg.startMs - pairTol - 1 - ex.startMs) / sampleStepMs);
       if (kLeft >= 0) {
         const count = Math.min(kLeft, exMaxK) + 1;
         const leftEndMs = ex.startMs + (count - 1) * sampleStepMs;
@@ -582,12 +605,12 @@ export function analyzeCountryRoutingHealth(
           endMs: leftEndMs,
           observedEndMs: leftEndMs,
           sampleCount: count,
-          hasSpan: count >= 2,
+          fromSpan: ex.fromSpan,
           v4: ex.v4,
           asns: ex.asns,
         });
       }
-      const kRight = Math.ceil((seg.endMs + jitterTol + 1 - ex.startMs) / sampleStepMs);
+      const kRight = Math.ceil((seg.endMs + pairTol + 1 - ex.startMs) / sampleStepMs);
       if (kRight <= exMaxK) {
         const count = exMaxK - kRight + 1;
         nextSegments.push({
@@ -595,7 +618,7 @@ export function analyzeCountryRoutingHealth(
           endMs: ex.endMs,
           observedEndMs: ex.observedEndMs,
           sampleCount: count,
-          hasSpan: count >= 2,
+          fromSpan: ex.fromSpan,
           v4: ex.v4,
           asns: ex.asns,
         });

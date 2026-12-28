@@ -5239,6 +5239,118 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
       expect(sr.baselineV4Prefixes).toBe(100);
       expect(sr.prefixDropPct).toBe(0);
       expect(sr.isAnomaly).toBe(false);
+
+      // Round 30: cap jitter-extended spans at maxObservedMs (Codex P1-1), exact point-vs-point overlap (Codex P1-2),
+      // avoid tolerance-extended spans erasing real neighbors (Claude P2-1), jittered sparse 30m recovery (Codex P2-7),
+      // and daily majority-backed cadence vs single off-grid point (Codex P2-8).
+      const cutoffUnclipped = [
+        { v4_prefixes_ris: 1000, asns_ris: 100, timeline: [{ starttime: new Date(baseMs).toISOString(), endtime: new Date(baseMs).toISOString() }] },
+        { v4_prefixes_ris: 1000, asns_ris: 100, timeline: [{ starttime: new Date(baseMs + 60 * 60_000).toISOString(), endtime: new Date(baseMs + 60 * 60_000).toISOString() }] },
+        { v4_prefixes_ris: 100, asns_ris: 10, timeline: [{ starttime: new Date(baseMs + 120 * 60_000).toISOString(), endtime: new Date(baseMs + 299 * 60_000).toISOString() }] },
+      ];
+      const cutoffClipped = [
+        ...cutoffUnclipped.slice(0, 2),
+        { v4_prefixes_ris: 100, asns_ris: 10, timeline: [{ starttime: new Date(baseMs + 120 * 60_000).toISOString(), endtime: new Date(baseMs + 300 * 60_000).toISOString() }] },
+      ];
+      for (const arr of [cutoffUnclipped, cutoffClipped]) {
+        const ch = analyzeCountryRoutingHealth('IR', arr, {
+          resolution: '1h',
+          maxObservedMs: baseMs + 299 * 60_000,
+        })!;
+        expect(ch.baselineV4Prefixes).toBe(550);
+        expect(ch.prefixDropPct).toBe(81.8);
+        expect(ch.isAnomaly).toBe(true);
+      }
+
+      const ptOverlapA = [
+        { v4_prefixes_ris: 1000, asns_ris: 100, timeline: [{ starttime: new Date(baseMs).toISOString(), endtime: new Date(baseMs).toISOString() }] },
+        { v4_prefixes_ris: 1000, asns_ris: 100, timeline: [{ starttime: new Date(baseMs + 60 * 60_000).toISOString(), endtime: new Date(baseMs + 60 * 60_000).toISOString() }] },
+        { v4_prefixes_ris: 100, asns_ris: 10, timeline: [{ starttime: new Date(baseMs + 121 * 60_000).toISOString(), endtime: new Date(baseMs + 121 * 60_000).toISOString() }] },
+        { v4_prefixes_ris: 1000, asns_ris: 100, timeline: [{ starttime: new Date(baseMs + 120 * 60_000).toISOString(), endtime: new Date(baseMs + 120 * 60_000).toISOString() }] },
+      ];
+      const ptOverlapB = [ptOverlapA[0]!, ptOverlapA[1]!, ptOverlapA[3]!, ptOverlapA[2]!];
+      for (const arr of [ptOverlapA, ptOverlapB]) {
+        const ph = analyzeCountryRoutingHealth('IR', arr, { resolution: '1h' })!;
+        expect(ph.baselineV4Prefixes).toBe(1000);
+        expect(ph.prefixDropPct).toBe(90);
+        expect(ph.isAnomaly).toBe(true);
+      }
+
+      const neighborFalseA = [
+        {
+          v4_prefixes_ris: 1000,
+          asns_ris: 100,
+          timeline: [
+            { starttime: new Date(baseMs).toISOString(), endtime: new Date(baseMs + 179 * 60_000).toISOString() },
+            { starttime: new Date(baseMs + 360 * 60_000).toISOString(), endtime: new Date(baseMs + 360 * 60_000).toISOString() },
+          ],
+        },
+        {
+          v4_prefixes_ris: 100,
+          asns_ris: 10,
+          timeline: [{ starttime: new Date(baseMs + 180 * 60_000).toISOString(), endtime: new Date(baseMs + 359 * 60_000).toISOString() }],
+        },
+      ];
+      const neighborFalseB = [neighborFalseA[1]!, neighborFalseA[0]!];
+      for (const arr of [neighborFalseA, neighborFalseB]) {
+        const nh = analyzeCountryRoutingHealth('IR', arr, { resolution: '1h' })!;
+        expect(nh.latestV4Prefixes).toBe(1000);
+        expect(nh.isAnomaly).toBe(false);
+      }
+
+      const neighborMissedA = [
+        {
+          v4_prefixes_ris: 100,
+          asns_ris: 10,
+          timeline: [
+            { starttime: new Date(baseMs).toISOString(), endtime: new Date(baseMs + 59 * 60_000).toISOString() },
+            { starttime: new Date(baseMs + 300 * 60_000).toISOString(), endtime: new Date(baseMs + 300 * 60_000).toISOString() },
+          ],
+        },
+        {
+          v4_prefixes_ris: 1000,
+          asns_ris: 100,
+          timeline: [{ starttime: new Date(baseMs + 60 * 60_000).toISOString(), endtime: new Date(baseMs + 299 * 60_000).toISOString() }],
+        },
+      ];
+      const neighborMissedB = [neighborMissedA[1]!, neighborMissedA[0]!];
+      for (const arr of [neighborMissedA, neighborMissedB]) {
+        const nm = analyzeCountryRoutingHealth('IR', arr, { resolution: '1h' })!;
+        expect(nm.latestV4Prefixes).toBe(100);
+        expect(nm.prefixDropPct).toBe(90);
+        expect(nm.isAnomaly).toBe(true);
+      }
+
+      const jitteredSparse30m = [
+        { v4_prefixes_ris: 1000, asns_ris: 100, timeline: [{ starttime: new Date(baseMs).toISOString(), endtime: new Date(baseMs + 120 * 60_000).toISOString() }] },
+        { v4_prefixes_ris: 100, asns_ris: 10, timeline: [{ starttime: new Date(baseMs + 300 * 60_000).toISOString(), endtime: new Date(baseMs + 330 * 60_000).toISOString() }] },
+        ...([510, 691, 870, 1050] as const).map((m) => ({
+          v4_prefixes_ris: 100,
+          asns_ris: 10,
+          timeline: [{ starttime: new Date(baseMs + m * 60_000).toISOString(), endtime: new Date(baseMs + m * 60_000).toISOString() }],
+        })),
+      ];
+      for (const opts of [{}, { resolution: '30m' }]) {
+        const j30 = analyzeCountryRoutingHealth('IR', jitteredSparse30m, opts)!;
+        expect(j30.baselineV4Prefixes).toBe(550);
+        expect(j30.prefixDropPct).toBe(81.8);
+        expect(j30.isAnomaly).toBe(true);
+      }
+
+      const dailyOffGrid5h = [
+        { v4_prefixes_ris: 1000, asns_ris: 100, timeline: [{ starttime: new Date(baseMs).toISOString(), endtime: new Date(baseMs + 24 * 3_600_000).toISOString() }] },
+        ...([48, 53, 72, 96, 120, 144, 168] as const).map((h) => ({
+          v4_prefixes_ris: 100,
+          asns_ris: 10,
+          timeline: [{ starttime: new Date(baseMs + h * 3_600_000).toISOString(), endtime: new Date(baseMs + h * 3_600_000).toISOString() }],
+        })),
+      ];
+      for (const opts of [{}, { resolution: '1d' }]) {
+        const d5 = analyzeCountryRoutingHealth('IR', dailyOffGrid5h, opts)!;
+        expect(d5.baselineV4Prefixes).toBe(100);
+        expect(d5.prefixDropPct).toBe(0);
+        expect(d5.isAnomaly).toBe(false);
+      }
     });
   });
 });
