@@ -58,13 +58,14 @@ export function applyFiltersToEventBackedLayer(
 
   const q = filters.search.trim().toLowerCase();
   const filteredPoints = rawPoints.filter((pt) => {
-    const data = (pt.data ?? {}) as EventLikeData;
+    if (!pt || typeof pt !== 'object') return false;
+    const data = (pt.data && typeof pt.data === 'object' ? pt.data : {}) as EventLikeData;
     if (typeof data.severity === 'string' && !filters.severities.has(data.severity)) {
       return false;
     }
-    if (typeof data.timestamp === 'string') {
-      const ts = Date.parse(data.timestamp);
-      if (Number.isFinite(ts) && ts < filters.cutoffMs) {
+    if (data.timestamp !== undefined) {
+      const ts = typeof data.timestamp === 'string' ? Date.parse(data.timestamp) : Number.NaN;
+      if (!Number.isFinite(ts) || ts < filters.cutoffMs) {
         return false;
       }
     }
@@ -74,7 +75,7 @@ export function applyFiltersToEventBackedLayer(
         data.location && typeof data.location.label === 'string'
           ? data.location.label.toLowerCase()
           : '';
-      const pointLabel = pt.label.toLowerCase();
+      const pointLabel = typeof pt.label === 'string' ? pt.label.toLowerCase() : '';
       if (!title.includes(q) && !locLabel.includes(q) && !pointLabel.includes(q)) {
         return false;
       }
@@ -155,61 +156,64 @@ export function resolveLiveObjectSelection(
 ): GlobeObjectSelection {
   if (!layer) return selection;
   if (layer.kind === 'points') {
-    const pt = (layer.points ?? []).find((p) => p.id === selection.objectId);
+    const rawPoints = layer.points ?? [];
+    const { items } = normalizePointLayerObjects(rawPoints, rawPoints.length, layer.accentColor);
+    const pt = items.find((p) => p.id === selection.objectId);
     if (!pt) return selection;
     return {
       ...selection,
       layerName: layer.name,
-      label: pt.label?.trim() || pt.id,
+      label: pt.label,
       lat: pt.lat,
       lng: pt.lng,
-      accentColor: pt.color || layer.accentColor,
+      accentColor: pt.color,
       data: pt.data,
     };
   }
   if (layer.kind === 'polylines') {
-    const line = (layer.polylines ?? []).find((p) => p.id === selection.objectId);
+    const rawLines = layer.polylines ?? [];
+    const { items } = normalizePolylineLayerObjects(rawLines, rawLines.length, 0, layer.accentColor);
+    const line = items.find((p) => p.id === selection.objectId);
     if (!line) return selection;
-    const mid = line.coordinates[Math.floor(line.coordinates.length / 2)];
     return {
       ...selection,
       layerName: layer.name,
-      label: line.label?.trim() || line.id,
-      ...(mid ? { lat: mid[0], lng: mid[1] } : {}),
-      accentColor: line.color || layer.accentColor,
+      label: line.label,
+      lat: line.midLat,
+      lng: line.midLng,
+      accentColor: line.color,
       data: line.data,
     };
   }
   if (layer.kind === 'polygons') {
-    const poly = (layer.polygons ?? []).find((p) => p.id === selection.objectId);
+    const rawPolys = layer.polygons ?? [];
+    const { items } = normalizePolygonLayerObjects(rawPolys, rawPolys.length, 0, layer.accentColor);
+    const poly = items.find((p) => p.id === selection.objectId);
     if (!poly) return selection;
-    const len = poly.ring.length;
-    const center =
-      len > 0
-        ? {
-            lat: poly.ring.reduce((sum, c) => sum + c[0], 0) / len,
-            lng: poly.ring.reduce((sum, c) => sum + c[1], 0) / len,
-          }
-        : null;
+    const rawPoly = rawPolys.find((p) => p && p.id === selection.objectId);
+    const hasStroke = typeof rawPoly?.strokeColor === 'string' && rawPoly.strokeColor.length > 0;
     return {
       ...selection,
       layerName: layer.name,
-      label: poly.label?.trim() || poly.id,
-      ...(center ? center : {}),
-      accentColor: poly.strokeColor || poly.fillColor || layer.accentColor,
+      label: poly.label,
+      lat: poly.centerLat,
+      lng: poly.centerLng,
+      accentColor: hasStroke ? poly.strokeColor : poly.fillColor,
       data: poly.data,
     };
   }
   if (layer.kind === 'heat-cells') {
-    const cell = (layer.heatCells ?? []).find((c) => c.id === selection.objectId);
+    const rawCells = layer.heatCells ?? [];
+    const { items } = normalizeHeatCellLayerObjects(rawCells, rawCells.length, layer.accentColor);
+    const cell = items.find((c) => c.id === selection.objectId);
     if (!cell) return selection;
     return {
       ...selection,
       layerName: layer.name,
-      label: cell.label?.trim() || cell.id,
+      label: cell.label,
       lat: cell.lat,
       lng: cell.lng,
-      accentColor: cell.color || layer.accentColor,
+      accentColor: cell.color,
       data: cell.data,
     };
   }

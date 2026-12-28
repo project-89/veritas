@@ -296,11 +296,12 @@ function validateRdapIpRecord(payload: unknown, expectedIp: string): void {
           selfMatches = ipInCidr(expectedIp, target);
         } else {
           const targetCanon = canonicalizeIp(target);
+          const matchingCidrs = validatedCidrs.filter((c) => ipInCidr(expectedIp, c));
           selfMatches = Boolean(
             targetCanon &&
               ((expectedCanon && targetCanon === expectedCanon) ||
                 (validatedStartCanon && targetCanon === validatedStartCanon) ||
-                validatedCidrs.some((c) => {
+                matchingCidrs.some((c) => {
                   const slash = c.indexOf('/');
                   return slash > 0 && canonicalizeIp(c.slice(0, slash)) === targetCanon;
                 })),
@@ -871,12 +872,17 @@ export class InfraPivotEvidenceAdapter implements EvidenceAdapter {
       typeof rawRipeData?.prefix === 'string' && rawRipeData.prefix.trim().length > 0
         ? rawRipeData.prefix.trim()
         : null;
-    const ripeAsns = Array.isArray(rawRipeData?.asns)
-      ? rawRipeData.asns
-          .map((a) => (typeof a === 'string' || typeof a === 'number' ? String(a).trim() : ''))
-          .filter((a) => a.length > 0)
-          .slice(0, 10)
-      : [];
+    const ripeAsns: string[] = [];
+    if (Array.isArray(rawRipeData?.asns)) {
+      const seenAsns = new Set<string>();
+      for (const a of rawRipeData.asns) {
+        const normalized = normalizeAsn(a);
+        if (!normalized || seenAsns.has(normalized)) continue;
+        seenAsns.add(normalized);
+        ripeAsns.push(normalized);
+        if (ripeAsns.length >= 10) break;
+      }
+    }
     const ripeData =
       ripePrefix || ripeAsns.length > 0
         ? { ...rawRipeData, prefix: ripePrefix ?? undefined, asns: ripeAsns }

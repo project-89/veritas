@@ -203,6 +203,21 @@ describe('url-span-utils and country-codes', () => {
       for (const excluded of ['English', 'Dane', 'pole', 'Finn', 'Brit']) {
         expect(resolveCountryIso2Candidates(excluded, { includeDemonyms: true })).toBeNull();
       }
+      // R20 short initialisms & standalone uppercase US (Codex P2-13).
+      expect(extractMentionedCountryIso2('Internet outage in the U.S.')).toEqual(['us']);
+      expect(extractMentionedCountryIso2('U.S.A. routing update')).toEqual(['us']);
+      expect(extractMentionedCountryIso2('U.K. broadband disruption')).toEqual(['gb']);
+      expect(extractMentionedCountryIso2('U.A.E. telecom outage')).toEqual(['ae']);
+      expect(extractMentionedCountryIso2('Internet outage in the US')).toEqual(['us']);
+      expect(extractMentionedCountryIso2('OUTAGE IN THE US')).toEqual(['us']);
+      expect(extractMentionedCountryIso2('U.S. Virgin Islands internet outage')).toEqual(['vi']);
+      expect(extractMentionedCountryIso2('Georgia US')).toEqual([]);
+      expect(extractMentionedCountryIso2('Georgia U.S.')).toEqual([]);
+      expect(extractMentionedCountryIso2('Tell us about Iran')).toEqual(['ir']);
+      expect(extractMentionedCountryIso2('TELL US ABOUT OUTAGE')).toEqual([]);
+      expect(extractMentionedCountryIso2('$US 50')).toEqual([]);
+      expect(extractMentionedCountryIso2('US$50')).toEqual([]);
+      expect(extractMentionedCountryIso2('50 million US dollars')).toEqual([]);
     });
   });
 });

@@ -5912,6 +5912,200 @@ describe('ClaimVerificationService', () => {
         expect((await svc.verifySingleClaim(makeClaim({ claim: `Case 32d reject #${idx}` }))).status).toBe('unverified');
         expect(cap.calls).toBe(1);
       }
+
+      // Case 33 (R20 — Codex P1-1..P1-4, P2-5, P2-6; Claude P1-1..P1-4, P2-1, P2-5, P2-6, P2-8, P2-9).
+      // 33a: Rejections — epistemic-noun action rejection across "and", single-newline continuations,
+      // U.S. initialism negation before proper nouns, headline/trailing ":"/"—" denials, double-negation + "but false",
+      // post-comma denials & negated truth, and whitespace ASCII minus before ordinary numbers.
+      for (const [idx, [snippet, cited]] of ([
+        ['Officials rejected reports Iraq and Iran lost connectivity', 'Iran lost connectivity'],
+        ['Officials rejected claims Iraq and Iran cut internet access', 'Iran cut internet access'],
+        ['Tehran rejects reports of protests and internet shutdowns nationwide', 'internet shutdowns nationwide'],
+        ['Ministry dismissed rumors of arrests and a nationwide outage', 'a nationwide outage'],
+        ['Iran rejects allegations it censored media and shut down internet nationwide', 'shut down internet nationwide'],
+        ['Officials denied that\nIran lost connectivity', 'Iran lost connectivity'],
+        ['It is false that\nIran lost connectivity', 'Iran lost connectivity'],
+        ['There is no evidence that\nIran lost connectivity', 'Iran lost connectivity'],
+        ['Claims that Iran lost connectivity were\nFalse', 'Iran lost connectivity'],
+        ['Officials denied that the U.S. Navy attacked Iran', 'Navy attacked Iran'],
+        ['Officials denied the U.S. Cyber Command disrupted Iranian networks', 'Cyber Command disrupted Iranian networks'],
+        ['False: Yesterday Iran lost connectivity', 'Iran lost connectivity'],
+        ['False: Yesterday, Iran lost connectivity', 'Iran lost connectivity'],
+        ['False claim: Yesterday Iran lost connectivity', 'Iran lost connectivity'],
+        ['Iran lost connectivity \u2014 a false claim', 'Iran lost connectivity'],
+        ['Iran lost connectivity \u2014 officials denied', 'Iran lost connectivity'],
+        ['Iran lost connectivity \u2014 this is false', 'Iran lost connectivity'],
+        ['Iran lost connectivity: claim is false', 'Iran lost connectivity'],
+        ['Iran lost connectivity is not denied but false', 'Iran lost connectivity'],
+        ['Iran lost connectivity, officials denied', 'Iran lost connectivity'],
+        ['Iran lost connectivity, a claim later debunked', 'Iran lost connectivity'],
+        ['Iran lost connectivity, which is not true', 'Iran lost connectivity'],
+        ['Iran lost connectivity, officials have not confirmed', 'Iran lost connectivity'],
+        ['The net change was - 50 million', 'The net change was 50 million'],
+        ['No outage involving Dr. Smith reported', 'Smith reported'],
+      ] as const).entries()) {
+        const svc = new ClaimVerificationService(makeConfigService('test-key'), undefined, undefined, [
+          makeSingleAdapter('Observer', snippet),
+        ]);
+        const cap: { calls?: number } = {};
+        installMockLlm(
+          svc,
+          {
+            status: 'verified',
+            confidence: 0.9,
+            supporting: [{ source: 'Observer', excerpt: cited, credibility: 'high' }],
+            contradicting: [],
+            reasoning: `Case 33a reject #${idx}`,
+            caveats: [],
+          },
+          cap,
+        );
+        expect((await svc.verifySingleClaim(makeClaim({ claim: `Case 33a reject #${idx}` }))).status).toBe('unverified');
+        expect(cap.calls).toBe(1);
+      }
+
+      // 33b: Acceptances — title abbreviations, company/date/U.S. sentence splits, double-negative without contrast,
+      // post-comma non-refuting negatives, hyphenated prefix count, and action rejection without epistemic nouns.
+      for (const [idx, [snippet, cited]] of ([
+        ['No service at Acme Corp. Iran lost connectivity', 'Iran lost connectivity'],
+        ['No outage in 5 Jan. Iran lost connectivity', 'Iran lost connectivity'],
+        ['No outage in the U.S. Iran lost connectivity', 'Iran lost connectivity'],
+        ['No outage in the U.S. However, Iran lost connectivity', 'Iran lost connectivity'],
+        ['Iran lost connectivity is not denied', 'Iran lost connectivity'],
+        ['Iran lost connectivity, officials have not commented', 'Iran lost connectivity'],
+        ['Iran lost connectivity, the government has not restored service', 'Iran lost connectivity'],
+        ['Iran lost connectivity, which was not restored until Monday', 'Iran lost connectivity'],
+        ['Iran lost connectivity, not Iraq', 'Iran lost connectivity'],
+        ['AS13335 - 300 visible prefixes', '300 visible prefixes'],
+        ['Iran rejects US proposal and shuts down internet nationwide', 'shuts down internet nationwide'],
+      ] as const).entries()) {
+        const svc = new ClaimVerificationService(makeConfigService('test-key'), undefined, undefined, [
+          makeSingleAdapter('Observer', snippet),
+        ]);
+        installMockLlm(svc, {
+          status: 'verified',
+          confidence: 0.9,
+          supporting: [{ source: 'Observer', excerpt: cited, credibility: 'high' }],
+          contradicting: [],
+          reasoning: `Case 33b accept #${idx}`,
+          caveats: [],
+        });
+        expect((await svc.verifySingleClaim(makeClaim({ claim: `Case 33b accept #${idx}` }))).status).toBe('verified');
+      }
+
+      // 33c: Quoted and consecutive keyed country fields (Codex P2-5).
+      for (const [idx, badCited] of [
+        'BGP country="IN" report',
+        'BGP country=IR cc=no',
+        'RIPEstat Country Routing: IR (country="El Salvador" report)',
+      ].entries()) {
+        const svc = new ClaimVerificationService(makeConfigService('test-key'), undefined, undefined, [
+          makeSingleAdapter('RIPEstat Country Routing: IR', 'Country routing telemetry IR.'),
+        ]);
+        const cap: { calls?: number } = {};
+        installMockLlm(
+          svc,
+          {
+            status: 'verified',
+            confidence: 0.9,
+            supporting: [{ source: badCited, excerpt: 'Country routing telemetry IR.', credibility: 'high' }],
+            contradicting: [],
+            reasoning: `Case 33c reject #${idx}`,
+            caveats: [],
+          },
+          cap,
+        );
+        expect((await svc.verifySingleClaim(makeClaim({ claim: `Case 33c reject #${idx}` }))).status).toBe('unverified');
+        expect(cap.calls).toBe(1);
+      }
+
+      // 33d: Unified item.url label checks (Markdown + non-Markdown) — provider mismatch, ASN/country mismatch,
+      // parent domain acceptance, snippet-text ASN acceptance, and prose "as 2026 begins" non-false-positive.
+      for (const [idx, [sentSrc, sentUrl, itemUrl, excerpt]] of ([
+        [
+          'RIPEstat Country Routing: IR',
+          'https://stat.ripe.net/app/launchpad/IR',
+          '[SEC EDGAR](https://stat.ripe.net/app/launchpad/IR)',
+          'Iran routing telemetry observed.',
+        ],
+        [
+          'RIPEstat Country Routing: IR',
+          'https://stat.ripe.net/app/launchpad/IR',
+          'SEC EDGAR (https://stat.ripe.net/app/launchpad/IR)',
+          'Iran routing telemetry observed.',
+        ],
+        [
+          'RIPEstat: AS13335',
+          'https://stat.ripe.net/AS13335',
+          'AS15169 (https://stat.ripe.net/AS13335)',
+          'AS13335 routing report.',
+        ],
+        [
+          'RIPEstat Country Routing: IR',
+          'https://stat.ripe.net/app/launchpad/IR',
+          'Iraq https://stat.ripe.net/app/launchpad/IR',
+          'Iran routing telemetry observed.',
+        ],
+      ] as const).entries()) {
+        const svc = new ClaimVerificationService(makeConfigService('test-key'), undefined, undefined, [
+          makeSingleAdapter(sentSrc, excerpt, sentUrl),
+        ]);
+        const cap: { calls?: number } = {};
+        installMockLlm(
+          svc,
+          {
+            status: 'verified',
+            confidence: 0.9,
+            supporting: [{ source: sentSrc, url: itemUrl, excerpt, credibility: 'high' }],
+            contradicting: [],
+            reasoning: `Case 33d reject #${idx}`,
+            caveats: [],
+          },
+          cap,
+        );
+        expect((await svc.verifySingleClaim(makeClaim({ claim: `Case 33d reject #${idx}` }))).status).toBe('unverified');
+        expect(cap.calls).toBe(1);
+      }
+
+      for (const [idx, [sentSrc, sentUrl, itemUrl, excerpt]] of ([
+        [
+          'Wikipedia: Iran',
+          'https://en.wikipedia.org/wiki/Iran',
+          '[wikipedia.org](https://en.wikipedia.org/wiki/Iran)',
+          'Iran internet censorship history.',
+        ],
+        [
+          'RIPEstat: AS13335',
+          'https://stat.ripe.net/AS13335',
+          '[ripe.net](https://stat.ripe.net/AS13335)',
+          'AS13335 routing report.',
+        ],
+        [
+          'GDELT: news.example.com',
+          'https://news.example.com/a',
+          '[Iran lost connectivity as 2026 begins](https://news.example.com/a)',
+          'Iran lost connectivity as 2026 begins nationwide.',
+        ],
+        [
+          'GDELT: news.example.com',
+          'https://news.example.com/b',
+          '[AS13335 outage report](https://news.example.com/b)',
+          'Network monitors reported an AS13335 outage in Iran.',
+        ],
+      ] as const).entries()) {
+        const svc = new ClaimVerificationService(makeConfigService('test-key'), undefined, undefined, [
+          makeSingleAdapter(sentSrc, excerpt, sentUrl),
+        ]);
+        installMockLlm(svc, {
+          status: 'verified',
+          confidence: 0.9,
+          supporting: [{ source: sentSrc, url: itemUrl, excerpt, credibility: 'high' }],
+          contradicting: [],
+          reasoning: `Case 33d accept #${idx}`,
+          caveats: [],
+        });
+        expect((await svc.verifySingleClaim(makeClaim({ claim: `Case 33d accept #${idx}` }))).status).toBe('verified');
+      }
     });
   });
 });

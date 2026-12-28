@@ -162,14 +162,22 @@ function parseNonNegSafeInt(raw: unknown): number | null {
   return typeof raw === 'number' && Number.isSafeInteger(raw) && raw >= 0 ? raw : null;
 }
 
-function median(values: number[]): number {
-  if (values.length === 0) return 0;
-  const sorted = [...values].sort((a, b) => a - b);
-  const mid = Math.floor(sorted.length / 2);
-  if (sorted.length % 2 === 1) {
-    return sorted[mid] ?? 0;
+function weightedMedian(entries: ReadonlyArray<{ value: number; weight: number }>): number {
+  if (entries.length === 0) return 0;
+  const sorted = [...entries].sort((a, b) => a.value - b.value);
+  const totalWeight = sorted.reduce((sum, entry) => sum + entry.weight, 0);
+  if (!Number.isFinite(totalWeight) || totalWeight <= 0) return sorted[0]!.value;
+  const half = totalWeight / 2;
+  let cum = 0;
+  for (let i = 0; i < sorted.length; i++) {
+    cum += sorted[i]!.weight;
+    if (cum > half) return sorted[i]!.value;
+    if (cum === half) {
+      const next = sorted[i + 1];
+      return next ? (sorted[i]!.value + next.value) / 2 : sorted[i]!.value;
+    }
   }
-  return ((sorted[mid - 1] ?? 0) + (sorted[mid] ?? 0)) / 2;
+  return sorted[sorted.length - 1]!.value;
 }
 
 function pctDrop(latest: number, baseline: number): number {
@@ -177,9 +185,80 @@ function pctDrop(latest: number, baseline: number): number {
   return Math.round(((baseline - latest) / baseline) * 1000) / 10;
 }
 
-function resolveStatTimestamp(entry: RipeStatCountryStatEntry): string | null {
-  const candidate = entry.timeline?.[0]?.endtime ?? entry.timeline?.[0]?.starttime ?? entry.stats_date;
-  return parseStrictIsoDate(candidate);
+function expandStatObservations(
+  entry: RipeStatCountryStatEntry,
+  minObservedMs: number | undefined,
+  maxObservedMs: number | undefined,
+): Array<{
+  observedMs: number;
+  observedAt: string;
+  durationMs: number;
+  hasSpan: boolean;
+  v4: number;
+  asns: number;
+}> {
+  const v4 = entry.v4_prefixes_ris!;
+  const asns = entry.asns_ris!;
+  const out: Array<{
+    observedMs: number;
+    observedAt: string;
+    durationMs: number;
+    hasSpan: boolean;
+    v4: number;
+    asns: number;
+  }> = [];
+
+  const hasMin = typeof minObservedMs === 'number' && Number.isFinite(minObservedMs);
+  const hasMax = typeof maxObservedMs === 'number' && Number.isFinite(maxObservedMs);
+
+  const hasTimelineIntervals =
+    Array.isArray(entry.timeline) &&
+    entry.timeline.length > 0 &&
+    entry.timeline.some((iv) => iv && (iv.starttime != null || iv.endtime != null));
+
+  if (hasTimelineIntervals) {
+    for (const iv of entry.timeline!) {
+      if (!iv || typeof iv !== 'object') continue;
+      const hasStart = iv.starttime != null;
+      const hasEnd = iv.endtime != null;
+      if (!hasStart && !hasEnd) continue;
+
+      const startIso = hasStart ? parseStrictIsoDate(iv.starttime) : null;
+      const endIso = hasEnd ? parseStrictIsoDate(iv.endtime) : null;
+      if ((hasStart && !startIso) || (hasEnd && !endIso)) continue;
+
+      const startMs = startIso ? Date.parse(startIso) : undefined;
+      const endMs = endIso ? Date.parse(endIso) : undefined;
+      if (startMs !== undefined && !Number.isFinite(startMs)) continue;
+      if (endMs !== undefined && !Number.isFinite(endMs)) continue;
+      if (startMs !== undefined && endMs !== undefined && endMs < startMs) continue;
+
+      const observedAt = (endIso ?? startIso)!;
+      const observedMs = (endMs ?? startMs)!;
+      if (hasMin && observedMs < minObservedMs!) continue;
+      if (hasMax && observedMs > maxObservedMs!) continue;
+
+      let durationMs = 0;
+      let hasSpan = false;
+      if (startMs !== undefined && endMs !== undefined && endMs > startMs) {
+        const clippedStartMs = hasMin ? Math.max(startMs, minObservedMs!) : startMs;
+        durationMs = Math.max(0, endMs - clippedStartMs);
+        hasSpan = durationMs > 0;
+      }
+
+      out.push({ observedMs, observedAt, durationMs, hasSpan, v4, asns });
+    }
+    return out;
+  }
+
+  const fallbackIso = parseStrictIsoDate(entry.stats_date);
+  if (!fallbackIso) return out;
+  const fallbackMs = Date.parse(fallbackIso);
+  if (!Number.isFinite(fallbackMs)) return out;
+  if (hasMin && fallbackMs < minObservedMs!) return out;
+  if (hasMax && fallbackMs > maxObservedMs!) return out;
+  out.push({ observedMs: fallbackMs, observedAt: fallbackIso, durationMs: 0, hasSpan: false, v4, asns });
+  return out;
 }
 
 export function analyzeCountryRoutingHealth(
@@ -199,7 +278,17 @@ export function analyzeCountryRoutingHealth(
   const centroid = resolveCountryCentroid(countryCode);
   if (!centroid) return null;
 
-  const dedupedByMs = new Map<number, { entry: RipeStatCountryStatEntry; observedMs: number; observedAt: string }>();
+  const dedupedByMs = new Map<
+    number,
+    {
+      observedMs: number;
+      observedAt: string;
+      durationMs: number;
+      hasSpan: boolean;
+      v4: number;
+      asns: number;
+    }
+  >();
   for (const s of stats) {
     if (
       !s ||
@@ -213,32 +302,48 @@ export function analyzeCountryRoutingHealth(
     ) {
       continue;
     }
-    const observedAt = resolveStatTimestamp(s);
-    if (!observedAt) continue;
-    const observedMs = Date.parse(observedAt);
-    if (!Number.isFinite(observedMs)) continue;
-    if (typeof minObservedMs === 'number' && Number.isFinite(minObservedMs) && observedMs < minObservedMs) {
-      continue;
+    for (const obs of expandStatObservations(s, minObservedMs, maxObservedMs)) {
+      // Deduplicate duplicate timestamps deterministically by keeping the last observation in input order.
+      dedupedByMs.set(obs.observedMs, obs);
     }
-    if (typeof maxObservedMs === 'number' && Number.isFinite(maxObservedMs) && observedMs > maxObservedMs) {
-      continue;
-    }
-    // Deduplicate duplicate timestamps deterministically by keeping the last observation in input order.
-    dedupedByMs.set(observedMs, { entry: s, observedMs, observedAt });
   }
   const ordered = [...dedupedByMs.values()].sort((a, b) => a.observedMs - b.observedMs);
-  if (ordered.length < 2) return null;
+  if (ordered.length === 0) return null;
+
+  if (ordered.length === 1) {
+    const only = ordered[0]!;
+    if (!only.hasSpan) return null;
+    return {
+      countryCode: centroid.code,
+      countryName: centroid.name,
+      sampleCount: 1,
+      latestObservedAt: only.observedAt,
+      latestV4Prefixes: only.v4,
+      baselineV4Prefixes: only.v4,
+      prefixDropPct: 0,
+      latestAsns: only.asns,
+      baselineAsns: only.asns,
+      asnDropPct: 0,
+      isAnomaly: false,
+    };
+  }
 
   const latestItem = ordered[ordered.length - 1]!;
-  const latest = latestItem.entry;
   const latestObservedAt = latestItem.observedAt;
+  const anyHasSpan = ordered.some((item) => item.hasSpan);
+  const weightOf = (item: { durationMs: number; hasSpan: boolean }): number =>
+    item.hasSpan ? item.durationMs : anyHasSpan ? 60_000 : 1;
 
   const baselineSlice = ordered.length >= 4 ? ordered.slice(0, -1) : ordered;
-  const baselineV4Prefixes = median(baselineSlice.map((item) => item.entry.v4_prefixes_ris!));
-  const baselineAsns = median(baselineSlice.map((item) => item.entry.asns_ris!));
+  const baselineV4Prefixes = weightedMedian(
+    baselineSlice.map((item) => ({ value: item.v4, weight: weightOf(item) })),
+  );
+  const baselineAsns = weightedMedian(
+    baselineSlice.map((item) => ({ value: item.asns, weight: weightOf(item) })),
+  );
 
-  const latestV4Prefixes = latest.v4_prefixes_ris!;
-  const latestAsns = latest.asns_ris!;
+  const latestV4Prefixes = latestItem.v4;
+  const latestAsns = latestItem.asns;
   const prefixDropPct = pctDrop(latestV4Prefixes, baselineV4Prefixes);
   const asnDropPct = pctDrop(latestAsns, baselineAsns);
 
@@ -375,7 +480,21 @@ export class RipeStatSignalAdapter implements SignalAdapter {
 
     const nowMs = this.nowFn();
     const ingestedAt = new Date(nowMs).toISOString();
-    const startIso = new Date(nowMs - 7 * 24 * 60 * 60 * 1000).toISOString().slice(0, 19);
+    const parsedStart = Date.parse(params.startDate);
+    const parsedEnd = Date.parse(params.endDate);
+    const hasExplicitEnd = Number.isFinite(parsedEnd);
+    const effectiveEndMs = hasExplicitEnd ? parsedEnd : nowMs;
+    const hasExplicitStart = Number.isFinite(parsedStart) && parsedStart < effectiveEndMs;
+    const effectiveStartMs = hasExplicitStart
+      ? parsedStart
+      : effectiveEndMs - 7 * 24 * 60 * 60 * 1000;
+    const startIso = new Date(effectiveStartMs).toISOString().slice(0, 19);
+    const endIso = hasExplicitEnd ? new Date(effectiveEndMs).toISOString().slice(0, 19) : null;
+    const cacheStart = hasExplicitStart ? startIso : startIso.slice(0, 13);
+    const cacheEnd = endIso ?? 'now';
+    const maxObservedMs = hasExplicitEnd
+      ? Math.min(effectiveEndMs, nowMs + 5 * 60 * 1000)
+      : nowMs + 5 * 60 * 1000;
     const countries = this.getWatchlist().slice(0, MAX_WATCHLIST_COUNTRIES);
     const out: ExternalSignal[] = [];
     let succeeded = 0;
@@ -404,13 +523,16 @@ export class RipeStatSignalAdapter implements SignalAdapter {
         const url = new URL(`${RIPESTAT_BASE}/country-routing-stats/data.json`);
         url.searchParams.set('resource', countryCode);
         url.searchParams.set('starttime', startIso);
+        if (endIso) {
+          url.searchParams.set('endtime', endIso);
+        }
         url.searchParams.set('sourceapp', SOURCE_APP);
 
         try {
           const payload = await this.http.getJson<RipeStatEnvelope<RipeStatCountryRoutingData>>({
             platform: 'ripestat',
             url: url.toString(),
-            cacheKey: `ripestat:country-stats:${countryCode}:${startIso.slice(0, 13)}`,
+            cacheKey: `ripestat:country-stats:${countryCode}:${cacheStart}:${cacheEnd}`,
             cacheTtlMs: COUNTRY_STATS_CACHE_TTL_MS,
             signal: pollController.signal,
             validate: (p) => {
@@ -426,7 +548,8 @@ export class RipeStatSignalAdapter implements SignalAdapter {
           const stats = payload.data?.stats;
           if (!Array.isArray(stats)) continue;
           const health = analyzeCountryRoutingHealth(countryCode, stats, {
-            maxObservedMs: nowMs + 5 * 60 * 1000,
+            minObservedMs: effectiveStartMs,
+            maxObservedMs,
           });
           const signal = health ? mapRipeStatCountryAnomaly(health, ingestedAt) : null;
           if (signal) out.push(signal);
@@ -760,12 +883,17 @@ export class RipeStatEvidenceAdapter implements EvidenceAdapter {
         typeof data?.prefix === 'string' && data.prefix.trim().length > 0
           ? data.prefix.trim()
           : null;
-      const asns = Array.isArray(data?.asns)
-        ? data.asns
-            .map((a) => (typeof a === 'string' || typeof a === 'number' ? String(a).trim() : ''))
-            .filter((a) => a.length > 0)
-            .slice(0, 10)
-        : [];
+      const asns: string[] = [];
+      if (Array.isArray(data?.asns)) {
+        const seenAsns = new Set<string>();
+        for (const a of data.asns) {
+          const normalized = normalizeAsn(a);
+          if (!normalized || seenAsns.has(normalized)) continue;
+          seenAsns.add(normalized);
+          asns.push(normalized);
+          if (asns.length >= 10) break;
+        }
+      }
       if (!prefix && asns.length === 0) {
         return { evidence: null, degraded: false, error: null };
       }

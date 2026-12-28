@@ -171,10 +171,17 @@ const MIN_VALID_EPOCH_SECONDS = 946_684_800; // 2000-01-01T00:00:00Z
 const MAX_VALID_EPOCH_SECONDS = 4_102_444_800; // 2100-01-01T00:00:00Z (rejects ms epochs)
 const MAX_FUTURE_SKEW_SECONDS = 300;
 
-function isValidEpochSeconds(
-  raw: unknown,
-  options?: { maxEpochSec?: number; windowEndSec?: number },
-): raw is number {
+export interface IodaEpochOptions {
+  maxEpochSec?: number;
+  windowStartSec?: number;
+  windowEndSec?: number;
+}
+
+function isValidEpochSeconds(raw: unknown, options?: IodaEpochOptions): raw is number {
+  let lowerBound = MIN_VALID_EPOCH_SECONDS;
+  if (typeof options?.windowStartSec === 'number' && Number.isFinite(options.windowStartSec)) {
+    lowerBound = Math.max(lowerBound, options.windowStartSec);
+  }
   let upperBound = MAX_VALID_EPOCH_SECONDS;
   if (typeof options?.maxEpochSec === 'number' && Number.isFinite(options.maxEpochSec)) {
     upperBound = Math.min(upperBound, options.maxEpochSec + MAX_FUTURE_SKEW_SECONDS);
@@ -185,7 +192,7 @@ function isValidEpochSeconds(
   return (
     typeof raw === 'number' &&
     Number.isFinite(raw) &&
-    raw >= MIN_VALID_EPOCH_SECONDS &&
+    raw >= lowerBound &&
     raw <= upperBound &&
     !Number.isNaN(new Date(raw * 1000).getTime())
   );
@@ -193,12 +200,14 @@ function isValidEpochSeconds(
 
 export function selectActiveIodaAlerts(
   alerts: ReadonlyArray<IodaAlert>,
-  options?: { maxEpochSec?: number; windowEndSec?: number },
+  options?: IodaEpochOptions,
 ): IodaAlert[] {
   const latestByKey = new Map<string, IodaAlert>();
   for (const alert of alerts) {
     if (!alert || typeof alert !== 'object' || !alert.entity) continue;
     if (!isValidEpochSeconds(alert.time, options)) continue;
+    const level = typeof alert.level === 'string' ? alert.level.toLowerCase().trim() : '';
+    if (level !== 'normal' && level !== 'warning' && level !== 'critical') continue;
     const timeSec = alert.time;
     const entityType = String(alert.entity.type ?? 'unknown').toLowerCase();
     const entityCode = String(alert.entity.code ?? '').trim();
@@ -232,7 +241,7 @@ export function mapIodaAlerts(
   alerts: ReadonlyArray<IodaAlert>,
   ingestedAt = new Date().toISOString(),
   asnCountryMap?: Readonly<Record<string, string>>,
-  options?: { maxEpochSec?: number; windowEndSec?: number },
+  options?: IodaEpochOptions,
 ): ExternalSignal[] {
   return mapIodaAlertsWithStats(alerts, ingestedAt, asnCountryMap, options).signals;
 }
@@ -241,7 +250,7 @@ export function mapIodaAlertsWithStats(
   alerts: ReadonlyArray<IodaAlert>,
   ingestedAt = new Date().toISOString(),
   asnCountryMap?: Readonly<Record<string, string>>,
-  options?: { maxEpochSec?: number; windowEndSec?: number },
+  options?: IodaEpochOptions,
 ): { signals: ExternalSignal[]; unlocatedCount: number } {
   const activeAlerts = selectActiveIodaAlerts(alerts, options);
   const out: ExternalSignal[] = [];
@@ -433,10 +442,10 @@ export class IodaSignalAdapter implements SignalAdapter {
   private collectCachedAsnCountries(
     alerts: ReadonlyArray<IodaAlert>,
     nowMs: number,
-    maxEpochSec?: number,
+    epochOpts?: IodaEpochOptions,
   ): Record<string, string> {
     const map: Record<string, string> = {};
-    for (const alert of selectActiveIodaAlerts(alerts, { maxEpochSec })) {
+    for (const alert of selectActiveIodaAlerts(alerts, epochOpts)) {
       const entity = alert.entity;
       if (!entity || String(entity.type ?? '').toLowerCase() !== 'asn') continue;
       const asn = normalizeAsn(entity.code);
@@ -582,7 +591,7 @@ export class IodaSignalAdapter implements SignalAdapter {
     nowMs: number,
     budgetMs: number,
     pollSignal: AbortSignal,
-    maxEpochSec?: number,
+    epochOpts?: IodaEpochOptions,
   ): Promise<{
     map: Record<string, string>;
     enrichmentTimedOut: boolean;
@@ -596,7 +605,7 @@ export class IodaSignalAdapter implements SignalAdapter {
     const allUnresolved: string[] = [];
     const seenUnresolved = new Set<string>();
 
-    for (const alert of selectActiveIodaAlerts(alerts, { maxEpochSec })) {
+    for (const alert of selectActiveIodaAlerts(alerts, epochOpts)) {
       const entity = alert.entity;
       if (!entity || String(entity.type ?? '').toLowerCase() !== 'asn') continue;
       const asn = normalizeAsn(entity.code);
@@ -762,8 +771,9 @@ export class IodaSignalAdapter implements SignalAdapter {
 
     const ingestedAt = new Date(nowMs).toISOString();
     const maxEpochSec = Math.floor(nowMs / 1000);
-    const epochOpts = {
+    const epochOpts: IodaEpochOptions = {
       maxEpochSec,
+      windowStartSec: fromSec,
       ...(Number.isFinite(parsedEnd) ? { windowEndSec: untilSec } : {}),
     };
     const alerts: IodaAlert[] = [];
@@ -864,7 +874,7 @@ export class IodaSignalAdapter implements SignalAdapter {
           }
           throw new DOMException(abortMsg, 'TimeoutError');
         }
-        asnCountries = this.collectCachedAsnCountries(alerts, nowMs, maxEpochSec);
+        asnCountries = this.collectCachedAsnCountries(alerts, nowMs, epochOpts);
         const { signals: mapped, unlocatedCount } = mapIodaAlertsWithStats(
           alerts,
           ingestedAt,
@@ -902,7 +912,7 @@ export class IodaSignalAdapter implements SignalAdapter {
         nowMs,
         effectiveBudgetMs,
         pollController.signal,
-        maxEpochSec,
+        epochOpts,
       );
       asnCountries = enriched.map;
       enrichmentTimedOut = enriched.enrichmentTimedOut;

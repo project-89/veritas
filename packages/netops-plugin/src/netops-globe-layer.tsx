@@ -110,10 +110,14 @@ export function formatNetOpsObjectInspection(
   if (timestamp) {
     fields.push({ label: 'Observed', value: timestamp });
   }
-  if (prov) {
-    fields.push({ label: 'Source Tier', value: prov.sourceTier });
-    fields.push({ label: 'Observation', value: prov.observationType });
-    if (prov.rawRef) {
+  if (prov && typeof prov === 'object') {
+    if (typeof prov.sourceTier === 'string' && prov.sourceTier.trim()) {
+      fields.push({ label: 'Source Tier', value: prov.sourceTier });
+    }
+    if (typeof prov.observationType === 'string' && prov.observationType.trim()) {
+      fields.push({ label: 'Observation', value: prov.observationType });
+    }
+    if (typeof prov.rawRef === 'string' && prov.rawRef.trim()) {
       fields.push({ label: 'Raw Ref', value: prov.rawRef });
     }
   }

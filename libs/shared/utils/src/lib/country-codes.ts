@@ -976,10 +976,43 @@ function sliceOnWhitespaceBoundary(text: string, maxLen: number): string {
   return text.slice(0, end);
 }
 
+function normalizeShortCountryInitialisms(raw: string): string {
+  const step1 = raw.replace(
+    /(?<![A-Za-z0-9_.-])u\.s\.a\.?(?=(?:'s\b|\s|$|[-,;:!?)}\]'"\u2013\u2014\u201d\u2019/]))/gi,
+    'usa',
+  );
+  const step2 = step1.replace(
+    /(?<![A-Za-z0-9_.-])u\.s\.(?!\s+virgin\s+islands\b)(?=(?:'s\b|\s|$|[-,;:!?)}\]'"\u2013\u2014\u201d\u2019/]))/gi,
+    'usa',
+  );
+  const step3 = step2
+    .replace(
+      /(?<![A-Za-z0-9_.-])u\.k\.(?=(?:'s\b|\s|$|[-,;:!?)}\]'"\u2013\u2014\u201d\u2019/]))/gi,
+      'uk',
+    )
+    .replace(
+      /(?<![A-Za-z0-9_.-])u\.a\.e\.(?=(?:'s\b|\s|$|[-,;:!?)}\]'"\u2013\u2014\u201d\u2019/]))/gi,
+      'uae',
+    );
+  const hasLowercase = /[a-z]/.test(raw);
+  return step3.replace(
+    /(?<![A-Za-z0-9_.$])US(?![A-Za-z0-9_.$])(?!\s+(?:virgin\s+islands|dollars?|cents?|treasur(?:y|ies)|gdp)\b)/g,
+    (match, offset: number, source: string) => {
+      if (hasLowercase) return 'usa';
+      const before = source.slice(0, offset);
+      if (/(?:^|[\s([,:;-])(?:IN|THE|ACROSS)\s+$/.test(before)) {
+        return 'usa';
+      }
+      return match;
+    },
+  );
+}
+
 function tokenizeCountryScanText(raw: string): string[] {
   const preBounded = sliceOnWhitespaceBoundary(raw, MAX_COUNTRY_SCAN_CHARS);
+  const withInitialisms = normalizeShortCountryInitialisms(preBounded);
   const normalized = sliceOnWhitespaceBoundary(
-    normalizeCountryBaseText(preBounded)
+    normalizeCountryBaseText(withInitialisms)
       .replace(/&/g, ' and ')
       .replace(/(?<![a-z0-9])st\.?(?![a-z0-9])/g, 'saint'),
     MAX_COUNTRY_SCAN_CHARS,

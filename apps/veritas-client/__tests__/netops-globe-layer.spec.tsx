@@ -13,6 +13,7 @@ import { derivePluginUnavailableLayers, GLOBAL_MAX_OVERLAY_OBJECTS } from '../li
 import {
   applyFiltersToEventBackedLayer,
   excludeOverlayOwnedEvents,
+  resolveLiveObjectSelection,
 } from '../lib/worldmap-layer-sync';
 
 const mockNowIso = new Date().toISOString();
@@ -806,5 +807,135 @@ describe('VF-07 NetOpsGlobeLayer', () => {
       jest.useRealTimers();
       mockStreamEvents = [mockNetworkStreamEvent, mockNonNetworkStreamEvent];
     }
+  });
+
+  it('guards malformed provenance fields, drops non-finite timestamps, and normalizes live object selection', () => {
+    // 1. Malformed provenance fields never crash inspection formatting (Codex P2-14).
+    const badProvSelection = {
+      layerId: 'netops-outages',
+      layerName: 'Network Outages (24h)',
+      kind: 'points',
+      objectId: 'bad-prov-1',
+      label: 'Bad provenance event',
+      lat: 51.17,
+      lng: 10.45,
+      accentColor: '#FF1744',
+      data: {
+        ...sampleNetEvent,
+        id: 'bad-prov-1',
+        provenance: {
+          sourceTier: { nested: true },
+          observationType: 42,
+          rawRef: { url: 'https://example.com' },
+        },
+      } as unknown as NetOpsGlobeEvent,
+    } satisfies GlobeObjectSelection<NetOpsGlobeEvent>;
+    const inspection = formatNetOpsObjectInspection(badProvSelection);
+    expect(inspection.fields.some((f) => f.label === 'Source Tier')).toBe(false);
+    expect(inspection.fields.some((f) => f.label === 'Observation')).toBe(false);
+    expect(inspection.fields.some((f) => f.label === 'Raw Ref')).toBe(false);
+
+    // 2. Non-finite timestamps are dropped by event-backed layer filters (Codex P2-15).
+    const layerWithInvalidTs: GlobeLayerDefinition = {
+      id: 'netops-outages',
+      name: 'Network Outages (24h)',
+      kind: 'points',
+      enabled: true,
+      accentColor: '#FF1744',
+      capability: { status: 'available' },
+      itemCount: 2,
+      points: [
+        {
+          id: 'bad-ts',
+          lat: 51,
+          lng: 10,
+          label: 'Bad TS',
+          data: { category: 'network', severity: 'critical', timestamp: 'invalid' },
+        },
+        {
+          id: 'good-ts',
+          lat: 35,
+          lng: 51,
+          label: 'Good TS',
+          data: { category: 'network', severity: 'critical', timestamp: '2026-12-28T05:00:00Z' },
+        },
+      ],
+    };
+    const filtered = applyFiltersToEventBackedLayer(layerWithInvalidTs, {
+      categories: new Set(['network']),
+      severities: new Set(['critical']),
+      cutoffMs: Date.parse('2026-12-28T00:00:00Z'),
+      search: '',
+    });
+    expect(filtered.points?.map((p) => p.id)).toEqual(['good-ts']);
+
+    // 3. resolveLiveObjectSelection normalizes null/invalid entries and refreshes position + color (Claude P2-7, P2-9).
+    const movedPointSelection: GlobeObjectSelection = {
+      layerId: 'netops-outages',
+      layerName: 'Network Outages (24h)',
+      kind: 'points',
+      objectId: 'pt-1',
+      label: 'Old',
+      lat: 1,
+      lng: 2,
+      accentColor: '#000000',
+      data: {},
+    };
+    const refreshedPoint = resolveLiveObjectSelection(movedPointSelection, {
+      id: 'netops-outages',
+      name: 'Network Outages (24h)',
+      kind: 'points',
+      enabled: true,
+      accentColor: '#123456',
+      capability: { status: 'available' },
+      itemCount: 2,
+      points: [
+        null as unknown as NonNullable<GlobeLayerDefinition['points']>[number],
+        { id: 'pt-1', lat: 48.8, lng: 2.3, color: '#00FF00', label: 'Moved', data: { updated: true } },
+      ],
+    });
+    expect(refreshedPoint.lat).toBe(48.8);
+    expect(refreshedPoint.lng).toBe(2.3);
+    expect(refreshedPoint.accentColor).toBe('#00FF00');
+    expect(refreshedPoint.label).toBe('Moved');
+
+    const polySelection: GlobeObjectSelection = {
+      layerId: 'zones',
+      layerName: 'Zones',
+      kind: 'polygons',
+      objectId: 'poly-1',
+      label: 'Zone',
+      lat: 0,
+      lng: 0,
+      accentColor: '#AAAAAA',
+      data: {},
+    };
+    const refreshedPoly = resolveLiveObjectSelection(polySelection, {
+      id: 'zones',
+      name: 'Zones',
+      kind: 'polygons',
+      enabled: true,
+      accentColor: '#999999',
+      capability: { status: 'available' },
+      itemCount: 1,
+      polygons: [
+        {
+          id: 'poly-1',
+          label: 'Zone Updated',
+          fillColor: '#224466',
+          ring: [
+            null as unknown as [number, number],
+            [999, 3],
+            [10, 20],
+            [10, 30],
+            [20, 40],
+          ],
+          data: {},
+        },
+      ],
+    });
+    expect(refreshedPoly.lat).toBeCloseTo(40 / 3, 5);
+    expect(refreshedPoly.lng).toBeCloseTo(30, 5);
+    expect(refreshedPoly.accentColor).toBe('#224466');
   });
 });

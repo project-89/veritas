@@ -1100,7 +1100,7 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
       {
         datasource: 'merit-nt',
         entity: { code: 'DE', name: 'Germany', type: 'country', attrs: {} },
-        time: 1798350300,
+        time: 1798434000,
         level: 'critical',
         condition: '< 0.25',
         value: 76,
@@ -1110,7 +1110,7 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         // Subsequent normal closes DE/merit-nt.
         datasource: 'merit-nt',
         entity: { code: 'DE', name: 'Germany', type: 'country', attrs: {} },
-        time: 1798350960,
+        time: 1798435200,
         level: 'normal',
         condition: 'normal',
         value: 232,
@@ -1120,7 +1120,7 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         // Tiny dip (1.3%) labeled critical by IODA should stay low magnitude.
         datasource: 'bgp',
         entity: { code: 'CD', name: 'Democratic Republic of the Congo', type: 'country', attrs: {} },
-        time: 1798350400,
+        time: 1798434600,
         level: 'critical',
         condition: '< 0.99',
         value: 461,
@@ -1129,7 +1129,7 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
       {
         datasource: 'bgp',
         entity: { code: '14593', name: 'AS14593 (SPACEX-STARLINK)', type: 'asn', attrs: {} },
-        time: 1798351000,
+        time: 1798435800,
         level: 'warning',
         condition: '< 0.8',
         value: 60,
@@ -1138,7 +1138,7 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
       {
         datasource: 'bgp',
         entity: { code: '262663', name: 'AS262663 ()', type: 'asn', attrs: {} },
-        time: 1798351000,
+        time: 1798435800,
         level: 'critical',
         condition: '< 0.5',
         value: 10,
@@ -1197,7 +1197,7 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
                 {
                   datasource: 'bgp',
                   entity: { code: 'UA', name: 'Ukraine', type: 'country' },
-                  time: 1798351200,
+                  time: 1798436100,
                   level: 'critical',
                   condition: '< 0.25',
                   value: 50,
@@ -1329,7 +1329,7 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
                 {
                   datasource: 'bgp',
                   entity: { code: '24940', name: 'AS24940', type: 'asn', attrs: {} },
-                  time: 1798351000,
+                  time: 1798435800,
                   level: 'critical',
                   value: 10,
                   historyValue: 100,
@@ -1337,7 +1337,7 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
                 {
                   datasource: 'bgp',
                   entity: { code: '12345', name: 'AS12345', type: 'asn', attrs: {} },
-                  time: 1798351000,
+                  time: 1798435800,
                   level: 'critical',
                   value: 10,
                   historyValue: 100,
@@ -1393,7 +1393,7 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
                 {
                   datasource: 'bgp',
                   entity: { code: '99999', name: 'AS99999', type: 'asn', attrs: {} },
-                  time: 1798351000,
+                  time: Number(u.searchParams.get('until')) - 60,
                   level: 'critical',
                   value: 10,
                   historyValue: 100,
@@ -1454,7 +1454,7 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
                 {
                   datasource: 'bgp',
                   entity: { code: '77777', name: 'AS77777', type: 'asn', attrs: {} },
-                  time: 1798351000,
+                  time: 1798435800,
                   level: 'critical',
                   value: 10,
                   historyValue: 100,
@@ -1493,7 +1493,7 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
                   {
                     datasource: 'bgp',
                     entity: { code: '61001', name: 'AS61001', type: 'asn', attrs: {} },
-                    time: 1798351000,
+                    time: 1798435800,
                     level: 'critical',
                     value: 10,
                     historyValue: 100,
@@ -1542,7 +1542,7 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
               data: ['62001', '62002'].map((code) => ({
                 datasource: 'bgp',
                 entity: { code, name: `AS${code}`, type: 'asn', attrs: {} },
-                time: 1798351000,
+                time: 1798435800,
                 level: 'critical',
                 value: 10,
                 historyValue: 100,
@@ -1608,7 +1608,7 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
               data: backfillAsns.map((code) => ({
                 datasource: 'bgp',
                 entity: { code, name: `AS${code}`, type: 'asn', attrs: {} },
-                time: 1798351000,
+                time: 1798435800,
                 level: 'critical',
                 value: 10,
                 historyValue: 100,
@@ -1660,7 +1660,7 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
               data: ['61011', '61012'].map((code) => ({
                 datasource: 'bgp',
                 entity: { code, name: `AS${code}`, type: 'asn', attrs: {} },
-                time: 1798351000,
+                time: 1798435800,
                 level: 'critical',
                 value: 10,
                 historyValue: 100,
@@ -1741,7 +1741,7 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
                 {
                   datasource: 'bgp',
                   entity: { code: '99998', name: 'AS99998', type: 'asn', attrs: {} },
-                  time: 1798351000,
+                  time: 1798435800,
                   level: 'critical',
                   value: 10,
                   historyValue: 100,
@@ -1780,7 +1780,7 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
                   {
                     datasource: 'bgp',
                     entity: { code: '61001', name: 'AS61001', type: 'asn', attrs: badAttrs },
-                    time: 1798351000,
+                    time: 1798435800,
                     level: 'critical',
                     value: 10,
                     historyValue: 100,
@@ -1823,7 +1823,7 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
               data: ['248', '136209'].map((code) => ({
                 datasource: 'bgp',
                 entity: { code, name: `AS${code}`, type: 'asn', attrs: {} },
-                time: 1798351000,
+                time: 1798435800,
                 level: 'critical',
                 value: 10,
                 historyValue: 100,
@@ -1866,7 +1866,7 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
               data: ['1017', '61001'].map((code) => ({
                 datasource: 'bgp',
                 entity: { code, name: `AS${code}`, type: 'asn', attrs: {} },
-                time: 1798351000,
+                time: 1798435800,
                 level: 'critical',
                 value: 10,
                 historyValue: 100,
@@ -1907,7 +1907,7 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
                   {
                     datasource: 'bgp',
                     entity: { code: '61002', name: 'AS61002', type: 'asn', attrs: {} },
-                    time: 1798351000,
+                    time: 1798435800,
                     level: 'critical',
                     value: 10,
                     historyValue: 100,
@@ -1964,7 +1964,7 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
               data: list.map((code) => ({
                 datasource: 'bgp',
                 entity: { code, name: `AS${code}`, type: 'asn', attrs: {} },
-                time: 1798351000,
+                time: 1798435800,
                 level: 'critical',
                 value: 10,
                 historyValue: 100,
@@ -2032,7 +2032,7 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
               data: list.map((code) => ({
                 datasource: 'bgp',
                 entity: { code, name: `AS${code}`, type: 'asn', attrs: {} },
-                time: 1798351000,
+                time: 1798435800,
                 level: 'critical',
                 value: 10,
                 historyValue: 100,
@@ -3132,7 +3132,7 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
           {
             datasource: 'bgp',
             entity: { code: 'DE', name: 'Germany', type: 'country' },
-            time: 1798350300,
+            time: 1798434000,
             level: 'critical',
             condition: '< 0.25',
             value: 50,
@@ -4048,6 +4048,325 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
       });
       expect(cfSignals.map((s) => s.id)).toEqual(['cf-outage-de-ok']);
       expect(cfAdapter.getHealth().degraded).toBe(false);
+    });
+
+    it('Round 20: multi-interval RIPEstat weighting, origin ASN normalization, RDAP CIDR self-links, IODA bounds/levels, Cloudflare nulls/merge, ASN commas, and U.S. targeting', async () => {
+      // 1. RIPEstat multi-interval timeline expansion & duration-weighted median (Claude P1-5).
+      // Repeat outage returning to an earlier count & recovery returning to an earlier baseline.
+      const recoveredHealth = analyzeCountryRoutingHealth('IR', [
+        {
+          v4_prefixes_ris: 1000,
+          asns_ris: 100,
+          timeline: [
+            { starttime: '2026-12-21T00:00:00Z', endtime: '2026-12-24T00:00:00Z' },
+            { starttime: '2026-12-25T00:00:00Z', endtime: '2026-12-28T00:00:00Z' },
+          ],
+        },
+        {
+          v4_prefixes_ris: 300,
+          asns_ris: 30,
+          timeline: [
+            { starttime: '2026-12-24T00:00:00Z', endtime: '2026-12-25T00:00:00Z' },
+          ],
+        },
+      ])!;
+      expect(recoveredHealth.sampleCount).toBe(3);
+      expect(recoveredHealth.latestObservedAt).toBe('2026-12-28T00:00:00.000Z');
+      expect(recoveredHealth.latestV4Prefixes).toBe(1000);
+      expect(recoveredHealth.isAnomaly).toBe(false);
+
+      // 7-day stable entry collapsed into 1 row + 5 hourly outage entries -> duration-weighted baseline stays 1000!
+      const weightedOutage = analyzeCountryRoutingHealth('IR', [
+        {
+          v4_prefixes_ris: 1000,
+          asns_ris: 100,
+          timeline: [{ starttime: '2026-12-21T00:00:00Z', endtime: '2026-12-28T00:00:00Z' }],
+        },
+        {
+          v4_prefixes_ris: 300,
+          asns_ris: 30,
+          timeline: [
+            { starttime: '2026-12-28T00:00:00Z', endtime: '2026-12-28T01:00:00Z' },
+            { starttime: '2026-12-28T01:00:00Z', endtime: '2026-12-28T02:00:00Z' },
+            { starttime: '2026-12-28T02:00:00Z', endtime: '2026-12-28T03:00:00Z' },
+            { starttime: '2026-12-28T03:00:00Z', endtime: '2026-12-28T04:00:00Z' },
+            { starttime: '2026-12-28T04:00:00Z', endtime: '2026-12-28T05:00:00Z' },
+          ],
+        },
+      ])!;
+      expect(weightedOutage.baselineV4Prefixes).toBe(1000);
+      expect(weightedOutage.prefixDropPct).toBe(70);
+      expect(weightedOutage.isAnomaly).toBe(true);
+
+      // Single constant multi-day entry returns healthy baseline; single point-only returns null.
+      const singleSpan = analyzeCountryRoutingHealth('IR', [
+        {
+          v4_prefixes_ris: 1000,
+          asns_ris: 100,
+          timeline: [{ starttime: '2026-12-21T00:00:00Z', endtime: '2026-12-28T00:00:00Z' }],
+        },
+      ])!;
+      expect(singleSpan).toMatchObject({
+        sampleCount: 1,
+        baselineV4Prefixes: 1000,
+        latestV4Prefixes: 1000,
+        prefixDropPct: 0,
+        isAnomaly: false,
+      });
+      expect(
+        analyzeCountryRoutingHealth('IR', [
+          { v4_prefixes_ris: 1000, asns_ris: 100, timeline: [{ starttime: '2026-12-28T00:00:00Z' }] },
+        ]),
+      ).toBeNull();
+
+      // Lower and upper observation bounds (Codex P2-10, Claude P2-9).
+      const bounded = analyzeCountryRoutingHealth(
+        'IR',
+        [
+          { v4_prefixes_ris: 1000, asns_ris: 100, timeline: [{ endtime: '2026-12-20T00:00:00Z' }] },
+          { v4_prefixes_ris: 1000, asns_ris: 100, timeline: [{ endtime: '2026-12-22T00:00:00Z' }] },
+          { v4_prefixes_ris: 1000, asns_ris: 100, timeline: [{ endtime: '2026-12-23T00:00:00Z' }] },
+          { v4_prefixes_ris: 1000, asns_ris: 100, timeline: [{ endtime: '2026-12-24T00:00:00Z' }] },
+          { v4_prefixes_ris: 200, asns_ris: 20, timeline: [{ endtime: '2026-12-25T00:00:00Z' }] },
+          { v4_prefixes_ris: 1000, asns_ris: 100, timeline: [{ endtime: '2026-12-29T00:00:00Z' }] },
+        ],
+        {
+          minObservedMs: Date.parse('2026-12-21T00:00:00Z'),
+          maxObservedMs: Date.parse('2026-12-28T00:00:00Z'),
+        },
+      )!;
+      expect(bounded.sampleCount).toBe(4);
+      expect(bounded.latestObservedAt).toBe('2026-12-25T00:00:00.000Z');
+      expect(bounded.isAnomaly).toBe(true);
+
+      const ripeBoundedSig = new RipeStatSignalAdapter({
+        watchlist: () => ['IR'],
+        nowFn: () => Date.parse('2027-01-10T00:00:00Z'),
+        http: new NetOpsHttpClient({
+          rateLimiter: fastLimiter(),
+          fetchFn: jest.fn(async () =>
+            jsonResponse({
+              status: 'ok',
+              status_code: 200,
+              data: {
+                resource: 'IR',
+                stats: [
+                  { v4_prefixes_ris: 1000, asns_ris: 100, timeline: [{ endtime: '2026-12-21T00:00:00Z' }] },
+                  { v4_prefixes_ris: 1000, asns_ris: 100, timeline: [{ endtime: '2026-12-22T00:00:00Z' }] },
+                  { v4_prefixes_ris: 1000, asns_ris: 100, timeline: [{ endtime: '2026-12-23T00:00:00Z' }] },
+                  { v4_prefixes_ris: 100, asns_ris: 10, timeline: [{ endtime: '2027-01-04T00:00:00Z' }] },
+                ],
+              },
+            }),
+          ) as unknown as typeof fetch,
+        }),
+      });
+      expect(
+        await ripeBoundedSig.fetchSignals({
+          keywords: [],
+          startDate: '2026-12-21T00:00:00Z',
+          endDate: '2026-12-28T00:00:00Z',
+        }),
+      ).toEqual([]);
+
+      // 2. RIPEstat & InfraPivot network-info origin ASN normalization/dedupe (Codex P2-8).
+      const netInfoPayload = {
+        status: 'ok',
+        status_code: 200,
+        data: {
+          resource: '8.8.8.8',
+          prefix: '8.8.8.0/24',
+          asns: ['AS15169', '15169', 'unknown', -1, 0, 4294967296],
+        },
+      };
+      const ripeIpEv = new RipeStatEvidenceAdapter({
+        http: new NetOpsHttpClient({
+          rateLimiter: fastLimiter(),
+          fetchFn: jest.fn(async () => jsonResponse(netInfoPayload)) as unknown as typeof fetch,
+        }),
+      });
+      const ipEvidence = await ripeIpEv.fetchEvidence({ claim: 'Check 8.8.8.8', entities: ['8.8.8.8'] });
+      expect(ipEvidence[0]?.data['originAsns']).toEqual(['15169']);
+      expect(ipEvidence[0]?.excerpt).toContain('AS15169');
+      expect(ipEvidence[0]?.excerpt).not.toContain('ASAS');
+      expect(ipEvidence[0]?.excerpt).not.toContain('unknown');
+
+      // 3. RDAP self-link CIDR filtering (Codex P2-7) & uppercase role case-folding (Claude P2-9).
+      const rdapSummary = summarizeRdapRecord({
+        objectClassName: 'ip network',
+        handle: 'NET-8',
+        entities: [{ roles: ['REGISTRANT'], vcardArray: ['vcard', [['fn', {}, 'text', 'Example Org']]] }],
+      });
+      expect(rdapSummary.registrarOrOrg).toBe('Example Org');
+
+      const badSelfPivot = new InfraPivotEvidenceAdapter({
+        http: new NetOpsHttpClient({
+          rateLimiter: fastLimiter(),
+          fetchFn: jest.fn(async (url: string | URL | Request) => {
+            if (String(url).includes('stat.ripe.net')) {
+              return jsonResponse(netInfoPayload);
+            }
+            return jsonResponse({
+              objectClassName: 'ip network',
+              startAddress: '8.8.8.0',
+              endAddress: '8.8.8.255',
+              cidr0_cidrs: [
+                { v4prefix: '8.8.8.0', length: 24 },
+                { v4prefix: '1.1.1.0', length: 24 },
+              ],
+              links: [{ rel: 'self', href: 'https://rdap.arin.net/registry/ip/1.1.1.0' }],
+            });
+          }) as unknown as typeof fetch,
+        }),
+      });
+      const badSelfOut = await badSelfPivot.fetchEvidence({ claim: 'Check 8.8.8.8', entities: ['8.8.8.8'] });
+      const badSelfRipe = badSelfOut.find((e) => e.source.includes('RIPEstat'));
+      expect(((badSelfRipe?.data['ripestat'] as { asns?: string[] } | undefined)?.asns) ?? []).toEqual(['15169']);
+      expect(badSelfRipe?.excerpt).toContain('AS15169');
+      expect(badSelfRipe?.excerpt).not.toContain('ASAS');
+      expect(badSelfOut.some((e) => e.source.includes('RDAP'))).toBe(false);
+
+      const goodSelfPivot = new InfraPivotEvidenceAdapter({
+        http: new NetOpsHttpClient({
+          rateLimiter: fastLimiter(),
+          fetchFn: jest.fn(async (url: string | URL | Request) => {
+            if (String(url).includes('stat.ripe.net')) {
+              return jsonResponse(netInfoPayload);
+            }
+            return jsonResponse({
+              objectClassName: 'ip network',
+              startAddress: '8.8.8.0',
+              endAddress: '8.8.8.255',
+              cidr0_cidrs: [{ v4prefix: '8.8.8.0', length: 24 }],
+              links: [{ rel: 'self', href: 'https://rdap.arin.net/registry/ip/8.8.8.0' }],
+            });
+          }) as unknown as typeof fetch,
+        }),
+      });
+      const goodSelfOut = await goodSelfPivot.fetchEvidence({ claim: 'Check 8.8.8.8', entities: ['8.8.8.8'] });
+      expect(goodSelfOut.some((e) => e.source.includes('RDAP'))).toBe(true);
+
+      // 4. IODA malformed level, windowStartSec, ASN/datasource normalization, and enrichment window (Codex P2-9, P2-10; Claude P2-4, P2-9).
+      const t0800 = Math.floor(Date.parse('2026-12-28T08:00:00Z') / 1000);
+      const t0930 = Math.floor(Date.parse('2026-12-28T09:30:00Z') / 1000);
+      const t1030 = Math.floor(Date.parse('2026-12-28T10:30:00Z') / 1000);
+      expect(
+        selectActiveIodaAlerts([
+          { datasource: 'BGP', entity: { type: 'country', code: 'IR', name: 'Iran' }, time: t0930, level: 'critical' },
+          { datasource: 'bgp', entity: { type: 'country', code: 'IR', name: 'Iran' }, time: t0930 + 60, level: 'bogus' as 'normal' },
+        ]),
+      ).toHaveLength(1);
+      expect(
+        selectActiveIodaAlerts([
+          { datasource: 'BGP', entity: { type: 'asn', code: 'AS13335', name: 'AS13335' }, time: t0930, level: 'critical' },
+          { datasource: 'bgp', entity: { type: 'asn', code: '13335', name: 'AS13335' }, time: t0930 + 60, level: 'normal' },
+        ]),
+      ).toEqual([]);
+      expect(
+        selectActiveIodaAlerts(
+          [{ datasource: 'bgp', entity: { type: 'country', code: 'IR', name: 'Iran' }, time: t0800, level: 'critical' }],
+          { windowStartSec: Math.floor(Date.parse('2026-12-28T09:00:00Z') / 1000) },
+        ),
+      ).toEqual([]);
+
+      let ripeLookupCount = 0;
+      const iodaEnrichWin = new IodaSignalAdapter({
+        nowFn: () => Date.parse('2026-12-28T11:00:00Z'),
+        http: new NetOpsHttpClient({
+          rateLimiter: fastLimiter(),
+          fetchFn: jest.fn(async (url: string | URL | Request) => {
+            const u = new URL(String(url));
+            if (u.hostname === 'stat.ripe.net') {
+              ripeLookupCount += 1;
+              return jsonResponse({
+                status: 'ok',
+                status_code: 200,
+                data: { located_resources: [{ resource: '55555', location: 'DE' }] },
+              });
+            }
+            if (u.searchParams.get('entityType') === 'asn') {
+              return jsonResponse({
+                data: [
+                  { datasource: 'bgp', entity: { type: 'asn', code: '55555', name: 'AS55555' }, time: t0930, level: 'critical', value: 10, historyValue: 100 },
+                  { datasource: 'bgp', entity: { type: 'asn', code: '55555', name: 'AS55555' }, time: t1030, level: 'normal', value: 100, historyValue: 100 },
+                ],
+              });
+            }
+            return jsonResponse({ data: [] });
+          }) as unknown as typeof fetch,
+        }),
+      });
+      const enrichWinSignals = await iodaEnrichWin.fetchSignals({
+        keywords: [],
+        startDate: '2026-12-28T09:00:00Z',
+        endDate: '2026-12-28T10:00:00Z',
+      });
+      expect(ripeLookupCount).toBe(1);
+      expect(enrichWinSignals.map((s) => s.metadata['countryCode'])).toEqual(['DE']);
+
+      // 5. Cloudflare Radar null optional fields, locations merging, anomaly future-date guard, & succeeded ordering (Codex P2-11; Claude P2-3, P2-9).
+      const cfMergedAndNull = mapCloudflareOutages(
+        [
+          {
+            id: 'merge-1',
+            startDate: '2026-12-28T04:00:00Z',
+            locationsDetails: [{ code: 'DE', name: 'Germany' }],
+            locations: ['DE', 'FR'],
+            eventType: null as unknown as string,
+            outage: { outageType: null as unknown as string },
+          },
+        ],
+        '2026-12-28T05:00:00.000Z',
+      );
+      expect(cfMergedAndNull.map((s) => s.metadata['countryCode']).sort()).toEqual(['DE', 'FR']);
+
+      const cfAnom = mapCloudflareAnomalies(
+        [
+          { uuid: 'null-type', startDate: '2026-12-28T04:00:00Z', locationDetails: { code: 'DE' }, type: null as unknown as string, status: 'VERIFIED' },
+          { uuid: 'future-anom', startDate: '2026-12-29T04:00:00Z', locationDetails: { code: 'FR' }, status: 'VERIFIED' },
+        ],
+        '2026-12-28T05:00:00.000Z',
+      );
+      expect(cfAnom.map((s) => s.id)).toEqual(['cf-anomaly-null-type']);
+
+      const cfMapThrowHttp = new NetOpsHttpClient({ rateLimiter: fastLimiter() });
+      const throwingRow = Object.defineProperty({}, 'startDate', {
+        get() {
+          throw new Error('boom during map');
+        },
+      });
+      jest.spyOn(cfMapThrowHttp, 'getJson').mockImplementation(async () => ({
+        success: true,
+        result: {
+          annotations: [throwingRow],
+          trafficAnomalies: [throwingRow],
+        },
+      }));
+      const cfMapThrow = new CloudflareRadarSignalAdapter({
+        getToken: () => 'cf-secret-token-xyz123',
+        nowFn: () => Date.parse('2026-12-28T05:00:00.000Z'),
+        http: cfMapThrowHttp,
+      });
+      await expect(
+        cfMapThrow.fetchSignals({
+          keywords: [],
+          startDate: '2026-12-27T00:00:00Z',
+          endDate: '2026-12-28T05:00:00Z',
+        }),
+      ).rejects.toThrow(/boom during map/i);
+      expect(cfMapThrow.getHealth().degraded).toBe(true);
+      expect(cfMapThrow.getHealth().lastSuccessAt).toBeNull();
+
+      // 6. ASN thousands-grouping comma punctuation (Codex P2-12, Claude P2-2).
+      expect(extractNetOpsTargets('AS1,000,000, according to the report', []).asns).toEqual([]);
+      expect(extractNetOpsTargets('AS 10,000, users', []).asns).toEqual([]);
+      expect(extractNetOpsTargets('AS13,335, which is Cloudflare, leaked', []).asns).toEqual([]);
+      expect(extractNetOpsTargets('ASN 15,169, Google', []).asns).toEqual([]);
+      expect(extractNetOpsTargets('AS174,701,1299 leaked routes', []).asns).toEqual(['174']);
+
+      // 7. RIPEstat canVerify recognizes U.S. and uppercase US (Codex P2-13).
+      expect(ripeStatEvidenceAdapter.canVerify('Internet outage in the U.S.', [])).toBe(true);
+      expect(ripeStatEvidenceAdapter.canVerify('Internet outage in the US', [])).toBe(true);
     });
   });
 });

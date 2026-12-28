@@ -28,7 +28,7 @@ function extractAsnsFromText(text: string, asns: Set<string>): void {
     const matchEnd = (match.index ?? 0) + match[0].length;
     const tail = text.slice(matchEnd, matchEnd + 32);
     if (/^(?:\.\d|[%kmb]\b)/i.test(tail)) continue;
-    if (match[1]!.length <= 3 && /^(?:,\d{3})+(?![,\d])/.test(tail)) continue;
+    if (match[1]!.length <= 3 && /^(?:,\d{3})+(?!,?\d)/.test(tail)) continue;
     const asn = normalizeAsn(match[1]);
     if (asn) asns.add(asn);
   }
@@ -42,7 +42,7 @@ function extractAsnsFromText(text: string, asns: Set<string>): void {
     const matchEnd = matchStart + m[0].length;
     const afterText = text.slice(matchEnd, matchEnd + 40);
     if (/^(?:\.\d|[%kmb]\b)/i.test(afterText)) continue;
-    if (digits && digits.length <= 3 && /^(?:,\d{3})+(?![,\d])/.test(afterText)) continue;
+    if (digits && digits.length <= 3 && /^(?:,\d{3})+(?!,?\d)/.test(afterText)) continue;
     if (ASN_FALSE_AFTER_QUANTITY_RE.test(afterText)) continue;
     const num = Number(digits);
     if (num >= 1900 && num <= 2100 && ASN_FALSE_AFTER_YEAR_CLAUSE_RE.test(afterText)) {

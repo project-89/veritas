@@ -106,8 +106,16 @@ export function mapCloudflareOutages(
     if (maxObservedMs !== undefined && observedMs > maxObservedMs) continue;
 
     const outageObj = item.outage && typeof item.outage === 'object' ? item.outage : undefined;
-    if (outageObj?.outageType !== undefined && typeof outageObj.outageType !== 'string') continue;
-    if (item.eventType !== undefined && typeof item.eventType !== 'string') continue;
+    if (
+      outageObj?.outageType !== undefined &&
+      outageObj.outageType !== null &&
+      typeof outageObj.outageType !== 'string'
+    ) {
+      continue;
+    }
+    if (item.eventType !== undefined && item.eventType !== null && typeof item.eventType !== 'string') {
+      continue;
+    }
 
     const firstAsnDetail = Array.isArray(item.asnsDetails) ? item.asnsDetails[0] : undefined;
     const firstAsnRaw = firstAsnDetail?.asn ?? (Array.isArray(item.asns) ? item.asns[0] : undefined);
@@ -126,7 +134,7 @@ export function mapCloudflareOutages(
       }
     }
 
-    if (targets.size === 0 && Array.isArray(item.locations)) {
+    if (targets.size < MAX_OUTAGE_COUNTRIES && Array.isArray(item.locations)) {
       for (const code of item.locations) {
         const centroid = resolveCountryCentroid(code);
         if (centroid && !targets.has(centroid.code)) {
@@ -226,7 +234,7 @@ export function mapCloudflareAnomalies(
     ) {
       continue;
     }
-    if (item.type !== undefined && typeof item.type !== 'string') continue;
+    if (item.type !== undefined && item.type !== null && typeof item.type !== 'string') continue;
     const observedAt = parseStrictIsoDate(item.startDate);
     if (!observedAt) continue;
     const observedMs = Date.parse(observedAt);
