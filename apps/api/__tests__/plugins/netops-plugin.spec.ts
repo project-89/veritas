@@ -126,9 +126,11 @@ function fastLimiter(): SourceRateLimiter {
 
 describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
   const originalCfToken = process.env['CLOUDFLARE_RADAR_API_TOKEN'];
+  const originalGeminiKey = process.env['GEMINI_API_KEY'];
   let unexpectedFetchSpy: jest.SpyInstance;
 
   beforeEach(() => {
+    delete process.env['GEMINI_API_KEY'];
     unexpectedFetchSpy = jest.spyOn(globalThis, 'fetch').mockImplementation(async (url) => {
       throw new Error(`Unexpected unmocked global fetch: ${String(url)}`);
     });
@@ -139,6 +141,11 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
       delete process.env['CLOUDFLARE_RADAR_API_TOKEN'];
     } else {
       process.env['CLOUDFLARE_RADAR_API_TOKEN'] = originalCfToken;
+    }
+    if (originalGeminiKey === undefined) {
+      delete process.env['GEMINI_API_KEY'];
+    } else {
+      process.env['GEMINI_API_KEY'] = originalGeminiKey;
     }
     try {
       expect(unexpectedFetchSpy).not.toHaveBeenCalled();
@@ -4750,6 +4757,87 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
       expect(() => assertSafeHttpsUrl('https://nip.io')).toThrow(/Blocked/i);
       expect(normalizeDomain('lvh.me')).toBeNull();
       expect(normalizeDomain('localtest.me')).toBeNull();
+      // Round 25: overlapping intervals last-write-wins (Codex P1-3), 1m/5m/10m jitter robustness (Codex P1-4, Claude P2-4),
+      // and single-sample clipped span returning null (Codex P2-6).
+      const overlapCmp = [
+        {
+          v4_prefixes_ris: 1000,
+          asns_ris: 100,
+          timeline: [{ starttime: new Date(baseMs).toISOString(), endtime: new Date(baseMs + 2 * 3_600_000).toISOString() }],
+        },
+        {
+          v4_prefixes_ris: 870,
+          asns_ris: 100,
+          timeline: [{ starttime: new Date(baseMs + 2 * 3_600_000).toISOString(), endtime: new Date(baseMs + 4 * 3_600_000).toISOString() }],
+        },
+      ];
+      const overlapExp = [1000, 1000, 870, 870, 870].map((v4, h) => ({
+        v4_prefixes_ris: v4,
+        asns_ris: 100,
+        timeline: [{ starttime: new Date(baseMs + h * 3_600_000).toISOString(), endtime: new Date(baseMs + h * 3_600_000).toISOString() }],
+      }));
+      const overlapCmpHealth = analyzeCountryRoutingHealth('IR', overlapCmp, { resolution: '1h' })!;
+      const overlapExpHealth = analyzeCountryRoutingHealth('IR', overlapExp, { resolution: '1h' })!;
+      expect(overlapCmpHealth.baselineV4Prefixes).toBe(935);
+      expect(overlapCmpHealth.prefixDropPct).toBe(7);
+      expect(overlapCmpHealth.isAnomaly).toBe(false);
+      expect(overlapExpHealth.baselineV4Prefixes).toBe(935);
+      expect(overlapExpHealth.prefixDropPct).toBe(7);
+      expect(overlapExpHealth.isAnomaly).toBe(false);
+
+      const jitterSpanStats = [
+        {
+          v4_prefixes_ris: 1000,
+          asns_ris: 100,
+          timeline: [{ starttime: new Date(baseMs).toISOString(), endtime: new Date(baseMs + 60 * 60_000).toISOString() }],
+        },
+        {
+          v4_prefixes_ris: 100,
+          asns_ris: 10,
+          timeline: [{ starttime: new Date(baseMs + 121 * 60_000).toISOString(), endtime: new Date(baseMs + 241 * 60_000).toISOString() }],
+        },
+      ];
+      const jitterSpanHealth = analyzeCountryRoutingHealth('IR', jitterSpanStats)!;
+      expect(jitterSpanHealth.baselineV4Prefixes).toBe(550);
+      expect(jitterSpanHealth.prefixDropPct).toBe(81.8);
+      expect(jitterSpanHealth.isAnomaly).toBe(true);
+      expect(jitterSpanHealth.latestObservedAt).toBe(new Date(baseMs + 241 * 60_000).toISOString());
+
+      for (const jitterMin of [5, 10]) {
+        const jStats = [
+          {
+            v4_prefixes_ris: 100,
+            asns_ris: 10,
+            timeline: [{ starttime: new Date(baseMs).toISOString(), endtime: new Date(baseMs + 3_600_000).toISOString() }],
+          },
+          ...([
+            [2 * 3_600_000 + jitterMin * 60_000, 1000],
+            [3 * 3_600_000, 1000],
+            [4 * 3_600_000, 1000],
+            [5 * 3_600_000, 1000],
+            [6 * 3_600_000, 1000],
+            [7 * 3_600_000, 100],
+          ] as const).map(([offset, v4]) => ({
+            v4_prefixes_ris: v4,
+            asns_ris: Math.round(v4 / 10),
+            timeline: [{ starttime: new Date(baseMs + offset).toISOString(), endtime: new Date(baseMs + offset).toISOString() }],
+          })),
+        ];
+        const jHealth = analyzeCountryRoutingHealth('IR', jStats)!;
+        expect(jHealth.baselineV4Prefixes).toBe(1000);
+        expect(jHealth.prefixDropPct).toBe(90);
+        expect(jHealth.isAnomaly).toBe(true);
+      }
+
+      const singleHourSpan = [
+        {
+          v4_prefixes_ris: 1000,
+          asns_ris: 100,
+          timeline: [{ starttime: new Date(baseMs).toISOString(), endtime: new Date(baseMs + 3_600_000).toISOString() }],
+        },
+      ];
+      expect(analyzeCountryRoutingHealth('IR', singleHourSpan, { minObservedMs: baseMs + 3_600_000 })).toBeNull();
+      expect(analyzeCountryRoutingHealth('IR', singleHourSpan, { minObservedMs: baseMs + 3_600_000, resolution: '1h' })).toBeNull();
       expect(extractNetOpsTargets('Internet outage cost 50 million U.S. dollars', []).countryCodes).toEqual([]);
     });
   });

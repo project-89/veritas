@@ -625,6 +625,8 @@ const DISRUPTION_SYNONYM_NOUNS = new Set([
   'interruptions',
   'failure',
   'failures',
+  'loss',
+  'losses',
 ]);
 
 const COMPLEMENT_FINITE_AUX_VERBS = new Set([
@@ -662,6 +664,13 @@ const DISRUPTION_PREDICATE_TOKENS = new Set([
   'suspended',
   'halted',
   'terminated',
+  'affected',
+  'impacted',
+  'hit',
+  'impaired',
+  'restricted',
+  'throttled',
+  'curtailed',
 ]);
 
 const INITIALISM_DENIAL_OR_EPISTEMIC_VERBS = new Set([
@@ -761,16 +770,32 @@ const INITIALISM_DENIAL_OR_EPISTEMIC_VERBS = new Set([
   'established',
 ]);
 
-const INITIALISM_LOCATIVE_OR_AGENTIVE_PREPOSITIONS = new Set([
+const INITIALISM_SPATIAL_LOCATIVE_PREPOSITIONS = new Set([
   'in',
   'across',
   'within',
   'outside',
   'inside',
   'throughout',
-  'from',
-  'by',
   'near',
+]);
+
+const INITIALISM_GEOGRAPHIC_IMPACT_VERBS = new Set([
+  'affect',
+  'affected',
+  'affects',
+  'reach',
+  'reached',
+  'reaches',
+  'impact',
+  'impacted',
+  'impacts',
+  'spare',
+  'spared',
+  'spares',
+  'bypass',
+  'bypassed',
+  'bypasses',
 ]);
 
 const HEADLINE_UNRELATED_SUBJECT_TOKENS = new Set([
@@ -970,18 +995,25 @@ const EXPLICIT_VERDICT_LABEL_PREFIX_RE =
   /^(?:(?:our|the|fact[\s-]*check)\s+)?(?:verdict|status|rating|assessment|finding|fact[\s-]*check|claim|report)\s*[:\u2014\u2013-]\s*/i;
 const VERDICT_DEGREE_PREFIX_SOURCE =
   '(?:(?:mostly|largely|partly|partially|completely|wholly|entirely|totally|patently|demonstrably|categorically|flatly)\\s+)?';
+const VERDICT_TAIL_SOURCE = '(?:\\s*(?:[.!,;:\\u2014\\u2013(].*)|\\s+[\\u2014\\u2013-].*|\\s+by\\b.*)?';
 const VERDICT_NEGATED_TRUTH_SOURCE =
-  '(?:not|never)\\s+(?:(?:at\\s+all|really|actually|even|remotely|wholly|entirely|completely|yet|officially|independently)\\s+)?(?:true|accurate|correct|verified|confirmed|real|valid|factual|substantiated|corroborated|proven|proved)(?:\\s*(?:[.!,;:\\u2014\\u2013(-].*)?)?';
+  `(?:not|never)\\s+(?:(?:at\\s+all|really|actually|even|remotely|wholly|entirely|completely|yet|officially|independently)\\s+)?(?:true|accurate|correct|verified|confirmed|real|valid|factual|substantiated|corroborated|proven|proved)${VERDICT_TAIL_SOURCE}`;
 const PURE_VERDICT_ADJ_SOURCE =
   '(?:false|untrue|incorrect|inaccurate|unfounded|baseless|fabricated|hoax|falsehood|misleading|unlikely|unverified|unconfirmed|debunked)';
 const VERDICT_PARTICIPLE_SOURCE = '(?:denied|disputed|refuted|rejected|dismissed|retracted)';
+const VERDICT_COPULA_PREFIX_SOURCE =
+  '(?:(?:(?:this|the|that)(?:\\s+(?:claim|report|rumor|rumour|allegation|story|post|statement))?|it)\\s+(?:is|was|remains?|proved|proven)\\s+)';
+const PARTICIPLE_ATTRIBUTION_TAIL_SOURCE =
+  '(?:[.!]|\\s+by\\b.*|,\\s*(?:according\\s+to\\b|(?:officials|authorities|government|ministry|spokesperson|experts|analysts|monitors|reuters|ap|afp|police|military)\\s+(?:say|says|said|confirmed|stated|told|reported)\\b|said\\s+(?:officials|authorities|the|a)\\b).*)?';
 const STANDALONE_VERDICT_LINE_RE = new RegExp(
   `^(?:` +
-    `(?:(?:our|the|fact[\\s-]*check)\\s+)?(?:verdict|status|rating|assessment|finding|fact[\\s-]*check|claim|report)\\s*[:\\u2014\\u2013-]\\s*(?:${VERDICT_NEGATED_TRUTH_SOURCE}|${VERDICT_DEGREE_PREFIX_SOURCE}(?:${PURE_VERDICT_ADJ_SOURCE}|${VERDICT_PARTICIPLE_SOURCE})(?:\\s*(?:[.!,;:\\u2014\\u2013(-].*|by\\b.*))?)` +
+    `(?:(?:our|the|fact[\\s-]*check)\\s+)?(?:verdict|status|rating|assessment|finding|fact[\\s-]*check|claim|report)\\s*[:\\u2014\\u2013-]\\s*${VERDICT_COPULA_PREFIX_SOURCE}?(?:${VERDICT_NEGATED_TRUTH_SOURCE}|${VERDICT_DEGREE_PREFIX_SOURCE}(?:${PURE_VERDICT_ADJ_SOURCE}|${VERDICT_PARTICIPLE_SOURCE})${VERDICT_TAIL_SOURCE})` +
     `|` +
-    `(?:(?:this|the|that)\\s+(?:claim|report|rumor|rumour|allegation|story|post|statement)\\s+(?:is|was|remains?|proved|proven)\\s+)?(?:${VERDICT_NEGATED_TRUTH_SOURCE}|${VERDICT_DEGREE_PREFIX_SOURCE}${PURE_VERDICT_ADJ_SOURCE}(?:\\s*(?:[.!,;:\\u2014\\u2013(-].*|by\\b.*))?)` +
+    `${VERDICT_COPULA_PREFIX_SOURCE}(?:${VERDICT_NEGATED_TRUTH_SOURCE}|${VERDICT_DEGREE_PREFIX_SOURCE}(?:${PURE_VERDICT_ADJ_SOURCE}|${VERDICT_PARTICIPLE_SOURCE})${VERDICT_TAIL_SOURCE})` +
     `|` +
-    `${VERDICT_PARTICIPLE_SOURCE}(?:[.!]|\\s+by\\b.*)?` +
+    `(?:${VERDICT_NEGATED_TRUTH_SOURCE}|${VERDICT_DEGREE_PREFIX_SOURCE}${PURE_VERDICT_ADJ_SOURCE}${VERDICT_TAIL_SOURCE})` +
+    `|` +
+    `${VERDICT_PARTICIPLE_SOURCE}${PARTICIPLE_ATTRIBUTION_TAIL_SOURCE}` +
     `)$`,
   'i',
 );
@@ -1265,8 +1297,12 @@ const NON_REFUTING_DENIAL_OBJECTS = new Set([
   'wrongdoing',
   'intent',
   'malice',
-  'sabotage',
   'foul',
+  'cause',
+  'motive',
+  'role',
+  'hand',
+  'part',
   'entry',
   'visa',
   'visas',
@@ -1278,33 +1314,81 @@ const NON_REFUTING_DENIAL_OBJECTS = new Set([
   'asylum',
   'aid',
   'help',
-  'funding',
   'permission',
   'authorization',
   'approval',
-  'cause',
-  'motive',
   'cyberattack',
   'cyberattacks',
-  'hack',
-  'hacking',
-  'breach',
-  'tampering',
-  'interference',
-  'collusion',
-  'misconduct',
-  'ammunition',
-  'weapons',
-  'force',
-  'bribery',
-  'corruption',
-  'fraud',
-  'conspiracy',
-  'espionage',
-  'terrorism',
-  'role',
-  'hand',
-  'part',
+]);
+
+const HOSTILE_ACT_FAMILY_RE = /^(?:attack|hack|cyber|breach|strik|struck)/;
+
+const ACTION_OBJECT_SKIP = new Set([
+  ...NON_REFUTING_DENIAL_OBJECT_SKIP,
+  'us',
+  'u.s',
+  'u.s.',
+  'foreign',
+  'western',
+  'international',
+  'un',
+  'eu',
+  'new',
+  'fresh',
+  'further',
+  'additional',
+  'economic',
+  'diplomatic',
+]);
+
+const NON_REFUTING_ACTION_OBJECTS = new Set([
+  'criticism',
+  'sanctions',
+  'sanction',
+  'demands',
+  'demand',
+  'calls',
+  'call',
+  'appeals',
+  'appeal',
+  'proposals',
+  'proposal',
+  'talks',
+  'offers',
+  'offer',
+  'pressure',
+  'resolutions',
+  'resolution',
+  'measures',
+  'measure',
+  'conditions',
+  'terms',
+  'ultimatum',
+  'ultimatums',
+  'condemnation',
+  'censure',
+  'rebuke',
+  'complaints',
+  'complaint',
+  'protests',
+  'protest',
+  'objections',
+  'objection',
+  'petitions',
+  'petition',
+  'motions',
+  'motion',
+  'lawsuit',
+  'lawsuits',
+  'ceasefire',
+  'truce',
+  'deal',
+  'treaty',
+  'agreement',
+  'accord',
+  'draft',
+  'bill',
+  'amendment',
 ]);
 
 const POST_DELIM_WEAK_NEGATORS = new Set([
@@ -2259,14 +2343,16 @@ Rules:
     for (const item of result.evidence.supporting) {
       const matched = this.checkAndLogGrounding(item, 'supporting', sentSnippets);
       if (!matched) continue;
-      const { url: _ignored, ...rest } = item;
+      const rest: EvidenceItem = { ...item };
+      delete rest.url;
       groundedSupporting.push(matched.url ? { ...rest, url: matched.url } : rest);
     }
     const groundedContradicting: EvidenceItem[] = [];
     for (const item of result.evidence.contradicting) {
       const matched = this.checkAndLogGrounding(item, 'contradicting', sentSnippets);
       if (!matched) continue;
-      const { url: _ignored, ...rest } = item;
+      const rest: EvidenceItem = { ...item };
+      delete rest.url;
       groundedContradicting.push(matched.url ? { ...rest, url: matched.url } : rest);
     }
 
@@ -2840,14 +2926,19 @@ Rules:
                   }
                 }
               }
-              const isLocativeOrAgentivePrep =
+              const isSpatialLocativePrep =
                 !hasNegationOrEpistemicOpening &&
-                (INITIALISM_LOCATIVE_OR_AGENTIVE_PREPOSITIONS.has(prev1 ?? '') ||
+                (INITIALISM_SPATIAL_LOCATIVE_PREPOSITIONS.has(prev1 ?? '') ||
                   (prev1 === 'the' &&
-                    INITIALISM_LOCATIVE_OR_AGENTIVE_PREPOSITIONS.has(prev2 ?? '')));
+                    INITIALISM_SPATIAL_LOCATIVE_PREPOSITIONS.has(prev2 ?? '')));
+              const hasGeographicImpactVerb =
+                !hasNegationOrEpistemicOpening &&
+                clauseTokens.some((t) => INITIALISM_GEOGRAPHIC_IMPACT_VERBS.has(t));
               if (hasNegationOrEpistemicOpening) {
                 isInitialismContinuation = true;
-              } else if (hasCompleteMainPredicate && isLocativeOrAgentivePrep) {
+              } else if (hasCompleteMainPredicate && isSpatialLocativePrep) {
+                isInitialismContinuation = false;
+              } else if (hasGeographicImpactVerb && prev1 === 'the') {
                 isInitialismContinuation = false;
               } else if (
                 (isEndPrepPhrase || (hasCompleteMainPredicate && prev1 === 'the')) &&
@@ -3016,18 +3107,43 @@ Rules:
             'officially',
             'independently',
           ]);
-          let subjectTok: string | undefined;
+          const headPreps = new Set([
+            'of',
+            'by',
+            'from',
+            'in',
+            'on',
+            'at',
+            'for',
+            'about',
+            'with',
+            'over',
+            'after',
+            'during',
+            'regarding',
+          ]);
+          const prefixTokens: string[] = [];
           for (let pi = negIdx - 1; pi >= 0; pi--) {
             const pt = snippetTokens[pi]!;
             if (pt.sentenceIdx !== sentenceIdx) break;
             if (/[,:;\u2014]/.test(normalizedText.slice(pt.end, snippetTokens[pi + 1]!.start))) {
               break;
             }
-            if (subjSkip.has(pt.value)) continue;
-            subjectTok = pt.value;
-            break;
+            prefixTokens.push(pt.value);
           }
-          if (subjectTok && HEADLINE_UNRELATED_SUBJECT_TOKENS.has(subjectTok)) {
+          prefixTokens.reverse();
+          const firstPrepIdx = prefixTokens.findIndex((t) => headPreps.has(t));
+          const headTokens = firstPrepIdx === -1 ? prefixTokens : prefixTokens.slice(0, firstPrepIdx);
+          while (headTokens.length > 0 && subjSkip.has(headTokens[headTokens.length - 1]!)) {
+            headTokens.pop();
+          }
+          if (headTokens.some((t) => EPISTEMIC_CLAIM_NOUNS.has(t))) {
+            return true;
+          }
+          if (
+            headTokens.length > 0 &&
+            HEADLINE_UNRELATED_SUBJECT_TOKENS.has(headTokens[headTokens.length - 1]!)
+          ) {
             return false;
           }
         }
@@ -3061,6 +3177,7 @@ Rules:
     let p = startIdx - 1;
     let steps = 0;
     let sawAnd = false;
+    let closestAndIdx = -1;
     let sawEpistemicBeforeAnd = false;
     let sawThatAfterAnd = false;
     while (p >= 0 && steps < 10) {
@@ -3120,6 +3237,7 @@ Rules:
       if (CLAUSE_BREAK_TOKENS.has(evalTok.value)) break;
       if (evalTok.value === 'and') {
         sawAnd = true;
+        if (closestAndIdx === -1) closestAndIdx = evalIdx;
       } else if (!sawAnd && evalTok.value === 'that') {
         const beforeThat = evalIdx > 0 ? snippetTokens[evalIdx - 1] : undefined;
         const beforeBeforeThat = evalIdx > 1 ? snippetTokens[evalIdx - 2] : undefined;
@@ -3153,7 +3271,7 @@ Rules:
           !this.isAffirmativeNegationIdiom(evalTok.value, snippetTokens[evalIdx + 1]?.value) &&
           !(
             ACTION_REJECTION_VERBS.has(evalTok.value) &&
-            snippetTokens[evalIdx + 1]?.value !== 'and' &&
+            closestAndIdx > evalIdx + 1 &&
             sawAnd &&
             !sawEpistemicBeforeAnd &&
             !sawThatAfterAnd
@@ -3223,10 +3341,27 @@ Rules:
     const stemOverlapsCited = (word: string): boolean => {
       if (!citedContentTokens || citedContentTokens.size === 0) return false;
       if (citedContentTokens.has(word)) return true;
-      if (word.length < 5) return false;
-      const stem = word.slice(0, 5);
+      if (word.length < 4) return false;
+      const stem = word.slice(0, 4);
       for (const ct of citedContentTokens) {
-        if (ct.length >= 5 && ct.slice(0, 5) === stem) return true;
+        if (ct.length >= 4 && ct.slice(0, 4) === stem) return true;
+      }
+      return false;
+    };
+
+    const hasSubsequentContrastDenial = (fromIdx: number): boolean => {
+      const limit = Math.min(snippetTokens.length - 1, fromIdx + 12);
+      for (let scan = fromIdx + 1; scan <= limit; scan++) {
+        const st = snippetTokens[scan]!;
+        if (st.sentenceIdx !== last.sentenceIdx) break;
+        if (st.value === 'but' || st.value === 'yet') {
+          return this.hasTrailingTruncation(
+            normalizedText,
+            snippetTokens,
+            scan - 1,
+            citedContentTokens,
+          );
+        }
       }
       return false;
     };
@@ -3234,12 +3369,23 @@ Rules:
     // Fail-closed transitive denial classifier: defaults to `true` (denial refutes the cited clause)
     // and returns `false` only for positively identified unrelated objects/gerunds/non-disruption access.
     const doesTransitiveDenialRefuteClause = (verbIdx: number): boolean => {
+      const isActionRejectionVerb = ACTION_REJECTION_VERBS.has(snippetTokens[verbIdx]!.value);
       for (let k = 1; k <= 4; k++) {
         const objTok = snippetTokens[verbIdx + k];
         if (!objTok || objTok.sentenceIdx !== last.sentenceIdx) break;
         const gap = normalizedText.slice(snippetTokens[verbIdx + k - 1]!.end, objTok.start);
         if (/[,:;\u2014]/.test(gap)) break;
-        if (NON_REFUTING_DENIAL_OBJECTS.has(objTok.value)) {
+        const isExemptObject =
+          NON_REFUTING_DENIAL_OBJECTS.has(objTok.value) ||
+          (isActionRejectionVerb && NON_REFUTING_ACTION_OBJECTS.has(objTok.value));
+        if (isExemptObject) {
+          if (
+            (objTok.value === 'cyberattack' || objTok.value === 'cyberattacks') &&
+            citedContentTokens &&
+            [...citedContentTokens].some((ct) => HOSTILE_ACT_FAMILY_RE.test(ct))
+          ) {
+            return true;
+          }
           for (let j = 1; j <= k; j++) {
             if (stemOverlapsCited(snippetTokens[verbIdx + j]!.value)) return true;
           }
@@ -3313,7 +3459,12 @@ Rules:
           }
           return false;
         }
-        if (NON_REFUTING_DENIAL_OBJECT_SKIP.has(objTok.value)) continue;
+        if (
+          NON_REFUTING_DENIAL_OBJECT_SKIP.has(objTok.value) ||
+          (isActionRejectionVerb && ACTION_OBJECT_SKIP.has(objTok.value))
+        ) {
+          continue;
+        }
         break;
       }
       return true;
@@ -3355,7 +3506,7 @@ Rules:
       !this.isAffirmativeNegationIdiom(after.value, snippetTokens[endIdx + 2]?.value)
     ) {
       if (POST_DENIAL_VERB_TOKENS.has(after.value) && !doesTransitiveDenialRefuteClause(endIdx + 1)) {
-        return false;
+        return hasSubsequentContrastDenial(endIdx + 1);
       }
       if (!POST_DELIM_WEAK_NEGATORS.has(after.value)) return true;
       return isWeakNegatorDenial(endIdx + 1);
@@ -3445,7 +3596,7 @@ Rules:
           continue;
         }
         if (POST_DENIAL_VERB_TOKENS.has(tok.value) && !doesTransitiveDenialRefuteClause(endIdx + step)) {
-          return false;
+          return hasSubsequentContrastDenial(endIdx + step);
         }
         if ((afterClauseDelim || sawContrastBridge || afterLabelColon) && POST_DELIM_WEAK_NEGATORS.has(tok.value)) {
           return isWeakNegatorDenial(endIdx + step);
@@ -3874,7 +4025,7 @@ Rules:
         const hasAsnContextBefore =
           /^\s*$/.test(before) ||
           /[:([,/\-\u2013\u2014]\s*$/.test(before) ||
-          /\b(?:bgp|rpki|asn|autonomous\s+system|peering|transit|routing|prefixes?|network|isp)\s*$/i.test(
+          /\b(?:bgp|rpki|asn|autonomous\s+system|peering|transit|routing|prefixes?|network|isp|lookup|origin|overview|outages?|health|reports?|data|telemetry|status|upstream|downstream|provider|owner|holder|announced|unannounced)\s*$/i.test(
             before,
           ) ||
           knownProviders.some((kp) => kp && beforeTrimmed.endsWith(kp.toLowerCase())) ||

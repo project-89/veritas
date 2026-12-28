@@ -6648,6 +6648,96 @@ describe('ClaimVerificationService', () => {
         });
         expect((await svc.verifySingleClaim(makeClaim({ claim: `Case 37c accept #${idx}` }))).status).toBe('verified');
       }
+
+      // Case 38 (R25 — Codex R24 P1-1, P1-2, P2-5; Claude R24 P1-1, P2-1..P2-3).
+      // 38a: Rejections — copula/refuted/attributed verdict lines, contrast denial after unrelated denial,
+      // hostile-act & funding/service-loss denials, Claim-subject headline, and U.S. agentive "by" split guard.
+      for (const [idx, [snippet, cited]] of ([
+        ['Iran lost connectivity.\nVerdict: This claim is false.', 'Iran lost connectivity'],
+        ['Iran lost connectivity.\nThis claim was refuted.', 'Iran lost connectivity'],
+        ['Iran lost connectivity.\nDenied, according to officials.', 'Iran lost connectivity'],
+        ['Iran lost connectivity\nThis is false', 'Iran lost connectivity'],
+        ['Iran lost connectivity, the government denied responsibility but disputed the outage', 'Iran lost connectivity'],
+        ['Iran hacked the bank, officials denied the hack', 'Iran hacked the bank'],
+        ['Iran launched a cyberattack, but officials denied the hack', 'Iran launched a cyberattack'],
+        ['Iran attacked the bank, officials denied any cyberattack', 'Iran attacked the bank'],
+        ['Iran funded the rebels, officials denied any funding', 'Iran funded the rebels'],
+        ['Iran lost connectivity, officials denied any service loss', 'Iran lost connectivity'],
+        ['Iran lost connectivity, officials denied service was affected', 'Iran lost connectivity'],
+        ['Claim by unnamed sources not confirmed: Iran lost connectivity', 'Iran lost connectivity'],
+        ['No missiles were launched by the U.S. Navy at Iran', 'Navy at Iran'],
+      ] as const).entries()) {
+        const svc = new ClaimVerificationService(makeConfigService('test-key'), undefined, undefined, [
+          makeSingleAdapter('Observer', snippet),
+        ]);
+        const cap: { calls?: number } = {};
+        installMockLlm(
+          svc,
+          {
+            status: 'verified',
+            confidence: 0.9,
+            supporting: [{ source: 'Observer', excerpt: cited, credibility: 'high' }],
+            contradicting: [],
+            reasoning: `Case 38a reject #${idx}`,
+            caveats: [],
+          },
+          cap,
+        );
+        expect((await svc.verifySingleClaim(makeClaim({ claim: `Case 38a reject #${idx}` }))).status).toBe('unverified');
+        expect(cap.calls).toBe(1);
+      }
+
+      // 38b: Acceptances — geographic-impact U.S. split, head-subject unrelated headlines,
+      // unrelated action-rejection objects, coordinated rejection verbs before second "and", and hyphenated compound.
+      for (const [idx, [snippet, cited]] of ([
+        ['The blackout did not reach the U.S. Monitors confirmed Iran lost connectivity', 'Monitors confirmed Iran lost connectivity'],
+        ['Cause of outage not confirmed: Iran lost connectivity', 'Iran lost connectivity'],
+        ['Number of victims not verified: Iran lost connectivity', 'Iran lost connectivity'],
+        ['Iran lost connectivity, officials rejected US criticism', 'Iran lost connectivity'],
+        ['Iran lost connectivity but officials rejected sanctions', 'Iran lost connectivity'],
+        ['Tehran rejected and condemned the resolution and Iran lost connectivity', 'Iran lost connectivity'],
+        ['Iran lost connectivity\nFalse-flag operation alleged in Syria', 'Iran lost connectivity'],
+      ] as const).entries()) {
+        const svc = new ClaimVerificationService(makeConfigService('test-key'), undefined, undefined, [
+          makeSingleAdapter('Observer', snippet),
+        ]);
+        installMockLlm(svc, {
+          status: 'verified',
+          confidence: 0.9,
+          supporting: [{ source: 'Observer', excerpt: cited, credibility: 'high' }],
+          contradicting: [],
+          reasoning: `Case 38b accept #${idx}`,
+          caveats: [],
+        });
+        expect((await svc.verifySingleClaim(makeClaim({ claim: `Case 38b accept #${idx}` }))).status).toBe('verified');
+      }
+
+      // 38c: Adjacent NetOps noun cues before lowercase "as <digits>" URL labels.
+      for (const [idx, [itemUrl, excerpt]] of ([
+        ['[RIPEstat lookup as 64500 shows changes](https://stat.ripe.net/AS13335)', 'AS13335 routing report.'],
+        ['[RIPEstat origin as 15169 google](https://stat.ripe.net/AS13335)', 'AS13335 routing report.'],
+        ['[RIPEstat overview as 15169 google llc](https://stat.ripe.net/AS13335)', 'AS13335 routing report.'],
+        ['[RIPEstat outage as 15169 shows routing changes](https://stat.ripe.net/AS13335)', 'AS13335 routing report.'],
+      ] as const).entries()) {
+        const svc = new ClaimVerificationService(makeConfigService('test-key'), undefined, undefined, [
+          makeSingleAdapter('RIPEstat: AS13335', excerpt, 'https://stat.ripe.net/AS13335'),
+        ]);
+        const cap: { calls?: number } = {};
+        installMockLlm(
+          svc,
+          {
+            status: 'verified',
+            confidence: 0.9,
+            supporting: [{ source: 'RIPEstat: AS13335', url: itemUrl, excerpt, credibility: 'high' }],
+            contradicting: [],
+            reasoning: `Case 38c reject #${idx}`,
+            caveats: [],
+          },
+          cap,
+        );
+        expect((await svc.verifySingleClaim(makeClaim({ claim: `Case 38c reject #${idx}` }))).status).toBe('unverified');
+        expect(cap.calls).toBe(1);
+      }
     });
   });
 });

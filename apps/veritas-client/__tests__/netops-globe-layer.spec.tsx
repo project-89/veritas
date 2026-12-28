@@ -243,7 +243,6 @@ describe('VF-07 NetOpsGlobeLayer', () => {
 
     let apiMod!: typeof import('../lib/api');
     jest.isolateModules(() => {
-      // eslint-disable-next-line @typescript-eslint/no-require-imports
       apiMod = require('../lib/api') as typeof import('../lib/api');
     });
 
