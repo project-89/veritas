@@ -5136,6 +5136,109 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
       expect(offGridLatestHealth.latestV4Prefixes).toBe(100);
       expect(offGridLatestHealth.baselineV4Prefixes).toBe(1000);
       expect(offGridLatestHealth.isAnomaly).toBe(true);
+
+      // Round 29: mixed short spans in sparse hourly (Codex P1-2), jittered 8h/12h compressed spans (Codex P1-3),
+      // slightly short spans losing last sample (Claude P1-2), sparse non-hourly 30m/2h (Claude P2-1),
+      // and slightly shifted republished span overlap subtraction (Claude P2-2).
+      for (const durMin of [1, 5, 10] as const) {
+        const mixedSparseStats = [
+          { v4_prefixes_ris: 1000, asns_ris: 100, timeline: [{ starttime: new Date(baseMs).toISOString(), endtime: new Date(baseMs + 180 * 60_000).toISOString() }] },
+          { v4_prefixes_ris: 100, asns_ris: 10, timeline: [{ starttime: new Date(baseMs + 600 * 60_000).toISOString(), endtime: new Date(baseMs + (600 + durMin) * 60_000).toISOString() }] },
+          ...([1080, 1501, 1980] as const).map((m) => ({
+            v4_prefixes_ris: 100,
+            asns_ris: 10,
+            timeline: [{ starttime: new Date(baseMs + m * 60_000).toISOString(), endtime: new Date(baseMs + m * 60_000).toISOString() }],
+          })),
+        ];
+        const mh = analyzeCountryRoutingHealth('IR', mixedSparseStats)!;
+        expect(mh.baselineV4Prefixes).toBe(1000);
+        expect(mh.prefixDropPct).toBe(90);
+        expect(mh.isAnomaly).toBe(true);
+      }
+
+      for (const hStep of [8, 12] as const) {
+        const compJitterStats = [
+          { v4_prefixes_ris: 1000, asns_ris: 100, timeline: [{ starttime: new Date(baseMs).toISOString(), endtime: new Date(baseMs + (hStep - 1) * 3_600_000).toISOString() }] },
+          ...([2, 3, 4, 5] as const).map((k) => ({
+            v4_prefixes_ris: 100,
+            asns_ris: 10,
+            timeline: [{ starttime: new Date(baseMs + k * hStep * 3_600_000).toISOString(), endtime: new Date(baseMs + k * hStep * 3_600_000).toISOString() }],
+          })),
+        ];
+        const ch = analyzeCountryRoutingHealth('IR', compJitterStats)!;
+        expect(ch.baselineV4Prefixes).toBe(100);
+        expect(ch.prefixDropPct).toBe(0);
+        expect(ch.isAnomaly).toBe(false);
+      }
+
+      const shortHourlyStats = [
+        { v4_prefixes_ris: 1000, asns_ris: 100, timeline: [{ starttime: new Date(baseMs).toISOString(), endtime: new Date(baseMs + 179 * 60_000).toISOString() }] },
+        ...([4, 5, 6, 7, 8] as const).map((h) => ({
+          v4_prefixes_ris: 100,
+          asns_ris: 10,
+          timeline: [{ starttime: new Date(baseMs + h * 3_600_000).toISOString(), endtime: new Date(baseMs + h * 3_600_000).toISOString() }],
+        })),
+      ];
+      for (const opts of [{}, { resolution: '1h' }]) {
+        const sh = analyzeCountryRoutingHealth('IR', shortHourlyStats, opts)!;
+        expect(sh.baselineV4Prefixes).toBe(550);
+        expect(sh.prefixDropPct).toBe(81.8);
+        expect(sh.isAnomaly).toBe(true);
+      }
+
+      for (const [hStep, spanH, res] of [
+        [8, 15, '8h'],
+        [12, 23, '12h'],
+        [24, 47, '1d'],
+      ] as const) {
+        const shortMultiStats = [
+          { v4_prefixes_ris: 1000, asns_ris: 100, timeline: [{ starttime: new Date(baseMs).toISOString(), endtime: new Date(baseMs + spanH * 3_600_000).toISOString() }] },
+          ...([3, 4, 5, 6] as const).map((k) => ({
+            v4_prefixes_ris: 100,
+            asns_ris: 10,
+            timeline: [{ starttime: new Date(baseMs + k * hStep * 3_600_000).toISOString(), endtime: new Date(baseMs + k * hStep * 3_600_000).toISOString() }],
+          })),
+        ];
+        for (const opts of [{}, { resolution: res }]) {
+          const sm = analyzeCountryRoutingHealth('IR', shortMultiStats, opts)!;
+          expect(sm.isAnomaly).toBe(true);
+        }
+      }
+
+      const sparse30mStats = [
+        { v4_prefixes_ris: 1000, asns_ris: 100, timeline: [{ starttime: new Date(baseMs).toISOString(), endtime: new Date(baseMs + 150 * 60_000).toISOString() }] },
+        { v4_prefixes_ris: 100, asns_ris: 10, timeline: [{ starttime: new Date(baseMs + 330 * 60_000).toISOString(), endtime: new Date(baseMs + 360 * 60_000).toISOString() }] },
+        { v4_prefixes_ris: 100, asns_ris: 10, timeline: [{ starttime: new Date(baseMs + 540 * 60_000).toISOString(), endtime: new Date(baseMs + 540 * 60_000).toISOString() }] },
+        { v4_prefixes_ris: 100, asns_ris: 10, timeline: [{ starttime: new Date(baseMs + 720 * 60_000).toISOString(), endtime: new Date(baseMs + 720 * 60_000).toISOString() }] },
+      ];
+      const s30 = analyzeCountryRoutingHealth('IR', sparse30mStats)!;
+      expect(s30.baselineV4Prefixes).toBe(1000);
+      expect(s30.prefixDropPct).toBe(90);
+      expect(s30.isAnomaly).toBe(true);
+
+      const sparse2hStats = [
+        { v4_prefixes_ris: 1000, asns_ris: 100, timeline: [{ starttime: new Date(baseMs).toISOString(), endtime: new Date(baseMs + 12 * 3_600_000).toISOString() }] },
+        { v4_prefixes_ris: 100, asns_ris: 10, timeline: [{ starttime: new Date(baseMs + 18 * 3_600_000).toISOString(), endtime: new Date(baseMs + 20 * 3_600_000).toISOString() }] },
+        ...([28, 36, 44] as const).map((h) => ({
+          v4_prefixes_ris: 100,
+          asns_ris: 10,
+          timeline: [{ starttime: new Date(baseMs + h * 3_600_000).toISOString(), endtime: new Date(baseMs + h * 3_600_000).toISOString() }],
+        })),
+      ];
+      const s2h = analyzeCountryRoutingHealth('IR', sparse2hStats)!;
+      expect(s2h.baselineV4Prefixes).toBe(1000);
+      expect(s2h.prefixDropPct).toBe(90);
+      expect(s2h.isAnomaly).toBe(true);
+
+      const shiftedRepublishStats = [
+        { v4_prefixes_ris: 1000, asns_ris: 100, timeline: [{ starttime: new Date(baseMs).toISOString(), endtime: new Date(baseMs + 600 * 60_000).toISOString() }] },
+        { v4_prefixes_ris: 100, asns_ris: 10, timeline: [{ starttime: new Date(baseMs + 1 * 60_000).toISOString(), endtime: new Date(baseMs + 601 * 60_000).toISOString() }] },
+        { v4_prefixes_ris: 100, asns_ris: 10, timeline: [{ starttime: new Date(baseMs + 660 * 60_000).toISOString(), endtime: new Date(baseMs + 660 * 60_000).toISOString() }] },
+      ];
+      const sr = analyzeCountryRoutingHealth('IR', shiftedRepublishStats, { resolution: '1h' })!;
+      expect(sr.baselineV4Prefixes).toBe(100);
+      expect(sr.prefixDropPct).toBe(0);
+      expect(sr.isAnomaly).toBe(false);
     });
   });
 });

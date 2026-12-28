@@ -6863,6 +6863,204 @@ describe('ClaimVerificationService', () => {
         });
         expect((await svc.verifySingleClaim(makeClaim({ claim: `Case 41e accept IDN #${idx}` }))).status).toBe('verified');
       }
+
+      // Case 42 (R29 — spaced Unicode minus, prefixed currency & caret signs, IPv6 trailing period,
+      // autolink brackets vs operator truncation, structured Label: refinements, secondary ASN lists,
+      // headline prose controls, IDNA dot variants, Indic combining-mark TLDs, ellipsis, and initials).
+      for (const [idx, [snippet, cited]] of ([
+        ['AS13335 delta \u2212 5%', 'AS13335 delta 5%'],
+        ['AS13335 delta \u2212 5%', 'AS13335 delta + 5%'],
+        ['Prefix change \u2212 12.5% overnight', 'Prefix change 12.5% overnight'],
+        ['US$\u22125 million', 'US$+5 million'],
+        ['-US$5 million', '+US$5 million'],
+        ['1x10^-5', '1x10^5'],
+        ['AS13335 target = <https://example.com>', 'AS13335 target ='],
+        ['loss = <https://x.com/a> now', 'loss ='],
+        ['AS13335 outage\nAS15169:0% loss', 'AS13335 outage AS15169'],
+        ['Countries offline: Iran\nIraq:0% loss', 'Countries offline: Iran Iraq'],
+        ['Countries offline: Iran\nIraq:"online"', 'Countries offline: Iran Iraq'],
+        ['Countries offline: Iran\n**Iraq:** online', 'Countries offline: Iran Iraq'],
+        ['Withdrawn: 2001:db8::/32\n2001:db9::/32: announced', 'Withdrawn: 2001:db8::/32 2001:db9::/32'],
+      ] as const).entries()) {
+        const svc = new ClaimVerificationService(makeConfigService('test-key'), undefined, undefined, [
+          makeSingleAdapter('Observer', snippet),
+        ]);
+        const cap: { calls?: number } = {};
+        installMockLlm(
+          svc,
+          {
+            status: 'verified',
+            confidence: 0.9,
+            supporting: [{ source: 'Observer', excerpt: cited, credibility: 'high' }],
+            contradicting: [],
+            reasoning: `Case 42a reject #${idx}`,
+            caveats: [],
+          },
+          cap,
+        );
+        expect((await svc.verifySingleClaim(makeClaim({ claim: `Case 42a reject #${idx}` }))).status).toBe('unverified');
+        expect(cap.calls).toBe(1);
+      }
+
+      for (const [idx, [snippet, cited]] of ([
+        ['AS13335 delta \u2212 5%', 'AS13335 delta -5%'],
+        ['AS13335 delta \u2212 5%', 'AS13335 delta \u22125%'],
+        ['US$\u22125 million', 'US$\u22125 million'],
+        ['1x10^-5', '1x10^-5'],
+        ['Traffic lost to 2606:4700::1. Later restored.', 'Traffic lost to 2606:4700::1'],
+        ['Report confirmed <https://example.com> by RIPE', 'Report confirmed <https://example.com>'],
+        ['Report confirmed <https://example.com> by RIPE', 'Report confirmed'],
+        ['Outages were reported in\nseveral regions: Tehran', 'Outages were reported in\nseveral regions'],
+        ['Outages were reported in\nseveral regions: Tehran', 'Outages were reported in several regions: Tehran'],
+      ] as const).entries()) {
+        const svc = new ClaimVerificationService(makeConfigService('test-key'), undefined, undefined, [
+          makeSingleAdapter('Observer', snippet),
+        ]);
+        installMockLlm(svc, {
+          status: 'verified',
+          confidence: 0.9,
+          supporting: [{ source: 'Observer', excerpt: cited, credibility: 'high' }],
+          contradicting: [],
+          reasoning: `Case 42a accept #${idx}`,
+          caveats: [],
+        });
+        expect((await svc.verifySingleClaim(makeClaim({ claim: `Case 42a accept #${idx}` }))).status).toBe('verified');
+      }
+
+      for (const [idx, [citedSrc, itemUrl]] of ([
+        ['RIPEstat: AS13335, as 15169 prefixes', undefined],
+        ['RIPEstat: AS13335 \u2014 as 15169 routes', undefined],
+        ['RIPEstat: AS13335 - as 15169 prefixes', undefined],
+        ['RIPEstat: as 13335 routes, as 15169 routes', undefined],
+        ['BGP as 15169 prefixes', undefined],
+        ['RIPEstat: AS13335', '[RIPEstat: AS13335, as 15169 prefixes](https://stat.ripe.net/AS13335)'],
+        ['RIPEstat: AS13335', '[RIPEstat: AS13335 \u2014 as 15169 routes](https://stat.ripe.net/AS13335)'],
+        ['RIPEstat: AS13335', '[RIPEstat: as 13335 routes, as 15169 routes](https://stat.ripe.net/AS13335)'],
+      ] as const).entries()) {
+        const svc = new ClaimVerificationService(makeConfigService('test-key'), undefined, undefined, [
+          makeSingleAdapter('RIPEstat: AS13335', '300 visible originating prefixes in RIPE RIS', 'https://stat.ripe.net/AS13335'),
+        ]);
+        const cap: { calls?: number } = {};
+        installMockLlm(
+          svc,
+          {
+            status: 'verified',
+            confidence: 0.9,
+            supporting: [
+              {
+                source: citedSrc,
+                ...(itemUrl ? { url: itemUrl } : {}),
+                excerpt: '300 visible originating prefixes in RIPE RIS',
+                credibility: 'high',
+              },
+            ],
+            contradicting: [],
+            reasoning: `Case 42b reject list ASN #${idx}`,
+            caveats: [],
+          },
+          cap,
+        );
+        expect((await svc.verifySingleClaim(makeClaim({ claim: `Case 42b reject list ASN #${idx}` }))).status).toBe('unverified');
+        expect(cap.calls).toBe(1);
+      }
+
+      for (const [idx, citedSrc] of ([
+        'Iran goes offline, as 40 nations react',
+        'Iran Cut From Global Network As 40 Nations React',
+      ] as const).entries()) {
+        const svc = new ClaimVerificationService(makeConfigService('test-key'), undefined, undefined, [
+          makeSingleAdapter('GDELT: reuters.com', 'Global outage coverage report.', 'https://reuters.com/a'),
+        ]);
+        installMockLlm(svc, {
+          status: 'verified',
+          confidence: 0.9,
+          supporting: [{ source: citedSrc, excerpt: 'Global outage coverage report.', credibility: 'high' }],
+          contradicting: [],
+          reasoning: `Case 42b accept headline #${idx}`,
+          caveats: [],
+        });
+        expect((await svc.verifySingleClaim(makeClaim({ claim: `Case 42b accept headline #${idx}` }))).status).toBe('verified');
+      }
+
+      for (const [idx, [citedSrc, itemUrl]] of ([
+        ['例え。jp', undefined],
+        ['例え．jp', undefined],
+        ['उदाहरण.भारत', undefined],
+        ['lookup of evil.com... summary', undefined],
+        ['Infra Pivot (RDAP Domain): example.com', '[例え。jp](https://rdap.org/domain/example.com)'],
+        ['Infra Pivot (RDAP Domain): example.com', '[例え．jp](https://rdap.org/domain/example.com)'],
+        ['Infra Pivot (RDAP Domain): example.com', '[उदाहरण.भारत](https://rdap.org/domain/example.com)'],
+        ['Infra Pivot (RDAP Domain): example.com', '[lookup of evil.com... summary](https://rdap.org/domain/example.com)'],
+      ] as const).entries()) {
+        const svc = new ClaimVerificationService(makeConfigService('test-key'), undefined, undefined, [
+          makeSingleAdapter('Infra Pivot (RDAP Domain): example.com', 'RDAP lookup summary.', 'https://rdap.org/domain/example.com'),
+        ]);
+        const cap: { calls?: number } = {};
+        installMockLlm(
+          svc,
+          {
+            status: 'verified',
+            confidence: 0.9,
+            supporting: [
+              {
+                source: citedSrc,
+                ...(itemUrl ? { url: itemUrl } : {}),
+                excerpt: 'RDAP lookup summary.',
+                credibility: 'high',
+              },
+            ],
+            contradicting: [],
+            reasoning: `Case 42c reject IDN #${idx}`,
+            caveats: [],
+          },
+          cap,
+        );
+        expect((await svc.verifySingleClaim(makeClaim({ claim: `Case 42c reject IDN #${idx}` }))).status).toBe('unverified');
+        expect(cap.calls).toBe(1);
+      }
+
+      for (const [idx, [citedSrc, itemUrl]] of ([
+        ['Infra Pivot (RDAP Domain): சிங்.இந்தியா', undefined],
+        ['Infra Pivot (RDAP Domain): xn--glcb5i8b.xn--xkc2dl3a5ee0h', '[சிங்.இந்தியா](https://rdap.org/domain/xn--glcb5i8b.xn--xkc2dl3a5ee0h)'],
+      ] as const).entries()) {
+        const svc = new ClaimVerificationService(makeConfigService('test-key'), undefined, undefined, [
+          makeSingleAdapter('Infra Pivot (RDAP Domain): xn--glcb5i8b.xn--xkc2dl3a5ee0h', 'RDAP lookup summary.', 'https://rdap.org/domain/xn--glcb5i8b.xn--xkc2dl3a5ee0h'),
+        ]);
+        installMockLlm(svc, {
+          status: 'verified',
+          confidence: 0.9,
+          supporting: [
+            {
+              source: citedSrc,
+              ...(itemUrl ? { url: itemUrl } : {}),
+              excerpt: 'RDAP lookup summary.',
+              credibility: 'high',
+            },
+          ],
+          contradicting: [],
+          reasoning: `Case 42c accept Indic IDN #${idx}`,
+          caveats: [],
+        });
+        expect((await svc.verifySingleClaim(makeClaim({ claim: `Case 42c accept Indic IDN #${idx}` }))).status).toBe('verified');
+      }
+
+      for (const [idx, itemUrl] of ([
+        '[Д.Медведев заявил](https://tass.ru/a)',
+        '[D.Medvedev spoke](https://tass.ru/a)',
+      ] as const).entries()) {
+        const svc = new ClaimVerificationService(makeConfigService('test-key'), undefined, undefined, [
+          makeSingleAdapter('GDELT: tass.ru', 'Statement released Monday.', 'https://tass.ru/a'),
+        ]);
+        installMockLlm(svc, {
+          status: 'verified',
+          confidence: 0.9,
+          supporting: [{ source: 'GDELT: tass.ru', url: itemUrl, excerpt: 'Statement released Monday.', credibility: 'high' }],
+          contradicting: [],
+          reasoning: `Case 42c accept initial #${idx}`,
+          caveats: [],
+        });
+        expect((await svc.verifySingleClaim(makeClaim({ claim: `Case 42c accept initial #${idx}` }))).status).toBe('verified');
+      }
     });
   });
 });

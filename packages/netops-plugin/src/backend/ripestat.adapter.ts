@@ -375,6 +375,14 @@ export function analyzeCountryRoutingHealth(
   const hasMax = typeof maxObservedMs === 'number' && Number.isFinite(maxObservedMs);
   const anyHasSpan = rawList.some((item) => item.rawEndMs > item.rawStartMs);
   const explicitResMs = parseRipeStatResolutionMs(options.resolution);
+  const stepJitterTolMs = (stepMs: number): number =>
+    stepMs >= 8 * 3_600_000
+      ? Math.min(3_600_000, Math.floor(stepMs * 0.15))
+      : Math.min(5 * 60_000, Math.floor(stepMs * 0.1));
+  const dividesWithinTol = (durMs: number, stepMs: number): boolean => {
+    const tol = stepJitterTolMs(stepMs);
+    return durMs >= stepMs - tol && Math.abs(durMs - Math.round(durMs / stepMs) * stepMs) <= tol;
+  };
   let sampleStepMs = 1;
   if (anyHasSpan || explicitResMs !== null) {
     if (explicitResMs !== null) {
@@ -399,7 +407,6 @@ export function analyzeCountryRoutingHealth(
         sortedInterGaps.length > 0
           ? sortedInterGaps[Math.floor((sortedInterGaps.length - 1) / 2)]!
           : null;
-      const minRawDur = rawDurs.length > 0 ? Math.min(...rawDurs) : null;
       const gcdMinutes = (arr: number[]): number | null => {
         if (arr.length === 0 || !arr.every((d) => d % 60_000 === 0)) return null;
         const gcd = (a: number, b: number): number => {
@@ -419,42 +426,83 @@ export function analyzeCountryRoutingHealth(
         return stepMinutes * 60_000;
       };
       const allGcdMs = gcdMinutes(positiveDeltas);
-      const rawDurGcdMs = gcdMinutes(rawDurs);
+      const significantRawDurs =
+        medianInterGap !== null &&
+        medianInterGap >= 30 * 60_000 &&
+        rawDurs.some((d) => d >= 15 * 60_000)
+          ? rawDurs.filter((d) => d >= 15 * 60_000)
+          : rawDurs;
+      const sigRawDurGcdMs = gcdMinutes(significantRawDurs);
+      const minSigRawDur = significantRawDurs.length > 0 ? Math.min(...significantRawDurs) : null;
       const minInterGap = sortedInterGaps.length > 0 ? sortedInterGaps[0]! : null;
+      const maxInterGap =
+        sortedInterGaps.length > 0 ? sortedInterGaps[sortedInterGaps.length - 1]! : null;
       const maxInferredStepMs = minInterGap === null ? 3_600_000 : 86_400_000;
-      const isLikelyHourlySeries =
-        (minInterGap !== null && minInterGap <= 6 * 3_600_000) ||
-        (minRawDur !== null &&
-          minRawDur <= 12 * 3_600_000 &&
-          medianInterGap !== null &&
-          minRawDur < medianInterGap);
-      const isTrustableGcd = (gcdMs: number | null): gcdMs is number =>
-        gcdMs !== null &&
-        (medianInterGap !== null
-          ? gcdMs >= medianInterGap / 3 || (gcdMs === 3_600_000 && isLikelyHourlySeries)
-          : gcdMs >= 60_000);
-      const roundedHourlyGcdMs = positiveDeltas.every(
-        (d) =>
-          d >= 50 * 60_000 &&
-          Math.abs(d - Math.round(d / 3_600_000) * 3_600_000) <= 10 * 60_000,
-      )
-        ? gcdMinutes(positiveDeltas.map((d) => Math.round(d / 3_600_000) * 3_600_000))
-        : null;
+      const coarseStep =
+        medianInterGap !== null &&
+        significantRawDurs.length > 0 &&
+        significantRawDurs.every((d) => dividesWithinTol(d, medianInterGap))
+          ? medianInterGap
+          : maxInterGap !== null &&
+              significantRawDurs.length > 0 &&
+              significantRawDurs.every((d) => dividesWithinTol(d, maxInterGap)) &&
+              sortedInterGaps.filter((g) => dividesWithinTol(g, maxInterGap)).length >=
+                Math.ceil(sortedInterGaps.length / 2)
+            ? maxInterGap
+            : null;
+      const medianDividesSpans = coarseStep !== null;
+      const hourScaleDeltas = [...significantRawDurs, ...interSpanGaps].filter(
+        (d) => d >= 50 * 60_000,
+      );
+      const roundedHourlyGcdMs =
+        hourScaleDeltas.length > 0 &&
+        hourScaleDeltas.every(
+          (d) => Math.abs(d - Math.round(d / 3_600_000) * 3_600_000) <= 10 * 60_000,
+        )
+          ? gcdMinutes(hourScaleDeltas.map((d) => Math.round(d / 3_600_000) * 3_600_000))
+          : null;
+      const isTrustableGcd = (gcdMs: number | null): gcdMs is number => {
+        if (gcdMs === null) return false;
+        if (medianInterGap === null) return gcdMs >= 60_000;
+        if (gcdMs >= medianInterGap / 3) return true;
+        if (!medianDividesSpans && gcdMs >= 15 * 60_000) return true;
+        if (
+          gcdMs === 3_600_000 &&
+          minInterGap !== null &&
+          minInterGap <= 6 * 3_600_000
+        ) {
+          return true;
+        }
+        return false;
+      };
       if (isTrustableGcd(allGcdMs)) {
         sampleStepMs = Math.max(60_000, Math.min(maxInferredStepMs, allGcdMs));
       } else if (isTrustableGcd(roundedHourlyGcdMs)) {
         sampleStepMs = Math.max(60_000, Math.min(maxInferredStepMs, roundedHourlyGcdMs));
+      } else if (
+        !medianDividesSpans &&
+        sigRawDurGcdMs !== null &&
+        sigRawDurGcdMs >= 15 * 60_000 &&
+        (medianInterGap === null || sigRawDurGcdMs < medianInterGap)
+      ) {
+        sampleStepMs = Math.max(60_000, Math.min(maxInferredStepMs, sigRawDurGcdMs));
       } else {
         let baseStep =
-          medianInterGap ?? (Number.isFinite(minObservedGap) ? minObservedGap : 3_600_000);
-        if (rawDurGcdMs !== null && rawDurGcdMs >= baseStep * 0.5 && rawDurGcdMs <= baseStep) {
-          baseStep = rawDurGcdMs;
-        } else if (
-          minRawDur !== null &&
-          minRawDur < baseStep &&
-          (medianInterGap === null || minRawDur >= baseStep * 0.5)
+          coarseStep ??
+          medianInterGap ??
+          (Number.isFinite(minObservedGap) ? minObservedGap : 3_600_000);
+        if (
+          sigRawDurGcdMs !== null &&
+          sigRawDurGcdMs >= baseStep * 0.5 &&
+          sigRawDurGcdMs <= baseStep
         ) {
-          baseStep = minRawDur;
+          baseStep = sigRawDurGcdMs;
+        } else if (
+          minSigRawDur !== null &&
+          minSigRawDur < baseStep &&
+          (medianInterGap === null || minSigRawDur >= baseStep * 0.5)
+        ) {
+          baseStep = minSigRawDur;
         }
         sampleStepMs = Math.max(60_000, Math.min(maxInferredStepMs, baseStep));
       }
@@ -470,6 +518,7 @@ export function analyzeCountryRoutingHealth(
     v4: number;
     asns: number;
   };
+  const jitterTol = anyHasSpan || explicitResMs !== null ? stepJitterTolMs(sampleStepMs) : 0;
   let activeSegments: GridSegment[] = [];
   for (const item of rawList) {
     let seg: GridSegment | null = null;
@@ -490,7 +539,9 @@ export function analyzeCountryRoutingHealth(
           : 0;
       const isRightClipped = hasMax && maxObservedMs! < item.rawEndMs;
       const endCapMs = isRightClipped ? maxObservedMs! : item.rawEndMs;
-      const kMax = Math.floor((endCapMs - item.rawStartMs) / sampleStepMs);
+      const kMax = Math.floor(
+        (endCapMs - item.rawStartMs + (isRightClipped ? 0 : jitterTol)) / sampleStepMs,
+      );
       if (kMax < kMin) continue;
       const sampleCount = kMax - kMin + 1;
       const firstMs = item.rawStartMs + kMin * sampleStepMs;
@@ -509,17 +560,20 @@ export function analyzeCountryRoutingHealth(
     // Last-write-wins overlap subtraction so overlapping intervals never double-count grid samples.
     const nextSegments: GridSegment[] = [];
     for (const ex of activeSegments) {
+      const phaseOffset =
+        (((ex.startMs - seg.startMs) % sampleStepMs) + sampleStepMs) % sampleStepMs;
+      const phaseDist = Math.min(phaseOffset, sampleStepMs - phaseOffset);
       if (
-        ex.endMs < seg.startMs ||
-        ex.startMs > seg.endMs ||
-        (ex.startMs - seg.startMs) % sampleStepMs !== 0
+        ex.endMs < seg.startMs - jitterTol ||
+        ex.startMs > seg.endMs + jitterTol ||
+        phaseDist > jitterTol
       ) {
         nextSegments.push(ex);
         continue;
       }
       if (ex.sampleCount === 1) continue;
       const exMaxK = ex.sampleCount - 1;
-      const kLeft = Math.floor((seg.startMs - 1 - ex.startMs) / sampleStepMs);
+      const kLeft = Math.floor((seg.startMs - jitterTol - 1 - ex.startMs) / sampleStepMs);
       if (kLeft >= 0) {
         const count = Math.min(kLeft, exMaxK) + 1;
         const leftEndMs = ex.startMs + (count - 1) * sampleStepMs;
@@ -533,7 +587,7 @@ export function analyzeCountryRoutingHealth(
           asns: ex.asns,
         });
       }
-      const kRight = Math.ceil((seg.endMs + 1 - ex.startMs) / sampleStepMs);
+      const kRight = Math.ceil((seg.endMs + jitterTol + 1 - ex.startMs) / sampleStepMs);
       if (kRight <= exMaxK) {
         const count = exMaxK - kRight + 1;
         nextSegments.push({

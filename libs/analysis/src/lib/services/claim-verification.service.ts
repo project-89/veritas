@@ -282,7 +282,7 @@ const KNOWN_PROVIDER_DOMAINS: ReadonlyArray<{ match: RegExp; domains: ReadonlyAr
 ];
 
 const GROUNDING_TOKEN_RE =
-  /<->|-+>|=>|<-(?!\p{Sc}?(?:\p{Nd}|\.\p{Nd}))|[\u2190-\u2194\u21d0-\u21d4\u27f5-\u27fa]|!=|<=|>=|<>|\u2260|\u2264|\u2265|<|>|=|\d{4}-\d{2}-\d{2}(?:t\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:z|[+-]\d{2}:?\d{2})?)?|0x[0-9a-f]+|(?:[0-9a-f]{1,4}:){2,}[0-9a-f:.]*(?:\/\d{1,3})?|::[0-9a-f:.]*(?:\/\d{1,3})?|(?:\d{1,3}\.){3}\d{1,3}(?:\/\d{1,2})?|(?:(?<=^|[\s([,:";=<>!/'{\u2013\u2014\u201c\u201d])[-+])?(?:\p{Sc})?(?:\p{Nd}+(?:,\p{Nd}{3})*(?:\.\p{Nd}+)?|\.\p{Nd}+)(?:e[+-]?\p{Nd}+)?(?:%|[\p{L}]+)?|[%\p{Sc}]|[\p{L}][\p{L}\p{N}\p{M}]*(?:['./-][\p{L}\p{N}\p{M}]+)*/giu;
+  /<->|-+>|=>|<-(?!\p{Sc}?(?:\p{Nd}|\.\p{Nd}))|[\u2190-\u2194\u21d0-\u21d4\u27f5-\u27fa]|!=|<=|>=|<>|\u2260|\u2264|\u2265|<|>|=|\d{4}-\d{2}-\d{2}(?:t\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:z|[+-]\d{2}:?\d{2})?)?|0x[0-9a-f]+|(?:(?:[0-9a-f]{1,4}:){2,}(?:[0-9a-f:.]*[0-9a-f]|:)?|::(?:[0-9a-f:.]*[0-9a-f])?)(?:\/\d{1,3})?|(?:\d{1,3}\.){3}\d{1,3}(?:\/\d{1,2})?|(?:(?<=^|[\s([,:";=<>!/'{^\u2013\u2014\u201c\u201d])[-+])?(?:(?:[a-z]{1,3})?\p{Sc})?(?:\p{Nd}+(?:,\p{Nd}{3})*(?:\.\p{Nd}+)?|\.\p{Nd}+)(?:e[+-]?\p{Nd}+)?(?:%|[\p{L}]+)?|[%\p{Sc}]|[\p{L}][\p{L}\p{N}\p{M}]*(?:['./-][\p{L}\p{N}\p{M}]+)*/giu;
 
 const COMPARISON_OPERATOR_TOKENS = new Set(['=', '!=', '<', '>', '<=', '>=', '<>']);
 
@@ -327,7 +327,7 @@ const DATE_ABBR_RE =
   /^(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec|mon|tue|wed|thu|fri|sat|sun)$/i;
 
 const BARE_DOMAIN_IN_ITEM_URL_RE =
-  /(?<![\p{L}\p{N}_.-])((?:[\p{L}\p{N}](?:[\p{L}\p{N}\p{M}-]*[\p{L}\p{N}\p{M}])?\.)+(?:xn--[a-z0-9-]{2,}|[\p{L}]{2,24}))(?:\.(?![\p{L}\p{N}_-]))?(?![\p{L}\p{N}_.-])/giu;
+  /(?<![\p{L}\p{N}\p{M}_.-])((?:[\p{L}\p{N}](?:[\p{L}\p{N}\p{M}-]*[\p{L}\p{N}\p{M}])?[.\u3002\uff0e\uff61])+(?:xn--[a-z0-9-]{2,}|[\p{L}][\p{L}\p{M}]{1,23}))(?=\.{2,}|(?:[.\u3002\uff0e\uff61](?![\p{L}\p{N}\p{M}_.-]))?(?![\p{L}\p{N}\p{M}_.-]))/giu;
 
 const SAFE_ELISION_FILLER_TOKENS = new Set([
   'a',
@@ -1608,24 +1608,29 @@ Rules:
     }>;
   } {
     const normalized = text
+      .replace(/<(https?:\/\/[^\s<>]+)>/gi, ' $1 ')
       .replace(/\u2260/g, '!=')
       .replace(/[\u2264\u2266\u2a7d]/g, '<=')
       .replace(/[\u2265\u2267\u2a7e]/g, '>=')
       .replace(/\uff1c/g, '<')
       .replace(/\uff1e/g, '>')
       .replace(/\uff1d/g, '=')
+      .replace(/\u2212\s*(?=(?:[a-z]{1,3})?\p{Sc}?\s*(?:\p{Nd}|\.\p{Nd}))/giu, '-')
       .replace(/\u2212/g, '-')
-      .replace(/\u2013(?=\p{Sc}?\s*(?:\p{Nd}|\.\p{Nd}))/gu, '-')
+      .replace(/\u2013(?=(?:[a-z]{1,3})?\p{Sc}?\s*(?:\p{Nd}|\.\p{Nd}))/giu, '-')
       .replace(
-        /(?<=^|[\s([,:";=<>!/'{\u2013\u2014\u201c\u201d])(\p{Sc})\s*([-+])\s*(?=\p{Nd}|\.\p{Nd})/gu,
+        /(?<=^|[\s([,:";=<>!/'{^\u2013\u2014\u201c\u201d])((?:[a-z]{1,3})?\p{Sc})\s*([-+])\s*(?=\p{Nd}|\.\p{Nd})/giu,
         '$2$1',
       )
-      .replace(/(?<=^|[\s([,:";=<>!/'{\u2014\u201c\u201d])-\s+(?=\p{Sc}\s*(?:\p{Nd}|\.\p{Nd}))/gu, '-')
       .replace(
-        /(?<=[:=(,[<>][ \t]*|\b(?:was|were|is|are|be|been|equals?|at|by|of|to|from|minus)[ \t]+)-\s+(?!\d{4}-\d{2}-\d{2})(?=\p{Nd}|\.\p{Nd})/giu,
+        /(?<=^|[\s([,:";=<>!/'{^\u2014\u201c\u201d])-\s+(?=(?:[a-z]{1,3})?\p{Sc}\s*(?:\p{Nd}|\.\p{Nd}))/giu,
         '-',
       )
-      .replace(/(\p{Sc})\s+(?=\p{Nd}|\.\p{Nd})/gu, '$1')
+      .replace(
+        /(?<=[:=(,[<>^][ \t]*|\b(?:was|were|is|are|be|been|equals?|at|by|of|to|from|minus)[ \t]+)-\s+(?!\d{4}-\d{2}-\d{2})(?=\p{Nd}|\.\p{Nd})/giu,
+        '-',
+      )
+      .replace(/((?:[a-z]{1,3})?\p{Sc})\s+(?=\p{Nd}|\.\p{Nd})/giu, '$1')
       .replace(/[\u2018\u2019]/g, "'");
     const tokens: Array<{
       value: string;
@@ -1662,11 +1667,53 @@ Rules:
             isPeriodBoundary = true;
           }
         }
-        const restOfLine = normalized.slice(start).split(/\r?\n/, 1)[0] ?? '';
-        const isStructuredLabelLine =
-          /^(?!https?:\/\/)(?![0-9a-f]{1,4}:[0-9a-f:]+(?:\b|\/))[^\n!?;:]{1,60}:(?=\s|$|\p{L})/iu.test(
-            restOfLine,
-          );
+        let isStructuredLabelLine = false;
+        if (/\r?\n/.test(between)) {
+          const isStructuredLabelPrefix = (
+            rawLine: string,
+          ): { matched: boolean; isIdentifierOrUpper: boolean } => {
+            const line = rawLine.trimStart().replace(/^(?:\*\*|__|~~|`)+/, '');
+            if (!line || /^https?:\/\//i.test(line)) {
+              return { matched: false, isIdentifierOrUpper: false };
+            }
+            const ipv6Label =
+              /^((?:[0-9a-f]{1,4}:){2,}[0-9a-f:.]*(?:\/\d{1,3})?)(?:\*\*|__|~~|`)*:(?:\*\*|__|~~|`)*(?=\s|$|[\p{L}\p{N}"'([{+-])/iu.exec(
+                line,
+              );
+            if (ipv6Label && ipv6Label[1]) {
+              return { matched: true, isIdentifierOrUpper: true };
+            }
+            if (/^[0-9a-f]{1,4}:[0-9a-f:]+(?:\b|\/)/i.test(line)) {
+              return { matched: false, isIdentifierOrUpper: false };
+            }
+            const labelMatch =
+              /^([^\n!?;:]{1,60}?)(?:\*\*|__|~~|`)*:(?:\*\*|__|~~|`)*(?=\s|$|[\p{L}\p{N}"'([{+-])/u.exec(
+                line,
+              );
+            if (!labelMatch || !labelMatch[1]) {
+              return { matched: false, isIdentifierOrUpper: false };
+            }
+            const key = labelMatch[1].trim();
+            if (!key || /^\d{1,2}$/.test(key)) {
+              return { matched: false, isIdentifierOrUpper: false };
+            }
+            const isIdentifierOrUpper =
+              !/^\p{Ll}/u.test(key) || /^as\d{1,10}$/i.test(key) || /[./]/.test(key);
+            return { matched: true, isIdentifierOrUpper };
+          };
+          const restOfLine = normalized.slice(start).split(/\r?\n/, 1)[0] ?? '';
+          const curLabel = isStructuredLabelPrefix(restOfLine);
+          if (curLabel.matched) {
+            if (curLabel.isIdentifierOrUpper) {
+              isStructuredLabelLine = true;
+            } else {
+              const prevTok = tokens[tokens.length - 1]!;
+              const prevLineStart = normalized.lastIndexOf('\n', Math.max(0, prevTok.start - 1)) + 1;
+              const prevLine = normalized.slice(prevLineStart, prevEnd);
+              isStructuredLabelLine = isStructuredLabelPrefix(prevLine).matched;
+            }
+          }
+        }
         const isLineBreakBoundary =
           /\r?\n/.test(between) &&
           (/\r?\n[ \t]*[-*\u2022]\s+/.test(between) || isPeriodBoundary || isStructuredLabelLine);
@@ -1714,19 +1761,16 @@ Rules:
    * dedicated analysis follow-up.
    */
   private hasTrailingOperatorTruncation(
-    normalizedText: string,
-    snippetTokens: ReadonlyArray<{ value: string; end: number; sentenceIdx: number }>,
+    snippetTokens: ReadonlyArray<{ value: string; sentenceIdx: number }>,
     endIdx: number,
   ): boolean {
     const last = snippetTokens[endIdx]!;
     const after = snippetTokens[endIdx + 1];
-    if (!after || after.sentenceIdx !== last.sentenceIdx) return false;
-    if (after.value === '<' && /^https?:\/\//i.test(normalizedText.slice(after.end))) {
-      return false;
-    }
-    return (
-      COMPARISON_OPERATOR_TOKENS.has(after.value) ||
-      COMPARISON_OPERATOR_TOKENS.has(last.value)
+    return Boolean(
+      after &&
+        after.sentenceIdx === last.sentenceIdx &&
+        (COMPARISON_OPERATOR_TOKENS.has(after.value) ||
+          COMPARISON_OPERATOR_TOKENS.has(last.value)),
     );
   }
 
@@ -1747,8 +1791,7 @@ Rules:
     snippetText: string,
   ): { verbatim: boolean; overlap: number } | null {
     const { tokens: citedTokens } = this.tokenizeForGrounding(citedExcerpt);
-    const { normalized: normalizedSnippet, tokens: snippetTokens } =
-      this.tokenizeForGrounding(snippetText);
+    const { tokens: snippetTokens } = this.tokenizeForGrounding(snippetText);
     if (citedTokens.length === 0 || citedTokens.length > snippetTokens.length) {
       return null;
     }
@@ -1773,11 +1816,7 @@ Rules:
       }
       if (
         allMatch &&
-        !this.hasTrailingOperatorTruncation(
-          normalizedSnippet,
-          snippetTokens,
-          s + citedTokens.length - 1,
-        )
+        !this.hasTrailingOperatorTruncation(snippetTokens, s + citedTokens.length - 1)
       ) {
         return { verbatim: true, overlap: 1 };
       }
@@ -1815,10 +1854,7 @@ Rules:
         }
         cur = found;
       }
-      if (
-        matched &&
-        !this.hasTrailingOperatorTruncation(normalizedSnippet, snippetTokens, cur)
-      ) {
+      if (matched && !this.hasTrailingOperatorTruncation(snippetTokens, cur)) {
         const spanLen = cur - s + 1;
         const compactness = citedTokens.length / spanLen;
         if (compactness > bestCompactness) bestCompactness = compactness;
@@ -2123,28 +2159,31 @@ Rules:
           return new RegExp(`(?<![a-z0-9])${esc}(?![a-z0-9])`).test(haystack);
         };
         const beforeTrimmed = before.trimEnd().toLowerCase();
+        const hasProviderInClause =
+          knownProviders.some((kp) => hasBoundedMatch(localClauseBefore, kp.toLowerCase())) ||
+          RESERVED_PROVIDER_PHRASES.some((rp) => hasBoundedMatch(localClauseBefore, rp));
         const hasClauseNetOpsCue =
           /\b(?:ripestat|ioda|cloudflare\s+radar|rdap|crt\.sh|bgp|rpki|asn|autonomous\s+system|peering|transit|routing|prefixes?|network|isp)\b/i.test(
             localClauseBefore,
+          ) || hasProviderInClause;
+        const beforeDelimMatch = /^(.*?)\s*([,\-\u2013\u2014])\s*$/.exec(before);
+        const beforeDelimHead = beforeDelimMatch ? beforeDelimMatch[1]!.trim().toLowerCase() : '';
+        const hasStructuredIdBeforeDelim =
+          Boolean(beforeDelimHead) &&
+          (/\b(?:asn?\s*\d{1,10}(?:\s+(?:prefixes?|routes?))?|(?:\d{1,3}\.){3}\d{1,3})\s*$/i.test(
+            beforeDelimHead,
           ) ||
-          knownProviders.some((kp) => hasBoundedMatch(localClauseBefore, kp.toLowerCase())) ||
-          RESERVED_PROVIDER_PHRASES.some((rp) => hasBoundedMatch(localClauseBefore, rp));
-        const hasAsnContextBefore =
-          /^\s*$/.test(before) ||
-          /[:([,/\-\u2013\u2014]\s*$/.test(before) ||
-          /\b(?:bgp|rpki|asn|autonomous\s+system|peering|transit|routing|prefixes?|network|isp|lookup|origin|overview|outages?|health|reports?|data|telemetry|status|upstream|downstream|provider|owner|holder|announced|unannounced)\s*$/i.test(
-            before,
-          ) ||
-          knownProviders.some((kp) => kp && beforeTrimmed.endsWith(kp.toLowerCase())) ||
-          RESERVED_PROVIDER_PHRASES.some((rp) => beforeTrimmed.endsWith(rp)) ||
-          (hasClauseNetOpsCue &&
-            /\b(?:for|on|of|from|by|via|at|to|in|with|about|regarding)\s*$/i.test(before));
+            knownProviders.some((kp) => kp && beforeDelimHead.endsWith(kp.toLowerCase())) ||
+            RESERVED_PROVIDER_PHRASES.some((rp) => beforeDelimHead.endsWith(rp)));
         const hasStrictAsnContextBefore =
           (assumeStructuredIdentifier && /^\s*$/.test(before)) ||
+          hasStructuredIdBeforeDelim ||
           /[:([/]\s*$/.test(before) ||
+          /^\s*BGP\s*$/.test(before) ||
           /\b(?:rpki|asn|autonomous\s+system|lookup|origin|overview|upstream|downstream|provider|owner|holder|announced|unannounced)\s*$/i.test(
             before,
           ) ||
+          (hasProviderInClause && /\boutages?\s*$/i.test(before)) ||
           knownProviders.some((kp) => kp && beforeTrimmed.endsWith(kp.toLowerCase())) ||
           RESERVED_PROVIDER_PHRASES.some((rp) => beforeTrimmed.endsWith(rp)) ||
           (hasClauseNetOpsCue &&
@@ -2156,7 +2195,7 @@ Rules:
         ) {
           continue;
         }
-        if (!/^AS\s/.test(fullTok) && isProseFollowing && !hasAsnContextBefore) {
+        if (!/^AS\s/.test(fullTok) && isProseFollowing && !hasStrictAsnContextBefore) {
           continue;
         }
       }
@@ -2293,8 +2332,19 @@ Rules:
   }
 
   private canonicalizeDomainCandidate(raw: string): string | null {
-    const trimmed = raw.trim().replace(/\.$/, '');
+    const trimmed = raw
+      .trim()
+      .replace(/[\u3002\uff0e\uff61]/g, '.')
+      .replace(/\.$/, '');
     if (!trimmed || !trimmed.includes('.') || trimmed.includes('..') || /[\s/:@\\]/.test(trimmed)) {
+      return null;
+    }
+    const labels = trimmed.split('.');
+    if (
+      labels.length === 2 &&
+      /^\p{Lu}$/u.test(labels[0]!) &&
+      /^\p{Lu}\p{Ll}+$/u.test(labels[1]!)
+    ) {
       return null;
     }
     try {
