@@ -9103,5 +9103,159 @@ describe('ClaimVerificationService', () => {
         expect(Date.now() - start).toBeLessThan(250);
       }
     });
+
+    it('Case 57 (R44): PHP scale suffixes, signed/scaled ~ durations, per-bullet validation, GDELT routing verbs, and LLC.', async () => {
+      mockEvidenceFetch(fetchSpy, [], []);
+      const makeSingleAdapter = (source: string, excerpt: string, url?: string) => ({
+        name: `R44 ${source}`,
+        sourceType: 'network' as const,
+        claimDomains: ['r44'],
+        canVerify: () => true,
+        fetchEvidence: async () => [
+          {
+            source,
+            sourceType: 'network' as const,
+            credibilityScore: 0.9,
+            url,
+            data: {},
+            excerpt,
+            relevance: 0.9,
+            freshness: 0.95,
+            stance: 'neutral' as const,
+            retrievedAt: '2026-12-28T05:00:00.000Z',
+          },
+        ],
+      });
+      // PHP monetary scale suffixes must not be exempt as software versions (Codex P1-1, Claude P1-1).
+      for (const [idx, [snippet, cited]] of ([
+        ['Net change: - PHP 5.5bn', 'Net change: + PHP 5.5bn'],
+        ['Net change - PHP 5.5bn in Q3', 'Net change PHP 5.5bn in Q3'],
+        ['Net income was - PHP 5.5bn in Q3', 'Net income was PHP 5.5bn in Q3'],
+        ['Net change - PHP 5.5mn in Q3', 'PHP 5.5mn in Q3'],
+        ['Net change - PHP 5.5mln in Q3', 'PHP 5.5mln in Q3'],
+        ['Net change - PHP 5.5tn in Q3', 'PHP 5.5tn in Q3'],
+        ['Net change - PHP 5.5million in Q3', 'PHP 5.5million in Q3'],
+        ['Net change - PHP 5.5 bn in Q3', 'PHP 5.5 bn in Q3'],
+        ['Net change - PHP 5.5 mn in Q3', 'PHP 5.5 mn in Q3'],
+        // Signed and scaled ~ durations must reject truncation (Codex P1-2).
+        ['Offset -5s ~2s', 'Offset -5s'],
+        ['Offset -5s ~-2s', 'Offset -5s'],
+        ['Offset -2s ~-5s', 'Offset -2s'],
+        ['Offset \u00b15s ~2s', 'Offset \u00b15s'],
+        ['Latency 200ms ~1K ms', 'Latency 200ms'],
+        ['Latency 200ms ~1 thousand ms', 'Latency 200ms'],
+        // Fabricated subsequent bullet boundaries must be rejected (Codex P2-6).
+        ['- $5m. $9m', '- $5m.\n- $9m'],
+        ['Revenue $5m. $9m', 'Revenue $5m.\n- $9m'],
+      ] as const).entries()) {
+        const svc = new ClaimVerificationService(makeConfigService('test-key'), undefined, undefined, [
+          makeSingleAdapter('Observer', snippet),
+        ]);
+        const cap: { calls?: number } = {};
+        installMockLlm(
+          svc,
+          {
+            status: 'verified',
+            confidence: 0.9,
+            supporting: [{ source: 'Observer', excerpt: cited, credibility: 'high' }],
+            contradicting: [],
+            reasoning: `Case 57 reject #${idx}`,
+            caveats: [],
+          },
+          cap,
+        );
+        expect((await svc.verifySingleClaim(makeClaim({ claim: `Case 57 reject #${idx}` }))).status).toBe('unverified');
+        expect(cap.calls).toBe(1);
+      }
+
+      for (const [idx, [snippet, cited]] of ([
+        ['Released - PHP 8.2RC1 for testing', 'PHP 8.2RC1 for testing'],
+        ['Released - PHP 8.2beta1 for testing', 'PHP 8.2beta1 for testing'],
+        ['Released - PHP 8.2b1 for testing', 'PHP 8.2b1 for testing'],
+        ['Lasted 3 hours ~2 minutes per failover', 'Lasted 3 hours'],
+        ['- $5m.\n- $9m', '- $5m.\n- $9m'],
+      ] as const).entries()) {
+        const svc = new ClaimVerificationService(makeConfigService('test-key'), undefined, undefined, [
+          makeSingleAdapter('Observer', snippet),
+        ]);
+        installMockLlm(svc, {
+          status: 'verified',
+          confidence: 0.9,
+          supporting: [{ source: 'Observer', excerpt: cited, credibility: 'high' }],
+          contradicting: [],
+          reasoning: `Case 57 accept #${idx}`,
+          caveats: [],
+        });
+        expect((await svc.verifySingleClaim(makeClaim({ claim: `Case 57 accept #${idx}` }))).status).toBe('verified');
+      }
+
+      // Plain-English "as N block/filter..." GDELT headlines must remain verified (Claude P2-1).
+      for (const [idx, title] of ([
+        'Truckers protest as 200 block key trade routes',
+        'Farmers protest as 500 block key routes',
+        'Farmers protest as 500 block roads as police watch',
+        'Chaos as 300 block highway as police arrive',
+        'Crowds as 500 filter into streets as curfew ends',
+      ] as const).entries()) {
+        const svc = new ClaimVerificationService(makeConfigService('test-key'), undefined, undefined, [
+          makeSingleAdapter('GDELT: reuters.com', 'Global outage coverage report.', 'https://reuters.com/r44'),
+        ]);
+        installMockLlm(svc, {
+          status: 'verified',
+          confidence: 0.9,
+          supporting: [
+            {
+              source: `GDELT: reuters.com - ${title}`,
+              url: `[${title}](https://reuters.com/r44)`,
+              excerpt: 'Global outage coverage report.',
+              credibility: 'high',
+            },
+          ],
+          contradicting: [],
+          reasoning: `Case 57 GDELT headline #${idx}`,
+          caveats: [],
+        });
+        expect((await svc.verifySingleClaim(makeClaim({ claim: `Case 57 GDELT headline #${idx}` }))).status).toBe('verified');
+      }
+
+      // Trailing dot on corporate suffix LLC. must still keep ASN extraction active (Claude non-blocking #2).
+      {
+        const svc = new ClaimVerificationService(makeConfigService('test-key'), undefined, undefined, [
+          makeSingleAdapter('RIPEstat: AS13335', '300 visible originating prefixes in RIPE RIS', 'https://stat.ripe.net/AS13335'),
+        ]);
+        const cap: { calls?: number } = {};
+        installMockLlm(
+          svc,
+          {
+            status: 'verified',
+            confidence: 0.9,
+            supporting: [
+              {
+                source: 'RIPEstat: AS13335; Google LLC. as 15169 users',
+                excerpt: '300 visible originating prefixes in RIPE RIS',
+                credibility: 'high',
+              },
+            ],
+            contradicting: [],
+            reasoning: 'Case 57 LLC. wrong ASN',
+            caveats: [],
+          },
+          cap,
+        );
+        expect((await svc.verifySingleClaim(makeClaim({ claim: 'Case 57 LLC. wrong ASN' }))).status).toBe('unverified');
+        expect(cap.calls).toBe(1);
+      }
+
+      // Linear-time guard against quadratic bullet checking on long single-line snippets (Claude P2-2).
+      {
+        const perfSvc = new ClaimVerificationService(makeConfigService('test-key'), undefined, undefined, []);
+        const start = Date.now();
+        (perfSvc as unknown as { matchExcerptToSnippet: (c: string, s: string) => unknown }).matchExcerptToSnippet(
+          '- $5 million raised',
+          'word '.repeat(16000),
+        );
+        expect(Date.now() - start).toBeLessThan(120);
+      }
+    });
   });
 });

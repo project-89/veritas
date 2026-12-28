@@ -300,9 +300,26 @@ const ISO_NUM_GUARD_SRC =
   '(?!0x[0-9a-f]|\\d{1,3}(?:\\.\\d{1,3}){2,3}(?![\\d.])|\\d{4}-\\d{2}-\\d{2})';
 
 const PHP_VERSION_GUARD_SRC =
-  '(?!php[\\t\\p{Zs}]+(?:[1-9]\\.\\d(?!\\d|[kmbt](?![a-z0-9])|/[a-z]|[\\t\\p{Zs}]+(?:thousand|million|billion|trillion|k|m|b|t|per)\\b)|[1-9]\\.\\d+\\.\\d+(?!\\d)|[1-9](?=[\\t\\p{Zs}]+(?:or\\b|and\\b|is\\b|was\\b|runtime\\b|version\\b|release\\b|upgrade\\b|support|eol\\b|compat|required|recommended|deprecated|affected|installed|enabled|only\\b))))';
+  '(?!php[\\t\\p{Zs}]+(?:[1-9]\\.\\d(?!\\d|(?:[kmbt]|bn|bln|mn|mln|mm|tn|trn|mio|bio|thousand|million|billion|trillion)(?![a-z0-9])|/[a-z]|[\\t\\p{Zs}]+(?:thousand|million|billion|trillion|bn|bln|mn|mln|mm|tn|trn|mio|bio|k|m|b|t|per)\\b)|[1-9]\\.\\d+\\.\\d+(?!\\d)|[1-9](?=[\\t\\p{Zs}]+(?:or\\b|and\\b|is\\b|was\\b|runtime\\b|version\\b|release\\b|upgrade\\b|support|eol\\b|compat|required|recommended|deprecated|affected|installed|enabled|only\\b))))';
 
-const RANGE_SCALE_TOKEN_RE = /^(?:thousand|million|billion|trillion|k|m|b|t)$/i;
+const RANGE_SCALE_TOKEN_RE = /^(?:thousand|million|billion|trillion|bn|bln|mn|mln|tn|trn|k|m|b|t)$/i;
+
+const RANGE_SCALE_MULTIPLIER: ReadonlyMap<string, number> = new Map([
+  ['k', 1e3],
+  ['thousand', 1e3],
+  ['m', 1e6],
+  ['mn', 1e6],
+  ['mln', 1e6],
+  ['million', 1e6],
+  ['b', 1e9],
+  ['bn', 1e9],
+  ['bln', 1e9],
+  ['billion', 1e9],
+  ['t', 1e12],
+  ['tn', 1e12],
+  ['trn', 1e12],
+  ['trillion', 1e12],
+]);
 
 const RANGE_RATE_PREPOSITION_RE = /^(?:per|each|every)$/i;
 
@@ -494,34 +511,63 @@ const RANGE_UNIT_DIM_MAP: ReadonlyMap<string, string> = new Map([
 ]);
 
 const SCALAR_RANGE_TOKEN_RE = new RegExp(
-  `^[-+\\u00b1\\u2213]?(?:((?:[a-z]{1,3})?\\p{Sc})|(${ISO_CURRENCY_CODE_SRC}))?((?:\\p{Nd}+(?:,\\p{Nd}{3})*(?:\\.\\p{Nd}+)?|\\.\\p{Nd}+)(?:(?:e|\\^)[+-]?\\p{Nd}+|x10\\^[+-]?\\p{Nd}+)?)(%|[\\p{L}]+)?$`,
+  `^([-+\\u00b1\\u2213])?(?:((?:[a-z]{1,3})?\\p{Sc})|(${ISO_CURRENCY_CODE_SRC}))?((?:\\p{Nd}+(?:,\\p{Nd}{3})*(?:\\.\\p{Nd}+)?|\\.\\p{Nd}+)(?:(?:e|\\^)[+-]?\\p{Nd}+|x10\\^[+-]?\\p{Nd}+)?)(%|[\\p{L}]+)?$`,
   'iu',
 );
+
+const applyRangeScale = (val: number | undefined, scaleTok: string): number | undefined => {
+  if (val === undefined) return undefined;
+  const f = RANGE_SCALE_MULTIPLIER.get(scaleTok.toLowerCase());
+  if (f === undefined) return undefined;
+  const scaled = val * f;
+  return Number.isFinite(scaled) ? scaled : undefined;
+};
 
 const parseScalarRangeToken = (
   val: string,
 ): { dim: string; hasScale: boolean; numVal?: number; timeSecFactor?: number } | null => {
   const m = SCALAR_RANGE_TOKEN_RE.exec(val);
   if (!m) return null;
-  const curSym = m[1]?.toLowerCase();
-  const isoCur = m[2]?.toLowerCase();
-  const rawNum = m[3] ?? '';
-  const suffix = m[4]?.toLowerCase() ?? '';
-  const parsedNum = Number(rawNum.replace(/,/g, '').replace(/x10\^/i, 'e').replace(/\^/, 'e'));
-  const numVal = Number.isFinite(parsedNum) ? parsedNum : undefined;
+  const sign = m[1] ?? '';
+  const curSym = m[2]?.toLowerCase();
+  const isoCur = m[3]?.toLowerCase();
+  const rawNum = m[4] ?? '';
+  const suffix = m[5]?.toLowerCase() ?? '';
+  const cleanNum = rawNum.replace(/,/g, '').replace(/x10\^/i, 'e');
+  let parsedNum: number;
+  if (cleanNum.includes('^')) {
+    const [baseStr, expStr] = cleanNum.split('^');
+    parsedNum = Math.pow(Number(baseStr), Number(expStr));
+  } else {
+    parsedNum = Number(cleanNum);
+  }
+  let numVal: number | undefined;
+  if (sign !== '\u00b1' && sign !== '\u2213' && Number.isFinite(parsedNum)) {
+    numVal = sign === '-' ? -parsedNum : parsedNum;
+  }
   if (curSym) {
     if (suffix && !RANGE_SCALE_TOKEN_RE.test(suffix)) return null;
-    return { dim: canonicalCurrencyDim(curSym), hasScale: Boolean(suffix), numVal };
+    return {
+      dim: canonicalCurrencyDim(curSym),
+      hasScale: Boolean(suffix),
+      numVal: suffix ? applyRangeScale(numVal, suffix) : numVal,
+    };
   }
   if (isoCur) {
     if (suffix && !RANGE_SCALE_TOKEN_RE.test(suffix)) return null;
-    return { dim: canonicalCurrencyDim(isoCur), hasScale: Boolean(suffix), numVal };
+    return {
+      dim: canonicalCurrencyDim(isoCur),
+      hasScale: Boolean(suffix),
+      numVal: suffix ? applyRangeScale(numVal, suffix) : numVal,
+    };
   }
   if (!suffix) return { dim: 'bare', hasScale: false, numVal };
   if (ISO_CURRENCY_EXACT_RE.test(suffix)) {
     return { dim: canonicalCurrencyDim(suffix), hasScale: false, numVal };
   }
-  if (RANGE_SCALE_TOKEN_RE.test(suffix)) return { dim: 'bare', hasScale: true, numVal };
+  if (RANGE_SCALE_TOKEN_RE.test(suffix)) {
+    return { dim: 'bare', hasScale: true, numVal: applyRangeScale(numVal, suffix) };
+  }
   const mapped = RANGE_UNIT_DIM_MAP.get(suffix);
   if (mapped) {
     return mapped === 'time'
@@ -535,7 +581,7 @@ const KNOWN_ASN_OPERATOR_SRC =
   '(?:cloudflare|google|amazon|microsoft|meta|akamai|fastly|oracle|tata|cogent|verizon|comcast|level\\s*3|hurricane\\s+electric|deutsche\\s+telekom|telekom|telia|ntt|vodafone|telefonica|orange|singtel|telstra|rogers|bell|at&t|t-mobile|sprint|centurylink|lumen|zayo|gtt|equinix|ovhcloud|hetzner|digitalocean|rostelecom|china\\s+telecom|china\\s+unicom|china\\s+mobile|swisscom|telenor|softbank)';
 
 const CORP_SUFFIX_SRC =
-  '(?:llc|inc\\.?|corp\\.?|corporation|ltd\\.?|limited|gmbh|plc|ag|sa|nv|bv)';
+  '(?:llc\\.?|llp\\.?|inc\\.?|corp\\.?|corporation|ltd\\.?|limited|gmbh\\.?|plc\\.?|ag\\.?|sa\\.?|nv\\.?|bv\\.?)';
 
 const WHOLE_SEGMENT_KNOWN_OP_RE = new RegExp(
   `^\\s*(?:${KNOWN_ASN_OPERATOR_SRC})(?:\\s+(?:cloud|platform|networks?|communications?|telecom|telekom|global|internet|fiber|systems?|services?)){0,2}(?:,?\\s+${CORP_SUFFIX_SRC})?(?:\\s*\\([^()]{1,16}\\))?\\s*[:/\\-\\u2013\\u2014]?\\s*$`,
@@ -566,7 +612,10 @@ const CAP_HOLDER_AFTER_RE =
   /^\s+([A-Z][A-Za-z0-9.&-]*(?:\s+[A-Z][A-Za-z0-9.&-]*){0,3})(?:\s*\(([A-Z]{2})\)|\s*\([^()]{1,24}\))?(?:\s*$|[,;:|)\]]|\s*[|;:\u2013\u2014]|\s+-\s|\s+(?:bgp|rpki|ris|rdap|whois)\b)/;
 
 const TECHNICAL_ROUTING_ACTION_AFTER_RE =
-  /^\s*(?:(?:starts?|begins?|stops?|ceases?|resumes?|continues?)\s+)?(?:(?:announc(?:e[sd]?|ing)|withdr(?:ew|awn|aw(?:s|ing)?)|originat(?:e[sd]?|ing)|advertis(?:e[sd]?|ing)|hijack(?:s|ed|ing)?|leak(?:s|ed|ing)?|filter(?:s|ed|ing)?|block(?:s|ed|ing)?|drop(?:s|ped|ping)?|rout(?:e[sd]?|ing))\s+(?:[a-z0-9./-]+\s+){0,3}(?:bgp\b|rpki\b|prefix(?:es)?\b|routes?\b|asn?s?\b|traffic\s+(?:via|through|over)\s+as\d+)|(?:bgp|rpki|whois|rdap)\b)/i;
+  /^\s*(?:(?:starts?|begins?|stops?|ceases?|resumes?|continues?)\s+)?(?:(?:announc(?:e[sd]?|ing)|withdr(?:ew|awn|aw(?:s|ing)?)|originat(?:e[sd]?|ing)|advertis(?:e[sd]?|ing)|hijack(?:s|ed|ing)?|leak(?:s|ed|ing)?|filter(?:s|ed|ing)?|block(?:s|ed|ing)?|drop(?:s|ped|ping)?|rout(?:e[sd]?|ing))\s+(?:bgp\b|rpki\b|prefix(?:es)?\b|routes?\b|asns?\b|traffic\s+(?:via|through|over)\s+as\d+)|(?:bgp|rpki|whois|rdap)\b)/i;
+
+const TECHNICAL_ROUTING_ACTION_NETOPS_AFTER_RE =
+  /^\s*(?:(?:starts?|begins?|stops?|ceases?|resumes?|continues?)\s+)?(?:(?:announc(?:e[sd]?|ing)|withdr(?:ew|awn|aw(?:s|ing)?)|originat(?:e[sd]?|ing)|advertis(?:e[sd]?|ing)|hijack(?:s|ed|ing)?|leak(?:s|ed|ing)?|filter(?:s|ed|ing)?|block(?:s|ed|ing)?|drop(?:s|ped|ping)?|rout(?:e[sd]?|ing))\s+(?:[a-z0-9./-]+\s+){0,3}(?:bgp\b|rpki\b|prefix(?:es)?\b|routes?\b|asns?\b|traffic\s+(?:via|through|over)\s+as\d+)|(?:bgp|rpki|whois|rdap)\b)/i;
 
 const CLAUSE_SEP_RE = /[\n.!?;|\u2013\u2014]/;
 
@@ -2270,6 +2319,7 @@ Rules:
       end: number;
       sentenceIdx: number;
       skippableCountryCodeParen: boolean;
+      hasLeadingLineBullet: boolean;
     }>;
   } {
     const mapSuperscriptExp = (raw: string): string =>
@@ -2351,6 +2401,7 @@ Rules:
       end: number;
       sentenceIdx: number;
       skippableCountryCodeParen: boolean;
+      hasLeadingLineBullet: boolean;
     }> = [];
     GROUNDING_TOKEN_RE.lastIndex = 0;
     let sentenceIdx = 0;
@@ -2360,8 +2411,14 @@ Rules:
       const value = match[0]!.toLowerCase();
       const start = match.index;
       const end = start + match[0]!.length;
+      const rawBetween = normalized.slice(prevEnd, start);
+      const nlIdx = rawBetween.lastIndexOf('\n');
+      const hasLeadingLineBullet =
+        tokens.length === 0
+          ? /^[\t\p{Zs}]*-[\t\p{Zs}]+$/u.test(nlIdx === -1 ? rawBetween : rawBetween.slice(nlIdx + 1))
+          : nlIdx !== -1 && /^[\t\p{Zs}]*-[\t\p{Zs}]+$/u.test(rawBetween.slice(nlIdx + 1));
       if (tokens.length > 0) {
-        const between = normalized.slice(prevEnd, start).replace(/\.{3,}|\u2026/g, ' ');
+        const between = rawBetween.replace(/\.{3,}|\u2026/g, ' ');
         const prevVal = tokens[tokens.length - 1]!.value;
         const nextStartsLower = /^\p{Ll}/u.test(normalized.slice(start, start + 2));
         const isHardBoundary = /[!?;|\u3002\uff01\uff1f\uff1b\u0964\u061f]|\r?\n\s*\r?\n/.test(between);
@@ -2541,7 +2598,14 @@ Rules:
           sentenceIdx += 1;
         }
       }
-      tokens.push({ value, start, end, sentenceIdx, skippableCountryCodeParen: false });
+      tokens.push({
+        value,
+        start,
+        end,
+        sentenceIdx,
+        skippableCountryCodeParen: false,
+        hasLeadingLineBullet,
+      });
       prevEnd = end;
     }
 
@@ -2638,7 +2702,7 @@ Rules:
             lhs = {
               dim: prevParsed.dim,
               hasScale: true,
-              numVal: prevParsed.numVal,
+              numVal: applyRangeScale(prevParsed.numVal, last.value),
               timeSecFactor: prevParsed.timeSecFactor,
             };
           } else if (prevParsed?.dim === 'bare') {
@@ -2662,7 +2726,7 @@ Rules:
               lhs = {
                 dim: unitInfo.dim,
                 hasScale: true,
-                numVal: prev2Parsed.numVal,
+                numVal: applyRangeScale(prev2Parsed.numVal, prev.value),
                 timeSecFactor: unitInfo.timeSecFactor,
               };
             }
@@ -2677,6 +2741,7 @@ Rules:
         const nextAfterRhs = sameSentence(rhsEndIdx + 1);
         if (!rhs.hasScale && nextAfterRhs && RANGE_SCALE_TOKEN_RE.test(nextAfterRhs.value)) {
           rhs.hasScale = true;
+          rhs.numVal = applyRangeScale(rhs.numVal, nextAfterRhs.value);
           rhsEndIdx += 1;
         }
         if (rhs.dim === 'bare') {
@@ -2732,7 +2797,11 @@ Rules:
             isTildeRange = !(
               isPrefixApproxSpacing &&
               (rhsFollowedByRatePrep ||
-                (lhsSec !== undefined && rhsSec !== undefined && lhsSec > rhsSec))
+                (lhsSec !== undefined &&
+                  rhsSec !== undefined &&
+                  lhsSec > 0 &&
+                  rhsSec > 0 &&
+                  lhsSec > rhsSec))
             );
           } else {
             isTildeRange = rhs.dim === 'bare' && !rhsFollowedByCountNoun && !rhsFollowedByOtherUnit;
@@ -2785,37 +2854,33 @@ Rules:
     snippetText: string,
   ): { verbatim: boolean; overlap: number } | null {
     const { tokens: citedTokens } = this.tokenizeForGrounding(citedExcerpt);
-    const { normalized: snippetNormalized, tokens: snippetTokens } = this.tokenizeForGrounding(
-      snippetText,
-      true,
-    );
+    const { tokens: snippetTokens } = this.tokenizeForGrounding(snippetText, true);
     if (citedTokens.length === 0 || citedTokens.length > snippetTokens.length) {
       return null;
     }
 
-    const isSnippetLineStartBullet = (tokStart: number): boolean => {
-      const lineStart = snippetNormalized.lastIndexOf('\n', Math.max(0, tokStart - 1)) + 1;
-      return /^[\t\p{Zs}]*-[\t\p{Zs}]+$/u.test(snippetNormalized.slice(lineStart, tokStart));
-    };
-
     const runMatch = (
       cTokens: typeof citedTokens,
-      requireBulletStart: boolean,
     ): { verbatim: boolean; overlap: number } | null => {
-      // Pass 1: exact contiguous token-sequence match preserving sentence boundaries, operators, signs, currencies, and digits.
+      // Pass 1: exact contiguous token-sequence match preserving sentence boundaries, bullets, operators, signs, currencies, and digits.
       const maxStart = snippetTokens.length - cTokens.length;
       for (let s = 0; s <= maxStart; s++) {
-        if (requireBulletStart && !isSnippetLineStartBullet(snippetTokens[s]!.start)) continue;
         let allMatch = true;
         for (let j = 0; j < cTokens.length; j++) {
-          if (snippetTokens[s + j]!.value !== cTokens[j]!.value) {
+          const snipTok = snippetTokens[s + j]!;
+          const citedTok = cTokens[j]!;
+          if (snipTok.value !== citedTok.value) {
+            allMatch = false;
+            break;
+          }
+          if (citedTok.hasLeadingLineBullet && !snipTok.hasLeadingLineBullet) {
             allMatch = false;
             break;
           }
           if (
             j > 0 &&
-            (snippetTokens[s + j]!.sentenceIdx === snippetTokens[s + j - 1]!.sentenceIdx) !==
-              (cTokens[j]!.sentenceIdx === cTokens[j - 1]!.sentenceIdx)
+            (snipTok.sentenceIdx === snippetTokens[s + j - 1]!.sentenceIdx) !==
+              (citedTok.sentenceIdx === cTokens[j - 1]!.sentenceIdx)
           ) {
             allMatch = false;
             break;
@@ -2833,13 +2898,14 @@ Rules:
       if (cTokens.length < 2) return null;
       let bestCompactness = 0;
       for (let s = 0; s <= maxStart; s++) {
-        if (requireBulletStart && !isSnippetLineStartBullet(snippetTokens[s]!.start)) continue;
         if (snippetTokens[s]!.value !== cTokens[0]!.value) continue;
+        if (cTokens[0]!.hasLeadingLineBullet && !snippetTokens[s]!.hasLeadingLineBullet) continue;
         let cur = s;
         let matched = true;
         for (let j = 1; j < cTokens.length; j++) {
-          const want = cTokens[j]!.value;
-          const citedSameSentence = cTokens[j]!.sentenceIdx === cTokens[j - 1]!.sentenceIdx;
+          const wantTok = cTokens[j]!;
+          const want = wantTok.value;
+          const citedSameSentence = wantTok.sentenceIdx === cTokens[j - 1]!.sentenceIdx;
           const curSent = snippetTokens[cur]!.sentenceIdx;
           let found = -1;
           for (let p = cur + 1; p < snippetTokens.length; p++) {
@@ -2851,6 +2917,9 @@ Rules:
               break;
             }
             if (tok.value === want) {
+              if (wantTok.hasLeadingLineBullet && !tok.hasLeadingLineBullet) {
+                break;
+              }
               found = p;
               break;
             }
@@ -2875,13 +2944,13 @@ Rules:
       return null;
     };
 
-    const directMatch = runMatch(citedTokens, false);
+    const directMatch = runMatch(citedTokens);
     if (directMatch) return directMatch;
 
     if (/^[\t\p{Zs}]*-[\t\p{Zs}]+/u.test(citedExcerpt)) {
       const { tokens: bulletCitedTokens } = this.tokenizeForGrounding(citedExcerpt, true);
       if (bulletCitedTokens.length > 0 && bulletCitedTokens.length <= snippetTokens.length) {
-        return runMatch(bulletCitedTokens, true);
+        return runMatch(bulletCitedTokens);
       }
     }
     return null;
@@ -3184,7 +3253,7 @@ Rules:
             const nextCh = text[clauseScanPos + 1] ?? '';
             if (
               /[a-z0-9]/i.test(nextCh) ||
-              /(?:^|[^a-z])(?:inc|corp|ltd|co|llc|plc|vs|mr|mrs|ms|dr|st|u\.s|u\.k)$/i.test(
+              /(?:^|[^a-z])(?:inc|corp|ltd|co|llc|llp|plc|vs|mr|mrs|ms|dr|st|u\.s|u\.k)$/i.test(
                 lower.slice(Math.max(0, clauseScanPos - 6), clauseScanPos),
               )
             ) {
@@ -3241,7 +3310,7 @@ Rules:
           beforeWindow,
         );
         const beforeDelimAsnMatchRaw =
-          /\basn?\s*\d{1,10}(?:\s*\([^()]{1,40}\)|((?:\s+[a-z0-9][a-z0-9.&-]{0,24}){1,4})(?:,?\s+(?:inc\.?|llc|ltd\.?|corp\.?|gmbh|plc|ag|co\.?))?(?:\s*\([^()]{1,40}\))?)?\s*$/i.exec(
+          /\basn?\s*\d{1,10}(?:\s*\([^()]{1,40}\)|((?:\s+[a-z0-9][a-z0-9.&-]{0,24}){1,4})(?:,?\s+(?:inc\.?|llc\.?|llp\.?|ltd\.?|corp\.?|gmbh\.?|plc\.?|ag\.?|co\.?))?(?:\s*\([^()]{1,40}\))?)?\s*$/i.exec(
             beforeDelimHeadRaw,
           );
         const beforeDelimAsnMatch = beforeDelimAsnMatchRaw;
@@ -3306,7 +3375,9 @@ Rules:
           (hasNetOpsProviderHeader || Boolean(beforeDelimAsnMatch)) &&
           hasKnownOrCorpHolderAfterRaw;
         const afterClause = after.split(/[,;:.!?\n]/, 1)[0] ?? '';
-        const hasTechnicalRoutingActionInAfter = TECHNICAL_ROUTING_ACTION_AFTER_RE.test(afterClause);
+        const hasTechnicalRoutingActionInAfter =
+          TECHNICAL_ROUTING_ACTION_AFTER_RE.test(afterClause) ||
+          (hasNetOpsProviderHeader && TECHNICAL_ROUTING_ACTION_NETOPS_AFTER_RE.test(afterClause));
         const hasNetOpsHeaderBefore =
           (isFullClauseInWindow &&
             /^\s*(?:(?:ripestat|ioda|cloudflare\s+radar|rdap|crt\.sh|bgp|rpki|asn?|internet|global|ris)\s*[:/\-\u2013\u2014]?\s*)*(?:bgp|routing|prefixes?|routes?|peering)\s*$/i.test(
@@ -3382,7 +3453,7 @@ Rules:
               after,
             );
           const isAllCapsHeadlineBareVerb =
-            /^\s*(?:flee|fled|evacuate|evacuated|protest|protested|march|marched|rally|rallied|gather|gathered|strike|struck|vote|voted|die|died|dead|killed|injured|wounded|arrested|detained|missing(?!\s+(?:(?:from|in)\s+(?:bgp|ris|rpki|routing|ripestat|ripe|ioda|rdap)\b|(?:bgp|ris|rpki|routing|routes?|prefixes?|peering|asn?s?)\b))|trapped|stranded|displaced|hospitalized|perish|perished|surrender|surrendered|riot|clash|clashed|wait|queue)\b/i.test(
+            /^\s*(?:flee|fled|evacuate|evacuated|protest|protested|march|marched|rally|rallied|gather|gathered|strike|struck|vote|voted|die|died|dead|killed|injured|wounded|arrested|detained|missing(?!\s+(?:(?:from|in)\s+(?:bgp|ris|rpki|routing|ripestat|ripe|ioda|rdap)\b|(?:bgp|ris|rpki|routing|routes?|prefixes?|peering|asns?)\b))|trapped|stranded|displaced|hospitalized|perish|perished|surrender|surrendered|riot|clash|clashed|wait|queue)\b/i.test(
               after,
             );
           if (

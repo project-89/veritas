@@ -2663,6 +2663,39 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
       expect(round43FallbackIds[3]?.id).toBe('cf-anomaly-location-DE-rawas15169-2026-01-01T00:00:00.000Z');
       expect(round43FallbackIds[2]?.metadata['asn']).toBeUndefined();
       expect(round43FallbackIds[3]?.metadata['asn']).toBeUndefined();
+
+      // Round 44: mixed-script location names must produce distinct fallback IDs (Codex P2-5, Claude non-blocking #1).
+      const round44MixedScriptIds = mapCloudflareAnomalies(
+        [
+          {
+            type: 'LOCATION',
+            status: 'VERIFIED',
+            startDate: '2026-01-01T00:00:00Z',
+            locationDetails: { code: 'JP', name: '大阪府 (JP)' },
+          },
+          {
+            type: 'LOCATION',
+            status: 'VERIFIED',
+            startDate: '2026-01-01T00:00:00Z',
+            locationDetails: { code: 'JP', name: '東京都 (JP)' },
+          },
+          {
+            type: 'LOCATION',
+            status: 'VERIFIED',
+            startDate: '2026-01-01T00:00:00Z',
+            locationDetails: { code: 'JP', name: '東京 1' },
+          },
+          {
+            type: 'LOCATION',
+            status: 'VERIFIED',
+            startDate: '2026-01-01T00:00:00Z',
+            locationDetails: { code: 'JP', name: '大阪 1' },
+          },
+        ],
+        '2026-01-01T00:10:00.000Z',
+      );
+      expect(round44MixedScriptIds).toHaveLength(4);
+      expect(new Set(round44MixedScriptIds.map((s) => s.id)).size).toBe(4);
     });
 
     it('sends bearer auth and redacts token in Logger warnings', async () => {
@@ -6441,6 +6474,252 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         const t0 = Date.now();
         analyzeCountryRoutingHealth('IR', perfStats, {});
         expect(Date.now() - t0).toBeLessThan(120);
+      }
+
+      // Round 44: sub-hour (15m/30m) corroborated singleton collapse + boundary-offset guard (Codex P1-3).
+      for (const [rows, stepM, res, baseline, dropPct, isAnomaly] of [
+        [
+          [
+            [0, 60, 1000],
+            [90, 90, 100],
+            [100, 100, 100],
+            [150, 150, 100],
+            [180, 180, 100],
+            [210, 210, 100],
+            [240, 240, 100],
+          ],
+          30,
+          '30m',
+          100,
+          0,
+          false,
+        ],
+        [
+          [
+            [0, 30, 1000],
+            [45, 45, 100],
+            [50, 50, 100],
+            [75, 75, 100],
+            [90, 90, 100],
+            [105, 105, 100],
+            [120, 120, 100],
+          ],
+          15,
+          '15m',
+          100,
+          0,
+          false,
+        ],
+        [
+          [
+            [0, 30, 1000],
+            [60, 60, 100],
+            [66, 66, 100],
+            [90, 90, 100],
+            [120, 120, 100],
+            [150, 150, 100],
+          ],
+          30,
+          '30m',
+          100,
+          0,
+          false,
+        ],
+        [
+          [
+            [0, 15, 1000],
+            [30, 30, 100],
+            [33, 33, 100],
+            [45, 45, 100],
+            [60, 60, 100],
+            [75, 75, 100],
+          ],
+          15,
+          '15m',
+          100,
+          0,
+          false,
+        ],
+        [
+          [
+            [0, 60, 1000],
+            [120, 120, 100],
+            [132, 132, 100],
+            [240, 240, 100],
+            [300, 300, 100],
+            [360, 360, 100],
+          ],
+          60,
+          '1h',
+          100,
+          0,
+          false,
+        ],
+        // Isolated exact-midpoint sample at 30m collapses to 30m (matching Round 42 1h midpoint rule).
+        [
+          [
+            [0, 60, 1000],
+            [90, 90, 100],
+            [105, 105, 100],
+            [120, 120, 100],
+            [150, 150, 100],
+            [180, 180, 100],
+          ],
+          30,
+          '30m',
+          100,
+          0,
+          false,
+        ],
+        // Genuine 15m half-step inside multi-step 30m gap (g1=45m, g2=45m) must NOT collapse.
+        [
+          [
+            [0, 60, 1000],
+            [90, 90, 100],
+            [135, 135, 100],
+            [180, 180, 100],
+            [210, 210, 100],
+            [240, 240, 100],
+          ],
+          15,
+          '15m',
+          1000,
+          90,
+          true,
+        ],
+        // Repeated 5m cadence inside 15m series must NOT collapse.
+        [
+          [
+            [0, 30, 1000],
+            [45, 45, 100],
+            [50, 50, 100],
+            [60, 60, 100],
+            [65, 65, 100],
+            [75, 75, 100],
+            [90, 90, 100],
+          ],
+          5,
+          '5m',
+          1000,
+          90,
+          true,
+        ],
+      ] as const) {
+        const inf = analyzeCountryRoutingHealth('IR', spanSeries(rows), {})!;
+        const exp = analyzeCountryRoutingHealth('IR', spanSeries(rows), { resolution: res })!;
+        expect(inf.baselineV4Prefixes).toBe(baseline);
+        expect(inf.prefixDropPct).toBe(dropPct);
+        expect(inf.isAnomaly).toBe(isAnomaly);
+        expect(inf).toEqual(exp);
+        if (!isAnomaly) {
+          const pts = analyzeCountryRoutingHealth('IR', expandRange(rows, stepM), {})!;
+          expect(inf.baselineV4Prefixes).toBe(pts.baselineV4Prefixes);
+          expect(inf.prefixDropPct).toBe(pts.prefixDropPct);
+          expect(inf.isAnomaly).toBe(pts.isAnomaly);
+        }
+      }
+
+      // Round 44: grouped interleaved timelines must stay fast (Codex P2-4).
+      {
+        const perfBase = Date.parse('2026-01-01T00:00:00Z');
+        const makePointTl = (parity: 0 | 1, count: number) =>
+          Array.from({ length: count }, (_, k) => {
+            const ts = new Date(perfBase + (k * 2 + parity) * 60_000).toISOString();
+            return { starttime: ts, endtime: ts };
+          });
+        const groupedPoints = [
+          { v4_prefixes_ris: 1000, asns_ris: 100, timeline: makePointTl(0, 8000) },
+          { v4_prefixes_ris: 1000, asns_ris: 100, timeline: makePointTl(1, 8000) },
+        ];
+        const t0 = Date.now();
+        const ptRes = analyzeCountryRoutingHealth('IR', groupedPoints, {})!;
+        expect(Date.now() - t0).toBeLessThan(150);
+        expect(ptRes.baselineV4Prefixes).toBe(1000);
+        expect(ptRes.isAnomaly).toBe(false);
+
+        const makeSpanTl = (parity: 0 | 1, count: number) =>
+          Array.from({ length: count }, (_, k) => {
+            const s = perfBase + (k * 2 + parity) * 60 * 60_000;
+            return {
+              starttime: new Date(s).toISOString(),
+              endtime: new Date(s + 30 * 60_000).toISOString(),
+            };
+          });
+        const groupedSpans = [
+          { v4_prefixes_ris: 1000, asns_ris: 100, timeline: makeSpanTl(0, 2000) },
+          { v4_prefixes_ris: 1000, asns_ris: 100, timeline: makeSpanTl(1, 2000) },
+        ];
+        const t1 = Date.now();
+        const spRes = analyzeCountryRoutingHealth('IR', groupedSpans, {})!;
+        expect(Date.now() - t1).toBeLessThan(150);
+        expect(spRes.baselineV4Prefixes).toBe(1000);
+        expect(spRes.isAnomaly).toBe(false);
+      }
+
+      // Round 44: malformed country stats payload must not be cached or advance lastSuccessAt (Codex P2-7).
+      {
+        const fixedNow = () => Date.parse('2026-12-28T10:00:00Z');
+        const badStatsFetch = jest.fn(async () =>
+          jsonResponse({ status: 'ok', status_code: 200, data: { resource: 'IR', stats: 'unavailable' } }),
+        ) as unknown as typeof fetch;
+        const badSig = new RipeStatSignalAdapter({
+          nowFn: fixedNow,
+          http: new NetOpsHttpClient({ nowFn: fixedNow, fetchFn: badStatsFetch, rateLimiter: fastLimiter() }),
+          watchlist: () => ['IR'],
+        });
+        await expect(
+          badSig.fetchSignals({ keywords: [], startDate: '2026-12-21T00:00:00Z', endDate: '2026-12-28T00:00:00Z' }),
+        ).rejects.toThrow(/malformed country stats/);
+        expect(badSig.getHealth().degraded).toBe(true);
+        expect(badSig.getHealth().lastSuccessAt).toBeNull();
+        await expect(
+          badSig.fetchSignals({ keywords: [], startDate: '2026-12-21T00:00:00Z', endDate: '2026-12-28T00:00:00Z' }),
+        ).rejects.toThrow(/malformed country stats/);
+        expect(badStatsFetch).toHaveBeenCalledTimes(2);
+
+        const badEvFetch = jest.fn(async () =>
+          jsonResponse({ status: 'ok', status_code: 200, data: { resource: 'IR', stats: 'unavailable' } }),
+        ) as unknown as typeof fetch;
+        const badEv = new RipeStatEvidenceAdapter({
+          nowFn: fixedNow,
+          http: new NetOpsHttpClient({ nowFn: fixedNow, fetchFn: badEvFetch, rateLimiter: fastLimiter() }),
+        });
+        expect(await badEv.fetchEvidence({ claim: 'Internet outage in Iran', entities: [] })).toEqual([]);
+        expect(badEv.getHealth().degraded).toBe(true);
+        expect(badEv.getHealth().lastSuccessAt).toBeNull();
+        expect(await badEv.fetchEvidence({ claim: 'Internet outage in Iran', entities: [] })).toEqual([]);
+        expect(badEvFetch).toHaveBeenCalledTimes(2);
+
+        const emptyStatsFetch = jest.fn(async () =>
+          jsonResponse({ status: 'ok', status_code: 200, data: { resource: 'IR', stats: [] } }),
+        ) as unknown as typeof fetch;
+        const emptySig = new RipeStatSignalAdapter({
+          nowFn: fixedNow,
+          http: new NetOpsHttpClient({ nowFn: fixedNow, fetchFn: emptyStatsFetch, rateLimiter: fastLimiter() }),
+          watchlist: () => ['IR'],
+        });
+        expect(
+          await emptySig.fetchSignals({ keywords: [], startDate: '2026-12-21T00:00:00Z', endDate: '2026-12-28T00:00:00Z' }),
+        ).toEqual([]);
+        expect(emptySig.getHealth().degraded).toBe(false);
+        expect(emptySig.getHealth().lastSuccessAt).not.toBeNull();
+        expect(
+          await emptySig.fetchSignals({ keywords: [], startDate: '2026-12-21T00:00:00Z', endDate: '2026-12-28T00:00:00Z' }),
+        ).toEqual([]);
+        expect(emptyStatsFetch).toHaveBeenCalledTimes(1);
+
+        const emptyEvFetch = jest.fn(async () =>
+          jsonResponse({ status: 'ok', status_code: 200, data: { resource: 'IR', stats: [] } }),
+        ) as unknown as typeof fetch;
+        const emptyEv = new RipeStatEvidenceAdapter({
+          nowFn: fixedNow,
+          http: new NetOpsHttpClient({ nowFn: fixedNow, fetchFn: emptyEvFetch, rateLimiter: fastLimiter() }),
+        });
+        expect(await emptyEv.fetchEvidence({ claim: 'Internet outage in Iran', entities: [] })).toEqual([]);
+        expect(emptyEv.getHealth().degraded).toBe(false);
+        expect(emptyEv.getHealth().lastSuccessAt).not.toBeNull();
+        expect(await emptyEv.fetchEvidence({ claim: 'Internet outage in Iran', entities: [] })).toEqual([]);
+        expect(emptyEvFetch).toHaveBeenCalledTimes(1);
       }
     });
   });

@@ -131,6 +131,19 @@ export function assertRipeStatCountryResourceMatch(
   }
 }
 
+export function assertRipeStatCountryStatsArray(
+  stats: unknown,
+  label: string,
+): asserts stats is RipeStatCountryStatEntry[] {
+  if (!Array.isArray(stats)) {
+    throw new NetOpsHttpError(
+      `RIPEstat malformed country stats for ${label}: expected array`,
+      200,
+      'ripestat',
+    );
+  }
+}
+
 export function assertRipeStatIpResourceMatch(
   data: RipeStatNetworkInfoData | undefined,
   expectedIp: string,
@@ -544,9 +557,97 @@ export function analyzeCountryRoutingHealth(
         coarseGapExactDivCache.set(gap, ok);
         return ok;
       };
-      const isBoundaryOffsetGap = (info: { gap: number; prevDur: number; currDur: number }): boolean => {
+      const rawDurSet = new Set<number>(snappedRawDurs);
+      const rawDurTolDivCache = new Map<number, boolean>();
+      const allRawDursDivideWithinTol = (step: number): boolean => {
+        const cached = rawDurTolDivCache.get(step);
+        if (cached !== undefined) return cached;
+        const ok = distinctSnappedRawDurs.every((d) => dividesWithinTol(d, step));
+        rawDurTolDivCache.set(step, ok);
+        return ok;
+      };
+      const isSupportedCollapseStep = (ms: number): boolean =>
+        ms === 15 * 60_000 ||
+        ms === 30 * 60_000 ||
+        (ms >= 60 * 60_000 && ms % 3_600_000 === 0);
+      const isSupportedMergedGap = (ms: number): boolean =>
+        ms === 15 * 60_000 || (ms >= 30 * 60_000 && ms % (15 * 60_000) === 0);
+      const rawInterGapCounts = new Map<number, number>();
+      for (const info of interGapInfos) {
+        const sg = snapSubMinuteJitter(info.gap);
+        rawInterGapCounts.set(sg, (rawInterGapCounts.get(sg) ?? 0) + 1);
+      }
+      const rawMultiStepCandidates: number[] = [];
+      {
+        const seen = new Set<number>();
+        const addRawCand = (s: number | null): void => {
+          if (
+            s !== null &&
+            isSupportedCollapseStep(s) &&
+            !seen.has(s) &&
+            (rawInterGapCounts.get(s) ?? 0) >= 2 &&
+            allRawDursDivideWithinTol(s)
+          ) {
+            seen.add(s);
+            rawMultiStepCandidates.push(s);
+          }
+        };
+        for (const g of rawInterGapCounts.keys()) addRawCand(g);
+        addRawCand(rawDurGcd);
+        addRawCand(coarseGapsGcd);
+      }
+      const isCorroboratedOffGridPairInRaw = (
+        a: { gap: number; prevDur: number; currDur: number },
+        b: { gap: number; prevDur: number; currDur: number },
+      ): boolean => {
+        if (a.currDur !== 0 || b.prevDur !== 0 || snappedRawDurs.length === 0) return false;
+        const g1 = snapSubMinuteJitter(a.gap);
+        const g2 = snapSubMinuteJitter(b.gap);
+        const merged = g1 + g2;
+        if (!isSupportedMergedGap(merged)) return false;
+        const needCount = g1 === g2 ? 2 : 1;
+        if (
+          (rawInterGapCounts.get(g1) ?? 0) !== needCount ||
+          (rawInterGapCounts.get(g2) ?? 0) !== needCount
+        ) {
+          return false;
+        }
+        if (
+          isSupportedCollapseStep(merged) &&
+          ((rawInterGapCounts.get(merged) ?? 0) >= 1 ||
+            rawDurSet.has(merged) ||
+            rawDurGcd === merged) &&
+          allRawDursDivideWithinTol(merged)
+        ) {
+          return true;
+        }
+        if (g1 !== g2) {
+          for (const step of rawMultiStepCandidates) {
+            if (
+              step < merged &&
+              merged % step === 0 &&
+              g1 % step !== 0 &&
+              g1 % step !== step / 2
+            ) {
+              return true;
+            }
+          }
+        }
+        return false;
+      };
+      const isBoundaryOffsetGap = (
+        info: { gap: number; prevDur: number; currDur: number },
+        idx: number,
+      ): boolean => {
         const snappedGap = snapSubMinuteJitter(info.gap);
         if (snappedGap >= 15 * 60_000) return false;
+        if (
+          (idx + 1 < interGapInfos.length &&
+            isCorroboratedOffGridPairInRaw(info, interGapInfos[idx + 1]!)) ||
+          (idx > 0 && isCorroboratedOffGridPairInRaw(interGapInfos[idx - 1]!, info))
+        ) {
+          return false;
+        }
         if (snappedGap <= 2 * 60_000) {
           if (!allRawDursAtLeast30m) return false;
           if (coarseGaps.length > 0) {
@@ -604,22 +705,13 @@ export function analyzeCountryRoutingHealth(
         }
         return false;
       };
-      const keptInterGapInfos = interGapInfos.filter((info) => !isBoundaryOffsetGap(info));
+      const keptInterGapInfos = interGapInfos.filter((info, idx) => !isBoundaryOffsetGap(info, idx));
       const keptSnappedGaps = keptInterGapInfos.map((info) => snapSubMinuteJitter(info.gap));
       const totalKeptGaps = keptSnappedGaps.length;
       const gapCounts = new Map<number, number>();
       for (const g of keptSnappedGaps) {
         gapCounts.set(g, (gapCounts.get(g) ?? 0) + 1);
       }
-      const rawDurSet = new Set<number>(snappedRawDurs);
-      const rawDurTolDivCache = new Map<number, boolean>();
-      const allRawDursDivideWithinTol = (step: number): boolean => {
-        const cached = rawDurTolDivCache.get(step);
-        if (cached !== undefined) return cached;
-        const ok = distinctSnappedRawDurs.every((d) => dividesWithinTol(d, step));
-        rawDurTolDivCache.set(step, ok);
-        return ok;
-      };
       const totalDivisibleCache = new Map<number, number>();
       const getTotalDivisibleByStep = (step: number): number => {
         const cached = totalDivisibleCache.get(step);
@@ -637,8 +729,7 @@ export function analyzeCountryRoutingHealth(
         const addCand = (s: number | null): void => {
           if (
             s !== null &&
-            s >= 60 * 60_000 &&
-            s % 3_600_000 === 0 &&
+            isSupportedCollapseStep(s) &&
             !seen.has(s) &&
             (gapCounts.get(s) ?? 0) >= 2 &&
             allRawDursDivideWithinTol(s)
@@ -667,12 +758,7 @@ export function analyzeCountryRoutingHealth(
           const mergedGap = g1 + g2;
           const otherCount = totalKeptGaps - 2;
           let isOffGridSingletonSplit = false;
-          if (
-            mergedGap >= 60 * 60_000 &&
-            mergedGap % 3_600_000 === 0 &&
-            otherCount >= 1 &&
-            snappedRawDurs.length > 0
-          ) {
+          if (isSupportedMergedGap(mergedGap) && otherCount >= 1 && snappedRawDurs.length > 0) {
             const otherG1Count = (gapCounts.get(g1) ?? 0) - (g1 === g2 ? 2 : 1);
             const otherG2Count = (gapCounts.get(g2) ?? 0) - (g1 === g2 ? 2 : 1);
             if (otherG1Count === 0 && otherG2Count === 0) {
@@ -681,7 +767,7 @@ export function analyzeCountryRoutingHealth(
               const mayBeSpanCorroborated =
                 exactMergedInOther === 0 && (rawDurSet.has(mergedGap) || rawDurGcd === mergedGap);
               let singleStepValid = false;
-              if (exactMergedInOther >= 1 || mayBeSpanCorroborated) {
+              if (isSupportedCollapseStep(mergedGap) && (exactMergedInOther >= 1 || mayBeSpanCorroborated)) {
                 const divisibleOtherCount = countOtherDivisible(mergedGap, g1, g2);
                 const stepCorroborated =
                   exactMergedInOther >= 1 ||
@@ -859,12 +945,59 @@ export function analyzeCountryRoutingHealth(
     fromSpan: boolean;
     v4: number;
     asns: number;
+    seq: number;
   };
+  type SpanBlock = { minStart: number; maxEnd: number; items: GridSegment[] };
+  const SPAN_BLOCK_SPLIT = 256;
   const jitterTol = anyHasSpan || explicitResMs !== null ? stepJitterTolMs(sampleStepMs) : 0;
   const hasMaxFuture = typeof maxFutureMs === 'number' && Number.isFinite(maxFutureMs);
-  let activeSegments: GridSegment[] = [];
-  let minActiveStartMs = Number.POSITIVE_INFINITY;
-  let maxActiveEndMs = Number.NEGATIVE_INFINITY;
+  const pointMap = new Map<number, GridSegment>();
+  const spanBlocks: SpanBlock[] = [];
+  const recomputeBlockBounds = (block: SpanBlock): void => {
+    let minS = Number.POSITIVE_INFINITY;
+    let maxE = Number.NEGATIVE_INFINITY;
+    for (const part of block.items) {
+      if (part.startMs < minS) minS = part.startMs;
+      if (part.endMs > maxE) maxE = part.endMs;
+    }
+    block.minStart = minS;
+    block.maxEnd = maxE;
+  };
+  const insertSpan = (seg: GridSegment): void => {
+    if (spanBlocks.length === 0) {
+      spanBlocks.push({ minStart: seg.startMs, maxEnd: seg.endMs, items: [seg] });
+      return;
+    }
+    let lo = 0;
+    let hi = spanBlocks.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >>> 1;
+      if (spanBlocks[mid]!.minStart <= seg.startMs) lo = mid + 1;
+      else hi = mid;
+    }
+    const idx = lo > 0 ? lo - 1 : 0;
+    const block = spanBlocks[idx]!;
+    block.items.push(seg);
+    if (seg.startMs < block.minStart) block.minStart = seg.startMs;
+    if (seg.endMs > block.maxEnd) block.maxEnd = seg.endMs;
+    if (block.items.length > SPAN_BLOCK_SPLIT) {
+      block.items.sort((a, b) => a.startMs - b.startMs);
+      const midIdx = block.items.length >>> 1;
+      const rightItems = block.items.splice(midIdx);
+      const rightBlock: SpanBlock = { minStart: 0, maxEnd: 0, items: rightItems };
+      recomputeBlockBounds(block);
+      recomputeBlockBounds(rightBlock);
+      spanBlocks.splice(idx + 1, 0, rightBlock);
+      let pos = idx + 1;
+      while (pos + 1 < spanBlocks.length && spanBlocks[pos]!.minStart > spanBlocks[pos + 1]!.minStart) {
+        const tmp = spanBlocks[pos]!;
+        spanBlocks[pos] = spanBlocks[pos + 1]!;
+        spanBlocks[pos + 1] = tmp;
+        pos++;
+      }
+    }
+  };
+  let nextSeq = 0;
   for (const item of rawList) {
     let seg: GridSegment | null = null;
     if (item.rawEndMs <= item.rawStartMs) {
@@ -876,6 +1009,7 @@ export function analyzeCountryRoutingHealth(
         fromSpan: false,
         v4: item.v4,
         asns: item.asns,
+        seq: nextSeq++,
       };
     } else {
       const kMin =
@@ -923,74 +1057,98 @@ export function analyzeCountryRoutingHealth(
         fromSpan: sampleCount >= 2,
         v4: item.v4,
         asns: item.asns,
+        seq: nextSeq++,
       };
     }
     if (!seg) continue;
-    if (seg.startMs > maxActiveEndMs || seg.endMs < minActiveStartMs) {
-      activeSegments.push(seg);
-      if (seg.startMs < minActiveStartMs) minActiveStartMs = seg.startMs;
-      if (seg.endMs > maxActiveEndMs) maxActiveEndMs = seg.endMs;
-      continue;
-    }
     // Last-write-wins overlap subtraction so overlapping intervals never double-count grid samples.
-    const nextSegments: GridSegment[] = [];
-    let nextMinStart = seg.startMs;
-    let nextMaxEnd = seg.endMs;
-    const pushNext = (part: GridSegment): void => {
-      nextSegments.push(part);
-      if (part.startMs < nextMinStart) nextMinStart = part.startMs;
-      if (part.endMs > nextMaxEnd) nextMaxEnd = part.endMs;
-    };
-    for (const ex of activeSegments) {
-      const intervalsOverlap = ex.startMs <= seg.endMs && seg.startMs <= ex.endMs;
-      const pairTol = ex.fromSpan && seg.fromSpan && intervalsOverlap ? jitterTol : 0;
-      const phaseOffset =
-        (((ex.startMs - seg.startMs) % sampleStepMs) + sampleStepMs) % sampleStepMs;
-      const phaseDist = Math.min(phaseOffset, sampleStepMs - phaseOffset);
-      if (
-        ex.endMs < seg.startMs - pairTol ||
-        ex.startMs > seg.endMs + pairTol ||
-        phaseDist > pairTol
-      ) {
-        pushNext(ex);
-        continue;
-      }
-      if (ex.sampleCount === 1) continue;
-      const exMaxK = ex.sampleCount - 1;
-      const kLeft = Math.floor((seg.startMs - pairTol - 1 - ex.startMs) / sampleStepMs);
-      if (kLeft >= 0) {
-        const count = Math.min(kLeft, exMaxK) + 1;
-        const leftEndMs = ex.startMs + (count - 1) * sampleStepMs;
-        pushNext({
-          startMs: ex.startMs,
-          endMs: leftEndMs,
-          observedEndMs: leftEndMs,
-          sampleCount: count,
-          fromSpan: ex.fromSpan,
-          v4: ex.v4,
-          asns: ex.asns,
-        });
-      }
-      const kRight = Math.ceil((seg.endMs + pairTol + 1 - ex.startMs) / sampleStepMs);
-      if (kRight <= exMaxK) {
-        const count = exMaxK - kRight + 1;
-        pushNext({
-          startMs: ex.startMs + kRight * sampleStepMs,
-          endMs: ex.endMs,
-          observedEndMs: ex.observedEndMs,
-          sampleCount: count,
-          fromSpan: ex.fromSpan,
-          v4: ex.v4,
-          asns: ex.asns,
-        });
+    if (!seg.fromSpan) {
+      pointMap.set(seg.startMs, seg);
+    } else if (pointMap.size > 0) {
+      if (seg.sampleCount <= pointMap.size) {
+        for (let k = 0; k < seg.sampleCount; k++) {
+          pointMap.delete(seg.startMs + k * sampleStepMs);
+        }
+      } else {
+        for (const t of pointMap.keys()) {
+          if (t >= seg.startMs && t <= seg.endMs && (t - seg.startMs) % sampleStepMs === 0) {
+            pointMap.delete(t);
+          }
+        }
       }
     }
-    nextSegments.push(seg);
-    activeSegments = nextSegments;
-    minActiveStartMs = nextMinStart;
-    maxActiveEndMs = nextMaxEnd;
+    for (let b = spanBlocks.length - 1; b >= 0; b--) {
+      const block = spanBlocks[b]!;
+      if (block.maxEnd < seg.startMs || block.minStart > seg.endMs) continue;
+      let changed = false;
+      const updated: GridSegment[] = [];
+      for (const ex of block.items) {
+        const intervalsOverlap = ex.startMs <= seg.endMs && seg.startMs <= ex.endMs;
+        const pairTol = ex.fromSpan && seg.fromSpan && intervalsOverlap ? jitterTol : 0;
+        const phaseOffset =
+          (((ex.startMs - seg.startMs) % sampleStepMs) + sampleStepMs) % sampleStepMs;
+        const phaseDist = Math.min(phaseOffset, sampleStepMs - phaseOffset);
+        if (
+          ex.endMs < seg.startMs - pairTol ||
+          ex.startMs > seg.endMs + pairTol ||
+          phaseDist > pairTol
+        ) {
+          updated.push(ex);
+          continue;
+        }
+        changed = true;
+        if (ex.sampleCount === 1) continue;
+        const exMaxK = ex.sampleCount - 1;
+        const kLeft = Math.floor((seg.startMs - pairTol - 1 - ex.startMs) / sampleStepMs);
+        if (kLeft >= 0) {
+          const count = Math.min(kLeft, exMaxK) + 1;
+          const leftEndMs = ex.startMs + (count - 1) * sampleStepMs;
+          updated.push({
+            startMs: ex.startMs,
+            endMs: leftEndMs,
+            observedEndMs: leftEndMs,
+            sampleCount: count,
+            fromSpan: ex.fromSpan,
+            v4: ex.v4,
+            asns: ex.asns,
+            seq: ex.seq,
+          });
+        }
+        const kRight = Math.ceil((seg.endMs + pairTol + 1 - ex.startMs) / sampleStepMs);
+        if (kRight <= exMaxK) {
+          const count = exMaxK - kRight + 1;
+          updated.push({
+            startMs: ex.startMs + kRight * sampleStepMs,
+            endMs: ex.endMs,
+            observedEndMs: ex.observedEndMs,
+            sampleCount: count,
+            fromSpan: ex.fromSpan,
+            v4: ex.v4,
+            asns: ex.asns,
+            seq: ex.seq,
+          });
+        }
+      }
+      if (changed) {
+        if (updated.length === 0) {
+          spanBlocks.splice(b, 1);
+        } else {
+          block.items = updated;
+          recomputeBlockBounds(block);
+        }
+      }
+    }
+    if (seg.fromSpan) {
+      insertSpan(seg);
+    }
   }
-  activeSegments.sort((a, b) => a.observedEndMs - b.observedEndMs || a.endMs - b.endMs);
+  const activeSegments: GridSegment[] = Array.from(pointMap.values());
+  for (const block of spanBlocks) {
+    for (const part of block.items) activeSegments.push(part);
+  }
+  activeSegments.sort(
+    (a, b) => a.observedEndMs - b.observedEndMs || a.endMs - b.endMs || a.seq - b.seq,
+  );
   if (activeSegments.length === 0) return null;
 
   const totalSamples = activeSegments.reduce((sum, item) => sum + item.sampleCount, 0);
@@ -1229,6 +1387,10 @@ export class RipeStatSignalAdapter implements SignalAdapter {
               assertRipeStatCountryResourceMatch(
                 p.data?.resource,
                 countryCode,
+                `country-routing-stats:${countryCode}`,
+              );
+              assertRipeStatCountryStatsArray(
+                p.data?.stats,
                 `country-routing-stats:${countryCode}`,
               );
             },
@@ -1675,6 +1837,10 @@ export class RipeStatEvidenceAdapter implements EvidenceAdapter {
           assertRipeStatCountryResourceMatch(
             p.data?.resource,
             countryCode,
+            `country-routing-stats:${countryCode}`,
+          );
+          assertRipeStatCountryStatsArray(
+            p.data?.stats,
             `country-routing-stats:${countryCode}`,
           );
         },

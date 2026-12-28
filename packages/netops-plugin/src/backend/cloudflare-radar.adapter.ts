@@ -1,3 +1,4 @@
+import { createHash } from 'crypto';
 import { Logger } from '@nestjs/common';
 import type { ExternalSignal, SignalAdapter } from '@veritas/analysis';
 import type { TelemetryProvenance } from '@veritas/shared/types';
@@ -398,13 +399,11 @@ export function mapCloudflareAnomalies(
         ? rawLocName
         : undefined;
     const normalizeIdSlug = (raw: string): string => {
-      const ascii = raw.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '');
-      if (ascii) return ascii;
-      return Array.from(raw.toLowerCase())
-        .map((ch) => ch.codePointAt(0)?.toString(16) ?? '')
-        .filter(Boolean)
-        .join('')
-        .slice(0, 32);
+      const canon = raw.normalize('NFKC').trim().toLowerCase();
+      const ascii = canon.replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '');
+      if (ascii && !/\P{ASCII}/u.test(canon)) return ascii;
+      const digest = createHash('sha256').update(canon).digest('hex').slice(0, 12);
+      return ascii ? `${ascii}-${digest}` : digest;
     };
     const locSlug =
       locName && locName.toLowerCase() !== centroid.name.toLowerCase()
