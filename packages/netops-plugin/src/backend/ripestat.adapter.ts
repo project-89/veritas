@@ -28,7 +28,7 @@ const DEFAULT_ASN_DROP_THRESHOLD_PCT = 10;
 const RIPESTAT_POLL_BUDGET_MS = 38_000;
 
 const COUNTRY_OUTAGE_CLAIM_RE =
-  /\b(internet\s+(?:outages?|blackouts?|shutdowns?|disruptions?|cut\s*off)|bgp\s+(?:drops?|outages?|withdrawals?|route\s+leaks?|hijacks?)|routing\s+(?:drops?|outages?|disruptions?)|network\s+(?:outages?|blackouts?|shutdowns?)|connectivity\s+(?:outages?|blackouts?|drops?|losses?)|country[- ]wide\s+(?:outages?|blackouts?|shutdowns?)|nationwide\s+(?:outages?|blackouts?|shutdowns?))\b/i;
+  /\b(internet\s+(?:outages?|blackouts?|shutdowns?|disruptions?|cut\s*off)|bgp\s+(?:drops?|outages?|withdrawals?|route\s+leaks?|hijacks?)|routing\s+(?:drops?|outages?|disruptions?)|network\s+(?:outages?|blackouts?|shutdowns?)|connectivity\s+(?:outages?|blackouts?|drops?|loss(?:es)?)|country[- ]wide\s+(?:outages?|blackouts?|shutdowns?)|nationwide\s+(?:outages?|blackouts?|shutdowns?))\b/i;
 
 export interface RipeStatEnvelope<T> {
   status?: string;
@@ -420,13 +420,15 @@ export function analyzeCountryRoutingHealth(
       };
       const allGcdMs = gcdMinutes(positiveDeltas);
       const rawDurGcdMs = gcdMinutes(rawDurs);
+      const minInterGap = sortedInterGaps.length > 0 ? sortedInterGaps[0]! : null;
+      const maxInferredStepMs = minInterGap === null ? 3_600_000 : 86_400_000;
       const trustAllGcd =
         allGcdMs !== null &&
-        (medianInterGap !== null
-          ? allGcdMs >= medianInterGap / 3
+        (minInterGap !== null
+          ? allGcdMs >= minInterGap / 3 || (allGcdMs === 3_600_000 && minInterGap <= 6 * 3_600_000)
           : allGcdMs >= 60_000);
       if (trustAllGcd) {
-        sampleStepMs = Math.max(60_000, Math.min(86_400_000, allGcdMs));
+        sampleStepMs = Math.max(60_000, Math.min(maxInferredStepMs, allGcdMs));
       } else {
         let baseStep =
           medianInterGap ?? (Number.isFinite(minObservedGap) ? minObservedGap : 3_600_000);
@@ -435,7 +437,7 @@ export function analyzeCountryRoutingHealth(
         } else if (minRawDur !== null && minRawDur < baseStep) {
           baseStep = minRawDur;
         }
-        sampleStepMs = Math.max(60_000, Math.min(86_400_000, baseStep));
+        sampleStepMs = Math.max(60_000, Math.min(maxInferredStepMs, baseStep));
       }
     }
   }
@@ -468,39 +470,18 @@ export function analyzeCountryRoutingHealth(
       const isRightClipped = hasMax && maxObservedMs! < item.rawEndMs;
       const endCapMs = isRightClipped ? maxObservedMs! : item.rawEndMs;
       const kMax = Math.floor((endCapMs - item.rawStartMs) / sampleStepMs);
-      if (rawList.length > 1 || explicitResMs !== null) {
-        if (kMax < kMin) continue;
-        const sampleCount = kMax - kMin + 1;
-        const firstMs = item.rawStartMs + kMin * sampleStepMs;
-        const lastMs = isRightClipped ? item.rawStartMs + kMax * sampleStepMs : item.rawEndMs;
-        seg = {
-          startMs: firstMs,
-          endMs: lastMs,
-          sampleCount,
-          hasSpan: sampleCount >= 2,
-          v4: item.v4,
-          asns: item.asns,
-        };
-      } else if (item.durationMs <= 0) {
-        seg = {
-          startMs: item.observedMs,
-          endMs: item.observedMs,
-          sampleCount: 1,
-          hasSpan: false,
-          v4: item.v4,
-          asns: item.asns,
-        };
-      } else {
-        const sampleCount = Math.max(2, kMax - kMin + 1);
-        seg = {
-          startMs: item.observedMs - item.durationMs,
-          endMs: item.observedMs,
-          sampleCount,
-          hasSpan: true,
-          v4: item.v4,
-          asns: item.asns,
-        };
-      }
+      if (kMax < kMin) continue;
+      const sampleCount = kMax - kMin + 1;
+      const firstMs = item.rawStartMs + kMin * sampleStepMs;
+      const lastMs = isRightClipped ? item.rawStartMs + kMax * sampleStepMs : item.rawEndMs;
+      seg = {
+        startMs: firstMs,
+        endMs: lastMs,
+        sampleCount,
+        hasSpan: sampleCount >= 2,
+        v4: item.v4,
+        asns: item.asns,
+      };
     }
     if (!seg) continue;
     // Last-write-wins overlap subtraction so overlapping intervals never double-count grid samples.

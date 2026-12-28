@@ -4839,6 +4839,62 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
       expect(analyzeCountryRoutingHealth('IR', singleHourSpan, { minObservedMs: baseMs + 3_600_000 })).toBeNull();
       expect(analyzeCountryRoutingHealth('IR', singleHourSpan, { minObservedMs: baseMs + 3_600_000, resolution: '1h' })).toBeNull();
       expect(extractNetOpsTargets('Internet outage cost 50 million U.S. dollars', []).countryCodes).toEqual([]);
+
+      // Round 26: connectivity loss regex (Codex P2-5), sparse hourly cadence inference (Codex P1-2),
+      // abutting multi-hour spans capped at 1h (Claude P2-4), and uniform single/duplicate clipped span snapping (Codex P2-4).
+      expect(ripeStatEvidenceAdapter.canVerify('Iran experienced connectivity loss', [])).toBe(true);
+      expect(ripeStatEvidenceAdapter.canVerify('Iran experienced connectivity losses', [])).toBe(true);
+      expect(ripeStatEvidenceAdapter.canVerify('Iran experienced connectivity losse', [])).toBe(false);
+
+      const sparseHourlyStats4 = [
+        {
+          v4_prefixes_ris: 1000,
+          asns_ris: 100,
+          timeline: [{ starttime: new Date(baseMs).toISOString(), endtime: new Date(baseMs + 3 * 3_600_000).toISOString() }],
+        },
+        ...([7, 11, 15, 16] as const).map((h) => ({
+          v4_prefixes_ris: 100,
+          asns_ris: 10,
+          timeline: [{ starttime: new Date(baseMs + h * 3_600_000).toISOString(), endtime: new Date(baseMs + h * 3_600_000).toISOString() }],
+        })),
+      ];
+      const sparseHealth4 = analyzeCountryRoutingHealth('IR', sparseHourlyStats4)!;
+      expect(sparseHealth4.baselineV4Prefixes).toBe(1000);
+      expect(sparseHealth4.prefixDropPct).toBe(90);
+      expect(sparseHealth4.isAnomaly).toBe(true);
+
+      const sparseHourlyStats3 = sparseHourlyStats4.slice(0, 4);
+      const sparseHealth3 = analyzeCountryRoutingHealth('IR', sparseHourlyStats3)!;
+      expect(sparseHealth3.baselineV4Prefixes).toBe(1000);
+      expect(sparseHealth3.isAnomaly).toBe(true);
+
+      const abutting12h = [
+        {
+          v4_prefixes_ris: 1000,
+          asns_ris: 100,
+          timeline: [{ starttime: new Date(baseMs).toISOString(), endtime: new Date(baseMs + 12 * 3_600_000).toISOString() }],
+        },
+        {
+          v4_prefixes_ris: 100,
+          asns_ris: 10,
+          timeline: [{ starttime: new Date(baseMs + 12 * 3_600_000).toISOString(), endtime: new Date(baseMs + 24 * 3_600_000).toISOString() }],
+        },
+      ];
+      const abuttingNoRes = analyzeCountryRoutingHealth('IR', abutting12h)!;
+      expect(abuttingNoRes.baselineV4Prefixes).toBe(550);
+      expect(abuttingNoRes.prefixDropPct).toBe(81.8);
+      expect(abuttingNoRes.isAnomaly).toBe(true);
+
+      const clippedSingleOpts = { minObservedMs: baseMs + 30 * 60_000 };
+      const dupSingleHourSpan = [...singleHourSpan, ...singleHourSpan];
+      expect(analyzeCountryRoutingHealth('IR', singleHourSpan, clippedSingleOpts)).toBeNull();
+      expect(analyzeCountryRoutingHealth('IR', dupSingleHourSpan, clippedSingleOpts)).toBeNull();
+
+      for (const s of [singleHourSpan, dupSingleHourSpan]) {
+        const unclipped = analyzeCountryRoutingHealth('IR', s)!;
+        expect(unclipped.baselineV4Prefixes).toBe(1000);
+        expect(unclipped.isAnomaly).toBe(false);
+      }
     });
   });
 });
