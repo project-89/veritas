@@ -12,6 +12,30 @@ import {
   type VeritasPluginCapabilityProvider,
 } from '@veritas/shared/types';
 
+export const CAPABILITY_PROVIDER_TIMEOUT_MS = Symbol.for('veritas.capabilities.providerTimeoutMs');
+export const DEFAULT_CAPABILITY_PROVIDER_TIMEOUT_MS = 1_500;
+
+class CapabilityTimeoutError extends Error {
+  constructor() {
+    super('Capability check timed out');
+    this.name = 'CapabilityTimeoutError';
+  }
+}
+
+function allocateUniqueKey(
+  map: Map<string, VeritasPluginCapabilityEntry>,
+  preferredKey: string,
+  secondaryKey: string,
+): string {
+  if (!map.has(preferredKey)) return preferredKey;
+  if (!map.has(secondaryKey)) return secondaryKey;
+  let suffix = 2;
+  while (map.has(`${secondaryKey}#${suffix}`)) {
+    suffix += 1;
+  }
+  return `${secondaryKey}#${suffix}`;
+}
+
 /**
  * Runtime capability report — what THIS deployment can actually do.
  *
@@ -31,6 +55,9 @@ export class CapabilitiesController {
     private readonly pluginCapabilityProviders: VeritasPluginCapabilityProvider[] = [],
     @Optional()
     private readonly globalEvents?: GlobalEventAggregationService,
+    @Optional()
+    @Inject(CAPABILITY_PROVIDER_TIMEOUT_MS)
+    private readonly providerTimeoutMs: number = DEFAULT_CAPABILITY_PROVIDER_TIMEOUT_MS,
   ) {}
 
   @Get()
@@ -39,31 +66,97 @@ export class CapabilitiesController {
     const tier1 = feeds.filter((f) => f.tier === 1);
     const llmAvailable = Boolean(process.env['GEMINI_API_KEY']);
 
-    const plugins: Record<string, VeritasPluginCapabilityEntry> = {};
-    for (const provider of this.pluginCapabilityProviders) {
-      try {
-        const raw = await provider.getCapabilities();
-        const entries = Array.isArray(raw) ? raw : [raw];
-        for (const entry of entries) {
-          if (!entry || typeof entry.key !== 'string') continue;
-          const mapKey = Object.prototype.hasOwnProperty.call(plugins, entry.key)
-            ? `${entry.pluginId}:${entry.key}`
-            : entry.key;
-          plugins[mapKey] = entry;
+    const timeoutMs =
+      typeof this.providerTimeoutMs === 'number' &&
+      Number.isFinite(this.providerTimeoutMs) &&
+      this.providerTimeoutMs > 0
+        ? this.providerTimeoutMs
+        : DEFAULT_CAPABILITY_PROVIDER_TIMEOUT_MS;
+    const providers = Array.isArray(this.pluginCapabilityProviders)
+      ? this.pluginCapabilityProviders
+      : [];
+
+    const results = await Promise.all(
+      providers.map(async (provider, index) => {
+        const pluginId =
+          provider &&
+          typeof provider === 'object' &&
+          typeof provider.pluginId === 'string' &&
+          provider.pluginId.trim()
+            ? provider.pluginId.trim()
+            : `unknown-plugin-${index}`;
+
+        if (
+          !provider ||
+          typeof provider !== 'object' ||
+          typeof provider.getCapabilities !== 'function'
+        ) {
+          return { kind: 'error' as const, pluginId, detail: 'Capability check failed' };
         }
-      } catch {
-        const fallbackKey = Object.prototype.hasOwnProperty.call(plugins, provider.pluginId)
-          ? `${provider.pluginId}:error`
-          : provider.pluginId;
-        plugins[fallbackKey] = {
-          pluginId: provider.pluginId,
-          key: provider.pluginId,
+
+        const invoke = Promise.resolve().then(() => provider.getCapabilities());
+        invoke.catch(() => undefined);
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        try {
+          const timeoutPromise = new Promise<never>((_, reject) => {
+            timer = setTimeout(() => reject(new CapabilityTimeoutError()), timeoutMs);
+            timer.unref?.();
+          });
+          const raw = await Promise.race([invoke, timeoutPromise]);
+          return { kind: 'ok' as const, pluginId, raw };
+        } catch (err) {
+          return {
+            kind: 'error' as const,
+            pluginId,
+            detail:
+              err instanceof CapabilityTimeoutError
+                ? 'Capability check timed out'
+                : 'Capability check failed',
+          };
+        } finally {
+          if (timer) clearTimeout(timer);
+        }
+      }),
+    );
+
+    const pluginMap = new Map<string, VeritasPluginCapabilityEntry>();
+    for (const result of results) {
+      if (result.kind === 'error') {
+        const fallbackKey = allocateUniqueKey(
+          pluginMap,
+          result.pluginId,
+          `${result.pluginId}:error`,
+        );
+        pluginMap.set(fallbackKey, {
+          pluginId: result.pluginId,
+          key: result.pluginId,
           available: false,
           status: 'unavailable',
-          detail: 'Capability check failed',
-        };
+          detail: result.detail,
+        });
+        continue;
+      }
+
+      const entries = Array.isArray(result.raw) ? result.raw : [result.raw];
+      for (const entry of entries) {
+        if (
+          !entry ||
+          typeof entry !== 'object' ||
+          typeof entry.key !== 'string' ||
+          !entry.key.trim()
+        ) {
+          continue;
+        }
+        const entryKey = entry.key.trim();
+        const mapKey = allocateUniqueKey(pluginMap, entryKey, `${result.pluginId}:${entryKey}`);
+        pluginMap.set(mapKey, {
+          ...entry,
+          key: entryKey,
+          pluginId: result.pluginId,
+        });
       }
     }
+    const plugins: Record<string, VeritasPluginCapabilityEntry> = Object.fromEntries(pluginMap);
 
     const signals = this.globalEvents
       ? this.globalEvents.getRegisteredSignalSources()

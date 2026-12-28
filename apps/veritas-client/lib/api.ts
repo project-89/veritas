@@ -1286,7 +1286,13 @@ export interface SystemCapabilities {
     domesticAudience: number;
     languages: string[];
   };
-  signals: Array<{ name: string; kind: string; intervalMinutes: number }>;
+  signals: Array<{
+    name: string;
+    kind: string;
+    intervalMinutes: number;
+    pluginId?: string;
+    available?: boolean;
+  }>;
   analysis: {
     llm: { available: boolean; chatModel: string | null; reasoningModel: string | null };
     features: Record<string, string | boolean>;

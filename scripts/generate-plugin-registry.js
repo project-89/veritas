@@ -3,6 +3,66 @@ const path = require('node:path');
 
 const DEFAULT_ROOT = process.cwd();
 const VALID_IDENTIFIER = /^[A-Za-z_$][A-Za-z0-9_$]*$/;
+const VALID_PACKAGE_NAME = /^(?:@[a-z0-9-~][a-z0-9-._~]*\/)?[a-z0-9-~][a-z0-9-._~]*$/;
+const ALLOWED_TOP_LEVEL_KEYS = new Set(['id', 'manifest', 'client', 'backend']);
+const ALLOWED_MANIFEST_KEYS = new Set(['entry', 'symbol']);
+const ALLOWED_CLIENT_KEYS = new Set([
+  'routes',
+  'investigationPanels',
+  'identityPanels',
+  'globeLayers',
+  'resultsTabs',
+  'evidenceRenderers',
+  'sitrepSections',
+]);
+const ALLOWED_BACKEND_KEYS = new Set([
+  'entry',
+  'controllersSymbol',
+  'providersSymbol',
+  'signalAdaptersSymbol',
+  'evidenceAdaptersSymbol',
+  'connectorsSymbol',
+  'mcpToolsSymbol',
+  'capabilityProviderSymbol',
+]);
+const RESERVED_OBJECT_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
+function isPlainObject(value) {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+function assertAllowedKeys(obj, allowed, context) {
+  if (!isPlainObject(obj)) {
+    throw new Error(`Expected object for ${context}`);
+  }
+  const unknown = Object.keys(obj).filter((key) => !allowed.has(key));
+  if (unknown.length > 0) {
+    throw new Error(`Unknown key(s) in ${context}: ${unknown.join(', ')}`);
+  }
+}
+
+function compareIds(a, b) {
+  return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
+}
+
+function normalizeEntryPath(entry, context) {
+  if (typeof entry !== 'string' || !entry.trim()) {
+    throw new Error(`Missing or invalid entry path for ${context}`);
+  }
+  let normalized = entry.trim().replace(/\\/g, '/');
+  if (normalized.startsWith('./')) {
+    normalized = normalized.slice(2);
+  }
+  if (
+    !normalized ||
+    normalized.startsWith('/') ||
+    /^[A-Za-z]:\//.test(normalized) ||
+    normalized.split('/').some((seg) => seg === '..' || seg === '')
+  ) {
+    throw new Error(`Invalid entry path ${JSON.stringify(entry)} for ${context}`);
+  }
+  return normalized;
+}
 
 function getDefaultPaths(rootDir = DEFAULT_ROOT) {
   return {
@@ -37,16 +97,33 @@ function readPackageName(pluginRoot) {
   }
 
   const packageJson = JSON.parse(fs.readFileSync(packageJsonPath, 'utf8'));
-  if (!packageJson.name || typeof packageJson.name !== 'string') {
-    throw new Error(`Plugin package at ${pluginRoot} is missing a valid package name`);
+  if (
+    !packageJson.name ||
+    typeof packageJson.name !== 'string' ||
+    !VALID_PACKAGE_NAME.test(packageJson.name)
+  ) {
+    throw new Error(
+      `Plugin package at ${pluginRoot} has an invalid package name: ${JSON.stringify(packageJson.name)}`,
+    );
   }
 
   return packageJson.name;
 }
 
-function resolvePluginImport(plugin, entry) {
-  if (entry === 'src/backend/index.ts') {
+function resolvePluginImport(plugin, entry, context, scope) {
+  const normalized = normalizeEntryPath(entry, context);
+  if (scope === 'backend') {
+    if (normalized !== 'src/backend/index.ts') {
+      throw new Error(
+        `Unsupported backend entry ${JSON.stringify(entry)} for ${context}; expected "src/backend/index.ts"`,
+      );
+    }
     return `${plugin.packageName}/backend`;
+  }
+  if (normalized !== 'src/index.ts') {
+    throw new Error(
+      `Unsupported client entry ${JSON.stringify(entry)} for ${context}; expected "src/index.ts"`,
+    );
   }
   return plugin.packageName;
 }
@@ -65,11 +142,23 @@ function readPluginConfigs(pluginRoots = getDefaultPaths().pluginRoots) {
         const configPath = path.join(pluginRoot, 'plugin.json');
         if (!fs.existsSync(configPath)) return null;
         const config = JSON.parse(fs.readFileSync(configPath, 'utf8'));
+        assertAllowedKeys(config, ALLOWED_TOP_LEVEL_KEYS, configPath);
+        if (!config.id || typeof config.id !== 'string' || !config.id.trim()) {
+          throw new Error(`Plugin at ${pluginRoot} is missing a valid string id`);
+        }
+        assertAllowedKeys(config.manifest, ALLOWED_MANIFEST_KEYS, `${config.id}.manifest`);
+        if (config.client !== undefined) {
+          assertAllowedKeys(config.client, ALLOWED_CLIENT_KEYS, `${config.id}.client`);
+        }
+        if (config.backend !== undefined) {
+          assertAllowedKeys(config.backend, ALLOWED_BACKEND_KEYS, `${config.id}.backend`);
+        }
         return {
+          ...config,
+          id: config.id.trim(),
           name: entry.name,
           root: pluginRoot,
           packageName: readPackageName(pluginRoot),
-          ...config,
         };
       })
       .filter(Boolean);
@@ -77,15 +166,18 @@ function readPluginConfigs(pluginRoots = getDefaultPaths().pluginRoots) {
     discovered.push(...pluginEntries);
   }
 
-  const dedupedById = new Map();
+  const byId = new Map();
   for (const plugin of discovered) {
-    if (!plugin.id || typeof plugin.id !== 'string') {
-      throw new Error(`Plugin at ${plugin.root} is missing a valid string id`);
+    const existing = byId.get(plugin.id);
+    if (existing) {
+      throw new Error(
+        `Duplicate plugin id ${JSON.stringify(plugin.id)} found in ${existing.root} and ${plugin.root}`,
+      );
     }
-    dedupedById.set(plugin.id, plugin);
+    byId.set(plugin.id, plugin);
   }
 
-  return Array.from(dedupedById.values()).sort((a, b) => a.id.localeCompare(b.id));
+  return Array.from(byId.values()).sort(compareIds);
 }
 
 function buildSharedOutput(plugins, sharedOutput = getDefaultPaths().sharedOutput) {
@@ -97,13 +189,17 @@ function buildSharedOutput(plugins, sharedOutput = getDefaultPaths().sharedOutpu
       plugin.manifest?.symbol,
       `${plugin.id}.manifest.symbol`,
     );
+    const manifestEntry = normalizeEntryPath(plugin.manifest?.entry, `${plugin.id}.manifest.entry`);
+    const resolvedRoot = path.resolve(plugin.root);
+    const resolvedEntry = path.resolve(resolvedRoot, manifestEntry);
+    if (!resolvedEntry.startsWith(resolvedRoot + path.sep)) {
+      throw new Error(
+        `Manifest entry ${JSON.stringify(plugin.manifest.entry)} escapes plugin root for ${plugin.id}`,
+      );
+    }
     const alias = `pluginManifest${index}`;
-    imports.push(
-      `import { ${manifestSymbol} as ${alias} } from '${relativeImport(
-        sharedOutput,
-        path.join(plugin.root, plugin.manifest.entry),
-      )}';`,
-    );
+    const specifier = relativeImport(sharedOutput, resolvedEntry);
+    imports.push(`import { ${manifestSymbol} as ${alias} } from ${JSON.stringify(specifier)};`);
     symbols.push(alias);
   });
 
@@ -118,6 +214,8 @@ export const INSTALLED_PLUGIN_MANIFESTS: VeritasPluginManifest[] = [${symbols.jo
 function buildClientOutput(plugins) {
   const imports = [];
   const routeEntries = [];
+  const routeTypeEntries = [];
+  const routeValueTypes = [];
   const investigationPanelEntries = [];
   const identityPanelEntries = [];
   const globeLayerEntries = [];
@@ -125,18 +223,61 @@ function buildClientOutput(plugins) {
   const evidenceRendererEntries = [];
   const sitrepSectionEntries = [];
 
-  const registerSlot = (items, prefix, targetEntries, slotName, keyFn, typeName, plugin, pluginIndex) => {
-    (items ?? []).forEach((item, itemIndex) => {
-      const symbol = assertValidIdentifier(item.symbol, `${plugin.id}.client.${slotName}[${itemIndex}].symbol`);
-      const rawKey = keyFn(item);
-      if (!rawKey || typeof rawKey !== 'string') {
-        throw new Error(`Missing slot key for ${plugin.id}.client.${slotName}[${itemIndex}]`);
+  const seenKeysBySlot = new Map();
+
+  const registerSlot = (
+    items,
+    prefix,
+    targetEntries,
+    slotName,
+    keyFn,
+    typeName,
+    plugin,
+    pluginIndex,
+    isRoute = false,
+  ) => {
+    if (items === undefined) return;
+    if (!Array.isArray(items)) {
+      throw new Error(`Expected array for ${plugin.id}.client.${slotName}`);
+    }
+    let seenKeys = seenKeysBySlot.get(slotName);
+    if (!seenKeys) {
+      seenKeys = new Map();
+      seenKeysBySlot.set(slotName, seenKeys);
+    }
+
+    items.forEach((item, itemIndex) => {
+      const ctx = `${plugin.id}.client.${slotName}[${itemIndex}]`;
+      if (!isPlainObject(item)) {
+        throw new Error(`Expected object for ${ctx}`);
       }
+      const symbol = assertValidIdentifier(item.symbol, `${ctx}.symbol`);
+      const rawKey = keyFn(item);
+      if (!rawKey || typeof rawKey !== 'string' || !rawKey.trim()) {
+        throw new Error(`Missing slot key for ${ctx}`);
+      }
+      if (RESERVED_OBJECT_KEYS.has(rawKey)) {
+        throw new Error(`Reserved slot key ${JSON.stringify(rawKey)} is not allowed for ${ctx}`);
+      }
+      const priorPlugin = seenKeys.get(rawKey);
+      if (priorPlugin) {
+        throw new Error(
+          `Duplicate client.${slotName} key ${JSON.stringify(rawKey)} declared by ${priorPlugin} and ${plugin.id}`,
+        );
+      }
+      seenKeys.set(rawKey, plugin.id);
+
+      const specifier = resolvePluginImport(plugin, item.entry, `${ctx}.entry`, 'client');
       const alias = `${prefix}${pluginIndex}_${itemIndex}`;
-      imports.push(
-        `import { ${symbol} as ${alias} } from '${resolvePluginImport(plugin, item.entry)}';`,
-      );
-      targetEntries.push(`  ${JSON.stringify(rawKey)}: ${alias} as ComponentType<${typeName}>,`);
+      imports.push(`import { ${symbol} as ${alias} } from ${JSON.stringify(specifier)};`);
+      if (isRoute) {
+        const componentType = `ComponentType<ComponentProps<typeof ${alias}>>`;
+        routeTypeEntries.push(`  readonly [${JSON.stringify(rawKey)}]?: ${componentType};`);
+        routeValueTypes.push(componentType);
+        targetEntries.push(`  [${JSON.stringify(rawKey)}]: ${alias},`);
+      } else {
+        targetEntries.push(`  [${JSON.stringify(rawKey)}]: ${alias} as ComponentType<${typeName}>,`);
+      }
     });
   };
 
@@ -151,6 +292,7 @@ function buildClientOutput(plugins) {
       'VeritasPluginPageProps',
       plugin,
       index,
+      true,
     );
     registerSlot(
       client.investigationPanels,
@@ -214,10 +356,21 @@ function buildClientOutput(plugins) {
     );
   });
 
+  const reactTypeImport =
+    routeEntries.length > 0
+      ? "import type { ComponentProps, ComponentType } from 'react';"
+      : "import type { ComponentType } from 'react';";
+  const pageRouteType =
+    routeEntries.length > 0
+      ? `{\n${routeTypeEntries.join('\n')}\n  readonly [route: string]:\n    | ComponentType<VeritasPluginPageProps>\n${routeValueTypes
+          .map((t) => `    | ${t}`)
+          .join('\n')}\n    | undefined;\n}`
+      : 'Record<string, ComponentType<VeritasPluginPageProps> | undefined>';
+
   return `/* eslint-disable @nx/enforce-module-boundaries -- generated plugin imports are intentionally resolved from installed plugin packages */
 ${imports.join('\n')}
 
-import type { ComponentType } from 'react';
+${reactTypeImport}
 import type {
   VeritasPluginContext,
   VeritasPluginEvidenceRendererSlotProps,
@@ -227,7 +380,7 @@ import type {
 } from '@veritas/shared/types';
 import type { IdentityRecord, Investigation, InvestigationEvidenceSeed, MagiProfileMode, MentalModel } from './api';
 
-export type VeritasPluginPageProps = VeritasPluginContext<Partial<typeof import('./api')>>;
+export type VeritasPluginPageProps = VeritasPluginContext<typeof import('./api')>;
 
 type GeneratedInvestigationPanelProps = {
   investigationRecord?: Investigation | null;
@@ -247,7 +400,7 @@ type GeneratedIdentityPanelProps = {
   onGenerateProfile?: (id: string, mode: MagiProfileMode) => void;
 };
 
-export const GENERATED_PAGE_ROUTE_COMPONENTS: Record<string, ComponentType<VeritasPluginPageProps>> = {
+export const GENERATED_PAGE_ROUTE_COMPONENTS: ${pageRouteType} = {
 ${routeEntries.join('\n')}
 };
 
@@ -299,6 +452,12 @@ function buildApiOutput(plugins) {
 
   plugins.forEach((plugin, index) => {
     if (!plugin.backend) return;
+    const specifier = resolvePluginImport(
+      plugin,
+      plugin.backend.entry,
+      `${plugin.id}.backend.entry`,
+      'backend',
+    );
     const importNames = [];
     const registerBackendSymbol = (field, aliasPrefix, targetList, wrapArray = false) => {
       const symbolName = plugin.backend[field];
@@ -323,9 +482,7 @@ function buildApiOutput(plugins) {
     );
 
     if (importNames.length === 0) return;
-    imports.push(
-      `import { ${importNames.join(', ')} } from '${resolvePluginImport(plugin, plugin.backend.entry)}';`,
-    );
+    imports.push(`import { ${importNames.join(', ')} } from ${JSON.stringify(specifier)};`);
   });
 
   return `${imports.join('\n')}
@@ -365,9 +522,13 @@ function generatePluginRegistries(options = {}) {
   const apiOutput = options.apiOutput ?? defaults.apiOutput;
 
   const plugins = readPluginConfigs(pluginRoots);
-  writeFile(sharedOutput, buildSharedOutput(plugins, sharedOutput));
-  writeFile(clientOutput, buildClientOutput(plugins));
-  writeFile(apiOutput, buildApiOutput(plugins));
+  const sharedContent = buildSharedOutput(plugins, sharedOutput);
+  const clientContent = buildClientOutput(plugins);
+  const apiContent = buildApiOutput(plugins);
+
+  writeFile(sharedOutput, sharedContent);
+  writeFile(clientOutput, clientContent);
+  writeFile(apiOutput, apiContent);
 
   return plugins;
 }

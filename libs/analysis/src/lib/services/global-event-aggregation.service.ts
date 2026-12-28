@@ -132,6 +132,32 @@ const DEFAULT_EVENT_TTL_MS = 7 * 24 * 60 * 60 * 1000; // 7 days
 const CONTENT_DEDUP_WINDOW_MS = 12 * 60 * 60 * 1000; // 12h: same happening reported across sources
 const CONTENT_DEDUP_OVERLAP = 0.5; // content-token overlap to treat as the same event
 const MAX_CONTENT_SIGNATURES = 5000; // memory bound on the signature store
+const MAX_TIMEOUT_MS = 2_147_483_647; // Node.js 32-bit signed timer ceiling
+const MIN_PLUGIN_INTERVAL_MS = 60_000;
+const MAX_PLUGIN_INTERVAL_MINUTES = Math.floor(MAX_TIMEOUT_MS / 60_000);
+const MAX_PLUGIN_INTERVAL_MS = MAX_PLUGIN_INTERVAL_MINUTES * 60_000;
+const DEFAULT_PLUGIN_INTERVAL_MINUTES = 30;
+const VALID_EVENT_SEVERITIES = new Set<EventSeverity>(['low', 'medium', 'high', 'critical']);
+
+export function resolvePluginIntervalMs(intervalMinutes: number): number {
+  const rawMinutes =
+    typeof intervalMinutes === 'number' && Number.isFinite(intervalMinutes)
+      ? intervalMinutes
+      : DEFAULT_PLUGIN_INTERVAL_MINUTES;
+  const rawMs = Math.floor(rawMinutes * 60_000);
+  return Math.max(MIN_PLUGIN_INTERVAL_MS, Math.min(MAX_PLUGIN_INTERVAL_MS, rawMs));
+}
+
+export function resolvePluginInitialDelayMs(
+  initialDelayMs: number | undefined,
+  fallbackMs: number,
+): number {
+  const rawMs =
+    typeof initialDelayMs === 'number' && Number.isFinite(initialDelayMs)
+      ? Math.floor(initialDelayMs)
+      : fallbackMs;
+  return Math.max(0, Math.min(MAX_TIMEOUT_MS, rawMs));
+}
 
 /** The global-event signal sources this service polls, with their cadences.
  *  Served by /capabilities — defined HERE, next to the interval constants,
@@ -259,7 +285,10 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
   private gfwInterval: ReturnType<typeof setInterval> | null = null;
   private weatherInterval: ReturnType<typeof setInterval> | null = null;
   private rssInterval: ReturnType<typeof setInterval> | null = null;
-  private pluginIntervals: Array<ReturnType<typeof setInterval>> = [];
+  private destroyed = false;
+  private readonly pluginPollTimeouts = new Map<number, ReturnType<typeof setTimeout>>();
+  private readonly pluginInFlight = new Set<number>();
+  private readonly pluginAvailabilityState = new Map<number, boolean>();
 
   // Deduplication: eventId → timestamp (ms)
   private readonly seen = new Map<string, number>();
@@ -296,6 +325,7 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
   // ---------------------------------------------------------------------------
 
   onModuleInit(): void {
+    this.destroyed = false;
     if (!this.eventRepo) {
       try {
         this.eventRepo = this.moduleRef.get<EventRepository>(GLOBAL_EVENT_REPOSITORY, {
@@ -391,19 +421,30 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
       }
     }
     this.pluginSignalAdapters.forEach((reg, index) => {
-      if (!this.isPluginAdapterAvailable(reg)) {
-        this.logger.log(`Plugin signal adapter ${reg.pluginId}/${reg.name} disabled`);
-        return;
-      }
-      const intervalMs = Math.max(
-        60_000,
-        Math.floor((Number.isFinite(reg.intervalMinutes) ? reg.intervalMinutes : 30) * 60_000),
+      const intervalMs = resolvePluginIntervalMs(reg.intervalMinutes);
+      const initialDelayMs = resolvePluginInitialDelayMs(
+        reg.initialDelayMs,
+        60_000 + index * 5_000,
       );
-      const initialDelayMs = Math.max(0, reg.initialDelayMs ?? 60_000 + index * 5_000);
-      this.scheduleInitialPoll(() => void this.pollPluginAdapter(reg), initialDelayMs);
-      const handle = setInterval(() => void this.pollPluginAdapter(reg), intervalMs);
-      handle.unref?.();
-      this.pluginIntervals.push(handle);
+      const initialAvailable = this.isPluginAdapterAvailable(reg);
+      this.pluginAvailabilityState.set(index, initialAvailable);
+      if (!initialAvailable) {
+        this.logger.log(
+          `Plugin signal adapter ${reg.pluginId}/${reg.name} disabled (will retry on schedule)`,
+        );
+      }
+      const scheduleNext = (delayMs: number) => {
+        if (this.destroyed) return;
+        const handle = setTimeout(() => {
+          this.pluginPollTimeouts.delete(index);
+          void this.pollPluginAdapter(reg, index).finally(() => {
+            scheduleNext(intervalMs);
+          });
+        }, delayMs);
+        handle.unref?.();
+        this.pluginPollTimeouts.set(index, handle);
+      };
+      scheduleNext(initialDelayMs);
     });
   }
 
@@ -415,7 +456,7 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
     const pluginSources: RegisteredSignalSource[] = this.pluginSignalAdapters.map((reg) => ({
       name: reg.name,
       kind: reg.kind,
-      intervalMinutes: reg.intervalMinutes,
+      intervalMinutes: resolvePluginIntervalMs(reg.intervalMinutes) / 60_000,
       pluginId: reg.pluginId,
       available: this.isPluginAdapterAvailable(reg),
     }));
@@ -431,8 +472,24 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
     }
   }
 
-  private async pollPluginAdapter(reg: PluginSignalAdapterRegistration): Promise<void> {
-    if (!this.isPluginAdapterAvailable(reg)) return;
+  private async pollPluginAdapter(
+    reg: PluginSignalAdapterRegistration,
+    index: number,
+  ): Promise<void> {
+    if (this.destroyed || this.pluginInFlight.has(index)) return;
+    const available = this.isPluginAdapterAvailable(reg);
+    const prevAvailable = this.pluginAvailabilityState.get(index);
+    if (prevAvailable !== available) {
+      this.pluginAvailabilityState.set(index, available);
+      this.logger.log(
+        available
+          ? `Plugin signal adapter ${reg.pluginId}/${reg.name} is now available`
+          : `Plugin signal adapter ${reg.pluginId}/${reg.name} became unavailable`,
+      );
+    }
+    if (!available) return;
+
+    this.pluginInFlight.add(index);
     try {
       const now = new Date();
       const windowHours =
@@ -444,15 +501,67 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
         startDate: new Date(now.getTime() - windowHours * 60 * 60 * 1000).toISOString(),
         endDate: now.toISOString(),
       });
-      const events = signals
-        .map((signal) =>
-          reg.normalize ? reg.normalize(signal) : this.normalizePluginSignal(reg, signal),
-        )
-        .filter((e): e is GlobalEvent => e !== null);
-      await this.processEvents(events);
-      this.logger.debug(`Plugin poll ${reg.pluginId}/${reg.name}: ${events.length} events`);
+      if (this.destroyed) return;
+      if (!Array.isArray(signals)) {
+        this.logger.warn(
+          `Plugin poll ${reg.pluginId}/${reg.name}: expected array of signals, got ${typeof signals}`,
+        );
+        return;
+      }
+
+      const validEvents: GlobalEvent[] = [];
+      let droppedCount = 0;
+
+      for (const signal of signals) {
+        if (this.destroyed) return;
+        if (!signal || typeof signal !== 'object') {
+          droppedCount += 1;
+          continue;
+        }
+        try {
+          const candidate = reg.normalize
+            ? reg.normalize(signal)
+            : this.normalizePluginSignal(reg, signal);
+          if (candidate == null) {
+            droppedCount += 1;
+            continue;
+          }
+          const validated = this.validateAndNamespacePluginEvent(reg, candidate);
+          if (!validated) {
+            droppedCount += 1;
+            continue;
+          }
+          validEvents.push(validated);
+        } catch (err) {
+          droppedCount += 1;
+          this.logger.warn(
+            `Plugin signal normalization failed (${reg.pluginId}/${reg.name}): ${err}`,
+          );
+        }
+      }
+
+      if (droppedCount > 0) {
+        this.logger.warn(
+          `Plugin poll ${reg.pluginId}/${reg.name}: dropped ${droppedCount}/${signals.length} malformed or unlocated signal(s)`,
+        );
+      }
+
+      for (const event of validEvents) {
+        if (this.destroyed) return;
+        try {
+          await this.processEvents([event]);
+        } catch (eventErr) {
+          this.logger.warn(
+            `Plugin event processing failed (${reg.pluginId}/${reg.name}, id=${event.id}): ${eventErr}`,
+          );
+        }
+      }
+
+      this.logger.debug(`Plugin poll ${reg.pluginId}/${reg.name}: ${validEvents.length} events`);
     } catch (err) {
       this.logger.error(`Plugin poll error (${reg.pluginId}/${reg.name}): ${err}`);
+    } finally {
+      this.pluginInFlight.delete(index);
     }
   }
 
@@ -460,36 +569,161 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
     reg: PluginSignalAdapterRegistration,
     signal: ExternalSignal,
   ): GlobalEvent | null {
+    if (!signal || typeof signal !== 'object') return null;
     const coords = signal.metadata?.['coordinates'] as
       | { latitude?: number; longitude?: number }
       | undefined;
-    if (!Number.isFinite(coords?.latitude) || !Number.isFinite(coords?.longitude)) {
+    const lat = coords?.latitude;
+    const lng = coords?.longitude;
+    if (
+      typeof lat !== 'number' ||
+      !Number.isFinite(lat) ||
+      lat < -90 ||
+      lat > 90 ||
+      typeof lng !== 'number' ||
+      !Number.isFinite(lng) ||
+      lng < -180 ||
+      lng > 180
+    ) {
       return null;
     }
-    const lat = coords?.latitude ?? 0;
-    const lng = coords?.longitude ?? 0;
-    const rawCat = signal.metadata?.['category'] as EventCategory | undefined;
-    const category: EventCategory =
-      rawCat && CORE_EVENT_CATEGORIES.has(rawCat) ? rawCat : 'political';
+
+    const rawCat = signal.metadata?.['category'];
+    let category: EventCategory;
+    if (typeof rawCat === 'string' && CORE_EVENT_CATEGORIES.has(rawCat as EventCategory)) {
+      category = rawCat as EventCategory;
+    } else if (signal.domain === 'economic' || signal.domain === 'market') {
+      category = 'economic';
+    } else if (signal.domain === 'media') {
+      category = 'media';
+    } else {
+      category = 'political';
+    }
+
+    const magnitude =
+      typeof signal.magnitude === 'number' && Number.isFinite(signal.magnitude)
+        ? Math.min(1, Math.max(0, signal.magnitude))
+        : 0;
+    const title = typeof signal.title === 'string' ? signal.title : '';
+    const description = typeof signal.description === 'string' ? signal.description : undefined;
     const label =
       (typeof signal.metadata?.['place'] === 'string' && signal.metadata['place'].trim()) ||
       `${Math.abs(lat).toFixed(1)}°${lat >= 0 ? 'N' : 'S'} ${Math.abs(lng).toFixed(1)}°${lng >= 0 ? 'E' : 'W'}`;
     return {
-      id: signal.id,
-      source: signal.source || reg.name,
+      id: typeof signal.id === 'string' ? signal.id : '',
+      source: typeof signal.source === 'string' && signal.source.trim() ? signal.source : reg.name,
       category,
-      severity: this.magnitudeSeverity(signal.magnitude),
-      title: signal.title,
-      description: this.getEventDescription(signal.description, signal.title, reg.name),
-      timestamp: signal.timestamp,
+      severity: this.magnitudeSeverity(magnitude),
+      title,
+      description: this.getEventDescription(description, title, reg.name),
+      timestamp: typeof signal.timestamp === 'string' ? signal.timestamp : '',
       location: { lat, lng, label },
-      magnitude: signal.magnitude,
-      metadata: { ...signal.metadata, pluginId: reg.pluginId },
+      magnitude,
+      metadata:
+        signal.metadata && typeof signal.metadata === 'object' && !Array.isArray(signal.metadata)
+          ? { ...signal.metadata }
+          : {},
       expiresAt: new Date(Date.now() + DEFAULT_EVENT_TTL_MS).toISOString(),
     };
   }
 
+  private validateAndNamespacePluginEvent(
+    reg: PluginSignalAdapterRegistration,
+    event: GlobalEvent,
+  ): GlobalEvent | null {
+    if (!event || typeof event !== 'object') return null;
+    if (typeof event.id !== 'string' || !event.id.trim()) return null;
+    if (typeof event.title !== 'string' || !event.title.trim()) return null;
+    if (typeof event.timestamp !== 'string' || !Number.isFinite(Date.parse(event.timestamp))) {
+      return null;
+    }
+    if (typeof event.category !== 'string' || !CORE_EVENT_CATEGORIES.has(event.category as EventCategory)) {
+      return null;
+    }
+
+    const loc = event.location;
+    if (
+      !loc ||
+      typeof loc !== 'object' ||
+      typeof loc.lat !== 'number' ||
+      !Number.isFinite(loc.lat) ||
+      loc.lat < -90 ||
+      loc.lat > 90 ||
+      typeof loc.lng !== 'number' ||
+      !Number.isFinite(loc.lng) ||
+      loc.lng < -180 ||
+      loc.lng > 180
+    ) {
+      return null;
+    }
+
+    const source =
+      typeof event.source === 'string' && event.source.trim() ? event.source.trim() : reg.name;
+    const title = event.title.trim();
+    const description = this.getEventDescription(
+      typeof event.description === 'string' ? event.description : undefined,
+      title,
+      source,
+    );
+    const magnitude =
+      typeof event.magnitude === 'number' && Number.isFinite(event.magnitude)
+        ? Math.min(1, Math.max(0, event.magnitude))
+        : 0;
+    const severity = VALID_EVENT_SEVERITIES.has(event.severity)
+      ? event.severity
+      : this.magnitudeSeverity(magnitude);
+    const expiresAt =
+      typeof event.expiresAt === 'string' && Number.isFinite(Date.parse(event.expiresAt))
+        ? event.expiresAt
+        : new Date(Date.now() + DEFAULT_EVENT_TTL_MS).toISOString();
+
+    const label =
+      (typeof loc.label === 'string' && loc.label.trim()) ||
+      `${Math.abs(loc.lat).toFixed(1)}°${loc.lat >= 0 ? 'N' : 'S'} ${Math.abs(loc.lng).toFixed(1)}°${loc.lng >= 0 ? 'E' : 'W'}`;
+    const location: GeoLocation = {
+      lat: loc.lat,
+      lng: loc.lng,
+      label,
+      ...(typeof loc.countryCode === 'string' ? { countryCode: loc.countryCode } : {}),
+      ...(typeof loc.region === 'string' ? { region: loc.region } : {}),
+    };
+
+    const adapterKey = (reg.adapter?.name || reg.name || 'adapter').trim();
+    const idPrefix = `${encodeURIComponent(reg.pluginId)}:${encodeURIComponent(adapterKey)}:`;
+    const rawId = event.id.trim();
+    const namespacedId = rawId.startsWith(idPrefix) ? rawId : `${idPrefix}${rawId}`;
+    const defaultSourceEventId = rawId.startsWith(idPrefix) ? rawId.slice(idPrefix.length) : rawId;
+    const existingMeta =
+      event.metadata && typeof event.metadata === 'object' && !Array.isArray(event.metadata)
+        ? event.metadata
+        : {};
+    const sourceEventId =
+      typeof existingMeta['sourceEventId'] === 'string' && existingMeta['sourceEventId'].trim()
+        ? existingMeta['sourceEventId']
+        : defaultSourceEventId;
+
+    return {
+      ...event,
+      id: namespacedId,
+      source,
+      category: event.category as EventCategory,
+      severity,
+      title,
+      description,
+      timestamp: event.timestamp,
+      location,
+      magnitude,
+      metadata: {
+        ...existingMeta,
+        sourceEventId,
+        pluginId: reg.pluginId,
+      },
+      expiresAt,
+    };
+  }
+
   onModuleDestroy(): void {
+    this.destroyed = true;
     this.initialPollTimeouts.forEach((timeout) => {
       clearTimeout(timeout);
     });
@@ -504,10 +738,12 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
     if (this.gfwInterval) clearInterval(this.gfwInterval);
     if (this.weatherInterval) clearInterval(this.weatherInterval);
     if (this.nwsInterval) clearInterval(this.nwsInterval);
-    this.pluginIntervals.forEach((handle) => {
-      clearInterval(handle);
+    this.pluginPollTimeouts.forEach((handle) => {
+      clearTimeout(handle);
     });
-    this.pluginIntervals = [];
+    this.pluginPollTimeouts.clear();
+    this.pluginInFlight.clear();
+    this.pluginAvailabilityState.clear();
     this.subject.complete();
     this.logger.log('Global event aggregation stopped');
   }
@@ -927,9 +1163,11 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
   // ---------------------------------------------------------------------------
 
   private async processEvents(events: GlobalEvent[]): Promise<void> {
+    if (this.destroyed) return;
     this.pruneDedup();
 
     for (const event of events) {
+      if (this.destroyed) return;
       const normalizedEvent = this.sanitizeEvent(event);
 
       if (this.isDuplicate(normalizedEvent.id)) continue;
@@ -939,7 +1177,7 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
       this.subject.next(normalizedEvent);
 
       // Persist if repository is available
-      if (this.eventRepo) {
+      if (this.eventRepo && !this.destroyed) {
         try {
           await this.eventRepo.upsertEvent(normalizedEvent);
         } catch (err) {
@@ -949,7 +1187,7 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
 
       // Emit to the Fold journal. A side channel: consumers read it, nothing
       // in Veritas depends on it, and a failure here must never affect ingest.
-      if (this.foldJournal?.enabled) {
+      if (this.foldJournal?.enabled && !this.destroyed) {
         try {
           await this.foldJournal.append([globalEventToFold(normalizedEvent)]);
         } catch (err) {

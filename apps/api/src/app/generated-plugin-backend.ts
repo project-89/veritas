@@ -1,4 +1,4 @@
-import { MAGI_PLUGIN_CONTROLLERS as pluginControllers1, MAGI_PLUGIN_APP_PROVIDERS as pluginProviders1 } from '@veritas/plugin-magi/backend';
+import { MAGI_PLUGIN_CONTROLLERS as pluginControllers1, MAGI_PLUGIN_APP_PROVIDERS as pluginProviders1 } from "@veritas/plugin-magi/backend";
 import type { EvidenceAdapter, PluginSignalAdapterRegistration } from '@veritas/analysis';
 import type {
   VeritasPluginCapabilityProvider,

@@ -19,7 +19,7 @@ interface AtlasMentalModel {
   name: string;
   domain: string;
   summary: string;
-  status: 'draft' | 'generating' | 'generated' | 'failed';
+  status: 'draft' | 'generating' | 'generated' | 'fallback' | 'failed';
   sourceSummary: {
     totalSeeds: number;
     processedSeeds: number;
@@ -43,7 +43,7 @@ interface AtlasEvidenceSeed {
   kind: AtlasSeedKind;
   value: string;
   label?: string;
-  status: 'pending' | 'processing' | 'processed' | 'error';
+  status: 'pending' | 'fetched' | 'processing' | 'processed' | 'error';
   notes?: string | null;
 }
 

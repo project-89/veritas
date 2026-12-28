@@ -85,19 +85,24 @@ The manifest is metadata only. It does not itself load code. The runtime loader 
 
 Plugins do not inject arbitrary UI. They contribute to named slots.
 
-Supported slot set:
+### Operational today
 
-- `top-nav`
-- `page-route` (props typed via `VeritasPluginContext<TApi>`)
-- `results-tab` (`client.resultsTabs`)
-- `investigation-panel` (`client.investigationPanels`)
-- `identity-panel` (`client.identityPanels`)
-- `dossier-panel`
-- `investigation-action`
-- `monitor-card-action`
-- `globe-layer` (`client.globeLayers`)
-- `evidence-renderer` (`client.evidenceRenderers`)
-- `sitrep-section` (`client.sitrepSections`)
+- `top-nav` (manifest `ui.navItems`)
+- `page-route` (`client.routes` → `GENERATED_PAGE_ROUTE_COMPONENTS`; each route retains exact per-route `ComponentProps` checking alongside `VeritasPluginContext<typeof import('./api')>` and requires a Next.js App Router wrapper page at `apps/veritas-client/app/<route>/page.tsx` — today only `/atlas` has one)
+- `investigation-panel` (`client.investigationPanels` → `GENERATED_INVESTIGATION_PANEL_COMPONENTS`)
+- `identity-panel` (`client.identityPanels` → `GENERATED_IDENTITY_PANEL_COMPONENTS`)
+
+### Registration infrastructure (reserved for upcoming waves)
+
+The codegen pipeline generates typed registries for these slots, but core UI components do not yet render them:
+
+- `globe-layer` (`client.globeLayers` → `GENERATED_GLOBE_LAYER_COMPONENTS`)
+- `results-tab` (`client.resultsTabs` → `GENERATED_RESULTS_TAB_COMPONENTS`)
+- `evidence-renderer` (`client.evidenceRenderers` → `GENERATED_EVIDENCE_RENDERER_COMPONENTS`)
+- `sitrep-section` (`client.sitrepSections` → `GENERATED_SITREP_SECTION_COMPONENTS`)
+- `dossier-panel` (manifest slot name only)
+- `investigation-action` (manifest slot name only)
+- `monitor-card-action` (manifest slot name only)
 
 Examples:
 
@@ -112,17 +117,28 @@ This keeps the UI stable and predictable while still making it extensible.
 
 ## Backend Slot Model
 
-Plugins attach through compile-time generated arrays wired to NestJS DI multi-provider tokens (`Symbol.for(...)` in `@veritas/shared/types`):
+Plugins attach through compile-time generated arrays bound via NestJS `useValue` providers keyed by cross-bundle `Symbol.for(...)` tokens exported from `@veritas/shared/types`.
 
-- `controllersSymbol` → `GENERATED_PLUGIN_CONTROLLERS`
-- `providersSymbol` → `GENERATED_PLUGIN_APP_PROVIDERS`
-- `signalAdaptersSymbol` → `PLUGIN_SIGNAL_ADAPTERS` (`GlobalEventAggregationService`)
-- `evidenceAdaptersSymbol` → `PLUGIN_EVIDENCE_ADAPTERS`
+> **Important:** NestJS does not automatically merge duplicate token bindings. `useValue` expects constructed objects/arrays exported from `src/backend/index.ts`, and plugins must **not** re-bind any `PLUGIN_*` token inside `providersSymbol` (doing so overwrites the generated array for every other plugin).
+
+### Operational today
+
+- `controllersSymbol` → `GENERATED_PLUGIN_CONTROLLERS` (mounted in `AppModule.controllers`)
+- `providersSymbol` → `GENERATED_PLUGIN_APP_PROVIDERS` (mounted in `AppModule.providers`)
+- `signalAdaptersSymbol` → `PLUGIN_SIGNAL_ADAPTERS` (passed to `AnalysisModule.forRoot({ pluginSignalAdapters })` and polled by `GlobalEventAggregationService`):
+  - Every registered adapter is scheduled unconditionally via non-overlapping recursive timeouts; `available()` is checked on each tick so adapters that come online after boot recover automatically without restarting the API.
+  - Polling intervals are clamped to `[1, 35791]` minutes (default `30` when non-finite) to stay within Node.js's 32-bit timer ceiling, and `initialDelayMs` is clamped to `[0, 2_147_483_647]` ms. The effective cadence is reported in `GET /capabilities` under `signals`.
+  - Event IDs from both the default normalizer and custom `normalize` hooks are namespaced as `<encodeURIComponent(pluginId)>:<encodeURIComponent(adapterName)>:<rawId>`, with `metadata.pluginId` and `metadata.sourceEventId` stamped authoritatively so independent plugins cannot collide.
+  - The default normalizer requires finite numeric `metadata.coordinates.latitude` (`[-90, 90]`) and `metadata.coordinates.longitude` (`[-180, 180]`), maps `signal.domain` (`economic`/`market` → `economic`, `media` → `media`, else `political`) when `metadata.category` is absent, and clamps non-finite `magnitude` to `0` (`[0, 1]`). Signals failing validation or normalization are isolated per signal, dropped, and logged with a dropped count.
+- `capabilityProviderSymbol` → `PLUGIN_CAPABILITY_PROVIDERS` (single provider or array, evaluated in parallel by `CapabilitiesController` with a `1500 ms` timeout per provider and merged into `GET /capabilities` under `plugins`). `plugins` and `signals` are populated independently: capability providers populate `plugins`, while signal adapter registrations populate `signals`.
+
+### Registration infrastructure (reserved for upcoming waves)
+
+These tokens are generated and bound in `AppModule`, but no core runtime service consumes them yet:
+
+- `evidenceAdaptersSymbol` → `PLUGIN_EVIDENCE_ADAPTERS` (`ClaimVerificationService` still uses its built-in adapter list)
 - `connectorsSymbol` → `PLUGIN_CONNECTORS`
 - `mcpToolsSymbol` → `PLUGIN_MCP_TOOLS`
-- `capabilityProviderSymbol` → `PLUGIN_CAPABILITY_PROVIDERS` (single provider or array, merged dynamically into `GET /capabilities` under `plugins` and reflected in `signals`)
-
-The core should not special-case plugin features once they are extracted.
 
 ### Example `plugin.json`
 
@@ -153,10 +169,18 @@ The core should not special-case plugin features once they are extracted.
 }
 ```
 
-Run `pnpm plugins:sync` after adding or updating a plugin manifest to regenerate:
-- `libs/shared/src/lib/plugins/generated-plugin-manifests.ts`
-- `apps/veritas-client/lib/generated-plugin-components.ts`
-- `apps/api/src/app/generated-plugin-backend.ts`
+### New Plugin Package Checklist
+
+1. Keep `client.*.entry` at `src/index.ts` and `backend.entry` at `src/backend/index.ts` (codegen rejects unsupported paths, duplicate plugin IDs, duplicate per-slot keys, reserved keys like `__proto__`, and unknown `plugin.json` keys).
+2. Add package path aliases in:
+   - `tsconfig.base.json`
+   - `apps/api/tsconfig.json`
+   - `apps/api/webpack.config.js`
+3. If the plugin contributes client UI, add its package name to `transpilePackages` in `apps/veritas-client/next.config.ts` and add a Next.js App Router wrapper page (`apps/veritas-client/app/<route>/page.tsx`) for any `client.routes` entry (for example `/example` would 404 until its wrapper page exists).
+4. Run `pnpm plugins:sync` to regenerate:
+   - `libs/shared/src/lib/plugins/generated-plugin-manifests.ts`
+   - `apps/veritas-client/lib/generated-plugin-components.ts`
+   - `apps/api/src/app/generated-plugin-backend.ts`
 
 ## Packaging Model
 
