@@ -1,4 +1,4 @@
-import { act, render, waitFor } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import {
   formatNetOpsObjectInspection,
   mapNetworkEventsToGlobePoints,
@@ -6,8 +6,76 @@ import {
   type NetOpsGlobeEvent,
 } from '@veritas/plugin-netops';
 import type { GlobeLayerDefinition, GlobeObjectSelection } from '@veritas/shared/types';
+import WorldMapPage from '../app/worldmap/page';
 import type { SystemCapabilities } from '../lib/api';
+import type { GlobalEvent } from '../lib/global-event.types';
 import { derivePluginUnavailableLayers } from '../lib/globe-layer-registry';
+import {
+  applyFiltersToEventBackedLayer,
+  excludeOverlayOwnedEvents,
+} from '../lib/worldmap-layer-sync';
+
+const mockNowIso = new Date().toISOString();
+const mockNetworkStreamEvent: GlobalEvent = {
+  id: 'ioda-country-DE-bgp-1798350300-critical',
+  source: 'IODA (Georgia Tech)',
+  category: 'network',
+  severity: 'critical',
+  magnitude: 0.92,
+  title: 'IODA CRITICAL connectivity alert: Germany [bgp]',
+  description: 'Georgia Tech IODA detected a critical bgp anomaly.',
+  timestamp: mockNowIso,
+  expiresAt: new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString(),
+  location: { lat: 51.17, lng: 10.45, label: 'Germany', region: 'eu' },
+  metadata: { countryCode: 'DE', iodaDatasource: 'bgp', dropPct: 79.6 },
+};
+const mockNonNetworkStreamEvent: GlobalEvent = {
+  id: 'ev-env-1',
+  source: 'USGS',
+  category: 'environmental',
+  severity: 'high',
+  magnitude: 0.7,
+  title: 'Seismic event near Tokyo',
+  description: 'M5.2 tremor',
+  timestamp: mockNowIso,
+  expiresAt: new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString(),
+  location: { lat: 35.68, lng: 139.69, label: 'Tokyo', region: 'apac' },
+  metadata: {},
+};
+const mockGlobeCapture: {
+  events: GlobalEvent[];
+  layers: GlobeLayerDefinition[];
+} = {
+  events: [],
+  layers: [],
+};
+
+jest.mock('next/dynamic', () => () => {
+  return function MockEventGlobe(props: {
+    events?: GlobalEvent[];
+    layers?: GlobeLayerDefinition[];
+  }) {
+    mockGlobeCapture.events = props.events ?? [];
+    mockGlobeCapture.layers = props.layers ?? [];
+    return <div data-testid="mock-event-globe" />;
+  };
+});
+
+jest.mock('../lib/use-event-stream', () => ({
+  useEventStream: () => ({
+    events: [mockNetworkStreamEvent, mockNonNetworkStreamEvent],
+    connected: true,
+    error: null,
+  }),
+}));
+
+jest.mock('../components/nerv/event-filter-panel', () => ({
+  EventFilterPanel: () => <div data-testid="filter-panel" />,
+}));
+
+jest.mock('../components/nerv/nerv-ticker', () => ({
+  NervTicker: () => <div data-testid="ticker" />,
+}));
 
 const sampleNetEvent: NetOpsGlobeEvent = {
   id: 'ioda-country-DE-bgp-1798350300-critical',
@@ -244,5 +312,118 @@ describe('VF-07 NetOpsGlobeLayer', () => {
         }),
       }),
     ]);
+  });
+
+  it('deduplicates overlay-owned network events and syncs worldmap filters with netops-outages', async () => {
+    const freshNetEvent: NetOpsGlobeEvent = { ...sampleNetEvent, timestamp: mockNowIso };
+    const layerDef: GlobeLayerDefinition = {
+      id: 'netops-outages',
+      name: 'Network Outages (24h)',
+      shortLabel: 'NETOPS',
+      kind: 'points',
+      accentColor: '#B388FF',
+      enabled: true,
+      capability: { status: 'available', source: 'IODA + RIPEstat', pluginId: 'veritas.plugin.netops' },
+      points: mapNetworkEventsToGlobePoints([freshNetEvent]),
+      itemCount: 1,
+    };
+
+    // Pure helper checks.
+    expect(excludeOverlayOwnedEvents([mockNetworkStreamEvent, mockNonNetworkStreamEvent], [layerDef]).map((e) => e.id)).toEqual([
+      'ev-env-1',
+    ]);
+    const netOffLayer = applyFiltersToEventBackedLayer(layerDef, {
+      categories: new Set(['environmental']),
+      severities: new Set(['critical', 'high', 'medium', 'low']),
+      cutoffMs: Date.now() - 86_400_000,
+      search: '',
+    });
+    expect(netOffLayer.itemCount).toBe(0);
+    expect(netOffLayer.points).toEqual([]);
+
+    const sevFilteredLayer = applyFiltersToEventBackedLayer(layerDef, {
+      categories: new Set(['network']),
+      severities: new Set(['low']),
+      cutoffMs: Date.now() - 86_400_000,
+      search: '',
+    });
+    expect(sevFilteredLayer.itemCount).toBe(0);
+
+    // Mounted WorldMapPage integration test (Codex P2-14).
+    global.fetch = jest.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes('/api/capabilities')) {
+        return {
+          ok: true,
+          status: 200,
+          headers: new Headers({ 'content-type': 'application/json' }),
+          text: async () => JSON.stringify({ maritime: { available: false, source: 'AISStream' }, plugins: {} }),
+          json: async () => ({ maritime: { available: false, source: 'AISStream' }, plugins: {} }),
+        };
+      }
+      if (url.includes('/api/events/recent')) {
+        return {
+          ok: true,
+          status: 200,
+          headers: new Headers({ 'content-type': 'application/json' }),
+          text: async () => JSON.stringify([freshNetEvent]),
+          json: async () => [freshNetEvent],
+        };
+      }
+      return {
+        ok: false,
+        status: 404,
+        headers: new Headers({ 'content-type': 'application/json' }),
+        text: async () => '{}',
+        json: async () => ({}),
+      };
+    }) as unknown as typeof fetch;
+
+    render(<WorldMapPage />);
+
+    // Layer OFF initially: network event renders once in base events.
+    await waitFor(() => {
+      expect(mockGlobeCapture.events.map((e) => e.id).sort()).toEqual([
+        'ev-env-1',
+        'ioda-country-DE-bgp-1798350300-critical',
+      ]);
+      expect(mockGlobeCapture.layers.find((l) => l.id === 'netops-outages')?.enabled).toBe(false);
+    });
+
+    // Open LAYERS drawer and enable netops-outages.
+    fireEvent.click(screen.getByRole('button', { name: /LAYERS/i }));
+    const drawer = screen.getByTestId('globe-layer-drawer');
+    const netopsRow = drawer.querySelector('div') ? screen.getByText('Network Outages (24h)').closest('div.p-2\\.5') : null;
+    expect(netopsRow).not.toBeNull();
+    const toggleBtn = netopsRow!.querySelector('button')!;
+    fireEvent.click(toggleBtn);
+
+    await waitFor(() => {
+      const layer = mockGlobeCapture.layers.find((l) => l.id === 'netops-outages');
+      expect(layer?.enabled).toBe(true);
+      expect(layer?.points?.map((p) => p.id)).toEqual(['ioda-country-DE-bgp-1798350300-critical']);
+      expect(mockGlobeCapture.events.map((e) => e.id)).toEqual(['ev-env-1']);
+    });
+
+    // Toggle NET category chip off: removes network event from BOTH base events and overlay layer.
+    fireEvent.click(screen.getByRole('button', { name: /^NET\b/i }));
+    await waitFor(() => {
+      const layer = mockGlobeCapture.layers.find((l) => l.id === 'netops-outages');
+      expect(layer?.points).toEqual([]);
+      expect(layer?.itemCount).toBe(0);
+      expect(mockGlobeCapture.events.map((e) => e.id)).toEqual(['ev-env-1']);
+    });
+
+    // Re-enable NET, then filter by search query matching only Tokyo.
+    fireEvent.click(screen.getByRole('button', { name: /^NET\b/i }));
+    fireEvent.change(screen.getByPlaceholderText(/search a place or keyword/i), {
+      target: { value: 'tokyo' },
+    });
+    await waitFor(() => {
+      const layer = mockGlobeCapture.layers.find((l) => l.id === 'netops-outages');
+      expect(layer?.points).toEqual([]);
+      expect(layer?.itemCount).toBe(0);
+      expect(mockGlobeCapture.events.map((e) => e.id)).toEqual(['ev-env-1']);
+    });
   });
 });

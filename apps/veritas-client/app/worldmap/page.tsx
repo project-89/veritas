@@ -33,6 +33,10 @@ import {
 } from '../../lib/global-event.types';
 import { useEventStream } from '../../lib/use-event-stream';
 import { VESSEL_COLORS } from '../../lib/vessel-globe-math';
+import {
+  applyFiltersToEventBackedLayer,
+  excludeOverlayOwnedEvents,
+} from '../../lib/worldmap-layer-sync';
 
 const CATEGORY_CHIPS: ReadonlyArray<{ key: EventCategory; label: string }> = [
   { key: 'environmental', label: 'ENV' },
@@ -382,6 +386,11 @@ export default function WorldMapPage() {
     [],
   );
 
+  const filterCutoffMs = useMemo(
+    () => Date.now() - (TIME_RANGE_MS[filters.timeRange] ?? 86400000),
+    [events, filters.timeRange],
+  );
+
   const globeLayers = useMemo<GlobeLayerDefinition[]>(() => {
     const maritimeLayer = createMaritimeVesselsLayerDefinition({
       vessels: showVessels ? vessels : EMPTY_VESSELS,
@@ -395,12 +404,21 @@ export default function WorldMapPage() {
     });
     const combined: GlobeLayerDefinition[] = [maritimeLayer];
     const seenIds = new Set<string>([maritimeLayer.id]);
+    const normalizedSearch = search.trim().toLowerCase();
 
     for (const layer of Object.values(pluginLayers)) {
       if (seenIds.has(layer.id)) continue;
       seenIds.add(layer.id);
       const override = layerEnabledOverrides[layer.id];
-      combined.push(override === undefined ? layer : { ...layer, enabled: override });
+      const withEnabled = override === undefined ? layer : { ...layer, enabled: override };
+      combined.push(
+        applyFiltersToEventBackedLayer(withEnabled, {
+          categories: filters.categories,
+          severities: filters.severities,
+          cutoffMs: filterCutoffMs,
+          search: normalizedSearch,
+        }),
+      );
     }
 
     for (const layer of derivePluginUnavailableLayers(capabilitiesSnapshot)) {
@@ -412,10 +430,14 @@ export default function WorldMapPage() {
     return combined;
   }, [
     capabilitiesSnapshot,
+    filterCutoffMs,
+    filters.categories,
+    filters.severities,
     layerEnabledOverrides,
     maritimeSource,
     maritimeStatus,
     pluginLayers,
+    search,
     showVessels,
     vessels,
     vesselsCapped,
@@ -423,6 +445,26 @@ export default function WorldMapPage() {
     vesselsLoading,
     vesselsUpdatedAt,
   ]);
+
+  const baseGlobeEvents = useMemo(
+    () => excludeOverlayOwnedEvents(filteredEvents, globeLayers),
+    [filteredEvents, globeLayers],
+  );
+
+  useEffect(() => {
+    if (!selectedObject) return;
+    const ownerLayer = globeLayers.find((l) => l.id === selectedObject.layerId);
+    if (!ownerLayer || !ownerLayer.enabled || ownerLayer.capability.status !== 'available') {
+      setSelectedObject(null);
+      return;
+    }
+    if (ownerLayer.kind === 'points') {
+      const stillVisible = (ownerLayer.points ?? []).some((pt) => pt.id === selectedObject.objectId);
+      if (!stillVisible) {
+        setSelectedObject(null);
+      }
+    }
+  }, [globeLayers, selectedObject]);
 
   const handleToggleLayer = useCallback(
     (layerId: string) => {
@@ -461,7 +503,7 @@ export default function WorldMapPage() {
         {/* Center: Globe */}
         <div className="flex-1 relative min-w-0">
           <EventGlobe
-            events={filteredEvents}
+            events={baseGlobeEvents}
             onEventClick={handleEventClick}
             layers={globeLayers}
             onObjectClick={handleObjectClick}

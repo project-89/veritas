@@ -9,6 +9,7 @@ import {
   extractRegistrableDomain,
 } from './netops-validation';
 import {
+  assertRipeStatAsnResourceMatch,
   isRipeStatOk,
   type RipeStatAsOverviewData,
   type RipeStatEnvelope,
@@ -166,10 +167,12 @@ function validateRdapRecord(payload: unknown): void {
 export function summarizeCrtShRecords(
   domain: string,
   records: ReadonlyArray<CrtShRecord>,
+  nowMs = Date.now(),
 ): CrtShSummary {
   const baseDomain = trimTrailingDots(domain.trim().toLowerCase());
   const hostnames = new Set<string>();
   const issuers = new Set<string>();
+  let certificateCount = 0;
   let earliestMs = Number.POSITIVE_INFINITY;
   let latestMs = Number.NEGATIVE_INFINITY;
   let earliestNotBefore: string | null = null;
@@ -177,42 +180,46 @@ export function summarizeCrtShRecords(
 
   for (const rec of records) {
     if (!rec || typeof rec !== 'object') continue;
-    if (typeof rec.issuer_name === 'string' && rec.issuer_name.trim()) {
-      issuers.add(rec.issuer_name.trim());
-    }
     const candidates: string[] = [];
     if (typeof rec.common_name === 'string') candidates.push(rec.common_name);
     if (typeof rec.name_value === 'string') candidates.push(...rec.name_value.split(/\r?\n/));
+    const matchedNames: string[] = [];
     for (const rawName of candidates) {
       const lowered = rawName.trim().toLowerCase();
       const withoutWildcard = lowered.startsWith('*.') ? lowered.slice(2) : lowered;
       const cleaned = trimTrailingDots(withoutWildcard);
       if (isValidMatchingHostname(cleaned, baseDomain)) {
-        hostnames.add(cleaned);
+        matchedNames.push(cleaned);
       }
     }
+    if (matchedNames.length === 0) continue;
+
     const nbIso = normalizeDateIso(rec.not_before);
-    if (nbIso) {
-      const ms = Date.parse(nbIso);
-      if (ms < earliestMs) {
-        earliestMs = ms;
-        earliestNotBefore = nbIso;
-      }
-    }
     const naIso = normalizeDateIso(rec.not_after);
-    if (naIso) {
-      const ms = Date.parse(naIso);
-      if (ms > latestMs) {
-        latestMs = ms;
-        latestNotAfter = naIso;
-      }
+    const nbMs = nbIso ? Date.parse(nbIso) : Number.NaN;
+    const naMs = naIso ? Date.parse(naIso) : Number.NaN;
+    if (Number.isFinite(naMs) && naMs < nowMs) continue;
+    if (Number.isFinite(nbMs) && nbMs > nowMs) continue;
+
+    certificateCount += 1;
+    for (const name of matchedNames) hostnames.add(name);
+    if (typeof rec.issuer_name === 'string' && rec.issuer_name.trim()) {
+      issuers.add(rec.issuer_name.trim());
+    }
+    if (nbIso && Number.isFinite(nbMs) && nbMs < earliestMs) {
+      earliestMs = nbMs;
+      earliestNotBefore = nbIso;
+    }
+    if (naIso && Number.isFinite(naMs) && naMs > latestMs) {
+      latestMs = naMs;
+      latestNotAfter = naIso;
     }
   }
 
   const sortedHostnames = [...hostnames].sort();
   return {
     domain: baseDomain,
-    certificateCount: records.length,
+    certificateCount,
     uniqueHostnameCount: sortedHostnames.length,
     subdomains: sortedHostnames.slice(0, MAX_SUBDOMAINS),
     issuers: [...issuers].sort().slice(0, MAX_ISSUERS),
@@ -494,7 +501,7 @@ export class InfraPivotEvidenceAdapter implements EvidenceAdapter {
 
     const crtSummary =
       crtRes.status === 'fulfilled' && Array.isArray(crtRes.value)
-        ? summarizeCrtShRecords(domain, crtRes.value)
+        ? summarizeCrtShRecords(domain, crtRes.value, Date.parse(retrievedAt))
         : null;
     const rdapSummary =
       rdapRes.status === 'fulfilled' && rdapRes.value && typeof rdapRes.value === 'object'
@@ -530,11 +537,11 @@ export class InfraPivotEvidenceAdapter implements EvidenceAdapter {
         observedAt: resolveObservedAt(rdapSummary.lastChangedAt, retrievedAt),
         ingestedAt: retrievedAt,
         rawRef: rdapRefUrl,
-        degradedMode,
+        degradedMode: false,
         privacyScope: 'shareable',
       };
       evidence.push({
-        source: `Infra Pivot (RDAP Domain): ${domain}`,
+        source: `Infra Pivot (RDAP Domain): ${registrableDomain}`,
         sourceType: 'network',
         credibilityScore: 0.88,
         url: rdapRefUrl,
@@ -564,7 +571,7 @@ export class InfraPivotEvidenceAdapter implements EvidenceAdapter {
         observedAt: retrievedAt,
         ingestedAt: retrievedAt,
         rawRef: crtRefUrl,
-        degradedMode,
+        degradedMode: false,
         privacyScope: 'shareable',
       };
       evidence.push({
@@ -677,7 +684,7 @@ export class InfraPivotEvidenceAdapter implements EvidenceAdapter {
         observedAt: retrievedAt,
         ingestedAt: retrievedAt,
         rawRef: ripeRefUrl,
-        degradedMode,
+        degradedMode: false,
         privacyScope: 'shareable',
       };
       evidence.push({
@@ -707,7 +714,7 @@ export class InfraPivotEvidenceAdapter implements EvidenceAdapter {
         observedAt: resolveObservedAt(rdapSummary.lastChangedAt, retrievedAt),
         ingestedAt: retrievedAt,
         rawRef: rdapRefUrl,
-        degradedMode,
+        degradedMode: false,
         privacyScope: 'shareable',
       };
       evidence.push({
@@ -756,7 +763,10 @@ export class InfraPivotEvidenceAdapter implements EvidenceAdapter {
         cacheKey: `ripestat:as-overview:${asn}`,
         cacheTtlMs: PIVOT_CACHE_TTL_MS,
         signal,
-        validate: (p) => assertRipeStatOk(p, `as-overview:AS${asn}`),
+        validate: (p) => {
+          assertRipeStatOk(p, `as-overview:AS${asn}`);
+          assertRipeStatAsnResourceMatch(p.data?.resource, asn, `as-overview:AS${asn}`);
+        },
       }),
       this.http.getJson<RdapRecord>({
         platform: 'rdap',
@@ -817,7 +827,7 @@ export class InfraPivotEvidenceAdapter implements EvidenceAdapter {
         observedAt: retrievedAt,
         ingestedAt: retrievedAt,
         rawRef: ripeRefUrl,
-        degradedMode,
+        degradedMode: false,
         privacyScope: 'shareable',
       };
       evidence.push({
@@ -847,7 +857,7 @@ export class InfraPivotEvidenceAdapter implements EvidenceAdapter {
         observedAt: resolveObservedAt(rdapSummary.lastChangedAt, retrievedAt),
         ingestedAt: retrievedAt,
         rawRef: rdapRefUrl,
-        degradedMode,
+        degradedMode: false,
         privacyScope: 'shareable',
       };
       evidence.push({

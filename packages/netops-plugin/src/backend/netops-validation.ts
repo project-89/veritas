@@ -12,8 +12,8 @@ import {
 const MAX_ASN = 4_294_967_295;
 const DOMAIN_LABEL_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
 const IPV4_RE = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/;
-const ASN_EXPLICIT_RE = /(?<![A-Za-z0-9])(?:[Aa][Ss][Nn][\s:#-]*|[Aa][Ss](?=\d)|AS-)(\d{1,10})\b/g;
-const ASN_SPACED_RE = /(?<![A-Za-z0-9])AS\s+(\d{1,10})\b/g;
+const ASN_EXPLICIT_RE = /(?<![A-Za-z0-9])(?:[Aa][Ss][Nn][\s:#=-]*|[Aa][Ss](?=\d)|AS-)(\d{1,10})\b(?![.,]\d)/g;
+const ASN_SPACED_RE = /(?<![A-Za-z0-9])AS\s+(\d{1,10})\b(?![.,]\d)/g;
 const ASN_FALSE_AFTER_QUANTITY_RE =
   /^\s*(?:%|percent\b|million\b|billion\b|thousand\b|hundred\b|k\b|m\b|people\b|users\b|customers\b|citizens\b|subscribers\b|residents\b|victims\b|dead\b|died\b|killed\b|injured\b|hurt\b|arrested\b|homes\b|flights\b|sites\b|countries\b|states\b|cities\b|companies\b|firms\b|banks\b|stocks\b|workers\b|troops\b|soldiers\b|ships\b|planes\b|vessels\b|protesters\b|voters\b|members\b|delegates\b|nations\b|officials\b|hours\b|days\b|weeks\b|months\b|years\b|minutes\b|seconds\b|points\b|shares\b|tons\b|miles\b|km\b|gb\b|tb\b|mb\b)/i;
 const ASN_FALSE_AFTER_YEAR_CLAUSE_RE =
@@ -21,10 +21,12 @@ const ASN_FALSE_AFTER_YEAR_CLAUSE_RE =
 const ASN_TRUE_BEFORE_CUE_RE =
   /(?:\b(?:ON|BY|OF|FROM|FOR|IN|TO|VIA|AT|WITH|AND|OR|PEER(?:S|ING)?|ROUTES?|PREFIX(?:ES)?|HIJACK(?:ED|ING|S)?|OUTAGE(?:S)?|NETWORK|ISP|ASN|AUTONOMOUS\s+SYSTEM|RIPESTAT|RDAP|BGP|RPKI|TRANSIT)|[:(\[,])\s*$/;
 const ASN_TRUE_AFTER_CUE_RE =
-  /^\s*(?:\([A-Z0-9\s-]{2,24}\)|[)\],;:]|(?:OUTAGE(?:S)?|DOWN|UP|OFFLINE|ONLINE|HIJACK(?:ED|ING|S)?|LEAK(?:ED|ING|S)?|ANNOUNCED|WITHDRAWN|WITHDREW|ROUTING|ROUTES?|PREFIX(?:ES)?|BGP|RPKI|PEERS?|PEERING|LOST|DROPPED|DISRUPTED|BLOCKED|FILTERED|IN\s+[A-Z]{2,}|AND\s+AS\b)\b)/;
+  /^\s*(?:\([A-Z0-9\s-]{2,24}\)|[)\],;:](?!\d)|(?:(?:IS|WAS|WERE|ARE|BEING|REMAINS?|WENT|GOES|BECAME)\s+(?:DOWN|UP|OFFLINE|ONLINE|HIJACKED|UNANNOUNCED|ANNOUNCED|DISRUPTED|BLOCKED|FILTERED|DEGRADED|UNREACHABLE|AFFECTED)|OUTAGE(?:S)?|DOWN|UP|OFFLINE|ONLINE|HIJACK(?:ED|ING|S)?|LEAK(?:ED|ING|S)?|ANNOUNCE(?:D|S|ING)?|UNANNOUNCED|WITHDRAW(?:N|S|ING)?|WITHDREW|ORIGINAT(?:ES?|ED|ING)|ADVERTIS(?:ES?|ED|ING)|ROUTING|ROUTES?|PREFIX(?:ES)?|BGP|RPKI|PEERS?|PEERING|TRANSIT|LOST|DROP(?:S|PED|PING)?|DISRUPTED|BLOCKED|FILTERED|IN\s+[A-Z]{2,}|AND\s+AS\b)\b)/;
 
 function extractAsnsFromText(text: string, asns: Set<string>): void {
   for (const match of text.matchAll(ASN_EXPLICIT_RE)) {
+    const matchEnd = (match.index ?? 0) + match[0].length;
+    if (/^(?:[.,]\d|[%kmb]\b)/i.test(text.slice(matchEnd, matchEnd + 8))) continue;
     const asn = normalizeAsn(match[1]);
     if (asn) asns.add(asn);
   }
@@ -37,6 +39,7 @@ function extractAsnsFromText(text: string, asns: Set<string>): void {
     const matchStart = m.index;
     const matchEnd = matchStart + m[0].length;
     const afterText = text.slice(matchEnd, matchEnd + 40);
+    if (/^(?:[.,]\d|[%kmb]\b)/i.test(afterText)) continue;
     if (ASN_FALSE_AFTER_QUANTITY_RE.test(afterText)) continue;
     const num = Number(digits);
     if (num >= 1900 && num <= 2100 && ASN_FALSE_AFTER_YEAR_CLAUSE_RE.test(afterText)) {
@@ -73,7 +76,7 @@ const MAX_ENTITIES = 100;
 const MAX_ENTITY_CHARS = 512;
 const IPV4_TOKEN_RE = /\b(?:\d{1,3}\.){3}\d{1,3}\b/g;
 const FREE_TEXT_TOKEN_RE = /[^\s"'`<>(),;{}|\u2018\u2019\u201C\u201D\u2013\u2014\u2026]+/g;
-const TOKEN_RUN_RE = /[a-zA-Z0-9._-]+/g;
+const TOKEN_RUN_RE = /[\p{L}\p{N}\p{M}%._-]+/gu;
 
 function sliceOnWhitespaceBoundary(text: string, maxLen: number): string {
   if (text.length <= maxLen) return text;
@@ -426,6 +429,12 @@ export function normalizeDomain(
     fromUrl = true;
     try {
       candidate = new URL(trimmed).hostname.toLowerCase();
+    } catch {
+      return null;
+    }
+  } else if (/[^\x00-\x7F]/.test(trimmed) && !/[\s%:/]/.test(trimmed)) {
+    try {
+      candidate = new URL(`https://${trimmed}`).hostname.toLowerCase();
     } catch {
       return null;
     }
@@ -800,6 +809,7 @@ export function extractNetOpsTargets(
   // Consume each candidate token run once (O(n) with index-loop edge trimming) and strip valid domains
   // before free-text country scanning (so e.g. bbc.co.uk does not inject GB).
   const withoutDomains = withoutIpv6.replace(TOKEN_RUN_RE, (rawRun) => {
+    if (rawRun.includes('%')) return rawRun;
     const trimmedRun = trimEdgeChars(rawRun, '.');
     if (!trimmedRun || trimmedRun.length > 253 || !trimmedRun.includes('.') || trimmedRun.includes('_')) {
       return rawRun;
@@ -807,7 +817,11 @@ export function extractNetOpsTargets(
     const lastDot = trimmedRun.lastIndexOf('.');
     const rawTld = lastDot >= 0 ? trimmedRun.slice(lastDot + 1) : '';
     const isPunycodeTld = /^xn--[a-z0-9-]{2,59}$/i.test(rawTld);
-    if (!rawTld || (!isPunycodeTld && rawTld !== rawTld.toLowerCase() && rawTld !== rawTld.toUpperCase())) {
+    const isAsciiAlphaTld = /^[a-z]+$/i.test(rawTld);
+    if (
+      !rawTld ||
+      (isAsciiAlphaTld && !isPunycodeTld && rawTld !== rawTld.toLowerCase() && rawTld !== rawTld.toUpperCase())
+    ) {
       return rawRun;
     }
     const normalized = normalizeDomain(trimmedRun, { fromUrl: false });

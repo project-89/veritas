@@ -2313,10 +2313,15 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
       const fetchFn = jest.fn(async (url: string | URL | Request) => {
         const s = String(url);
         if (s.includes('as-overview')) {
+          const resource = new URL(s).searchParams.get('resource')?.replace(/^AS/i, '') ?? '';
           return jsonResponse({
             status: 'ok',
             status_code: 200,
-            data: { resource: '16509', holder: 'AMAZON-02', announced: true },
+            data: {
+              resource,
+              holder: resource === '14593' ? 'SPACEX-STARLINK' : 'AMAZON-02',
+              announced: true,
+            },
           });
         }
         if (s.includes('ris-prefixes')) {
@@ -2577,7 +2582,8 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
 
       const ipEv = evidence.find((e) => e.source === 'Infra Pivot (RDAP IP): 1.1.1.1')!;
       expect(ipEv.data['provider']).toBe('rdap');
-      expect((ipEv.data['provenance'] as { degradedMode: boolean }).degradedMode).toBe(true);
+      expect((ipEv.data['provenance'] as { degradedMode: boolean }).degradedMode).toBe(false);
+      expect(adapter.getHealth().degraded).toBe(true);
       expect(ipEv.url).toBe('https://rdap.org/ip/1.1.1.1');
       expect(evidence.find((e) => e.source === 'Infra Pivot (RIPEstat IP): 1.1.1.1')).toBeUndefined();
 
@@ -2685,7 +2691,7 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
       const badRdapRes = await badRdapPivot.fetchEvidence({ claim: 'Check example.com', entities: [] });
       expect(badRdapRes).toHaveLength(1);
       expect(badRdapRes[0]?.data['provider']).toBe('crtsh');
-      expect((badRdapRes[0]?.data['provenance'] as { degradedMode: boolean }).degradedMode).toBe(true);
+      expect((badRdapRes[0]?.data['provenance'] as { degradedMode: boolean }).degradedMode).toBe(false);
       expect(badRdapPivot.getHealth().degraded).toBe(true);
 
       // Unallocated ASN ({ holder: '', announced: false } + RDAP 404) produces non-empty excerpt and healthy status.
@@ -3312,6 +3318,183 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
       } finally {
         await moduleRef.close();
       }
+    });
+
+    it('enforces Round 16 validation, resource reconciliation, crt.sh filtering, epoch bounds, verified CF anomalies, and HTTP cache revalidation', async () => {
+      // 1. ASN verb cues, grouped/decimal false-positive guards, Unicode IDN and percent-encoded domain extraction (Codex P2-8; Claude P2-5, P2-8).
+      expect(extractNetOpsTargets('AS 13335 ANNOUNCES NEW PREFIXES', []).asns).toEqual(['13335']);
+      expect(extractNetOpsTargets('AS 13335 IS DOWN', []).asns).toEqual(['13335']);
+      expect(extractNetOpsTargets('MARKETS FALL AS 1,000 JOBS CUT', []).asns).toEqual([]);
+      expect(extractNetOpsTargets('INTERNET DOWN AS 1,000 PROTEST', []).asns).toEqual([]);
+      expect(extractNetOpsTargets('AS 100,000 LOSE ACCESS', []).asns).toEqual([]);
+      expect(extractNetOpsTargets('IRAN OUTAGE AS 2.5M OFFLINE', []).asns).toEqual([]);
+      expect(extractNetOpsTargets('m\u00fcnchen.de outage', []).domains).toEqual(['xn--mnchen-3ya.de']);
+      expect(extractNetOpsTargets('https://EXAMPLE.com%2Fevil.com', []).domains).toEqual(['example.com']);
+
+      // 2. RIPEstat data.resource mismatch rejected & not cached, partial/non-integer ris-prefixes handled accurately (Codex P1-5, P2-10).
+      const mismatchFetch = jest.fn(async (url: string | URL | Request) => {
+        const s = String(url);
+        if (s.includes('as-overview')) {
+          return jsonResponse({ status: 'ok', status_code: 200, data: { resource: '16509', holder: 'AMAZON-02', announced: true } });
+        }
+        if (s.includes('ris-prefixes')) {
+          return jsonResponse({ status: 'ok', status_code: 200, data: { resource: '16509', counts: { v4: { originating: 280 }, v6: { originating: 20 } } } });
+        }
+        return jsonResponse({}, 404);
+      }) as unknown as typeof fetch;
+      const mismatchRipe = new RipeStatEvidenceAdapter({
+        http: new NetOpsHttpClient({ fetchFn: mismatchFetch, rateLimiter: fastLimiter() }),
+      });
+      expect(await mismatchRipe.fetchEvidence({ claim: 'Check AS14593', entities: [] })).toEqual([]);
+      expect(mismatchRipe.getHealth().degraded).toBe(true);
+
+      const mismatchPivot = new InfraPivotEvidenceAdapter({
+        http: new NetOpsHttpClient({ fetchFn: mismatchFetch, rateLimiter: fastLimiter() }),
+      });
+      expect(await mismatchPivot.fetchEvidence({ claim: 'Check AS14593', entities: [] })).toEqual([]);
+      expect(mismatchPivot.getHealth().degraded).toBe(true);
+
+      const partialPrefixAdapter = new RipeStatEvidenceAdapter({
+        http: new NetOpsHttpClient({
+          rateLimiter: fastLimiter(),
+          fetchFn: jest.fn(async (url: string | URL | Request) => {
+            const s = String(url);
+            if (s.includes('as-overview')) {
+              return jsonResponse({ status: 'ok', status_code: 200, data: { resource: '13335', holder: 'CLOUDFLARENET', announced: true } });
+            }
+            if (s.includes('ris-prefixes')) {
+              return jsonResponse({ status: 'ok', status_code: 200, data: { resource: '13335', counts: { v4: { originating: 280 }, v6: { originating: null } } } });
+            }
+            return jsonResponse({}, 404);
+          }) as unknown as typeof fetch,
+        }),
+      });
+      const partialRes = await partialPrefixAdapter.fetchEvidence({ claim: 'Check AS13335', entities: [] });
+      expect(partialRes).toHaveLength(1);
+      expect(partialRes[0]?.excerpt).toContain('v4=280, v6=unknown');
+      expect(partialRes[0]?.excerpt).not.toContain('v6=0');
+      expect(partialPrefixAdapter.getHealth().degraded).toBe(true);
+
+      const invalidPrefixAdapter = new RipeStatEvidenceAdapter({
+        http: new NetOpsHttpClient({
+          rateLimiter: fastLimiter(),
+          fetchFn: jest.fn(async (url: string | URL | Request) => {
+            const s = String(url);
+            if (s.includes('as-overview')) {
+              return jsonResponse({ status: 'ok', status_code: 200, data: { resource: '13335', holder: 'CLOUDFLARENET', announced: true } });
+            }
+            if (s.includes('ris-prefixes')) {
+              return jsonResponse({ status: 'ok', status_code: 200, data: { resource: '13335', counts: { v4: { originating: -1 }, v6: { originating: 2.5 } } } });
+            }
+            return jsonResponse({}, 404);
+          }) as unknown as typeof fetch,
+        }),
+      });
+      const invalidRes = await invalidPrefixAdapter.fetchEvidence({ claim: 'Check AS13335', entities: [] });
+      expect(invalidRes[0]?.excerpt).toContain('prefix count unavailable');
+      expect(invalidRes[0]?.data['announcedPrefixCount']).toBeNull();
+
+      // 3. crt.sh excludes null, empty, unrelated, and expired certs; RDAP domain label uses registrableDomain (Codex P2-11; Claude P2-7).
+      const fixedNowMs = Date.parse('2026-12-28T05:00:00.000Z');
+      const filteredCrt = summarizeCrtShRecords(
+        'example.com',
+        [
+          null as never,
+          {},
+          { issuer_name: 'OtherCA', common_name: 'different.org', not_before: '2025-01-01T00:00:00', not_after: '2035-01-01T00:00:00' },
+          { issuer_name: 'ExpiredCA', common_name: 'old.example.com', not_before: '2016-01-01T00:00:00', not_after: '2018-01-01T00:00:00' },
+          { issuer_name: 'ActiveCA', common_name: 'api.example.com', not_before: '2026-01-01T00:00:00', not_after: '2035-01-01T00:00:00' },
+        ],
+        fixedNowMs,
+      );
+      expect(filteredCrt.certificateCount).toBe(1);
+      expect(filteredCrt.issuers).toEqual(['ActiveCA']);
+      expect(filteredCrt.subdomains).toEqual(['api.example.com']);
+
+      const subPivot = new InfraPivotEvidenceAdapter({
+        nowFn: () => fixedNowMs,
+        http: new NetOpsHttpClient({
+          rateLimiter: fastLimiter(),
+          fetchFn: jest.fn(async (url: string | URL | Request) => {
+            if (String(url).includes('crt.sh')) return jsonResponse([], 500);
+            return jsonResponse({ objectClassName: 'domain', ldhName: 'EXAMPLE.COM', handle: 'DOM-1' });
+          }) as unknown as typeof fetch,
+        }),
+      });
+      const subRes = await subPivot.fetchEvidence({ claim: 'Check www.example.com', entities: [] });
+      expect(subRes[0]?.source).toBe('Infra Pivot (RDAP Domain): example.com');
+      expect((subRes[0]?.data['provenance'] as { degradedMode: boolean }).degradedMode).toBe(false);
+      expect(subPivot.getHealth().degraded).toBe(true);
+
+      // 4. IODA rejects millisecond timestamps so they never evict valid second-resolution alerts (Codex P2-9; Claude P2-6).
+      const validSec = 1766800000;
+      const activeIoda = selectActiveIodaAlerts(
+        [
+          { datasource: 'bgp', entity: { type: 'country', code: 'IR', name: 'Iran' }, time: validSec, level: 'critical' },
+          { datasource: 'bgp', entity: { type: 'country', code: 'IR', name: 'Iran' }, time: 1766900000000, level: 'normal' },
+          { datasource: 'bgp', entity: { type: 'country', code: 'IQ', name: 'Iraq' }, time: 1766800000000, level: 'critical' },
+        ],
+        { maxEpochSec: validSec + 60 },
+      );
+      expect(activeIoda).toHaveLength(1);
+      expect(activeIoda[0]?.entity?.code).toBe('IR');
+      expect(activeIoda[0]?.time).toBe(validSec);
+
+      // 5. Cloudflare anomalies skip UNVERIFIED entries while accepting VERIFIED and omitted statuses (Codex P2-12).
+      const cfMapped = mapCloudflareAnomalies(
+        [
+          { uuid: 'u1', type: 'LOCATION', status: 'UNVERIFIED', startDate: '2026-12-28T04:00:00Z', locationDetails: { code: 'IR', name: 'Iran' } },
+          { uuid: 'v1', type: 'LOCATION', status: 'VERIFIED', startDate: '2026-12-28T04:00:00Z', locationDetails: { code: 'IR', name: 'Iran' } },
+          { uuid: 'n1', type: 'LOCATION', startDate: '2026-12-28T04:00:00Z', locationDetails: { code: 'DE', name: 'Germany' } },
+        ],
+        '2026-12-28T05:00:00.000Z',
+      );
+      expect(cfMapped.map((s) => s.id)).toEqual(['cf-anomaly-v1', 'cf-anomaly-n1']);
+
+      // 6. NetOpsHttpClient runs caller validate on both cache hits and coalesced in-flight callers (Codex P2-13).
+      let resolveDeferred!: (res: Response) => void;
+      let markStarted!: () => void;
+      const deferredStarted = new Promise<void>((resolve) => {
+        markStarted = resolve;
+      });
+      const deferredFetch = jest.fn(
+        () =>
+          new Promise<Response>((resolve) => {
+            resolveDeferred = resolve;
+            markStarted();
+          }),
+      ) as unknown as typeof fetch;
+      const validatingClient = new NetOpsHttpClient({ fetchFn: deferredFetch, rateLimiter: fastLimiter() });
+      const firstInFlight = validatingClient.getJson<{ resource: string }>({
+        platform: 'ripestat',
+        url: 'https://stat.ripe.net/data/as-overview/data.json?resource=AS14593',
+        cacheKey: 'shared-validate-key',
+        cacheTtlMs: 60_000,
+      });
+      const secondInFlight = validatingClient.getJson<{ resource: string }>({
+        platform: 'ripestat',
+        url: 'https://stat.ripe.net/data/as-overview/data.json?resource=AS14593',
+        cacheKey: 'shared-validate-key',
+        cacheTtlMs: 60_000,
+        validate: (p) => {
+          if (p.resource !== '14593') throw new Error('in-flight mismatch');
+        },
+      });
+      await deferredStarted;
+      resolveDeferred(jsonResponse({ resource: '16509' }));
+      await expect(firstInFlight).resolves.toEqual({ resource: '16509' });
+      await expect(secondInFlight).rejects.toThrow('in-flight mismatch');
+      await expect(
+        validatingClient.getJson<{ resource: string }>({
+          platform: 'ripestat',
+          url: 'https://stat.ripe.net/data/as-overview/data.json?resource=AS14593',
+          cacheKey: 'shared-validate-key',
+          cacheTtlMs: 60_000,
+          validate: (p) => {
+            if (p.resource !== '14593') throw new Error('cache mismatch');
+          },
+        }),
+      ).rejects.toThrow('cache mismatch');
     });
   });
 });

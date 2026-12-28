@@ -3,6 +3,7 @@ const USERINFO_STOP_RE =
   /[\s/?#\[\]<>()"'{}\|,;\u2013\u2014\u2026\u2018\u2019\u201C\u201D\u3001\u3002\uFF0C\uFF09\u300D\uFF1A\uFF1B\uFF01\uFF1F\u3011\u300B\u300F\u00BB\u2192\u2022]/;
 const HOST_RUN_RE = /[\p{L}\p{N}\p{M}._-]+/uy;
 const HOST_SYMBOL_PEEK_RE = /[\p{L}\p{N}\p{M}\p{So}._-]+/uy;
+const SYMBOL_OTHER_RE = /\p{So}/u;
 const HOST_VALID_TLD_RE = /\.(?:xn--[a-z0-9-]{2,59}|[a-z]{2,24})$/i;
 const PATH_BREAK_CHARS =
   '"`<>\u2018\u2019\u201C\u201D\u2013\u2014\u2026|\u3001\u3002\uFF0C\uFF09\u300D\uFF1A\uFF1B\uFF01\uFF1F\u3011\u300B\u300F\u00BB\u2192\u2022';
@@ -95,23 +96,32 @@ export function scanUrlSpans(text: string): UrlSpan[] {
         }
         const cp = text.codePointAt(i);
         const ch = cp !== undefined ? String.fromCodePoint(cp) : '';
-        if (ch && /\p{So}/u.test(ch)) {
+        if (ch && SYMBOL_OTHER_RE.test(ch)) {
           const alreadyHasValidTld =
             i > hostStart && HOST_VALID_TLD_RE.test(text.slice(hostStart, i));
           if (!alreadyHasValidTld) {
             HOST_SYMBOL_PEEK_RE.lastIndex = i;
             const symRun = HOST_SYMBOL_PEEK_RE.exec(text);
             if (symRun) {
-              let candidate = symRun[0];
-              while (candidate.length > 0) {
-                const chars = Array.from(candidate);
-                const last = chars[chars.length - 1]!;
-                if (/\p{So}/u.test(last)) {
-                  candidate = candidate.slice(0, candidate.length - last.length);
+              const rawSym = symRun[0];
+              let end = rawSym.length;
+              while (end > 0) {
+                let prev = end - 1;
+                const low = rawSym.charCodeAt(prev);
+                if (low >= 0xdc00 && low <= 0xdfff && prev > 0) {
+                  const high = rawSym.charCodeAt(prev - 1);
+                  if (high >= 0xd800 && high <= 0xdbff) {
+                    prev -= 1;
+                  }
+                }
+                const cp = rawSym.codePointAt(prev);
+                if (cp !== undefined && SYMBOL_OTHER_RE.test(String.fromCodePoint(cp))) {
+                  end = prev;
                 } else {
                   break;
                 }
               }
+              const candidate = end === rawSym.length ? rawSym : rawSym.slice(0, end);
               if (candidate.length > 0 && HOST_VALID_TLD_RE.test(candidate)) {
                 i += candidate.length;
                 continue;

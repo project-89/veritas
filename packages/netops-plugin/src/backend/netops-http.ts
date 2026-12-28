@@ -258,7 +258,12 @@ export class NetOpsHttpClient {
 
     if (ttlMs > 0) {
       const cached = this.cache.get<T>(cacheKey);
-      if (cached !== undefined) return cached;
+      if (cached !== undefined) {
+        if (options.validate) {
+          options.validate(cached);
+        }
+        return cached;
+      }
     }
 
     let entry = this.inFlight.get(cacheKey);
@@ -266,6 +271,7 @@ export class NetOpsHttpClient {
       this.inFlight.delete(cacheKey);
       entry = undefined;
     }
+    const joinedExisting = Boolean(entry);
     if (!entry) {
       const controller = new AbortController();
       const created: InFlightEntry = {
@@ -295,7 +301,11 @@ export class NetOpsHttpClient {
       entry = created;
     }
 
-    return this.awaitInFlight<T>(entry, options.signal);
+    const value = await this.awaitInFlight<T>(entry, options.signal);
+    if (joinedExisting && options.validate) {
+      options.validate(value);
+    }
+    return value;
   }
 
   private awaitInFlight<T>(entry: InFlightEntry, signal?: AbortSignal): Promise<T> {

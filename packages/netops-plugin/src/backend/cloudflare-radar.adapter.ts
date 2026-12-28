@@ -194,6 +194,13 @@ export function mapCloudflareAnomalies(
 
   for (const item of anomalies) {
     if (!item || typeof item !== 'object') continue;
+    if (
+      item.status !== undefined &&
+      item.status !== null &&
+      (typeof item.status !== 'string' || item.status.trim().toUpperCase() !== 'VERIFIED')
+    ) {
+      continue;
+    }
     const observedAt = resolveIso(item.startDate);
     if (!observedAt) continue;
 

@@ -5,6 +5,7 @@ import {
   resolveCountryIso2,
   resolveCountryIso2Candidates,
   safeDecodePercent,
+  scanMentionedCountries,
   scanUrlSpans,
   stripUrlSpans,
   trimTrailingChars,
@@ -66,6 +67,16 @@ describe('url-span-utils and country-codes', () => {
       ] as const) {
         expect(scanUrlSpans(input).map((s) => input.slice(s.start, s.end))).toEqual(expected);
       }
+      // O(n) trailing symbol trimming (Codex P2-7) while keeping symbol IDN labels intact.
+      const emojiBurst = `https://1.1.1.1${'\u{1F6A8}'.repeat(8_000)}`;
+      const tSymStart = Date.now();
+      expect(scanUrlSpans(emojiBurst)).toEqual([{ start: 0, end: 15 }]);
+      expect(Date.now() - tSymStart).toBeLessThan(50);
+      expect(
+        scanUrlSpans('https://\u2764\uFE0F.ws/path').map((s) =>
+          'https://\u2764\uFE0F.ws/path'.slice(s.start, s.end),
+        ),
+      ).toEqual(['https://\u2764\uFE0F.ws/path']);
     });
   });
 
@@ -145,6 +156,28 @@ describe('url-span-utils and country-codes', () => {
       expect([...(resolveCountryIso2Candidates('Iraqi', { includeDemonyms: true }) ?? [])]).toEqual(['iq']);
       expect(resolveCountryIso2('Hong Kong SAR China')).toBe('hk');
       expect(resolveCountryIso2('Macao SAR China')).toBe('mo');
+
+      // Prototype-safe lookups (Codex P2-15), expanded demonyms, and span-consuming scanMentionedCountries.
+      for (const protoKey of ['constructor', 'toString', '__proto__']) {
+        expect(
+          resolveCountryIso2Candidates(protoKey, {
+            allowTwoLetterCode: true,
+            allowThreeLetterCode: true,
+            includeDemonyms: true,
+          }),
+        ).toBeNull();
+      }
+      expect([...(resolveCountryIso2Candidates('Bangladeshi', { includeDemonyms: true }) ?? [])]).toEqual(['bd']);
+      for (const [territory, iso] of [
+        ['French Polynesia', 'pf'],
+        ['American Samoa', 'as'],
+        ['British Indian Ocean Territory', 'io'],
+        ['French Southern Territories', 'tf'],
+        ['British Virgin Islands', 'vg'],
+        ['French Guiana', 'gf'],
+      ] as const) {
+        expect(scanMentionedCountries(territory)).toEqual({ codes: [iso], unmatchedTokens: [] });
+      }
     });
   });
 });

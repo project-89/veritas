@@ -655,87 +655,185 @@ export const ISO3_TO_ISO2: Readonly<Record<string, string>> = {
   ZWE: 'ZW',
 };
 
-const AMBIGUOUS_COUNTRY_CANDIDATES: Readonly<Record<string, ReadonlySet<string>>> = {
-  korea: new Set(['kr', 'kp']),
-  congo: new Set(['cd', 'cg']),
-  'republic of congo': new Set(['cd', 'cg']),
-};
+const AMBIGUOUS_COUNTRY_CANDIDATES: ReadonlyMap<string, ReadonlySet<string>> = new Map([
+  ['korea', new Set(['kr', 'kp'])],
+  ['congo', new Set(['cd', 'cg'])],
+  ['republic of congo', new Set(['cd', 'cg'])],
+]);
 
-const COUNTRY_DEMONYMS: Readonly<Record<string, ReadonlySet<string>>> = {
-  iraqi: new Set(['iq']),
-  iranian: new Set(['ir']),
-  korean: new Set(['kr', 'kp']),
-  congolese: new Set(['cd', 'cg']),
-  russian: new Set(['ru']),
-  chinese: new Set(['cn']),
-  ukrainian: new Set(['ua']),
-  syrian: new Set(['sy']),
-  turkish: new Set(['tr']),
-  israeli: new Set(['il']),
-  american: new Set(['us']),
-  british: new Set(['gb']),
-  french: new Set(['fr']),
-  german: new Set(['de']),
-  italian: new Set(['it']),
-  japanese: new Set(['jp']),
-  taiwanese: new Set(['tw']),
-  egyptian: new Set(['eg']),
-  sudanese: new Set(['sd']),
-  venezuelan: new Set(['ve']),
-  pakistani: new Set(['pk']),
-  indian: new Set(['in']),
-  brazilian: new Set(['br']),
-  canadian: new Set(['ca']),
-  australian: new Set(['au']),
-  mexican: new Set(['mx']),
-  spanish: new Set(['es']),
-  polish: new Set(['pl']),
-  dutch: new Set(['nl']),
-  swedish: new Set(['se']),
-  norwegian: new Set(['no']),
-  finnish: new Set(['fi']),
-  danish: new Set(['dk']),
-  swiss: new Set(['ch']),
-  austrian: new Set(['at']),
-  belgian: new Set(['be']),
-  greek: new Set(['gr']),
-  portuguese: new Set(['pt']),
-  irish: new Set(['ie']),
-  saudi: new Set(['sa']),
-  emirati: new Set(['ae']),
-  qatari: new Set(['qa']),
-  kuwaiti: new Set(['kw']),
-  jordanian: new Set(['jo']),
-  lebanese: new Set(['lb']),
-  yemeni: new Set(['ye']),
-  omani: new Set(['om']),
-  afghan: new Set(['af']),
-  kazakh: new Set(['kz']),
-  belarusian: new Set(['by']),
-  georgian: new Set(['ge']),
-  armenian: new Set(['am']),
-  azerbaijani: new Set(['az']),
-  nigerian: new Set(['ng']),
-  kenyan: new Set(['ke']),
-  ethiopian: new Set(['et']),
-  moroccan: new Set(['ma']),
-  algerian: new Set(['dz']),
-  tunisian: new Set(['tn']),
-  libyan: new Set(['ly']),
-  cuban: new Set(['cu']),
-  peruvian: new Set(['pe']),
-  colombian: new Set(['co']),
-  chilean: new Set(['cl']),
-  argentine: new Set(['ar']),
-  vietnamese: new Set(['vn']),
-  thai: new Set(['th']),
-  indonesian: new Set(['id']),
-  malaysian: new Set(['my']),
-  filipino: new Set(['ph']),
-  singaporean: new Set(['sg']),
-  burmese: new Set(['mm']),
-  palestinian: new Set(['ps']),
-};
+const COUNTRY_DEMONYMS: ReadonlyMap<string, ReadonlySet<string>> = new Map([
+  ['iraqi', new Set(['iq'])],
+  ['iranian', new Set(['ir'])],
+  ['korean', new Set(['kr', 'kp'])],
+  ['north korean', new Set(['kp'])],
+  ['south korean', new Set(['kr'])],
+  ['congolese', new Set(['cd', 'cg'])],
+  ['russian', new Set(['ru'])],
+  ['chinese', new Set(['cn'])],
+  ['ukrainian', new Set(['ua'])],
+  ['syrian', new Set(['sy'])],
+  ['turkish', new Set(['tr'])],
+  ['israeli', new Set(['il'])],
+  ['american', new Set(['us'])],
+  ['british', new Set(['gb'])],
+  ['french', new Set(['fr'])],
+  ['german', new Set(['de'])],
+  ['italian', new Set(['it'])],
+  ['japanese', new Set(['jp'])],
+  ['taiwanese', new Set(['tw'])],
+  ['egyptian', new Set(['eg'])],
+  ['sudanese', new Set(['sd'])],
+  ['south sudanese', new Set(['ss'])],
+  ['venezuelan', new Set(['ve'])],
+  ['pakistani', new Set(['pk'])],
+  ['indian', new Set(['in'])],
+  ['bangladeshi', new Set(['bd'])],
+  ['sri lankan', new Set(['lk'])],
+  ['nepalese', new Set(['np'])],
+  ['nepali', new Set(['np'])],
+  ['cambodian', new Set(['kh'])],
+  ['laotian', new Set(['la'])],
+  ['mongolian', new Set(['mn'])],
+  ['uzbek', new Set(['uz'])],
+  ['turkmen', new Set(['tm'])],
+  ['kyrgyz', new Set(['kg'])],
+  ['tajik', new Set(['tj'])],
+  ['brazilian', new Set(['br'])],
+  ['canadian', new Set(['ca'])],
+  ['australian', new Set(['au'])],
+  ['mexican', new Set(['mx'])],
+  ['spanish', new Set(['es'])],
+  ['polish', new Set(['pl'])],
+  ['dutch', new Set(['nl'])],
+  ['swedish', new Set(['se'])],
+  ['norwegian', new Set(['no'])],
+  ['finnish', new Set(['fi'])],
+  ['danish', new Set(['dk'])],
+  ['swiss', new Set(['ch'])],
+  ['austrian', new Set(['at'])],
+  ['belgian', new Set(['be'])],
+  ['greek', new Set(['gr'])],
+  ['portuguese', new Set(['pt'])],
+  ['irish', new Set(['ie'])],
+  ['czech', new Set(['cz'])],
+  ['slovak', new Set(['sk'])],
+  ['hungarian', new Set(['hu'])],
+  ['romanian', new Set(['ro'])],
+  ['bulgarian', new Set(['bg'])],
+  ['serbian', new Set(['rs'])],
+  ['croatian', new Set(['hr'])],
+  ['slovenian', new Set(['si'])],
+  ['bosnian', new Set(['ba'])],
+  ['albanian', new Set(['al'])],
+  ['macedonian', new Set(['mk'])],
+  ['montenegrin', new Set(['me'])],
+  ['kosovar', new Set(['xk'])],
+  ['moldovan', new Set(['md'])],
+  ['estonian', new Set(['ee'])],
+  ['latvian', new Set(['lv'])],
+  ['lithuanian', new Set(['lt'])],
+  ['icelandic', new Set(['is'])],
+  ['maltese', new Set(['mt'])],
+  ['cypriot', new Set(['cy'])],
+  ['luxembourgish', new Set(['lu'])],
+  ['saudi', new Set(['sa'])],
+  ['emirati', new Set(['ae'])],
+  ['qatari', new Set(['qa'])],
+  ['kuwaiti', new Set(['kw'])],
+  ['bahraini', new Set(['bh'])],
+  ['jordanian', new Set(['jo'])],
+  ['lebanese', new Set(['lb'])],
+  ['yemeni', new Set(['ye'])],
+  ['omani', new Set(['om'])],
+  ['afghan', new Set(['af'])],
+  ['kazakh', new Set(['kz'])],
+  ['belarusian', new Set(['by'])],
+  ['georgian', new Set(['ge'])],
+  ['armenian', new Set(['am'])],
+  ['azerbaijani', new Set(['az'])],
+  ['nigerian', new Set(['ng'])],
+  ['nigerien', new Set(['ne'])],
+  ['ghanaian', new Set(['gh'])],
+  ['senegalese', new Set(['sn'])],
+  ['cameroonian', new Set(['cm'])],
+  ['kenyan', new Set(['ke'])],
+  ['ugandan', new Set(['ug'])],
+  ['tanzanian', new Set(['tz'])],
+  ['ethiopian', new Set(['et'])],
+  ['zimbabwean', new Set(['zw'])],
+  ['zambian', new Set(['zm'])],
+  ['angolan', new Set(['ao'])],
+  ['mozambican', new Set(['mz'])],
+  ['somali', new Set(['so'])],
+  ['rwandan', new Set(['rw'])],
+  ['eritrean', new Set(['er'])],
+  ['ivorian', new Set(['ci'])],
+  ['malian', new Set(['ml'])],
+  ['chadian', new Set(['td'])],
+  ['burkinabe', new Set(['bf'])],
+  ['namibian', new Set(['na'])],
+  ['botswanan', new Set(['bw'])],
+  ['malawian', new Set(['mw'])],
+  ['gabonese', new Set(['ga'])],
+  ['beninese', new Set(['bj'])],
+  ['togolese', new Set(['tg'])],
+  ['liberian', new Set(['lr'])],
+  ['guinean', new Set(['gn'])],
+  ['mauritanian', new Set(['mr'])],
+  ['gambian', new Set(['gm'])],
+  ['madagascan', new Set(['mg'])],
+  ['malagasy', new Set(['mg'])],
+  ['mauritian', new Set(['mu'])],
+  ['south african', new Set(['za'])],
+  ['moroccan', new Set(['ma'])],
+  ['algerian', new Set(['dz'])],
+  ['tunisian', new Set(['tn'])],
+  ['libyan', new Set(['ly'])],
+  ['cuban', new Set(['cu'])],
+  ['peruvian', new Set(['pe'])],
+  ['colombian', new Set(['co'])],
+  ['chilean', new Set(['cl'])],
+  ['argentine', new Set(['ar'])],
+  ['argentinian', new Set(['ar'])],
+  ['ecuadorian', new Set(['ec'])],
+  ['bolivian', new Set(['bo'])],
+  ['paraguayan', new Set(['py'])],
+  ['uruguayan', new Set(['uy'])],
+  ['guatemalan', new Set(['gt'])],
+  ['honduran', new Set(['hn'])],
+  ['salvadoran', new Set(['sv'])],
+  ['nicaraguan', new Set(['ni'])],
+  ['costa rican', new Set(['cr'])],
+  ['panamanian', new Set(['pa'])],
+  ['dominican', new Set(['do'])],
+  ['haitian', new Set(['ht'])],
+  ['jamaican', new Set(['jm'])],
+  ['puerto rican', new Set(['pr'])],
+  ['trinidadian', new Set(['tt'])],
+  ['barbadian', new Set(['bb'])],
+  ['bahamian', new Set(['bs'])],
+  ['guyanese', new Set(['gy'])],
+  ['surinamese', new Set(['sr'])],
+  ['belizean', new Set(['bz'])],
+  ['vietnamese', new Set(['vn'])],
+  ['thai', new Set(['th'])],
+  ['indonesian', new Set(['id'])],
+  ['malaysian', new Set(['my'])],
+  ['filipino', new Set(['ph'])],
+  ['singaporean', new Set(['sg'])],
+  ['burmese', new Set(['mm'])],
+  ['palestinian', new Set(['ps'])],
+  ['hong konger', new Set(['hk'])],
+  ['macanese', new Set(['mo'])],
+  ['bruneian', new Set(['bn'])],
+  ['bhutanese', new Set(['bt'])],
+  ['maldivian', new Set(['mv'])],
+  ['timorese', new Set(['tl'])],
+  ['fijian', new Set(['fj'])],
+  ['papuan', new Set(['pg'])],
+  ['samoan', new Set(['ws'])],
+  ['tongan', new Set(['to'])],
+]);
 
 /**
  * Resolve a country name, alias, or (when enabled) canonical ISO-3166-1 alpha-2 / alpha-3
@@ -751,13 +849,16 @@ export function resolveCountryIso2(
 
   if (options.allowTwoLetterCode && /^[A-Za-z]{2}$/.test(trimmed)) {
     const upper = trimmed.toUpperCase();
-    if (upper in CANONICAL_ISO_COUNTRY_NAMES) {
+    if (Object.prototype.hasOwnProperty.call(CANONICAL_ISO_COUNTRY_NAMES, upper)) {
       return upper.toLowerCase();
     }
   }
 
   if (options.allowThreeLetterCode && /^[A-Za-z]{3}$/.test(trimmed)) {
-    const iso2 = ISO3_TO_ISO2[trimmed.toUpperCase()];
+    const upper3 = trimmed.toUpperCase();
+    const iso2 = Object.prototype.hasOwnProperty.call(ISO3_TO_ISO2, upper3)
+      ? ISO3_TO_ISO2[upper3]
+      : undefined;
     if (iso2) return iso2.toLowerCase();
   }
 
@@ -795,7 +896,7 @@ export function resolveCountryIso2Candidates(
   const key = normalizeCountryLookupKey(trimmed);
   const withoutThe = key.replace(/^the\s+/, '');
 
-  const ambiguous = AMBIGUOUS_COUNTRY_CANDIDATES[withoutThe];
+  const ambiguous = AMBIGUOUS_COUNTRY_CANDIDATES.get(withoutThe);
   if (ambiguous) return ambiguous;
 
   const direct = resolveCountryIso2(trimmed, {
@@ -805,7 +906,7 @@ export function resolveCountryIso2Candidates(
   if (direct) return new Set([direct]);
 
   if (options.includeDemonyms) {
-    const demonym = COUNTRY_DEMONYMS[withoutThe];
+    const demonym = COUNTRY_DEMONYMS.get(withoutThe);
     if (demonym) return demonym;
   }
 
@@ -946,10 +1047,14 @@ function getFreeTextCountryIndexes(): {
 }
 
 /**
- * Extract canonical lowercase ISO-3166-1 alpha-2 country codes mentioned in free text,
- * masking ambiguous sub-national / regional phrases and matching longest country names first.
+ * Scan free text for canonical lowercase ISO-3166-1 alpha-2 country codes, masking
+ * ambiguous sub-national / regional phrases and consuming matched country name spans
+ * so remaining tokens can be checked safely for demonyms or fragments without double-matching.
  */
-export function extractMentionedCountryIso2(text: string): string[] {
+export function scanMentionedCountries(text: string): {
+  codes: string[];
+  unmatchedTokens: string[];
+} {
   const { ambiguousByFirst, countryByFirst } = getFreeTextCountryIndexes();
   const found = new Set<string>();
   const tokens: Array<string | null> = tokenizeCountryScanText(text);
@@ -999,5 +1104,17 @@ export function extractMentionedCountryIso2(text: string): string[] {
     }
   }
 
-  return [...found];
+  const unmatchedTokens: string[] = [];
+  for (const tok of tokens) {
+    if (tok !== null) unmatchedTokens.push(tok);
+  }
+  return { codes: [...found], unmatchedTokens };
+}
+
+/**
+ * Extract canonical lowercase ISO-3166-1 alpha-2 country codes mentioned in free text,
+ * masking ambiguous sub-national / regional phrases and matching longest country names first.
+ */
+export function extractMentionedCountryIso2(text: string): string[] {
+  return scanMentionedCountries(text).codes;
 }

@@ -9,7 +9,7 @@ import type { TelemetryProvenance } from '@veritas/shared/types';
 import { resolveCountryCentroid } from './country-centroids';
 import type { NetOpsAdapterHealth } from './ioda.adapter';
 import { isAbortError, NetOpsHttpClient, NetOpsHttpError } from './netops-http';
-import { extractNetOpsTargets } from './netops-validation';
+import { extractNetOpsTargets, normalizeAsn } from './netops-validation';
 
 const RIPESTAT_BASE = 'https://stat.ripe.net/data';
 const SOURCE_APP = 'veritas-osint';
@@ -40,6 +40,7 @@ export interface RipeStatCountryStatEntry {
 }
 
 export interface RipeStatCountryRoutingData {
+  resource?: string;
   query_starttime?: string;
   query_endtime?: string;
   stats?: RipeStatCountryStatEntry[];
@@ -90,6 +91,25 @@ function assertRipeStatOk<T>(payload: RipeStatEnvelope<T>, label: string): void 
   if (!isRipeStatOk(payload)) {
     throw new NetOpsHttpError(`RIPEstat returned error envelope for ${label}`, 200, 'ripestat');
   }
+}
+
+export function assertRipeStatAsnResourceMatch(
+  resource: unknown,
+  expectedAsn: string,
+  label: string,
+): void {
+  if (resource === undefined || resource === null) return;
+  if (normalizeAsn(resource) !== expectedAsn) {
+    throw new NetOpsHttpError(
+      `RIPEstat resource mismatch for ${label}: expected AS${expectedAsn}, got ${String(resource)}`,
+      200,
+      'ripestat',
+    );
+  }
+}
+
+function parseNonNegSafeInt(raw: unknown): number | null {
+  return typeof raw === 'number' && Number.isSafeInteger(raw) && raw >= 0 ? raw : null;
 }
 
 function median(values: number[]): number {
@@ -333,7 +353,19 @@ export class RipeStatSignalAdapter implements SignalAdapter {
             cacheKey: `ripestat:country-stats:${countryCode}:${startIso.slice(0, 13)}`,
             cacheTtlMs: COUNTRY_STATS_CACHE_TTL_MS,
             signal: pollController.signal,
-            validate: (p) => assertRipeStatOk(p, `country-routing-stats:${countryCode}`),
+            validate: (p) => {
+          assertRipeStatOk(p, `country-routing-stats:${countryCode}`);
+          if (
+            typeof p.data?.resource === 'string' &&
+            p.data.resource.trim().toUpperCase() !== countryCode.toUpperCase()
+          ) {
+            throw new NetOpsHttpError(
+              `RIPEstat resource mismatch for country-routing-stats:${countryCode}: got ${p.data.resource}`,
+              200,
+              'ripestat',
+            );
+          }
+        },
           });
           succeeded += 1;
           const stats = payload.data?.stats;
@@ -510,7 +542,10 @@ export class RipeStatEvidenceAdapter implements EvidenceAdapter {
           cacheKey: `ripestat:as-overview:${asn}`,
           cacheTtlMs: ENTITY_LOOKUP_CACHE_TTL_MS,
           signal,
-          validate: (p) => assertRipeStatOk(p, `as-overview:AS${asn}`),
+          validate: (p) => {
+            assertRipeStatOk(p, `as-overview:AS${asn}`);
+            assertRipeStatAsnResourceMatch(p.data?.resource, asn, `as-overview:AS${asn}`);
+          },
         }),
         this.http.getJson<RipeStatEnvelope<RipeStatRisPrefixesData>>({
           platform: 'ripestat',
@@ -518,7 +553,10 @@ export class RipeStatEvidenceAdapter implements EvidenceAdapter {
           cacheKey: `ripestat:ris-prefixes-count:${asn}`,
           cacheTtlMs: ENTITY_LOOKUP_CACHE_TTL_MS,
           signal,
-          validate: (p) => assertRipeStatOk(p, `ris-prefixes:AS${asn}`),
+          validate: (p) => {
+            assertRipeStatOk(p, `ris-prefixes:AS${asn}`);
+            assertRipeStatAsnResourceMatch(p.data?.resource, asn, `ris-prefixes:AS${asn}`);
+          },
         }),
       ]);
 
@@ -550,22 +588,25 @@ export class RipeStatEvidenceAdapter implements EvidenceAdapter {
           ? rawOverview
           : undefined;
       const countsOk = countsRes.status === 'fulfilled' && isRipeStatOk(countsRes.value);
-      const v4Count =
-        countsOk && typeof countsRes.value.data?.counts?.v4?.originating === 'number'
-          ? countsRes.value.data.counts.v4.originating
-          : null;
-      const v6Count =
-        countsOk && typeof countsRes.value.data?.counts?.v6?.originating === 'number'
-          ? countsRes.value.data.counts.v6.originating
-          : null;
+      const hasCountsObj =
+        countsOk &&
+        countsRes.value.data?.counts !== undefined &&
+        countsRes.value.data?.counts !== null;
+      const v4Count = countsOk
+        ? parseNonNegSafeInt(countsRes.value.data?.counts?.v4?.originating)
+        : null;
+      const v6Count = countsOk
+        ? parseNonNegSafeInt(countsRes.value.data?.counts?.v6?.originating)
+        : null;
+      const countsIncomplete = hasCountsObj && (v4Count === null || v6Count === null);
       const totalPrefixCount =
-        v4Count !== null || v6Count !== null ? (v4Count ?? 0) + (v6Count ?? 0) : null;
+        v4Count !== null && v6Count !== null ? v4Count + v6Count : null;
 
-      if (!overview && totalPrefixCount === null) {
+      if (!overview && v4Count === null && v6Count === null) {
         return {
           evidence: null,
-          degraded: overviewFailed || countsFailed,
-          error: firstError,
+          degraded: overviewFailed || countsFailed || countsIncomplete,
+          error: firstError ?? (countsIncomplete ? `RIPEstat ris-prefixes returned incomplete/invalid counts for AS${asn}` : null),
           isCooldown: firstIsCooldown,
         };
       }
@@ -575,11 +616,15 @@ export class RipeStatEvidenceAdapter implements EvidenceAdapter {
           ? overview.holder.trim()
           : 'Unknown holder';
       const announced = typeof overview?.announced === 'boolean' ? overview.announced : null;
-      const degradedMode = overviewFailed || countsFailed;
+      const degradedMode = overviewFailed || countsFailed || countsIncomplete;
       const prefixClause =
         totalPrefixCount !== null
-          ? `${totalPrefixCount} visible originating prefixes in RIPE RIS (v4=${v4Count ?? 0}, v6=${v6Count ?? 0})`
-          : 'prefix count unavailable (lookup degraded)';
+          ? `${totalPrefixCount} visible originating prefixes in RIPE RIS (v4=${v4Count}, v6=${v6Count})`
+          : v4Count !== null
+            ? `${v4Count} visible originating IPv4 prefixes in RIPE RIS (v4=${v4Count}, v6=unknown)`
+            : v6Count !== null
+              ? `${v6Count} visible originating IPv6 prefixes in RIPE RIS (v4=unknown, v6=${v6Count})`
+              : 'prefix count unavailable (lookup degraded)';
 
       const provenance: TelemetryProvenance = {
         sourceTier: 'tier-1',
@@ -613,8 +658,10 @@ export class RipeStatEvidenceAdapter implements EvidenceAdapter {
           stance: 'neutral',
           retrievedAt,
         },
-        degraded: overviewFailed || countsFailed || degradedMode,
-        error: firstError,
+        degraded: degradedMode,
+        error:
+          firstError ??
+          (countsIncomplete ? `RIPEstat ris-prefixes returned incomplete/invalid counts for AS${asn}` : null),
         isCooldown: firstIsCooldown,
       };
     } catch (err) {
@@ -733,7 +780,19 @@ export class RipeStatEvidenceAdapter implements EvidenceAdapter {
         cacheKey: `ripestat:country-ev:${countryCode}:${startIso.slice(0, 13)}:${Number.isFinite(endMs) ? new Date(endMs).toISOString().slice(0, 13) : 'now'}`,
         cacheTtlMs: COUNTRY_STATS_CACHE_TTL_MS,
         signal,
-        validate: (p) => assertRipeStatOk(p, `country-routing-stats:${countryCode}`),
+        validate: (p) => {
+          assertRipeStatOk(p, `country-routing-stats:${countryCode}`);
+          if (
+            typeof p.data?.resource === 'string' &&
+            p.data.resource.trim().toUpperCase() !== countryCode.toUpperCase()
+          ) {
+            throw new NetOpsHttpError(
+              `RIPEstat resource mismatch for country-routing-stats:${countryCode}: got ${p.data.resource}`,
+              200,
+              'ripestat',
+            );
+          }
+        },
       });
       const stats = payload.data?.stats;
       if (!Array.isArray(stats)) {
