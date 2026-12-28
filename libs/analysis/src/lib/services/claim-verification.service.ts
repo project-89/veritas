@@ -282,7 +282,7 @@ const KNOWN_PROVIDER_DOMAINS: ReadonlyArray<{ match: RegExp; domains: ReadonlyAr
 ];
 
 const GROUNDING_TOKEN_RE =
-  /<->|-+>|=>|<-(?!\p{Sc}?(?:\p{Nd}|\.\p{Nd}))|[\u2190-\u2194\u21d0-\u21d4\u27f5-\u27fa]|!=|<=|>=|<>|\u2260|\u2264|\u2265|<|>|=|\d{4}-\d{2}-\d{2}(?:t\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:z|[+-]\d{2}:?\d{2})?)?|0x[0-9a-f]+|(?:[0-9a-f]{1,4}:){2,}[0-9a-f:.]*(?:\/\d{1,3})?|::[0-9a-f:.]*(?:\/\d{1,3})?|(?:\d{1,3}\.){3}\d{1,3}(?:\/\d{1,2})?|(?:(?<=^|[\s([,:";=<>!/'{\u2013\u2014\u201c\u201d])[-+])?(?:\p{Sc})?(?:\p{Nd}+(?:,\p{Nd}{3})*(?:\.\p{Nd}+)?|\.\p{Nd}+)(?:%|[\p{L}]+)?|[%\p{Sc}]|[\p{L}][\p{L}\p{N}\p{M}]*(?:['./-][\p{L}\p{N}\p{M}]+)*/giu;
+  /<->|-+>|=>|<-(?!\p{Sc}?(?:\p{Nd}|\.\p{Nd}))|[\u2190-\u2194\u21d0-\u21d4\u27f5-\u27fa]|!=|<=|>=|<>|\u2260|\u2264|\u2265|<|>|=|\d{4}-\d{2}-\d{2}(?:t\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:z|[+-]\d{2}:?\d{2})?)?|0x[0-9a-f]+|(?:[0-9a-f]{1,4}:){2,}[0-9a-f:.]*(?:\/\d{1,3})?|::[0-9a-f:.]*(?:\/\d{1,3})?|(?:\d{1,3}\.){3}\d{1,3}(?:\/\d{1,2})?|(?:(?<=^|[\s([,:";=<>!/'{\u2013\u2014\u201c\u201d])[-+])?(?:\p{Sc})?(?:\p{Nd}+(?:,\p{Nd}{3})*(?:\.\p{Nd}+)?|\.\p{Nd}+)(?:e[+-]?\p{Nd}+)?(?:%|[\p{L}]+)?|[%\p{Sc}]|[\p{L}][\p{L}\p{N}\p{M}]*(?:['./-][\p{L}\p{N}\p{M}]+)*/giu;
 
 const COMPARISON_OPERATOR_TOKENS = new Set(['=', '!=', '<', '>', '<=', '>=', '<>']);
 
@@ -327,7 +327,7 @@ const DATE_ABBR_RE =
   /^(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec|mon|tue|wed|thu|fri|sat|sun)$/i;
 
 const BARE_DOMAIN_IN_ITEM_URL_RE =
-  /(?<![a-z0-9_.-])((?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+(?:xn--[a-z0-9-]{2,}|[a-z]{2,24}))(?:\.(?![a-z0-9_-]))?(?![a-z0-9_.-])/gi;
+  /(?<![\p{L}\p{N}_.-])((?:[\p{L}\p{N}](?:[\p{L}\p{N}\p{M}-]*[\p{L}\p{N}\p{M}])?\.)+(?:xn--[a-z0-9-]{2,}|[\p{L}]{2,24}))(?:\.(?![\p{L}\p{N}_-]))?(?![\p{L}\p{N}_.-])/giu;
 
 const SAFE_ELISION_FILLER_TOKENS = new Set([
   'a',
@@ -1609,10 +1609,17 @@ Rules:
   } {
     const normalized = text
       .replace(/\u2260/g, '!=')
-      .replace(/\u2264/g, '<=')
-      .replace(/\u2265/g, '>=')
-      .replace(/\u2212\s*(?=\p{Sc}?\s*(?:\p{Nd}|\.\p{Nd}))/gu, '-')
+      .replace(/[\u2264\u2266\u2a7d]/g, '<=')
+      .replace(/[\u2265\u2267\u2a7e]/g, '>=')
+      .replace(/\uff1c/g, '<')
+      .replace(/\uff1e/g, '>')
+      .replace(/\uff1d/g, '=')
+      .replace(/\u2212/g, '-')
       .replace(/\u2013(?=\p{Sc}?\s*(?:\p{Nd}|\.\p{Nd}))/gu, '-')
+      .replace(
+        /(?<=^|[\s([,:";=<>!/'{\u2013\u2014\u201c\u201d])(\p{Sc})\s*([-+])\s*(?=\p{Nd}|\.\p{Nd})/gu,
+        '$2$1',
+      )
       .replace(/(?<=^|[\s([,:";=<>!/'{\u2014\u201c\u201d])-\s+(?=\p{Sc}\s*(?:\p{Nd}|\.\p{Nd}))/gu, '-')
       .replace(
         /(?<=[:=(,[<>][ \t]*|\b(?:was|were|is|are|be|been|equals?|at|by|of|to|from|minus)[ \t]+)-\s+(?!\d{4}-\d{2}-\d{2})(?=\p{Nd}|\.\p{Nd})/giu,
@@ -1655,8 +1662,11 @@ Rules:
             isPeriodBoundary = true;
           }
         }
+        const restOfLine = normalized.slice(start).split(/\r?\n/, 1)[0] ?? '';
         const isStructuredLabelLine =
-          !nextStartsLower && /^[^.\n!?;:]{1,40}:[ \t]/.test(normalized.slice(start));
+          /^(?!https?:\/\/)(?![0-9a-f]{1,4}:[0-9a-f:]+(?:\b|\/))[^\n!?;:]{1,60}:(?=\s|$|\p{L})/iu.test(
+            restOfLine,
+          );
         const isLineBreakBoundary =
           /\r?\n/.test(between) &&
           (/\r?\n[ \t]*[-*\u2022]\s+/.test(between) || isPeriodBoundary || isStructuredLabelLine);
@@ -1704,16 +1714,19 @@ Rules:
    * dedicated analysis follow-up.
    */
   private hasTrailingOperatorTruncation(
-    snippetTokens: ReadonlyArray<{ value: string; sentenceIdx: number }>,
+    normalizedText: string,
+    snippetTokens: ReadonlyArray<{ value: string; end: number; sentenceIdx: number }>,
     endIdx: number,
   ): boolean {
     const last = snippetTokens[endIdx]!;
     const after = snippetTokens[endIdx + 1];
-    return Boolean(
-      after &&
-        after.sentenceIdx === last.sentenceIdx &&
-        (COMPARISON_OPERATOR_TOKENS.has(after.value) ||
-          COMPARISON_OPERATOR_TOKENS.has(last.value)),
+    if (!after || after.sentenceIdx !== last.sentenceIdx) return false;
+    if (after.value === '<' && /^https?:\/\//i.test(normalizedText.slice(after.end))) {
+      return false;
+    }
+    return (
+      COMPARISON_OPERATOR_TOKENS.has(after.value) ||
+      COMPARISON_OPERATOR_TOKENS.has(last.value)
     );
   }
 
@@ -1734,7 +1747,8 @@ Rules:
     snippetText: string,
   ): { verbatim: boolean; overlap: number } | null {
     const { tokens: citedTokens } = this.tokenizeForGrounding(citedExcerpt);
-    const { tokens: snippetTokens } = this.tokenizeForGrounding(snippetText);
+    const { normalized: normalizedSnippet, tokens: snippetTokens } =
+      this.tokenizeForGrounding(snippetText);
     if (citedTokens.length === 0 || citedTokens.length > snippetTokens.length) {
       return null;
     }
@@ -1757,7 +1771,14 @@ Rules:
           break;
         }
       }
-      if (allMatch && !this.hasTrailingOperatorTruncation(snippetTokens, s + citedTokens.length - 1)) {
+      if (
+        allMatch &&
+        !this.hasTrailingOperatorTruncation(
+          normalizedSnippet,
+          snippetTokens,
+          s + citedTokens.length - 1,
+        )
+      ) {
         return { verbatim: true, overlap: 1 };
       }
     }
@@ -1794,7 +1815,10 @@ Rules:
         }
         cur = found;
       }
-      if (matched && !this.hasTrailingOperatorTruncation(snippetTokens, cur)) {
+      if (
+        matched &&
+        !this.hasTrailingOperatorTruncation(normalizedSnippet, snippetTokens, cur)
+      ) {
         const spanLen = cur - s + 1;
         const compactness = citedTokens.length / spanLen;
         if (compactness > bestCompactness) bestCompactness = compactness;
@@ -2083,8 +2107,8 @@ Rules:
         ) {
           continue;
         }
-        const isLowercaseProseFollowing =
-          /^\s+[a-z]{2,}\b/.test(after) &&
+        const isProseFollowing =
+          /^\s+[a-z]{2,}\b/i.test(after) &&
           !/^\s+(?:outages?|routing|routes?|bgp|rpki|prefix(?:es)?|peering|peers?|transit|network|isp|hijack(?:ed|ing|s)?|leak(?:ed|ing|s)?|down|offline|online|degraded|disrupted|unreachable|telemetry|report|data|overview|status|info|lookup|health|alerts?|originat(?:es?|ed|ing)|announc(?:es?|ed|ing)|unannounced|advertis(?:es?|ed|ing)|withdr(?:ew|awn|aw(?:s|ing)?)|drop(?:s|ped|ping)?|lost|blocked|filtered|went|goes|became|remains?|is|was)\b/i.test(
             after,
           );
@@ -2117,8 +2141,8 @@ Rules:
             /\b(?:for|on|of|from|by|via|at|to|in|with|about|regarding)\s*$/i.test(before));
         const hasStrictAsnContextBefore =
           (assumeStructuredIdentifier && /^\s*$/.test(before)) ||
-          /[:([,/\-\u2013\u2014]\s*$/.test(before) ||
-          /\b(?:bgp|rpki|asn|autonomous\s+system|peering|transit|routing|network|isp|lookup|origin|overview|upstream|downstream|provider|owner|holder|announced|unannounced)\s*$/i.test(
+          /[:([/]\s*$/.test(before) ||
+          /\b(?:rpki|asn|autonomous\s+system|lookup|origin|overview|upstream|downstream|provider|owner|holder|announced|unannounced)\s*$/i.test(
             before,
           ) ||
           knownProviders.some((kp) => kp && beforeTrimmed.endsWith(kp.toLowerCase())) ||
@@ -2132,7 +2156,7 @@ Rules:
         ) {
           continue;
         }
-        if (/^as\s+/.test(fullTok) && isLowercaseProseFollowing && !hasAsnContextBefore) {
+        if (!/^AS\s/.test(fullTok) && isProseFollowing && !hasAsnContextBefore) {
           continue;
         }
       }
@@ -2151,13 +2175,10 @@ Rules:
       if (match[1]) ids.add(match[1]);
     }
 
-    for (const match of lower.matchAll(
-      /(?<![a-z0-9_.-])([a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)+)(?![a-z0-9_-]|\.[a-z0-9])/gi,
-    )) {
-      const domain = match[1]!;
-      const lastLabel = domain.slice(domain.lastIndexOf('.') + 1);
-      if (/^(?:xn--[a-z0-9-]{2,}|[a-z]{2,24})$/.test(lastLabel)) {
-        ids.add(domain);
+    for (const match of text.matchAll(BARE_DOMAIN_IN_ITEM_URL_RE)) {
+      const canonical = this.canonicalizeDomainCandidate(match[1]!);
+      if (canonical) {
+        ids.add(canonical);
       }
     }
 
@@ -2239,12 +2260,17 @@ Rules:
           }
         }
       }
-      // 6. Strip prompt evidence metadata while preserving a closing ")" when outer parens were not yet unwrapped.
-      s = s.replace(/\s*\|\s*credibility\s*:[^)]*(\)?).*$/i, '$1').trim();
-      // 7. Unwrap leading inline bold/code span around provider prefix when followed by a delimiter.
+      // 6. Strip recognized prompt evidence metadata while preserving a closing ")" when outer parens were not yet unwrapped.
       s = s
-        .replace(/^\*\*([^*]+)\*\*(?=\s*[:\s\-–—(,/[#])/, '$1')
-        .replace(/^`([^`]+)`(?=\s*[:\s\-–—(,/[#])/, '$1')
+        .replace(
+          /\s*\|\s*credibility\s*:\s*(?:high|medium|low)(?:\s*,\s*stance\s*:\s*(?:supports|contradicts|neutral))?\s*(\)?)$/i,
+          '$1',
+        )
+        .trim();
+      // 7. Unwrap inline bold/code spans so formatted identifiers still participate in attribution.
+      s = s
+        .replace(/\*\*([^*]+)\*\*/g, '$1')
+        .replace(/`([^`]+)`/g, '$1')
         .trim();
       if (s === prev) break;
     }
@@ -2264,6 +2290,22 @@ Rules:
       /^[a-z0-9-]+(?:\.[a-z0-9-]+)+$/i.test(val) ||
       /^[a-z0-9_.-]+\/[a-z0-9_.-]+$/i.test(val)
     );
+  }
+
+  private canonicalizeDomainCandidate(raw: string): string | null {
+    const trimmed = raw.trim().replace(/\.$/, '');
+    if (!trimmed || !trimmed.includes('.') || trimmed.includes('..') || /[\s/:@\\]/.test(trimmed)) {
+      return null;
+    }
+    try {
+      const host = new URL(`http://${trimmed}`).hostname.toLowerCase();
+      if (!host || !host.includes('.') || /^(?:\d{1,3}\.){3}\d{1,3}$/.test(host)) return null;
+      const lastLabel = host.slice(host.lastIndexOf('.') + 1);
+      if (!/^(?:xn--[a-z0-9-]{2,}|[a-z]{2,24})$/.test(lastLabel)) return null;
+      return host;
+    } catch {
+      return null;
+    }
   }
 
   private parseSentSource(raw: string): {
@@ -2287,7 +2329,10 @@ Rules:
         /^[0-9a-f]{1,4}$/i.test(provider);
       if (provider && rawId && !looksLikeIpv6) {
         const unwrapped = this.unwrapIdentifierBrackets(rawId);
-        const identifier = this.canonicalizeIpv6Literal(unwrapped) ?? this.normalizeAsnLike(unwrapped);
+        const identifier =
+          this.canonicalizeIpv6Literal(unwrapped) ??
+          this.canonicalizeDomainCandidate(unwrapped) ??
+          this.normalizeAsnLike(unwrapped);
         return { full, fullPreserveCase, provider, identifier };
       }
     }
@@ -2943,7 +2988,9 @@ Rules:
           }
           if (destHost) {
             for (const dm of strippedLabel.matchAll(BARE_DOMAIN_IN_ITEM_URL_RE)) {
-              const labelHost = dm[1]!.toLowerCase().replace(/^www\./, '');
+              const canonical = this.canonicalizeDomainCandidate(dm[1]!);
+              if (!canonical) continue;
+              const labelHost = canonical.replace(/^www\./, '');
               if (labelHost !== destHost && !destHost.endsWith(`.${labelHost}`)) {
                 itemUrlBareDomains.push(labelHost);
               }
@@ -3015,7 +3062,9 @@ Rules:
             }
             if (destHost) {
               for (const dm of remainingItemUrl.matchAll(BARE_DOMAIN_IN_ITEM_URL_RE)) {
-                const labelHost = dm[1]!.toLowerCase().replace(/^www\./, '');
+                const canonical = this.canonicalizeDomainCandidate(dm[1]!);
+                if (!canonical) continue;
+                const labelHost = canonical.replace(/^www\./, '');
                 if (labelHost !== destHost && !destHost.endsWith(`.${labelHost}`)) {
                   itemUrlBareDomains.push(labelHost);
                 }
@@ -3278,11 +3327,23 @@ Rules:
           }
         })();
         const includeRepos = isSnippetRepoProvider(ps.provider);
-        const labelTechIds = this.extractTechnicalIdentifiers(
-          cleanedLabelText,
-          knownProviders,
-          includeRepos,
-        );
+        const unwrappedLabelText = cleanedLabelText
+          .replace(/\*\*([^*]+)\*\*/g, '$1')
+          .replace(/~~([^~]+)~~/g, '$1')
+          .replace(/`([^`]+)`/g, '$1')
+          .trim();
+        const labelTechIds = [
+          ...new Set([
+            ...this.extractTechnicalIdentifiers(unwrappedLabelText, knownProviders, includeRepos),
+            ...this.parseCitedSource(
+              unwrappedLabelText,
+              parsedSnippets,
+              knownProviders,
+              isSnippetRepoProvider,
+              hasAnyRepoProvider,
+            ).allTechIds,
+          ]),
+        ];
         if (labelTechIds.length > 0) {
           const snippetTextTechIds = new Set(
             this.extractTechnicalIdentifiers(

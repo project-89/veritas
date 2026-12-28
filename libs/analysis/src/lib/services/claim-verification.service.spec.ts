@@ -6657,6 +6657,212 @@ describe('ClaimVerificationService', () => {
         expect((await svc.verifySingleClaim(makeClaim({ claim: `Case 40c reject url #${idx}` }))).status).toBe('unverified');
         expect(cap.calls).toBe(1);
       }
+
+      // Case 41 (R28 — reversed/bold URL labels, strict prose controls, Title Case headlines,
+      // exponent/currency signs, Unicode operators, <https://...> URLs, structured Label: variants,
+      // IDN canonicalization, and narrow prompt metadata stripping).
+      for (const [idx, [citedSrc, itemUrl]] of ([
+        ['RIPEstat: AS13335', '[as 15169 prefixes (RIPEstat)](https://stat.ripe.net/AS13335)'],
+        ['RIPEstat: AS13335', '[as 15169 routes via RIPEstat](https://stat.ripe.net/AS13335)'],
+        ['RIPEstat: AS13335', '[RIPEstat: **as 15169 prefixes**](https://stat.ripe.net/AS13335)'],
+        ['RIPEstat: **as 15169 prefixes**', undefined],
+        ['RIPEstat: AS13335 | credibility: high | AS 15169 prefixes', undefined],
+      ] as const).entries()) {
+        const svc = new ClaimVerificationService(makeConfigService('test-key'), undefined, undefined, [
+          makeSingleAdapter('RIPEstat: AS13335', '300 visible originating prefixes in RIPE RIS', 'https://stat.ripe.net/AS13335'),
+        ]);
+        const cap: { calls?: number } = {};
+        installMockLlm(
+          svc,
+          {
+            status: 'verified',
+            confidence: 0.9,
+            supporting: [
+              {
+                source: citedSrc,
+                ...(itemUrl ? { url: itemUrl } : {}),
+                excerpt: '300 visible originating prefixes in RIPE RIS',
+                credibility: 'high',
+              },
+            ],
+            contradicting: [],
+            reasoning: `Case 41a reject #${idx}`,
+            caveats: [],
+          },
+          cap,
+        );
+        expect((await svc.verifySingleClaim(makeClaim({ claim: `Case 41a reject #${idx}` }))).status).toBe('unverified');
+        expect(cap.calls).toBe(1);
+      }
+
+      for (const [idx, [citedSrc, itemUrl]] of ([
+        ['RIPEstat: AS13335', '[as 13335 prefixes (RIPEstat)](https://stat.ripe.net/AS13335)'],
+        ['RIPEstat: AS13335', '[as 13335 routes via RIPEstat](https://stat.ripe.net/AS13335)'],
+        ['RIPEstat: AS13335', '[RIPEstat: **as 13335 prefixes**](https://stat.ripe.net/AS13335)'],
+        ['RIPEstat: **as 13335 prefixes**', undefined],
+        ['RIPEstat: AS13335', '[Iran cut from global network as 300 prefixes withdrawn](https://stat.ripe.net/AS13335)'],
+        ['RIPEstat: AS13335', '[Iran goes offline, as 300 prefixes withdrawn](https://stat.ripe.net/AS13335)'],
+        ['RIPEstat: AS13335', '[Iran loses transit as 300 routes withdrawn](https://stat.ripe.net/AS13335)'],
+        ['RIPEstat: AS13335', '[Iran offline \u2014 as 300 routes vanish](https://stat.ripe.net/AS13335)'],
+      ] as const).entries()) {
+        const svc = new ClaimVerificationService(makeConfigService('test-key'), undefined, undefined, [
+          makeSingleAdapter('RIPEstat: AS13335', '300 visible originating prefixes in RIPE RIS', 'https://stat.ripe.net/AS13335'),
+        ]);
+        installMockLlm(svc, {
+          status: 'verified',
+          confidence: 0.9,
+          supporting: [
+            {
+              source: citedSrc,
+              ...(itemUrl ? { url: itemUrl } : {}),
+              excerpt: '300 visible originating prefixes in RIPE RIS',
+              credibility: 'high',
+            },
+          ],
+          contradicting: [],
+          reasoning: `Case 41b accept #${idx}`,
+          caveats: [],
+        });
+        expect((await svc.verifySingleClaim(makeClaim({ claim: `Case 41b accept #${idx}` }))).status).toBe('verified');
+      }
+
+      for (const [idx, [citedSrc, itemUrl]] of ([
+        ['Iran cut from global network as 300 prefixes withdrawn', undefined],
+        ['Iran Goes Dark As 40 Nations React', undefined],
+        ['GDELT: reuters.com', '[Iran Goes Dark As 40 Nations React](https://reuters.com/a)'],
+        ['Reuters - World Reacts As 40 Nations Sign Treaty', undefined],
+        ['Reuters (World Reacts As 40 Nations React)', undefined],
+      ] as const).entries()) {
+        const svc = new ClaimVerificationService(makeConfigService('test-key'), undefined, undefined, [
+          makeSingleAdapter('GDELT: reuters.com', 'Global outage coverage report.', 'https://reuters.com/a'),
+        ]);
+        installMockLlm(svc, {
+          status: 'verified',
+          confidence: 0.9,
+          supporting: [
+            {
+              source: citedSrc,
+              ...(itemUrl ? { url: itemUrl } : {}),
+              excerpt: 'Global outage coverage report.',
+              credibility: 'high',
+            },
+          ],
+          contradicting: [],
+          reasoning: `Case 41c accept headline #${idx}`,
+          caveats: [],
+        });
+        expect((await svc.verifySingleClaim(makeClaim({ claim: `Case 41c accept headline #${idx}` }))).status).toBe('verified');
+      }
+
+      for (const [idx, [snippet, cited]] of ([
+        ['AS13335 packet loss \u22641e-5%', 'AS13335 packet loss <=1e+5%'],
+        ['AS13335 delta \u2264$\u22125', 'AS13335 delta \u2264$+5'],
+        ['loss \u2266 5%', 'loss 5%'],
+        ['Countries offline: Iran\niraq: online', 'Countries offline: Iran Iraq'],
+        ['Countries offline: Iran\nIraq:online', 'Countries offline: Iran Iraq'],
+        ['Countries offline: Iran\nIraq:\nonline', 'Countries offline: Iran Iraq'],
+        ['Unreachable: 1.1.1.1\n8.8.8.8: reachable', 'Unreachable: 1.1.1.1 8.8.8.8'],
+        ['Offline: example.com\nexample.org: online', 'Offline: example.com example.org'],
+        ['Withdrawn: 1.1.1.0/24\n8.8.8.0/24: announced', 'Withdrawn: 1.1.1.0/24 8.8.8.0/24'],
+        ['Offline: as13335\nas15169: online', 'Offline: as13335 as15169'],
+      ] as const).entries()) {
+        const svc = new ClaimVerificationService(makeConfigService('test-key'), undefined, undefined, [
+          makeSingleAdapter('Observer', snippet),
+        ]);
+        const cap: { calls?: number } = {};
+        installMockLlm(
+          svc,
+          {
+            status: 'verified',
+            confidence: 0.9,
+            supporting: [{ source: 'Observer', excerpt: cited, credibility: 'high' }],
+            contradicting: [],
+            reasoning: `Case 41d reject #${idx}`,
+            caveats: [],
+          },
+          cap,
+        );
+        expect((await svc.verifySingleClaim(makeClaim({ claim: `Case 41d reject #${idx}` }))).status).toBe('unverified');
+        expect(cap.calls).toBe(1);
+      }
+
+      for (const [idx, [snippet, cited]] of ([
+        ['AS13335 packet loss \u22641e-5%', 'AS13335 packet loss <=1e-5%'],
+        ['AS13335 delta \u2264$\u22125', 'AS13335 delta \u2264$\u22125'],
+        ['AS13335 delta \u2264$\u22125', 'AS13335 delta <=-$5'],
+        ['loss \u2266 5%', 'loss <= 5%'],
+        ['Report confirmed <https://example.com>', 'Report confirmed'],
+      ] as const).entries()) {
+        const svc = new ClaimVerificationService(makeConfigService('test-key'), undefined, undefined, [
+          makeSingleAdapter('Observer', snippet),
+        ]);
+        installMockLlm(svc, {
+          status: 'verified',
+          confidence: 0.9,
+          supporting: [{ source: 'Observer', excerpt: cited, credibility: 'high' }],
+          contradicting: [],
+          reasoning: `Case 41d accept #${idx}`,
+          caveats: [],
+        });
+        expect((await svc.verifySingleClaim(makeClaim({ claim: `Case 41d accept #${idx}` }))).status).toBe('verified');
+      }
+
+      for (const [idx, [sentSrc, sentUrl, citedSrc, itemUrl]] of ([
+        ['Infra Pivot (RDAP Domain): example.com', 'https://rdap.org/domain/example.com', '例え.jp', undefined],
+        ['Infra Pivot (RDAP Domain): example.com', 'https://rdap.org/domain/example.com', 'Infra Pivot (RDAP Domain): example.com', '[例え.jp](https://rdap.org/domain/example.com)'],
+      ] as const).entries()) {
+        const svc = new ClaimVerificationService(makeConfigService('test-key'), undefined, undefined, [
+          makeSingleAdapter(sentSrc, 'RDAP lookup summary.', sentUrl),
+        ]);
+        const cap: { calls?: number } = {};
+        installMockLlm(
+          svc,
+          {
+            status: 'verified',
+            confidence: 0.9,
+            supporting: [
+              {
+                source: citedSrc,
+                ...(itemUrl ? { url: itemUrl } : {}),
+                excerpt: 'RDAP lookup summary.',
+                credibility: 'high',
+              },
+            ],
+            contradicting: [],
+            reasoning: `Case 41e reject IDN #${idx}`,
+            caveats: [],
+          },
+          cap,
+        );
+        expect((await svc.verifySingleClaim(makeClaim({ claim: `Case 41e reject IDN #${idx}` }))).status).toBe('unverified');
+        expect(cap.calls).toBe(1);
+      }
+
+      for (const [idx, [citedSrc, itemUrl]] of ([
+        ['bücher.de', undefined],
+        ['Infra Pivot (RDAP Domain): bücher.de', undefined],
+        ['Infra Pivot (RDAP Domain): xn--bcher-kva.de', '[bücher.de](https://rdap.org/domain/xn--bcher-kva.de)'],
+      ] as const).entries()) {
+        const svc = new ClaimVerificationService(makeConfigService('test-key'), undefined, undefined, [
+          makeSingleAdapter('Infra Pivot (RDAP Domain): xn--bcher-kva.de', 'RDAP lookup summary.', 'https://rdap.org/domain/xn--bcher-kva.de'),
+        ]);
+        installMockLlm(svc, {
+          status: 'verified',
+          confidence: 0.9,
+          supporting: [
+            {
+              source: citedSrc,
+              ...(itemUrl ? { url: itemUrl } : {}),
+              excerpt: 'RDAP lookup summary.',
+              credibility: 'high',
+            },
+          ],
+          contradicting: [],
+          reasoning: `Case 41e accept IDN #${idx}`,
+          caveats: [],
+        });
+        expect((await svc.verifySingleClaim(makeClaim({ claim: `Case 41e accept IDN #${idx}` }))).status).toBe('verified');
+      }
     });
   });
 });

@@ -423,21 +423,37 @@ export function analyzeCountryRoutingHealth(
       const minInterGap = sortedInterGaps.length > 0 ? sortedInterGaps[0]! : null;
       const maxInferredStepMs = minInterGap === null ? 3_600_000 : 86_400_000;
       const isLikelyHourlySeries =
-        (minInterGap !== null && minInterGap <= 12 * 3_600_000) ||
-        (minRawDur !== null && minRawDur <= 12 * 3_600_000);
-      const trustAllGcd =
-        allGcdMs !== null &&
+        (minInterGap !== null && minInterGap <= 6 * 3_600_000) ||
+        (minRawDur !== null &&
+          minRawDur <= 12 * 3_600_000 &&
+          medianInterGap !== null &&
+          minRawDur < medianInterGap);
+      const isTrustableGcd = (gcdMs: number | null): gcdMs is number =>
+        gcdMs !== null &&
         (medianInterGap !== null
-          ? allGcdMs >= medianInterGap / 3 || (allGcdMs === 3_600_000 && isLikelyHourlySeries)
-          : allGcdMs >= 60_000);
-      if (trustAllGcd) {
+          ? gcdMs >= medianInterGap / 3 || (gcdMs === 3_600_000 && isLikelyHourlySeries)
+          : gcdMs >= 60_000);
+      const roundedHourlyGcdMs = positiveDeltas.every(
+        (d) =>
+          d >= 50 * 60_000 &&
+          Math.abs(d - Math.round(d / 3_600_000) * 3_600_000) <= 10 * 60_000,
+      )
+        ? gcdMinutes(positiveDeltas.map((d) => Math.round(d / 3_600_000) * 3_600_000))
+        : null;
+      if (isTrustableGcd(allGcdMs)) {
         sampleStepMs = Math.max(60_000, Math.min(maxInferredStepMs, allGcdMs));
+      } else if (isTrustableGcd(roundedHourlyGcdMs)) {
+        sampleStepMs = Math.max(60_000, Math.min(maxInferredStepMs, roundedHourlyGcdMs));
       } else {
         let baseStep =
           medianInterGap ?? (Number.isFinite(minObservedGap) ? minObservedGap : 3_600_000);
         if (rawDurGcdMs !== null && rawDurGcdMs >= baseStep * 0.5 && rawDurGcdMs <= baseStep) {
           baseStep = rawDurGcdMs;
-        } else if (minRawDur !== null && minRawDur < baseStep) {
+        } else if (
+          minRawDur !== null &&
+          minRawDur < baseStep &&
+          (medianInterGap === null || minRawDur >= baseStep * 0.5)
+        ) {
           baseStep = minRawDur;
         }
         sampleStepMs = Math.max(60_000, Math.min(maxInferredStepMs, baseStep));
@@ -448,6 +464,7 @@ export function analyzeCountryRoutingHealth(
   type GridSegment = {
     startMs: number;
     endMs: number;
+    observedEndMs: number;
     sampleCount: number;
     hasSpan: boolean;
     v4: number;
@@ -460,6 +477,7 @@ export function analyzeCountryRoutingHealth(
       seg = {
         startMs: item.observedMs,
         endMs: item.observedMs,
+        observedEndMs: item.observedMs,
         sampleCount: 1,
         hasSpan: false,
         v4: item.v4,
@@ -480,6 +498,7 @@ export function analyzeCountryRoutingHealth(
       seg = {
         startMs: firstMs,
         endMs: lastMs,
+        observedEndMs: endCapMs,
         sampleCount,
         hasSpan: sampleCount >= 2,
         v4: item.v4,
@@ -490,7 +509,11 @@ export function analyzeCountryRoutingHealth(
     // Last-write-wins overlap subtraction so overlapping intervals never double-count grid samples.
     const nextSegments: GridSegment[] = [];
     for (const ex of activeSegments) {
-      if (ex.endMs < seg.startMs || ex.startMs > seg.endMs) {
+      if (
+        ex.endMs < seg.startMs ||
+        ex.startMs > seg.endMs ||
+        (ex.startMs - seg.startMs) % sampleStepMs !== 0
+      ) {
         nextSegments.push(ex);
         continue;
       }
@@ -499,9 +522,11 @@ export function analyzeCountryRoutingHealth(
       const kLeft = Math.floor((seg.startMs - 1 - ex.startMs) / sampleStepMs);
       if (kLeft >= 0) {
         const count = Math.min(kLeft, exMaxK) + 1;
+        const leftEndMs = ex.startMs + (count - 1) * sampleStepMs;
         nextSegments.push({
           startMs: ex.startMs,
-          endMs: ex.startMs + (count - 1) * sampleStepMs,
+          endMs: leftEndMs,
+          observedEndMs: leftEndMs,
           sampleCount: count,
           hasSpan: count >= 2,
           v4: ex.v4,
@@ -514,6 +539,7 @@ export function analyzeCountryRoutingHealth(
         nextSegments.push({
           startMs: ex.startMs + kRight * sampleStepMs,
           endMs: ex.endMs,
+          observedEndMs: ex.observedEndMs,
           sampleCount: count,
           hasSpan: count >= 2,
           v4: ex.v4,
@@ -524,7 +550,7 @@ export function analyzeCountryRoutingHealth(
     nextSegments.push(seg);
     activeSegments = nextSegments;
   }
-  activeSegments.sort((a, b) => a.endMs - b.endMs);
+  activeSegments.sort((a, b) => a.observedEndMs - b.observedEndMs || a.endMs - b.endMs);
   if (activeSegments.length === 0) return null;
 
   const totalSamples = activeSegments.reduce((sum, item) => sum + item.sampleCount, 0);
@@ -536,7 +562,7 @@ export function analyzeCountryRoutingHealth(
       countryCode: centroid.code,
       countryName: centroid.name,
       sampleCount: 1,
-      latestObservedAt: new Date(only.endMs).toISOString(),
+      latestObservedAt: new Date(only.observedEndMs).toISOString(),
       latestV4Prefixes: only.v4,
       baselineV4Prefixes: only.v4,
       prefixDropPct: 0,
@@ -548,7 +574,7 @@ export function analyzeCountryRoutingHealth(
   }
 
   const latestItem = activeSegments[activeSegments.length - 1]!;
-  const latestObservedAt = new Date(latestItem.endMs).toISOString();
+  const latestObservedAt = new Date(latestItem.observedEndMs).toISOString();
   const buildBaselineEntries = (pick: (item: GridSegment) => number) => {
     if (totalSamples < 4) {
       return activeSegments.map((item) => ({ value: pick(item), weight: item.sampleCount }));
