@@ -7526,6 +7526,143 @@ describe('ClaimVerificationService', () => {
         });
         expect((await svc.verifySingleClaim(makeClaim({ claim: `Case 45c accept CJK stop non-TLD #${idx}` }))).status).toBe('verified');
       }
+
+      // Case 46 (R33 — emphasis-opened vs closing signs, NFC decomposed inequalities,
+      // consecutive/mixed bracketed IPv6 host:port labels, expanded timestamp wrappers,
+      // lowercase/two-word-holder ASN lists vs all-caps headlines, and quoted host labels).
+      for (const [idx, [snippet, cited]] of ([
+        ['**Traffic change** - 5%', 'Traffic change -5%'],
+        ['Latency **10**-20 ms', '-20 ms'],
+        ['Traffic change: __-5%__', 'Traffic change: 5%'],
+        ['AS13335 announced =\u0338 false', 'AS13335 announced = false'],
+        ['AS13335 announced =\u0338 false', 'AS13335 announced'],
+        ['[2001:db8::1]:443 offline\n[2001:db8::2]:443 online', '[2001:db8::1]:443 offline [2001:db8::2]:443'],
+        ['[2606:4700::1]:53 down\n[2606:4700::2]:53 up', '[2606:4700::1]:53 down [2606:4700::2]:53'],
+        ['8.8.8.8:53 down\n[2606:4700::2]:53 up', '8.8.8.8:53 down [2606:4700::2]:53'],
+        ['[2606:4700::1]:53 down\n1.1.1.1:53 up', '[2606:4700::1]:53 down 1.1.1.1:53'],
+      ] as const).entries()) {
+        const svc = new ClaimVerificationService(makeConfigService('test-key'), undefined, undefined, [
+          makeSingleAdapter('Observer', snippet),
+        ]);
+        const cap: { calls?: number } = {};
+        installMockLlm(
+          svc,
+          {
+            status: 'verified',
+            confidence: 0.9,
+            supporting: [{ source: 'Observer', excerpt: cited, credibility: 'high' }],
+            contradicting: [],
+            reasoning: `Case 46a reject #${idx}`,
+            caveats: [],
+          },
+          cap,
+        );
+        expect((await svc.verifySingleClaim(makeClaim({ claim: `Case 46a reject #${idx}` }))).status).toBe('unverified');
+        expect(cap.calls).toBe(1);
+      }
+
+      for (const [idx, [snippet, cited]] of ([
+        ['**Traffic change** - 5%', 'Traffic change - 5%'],
+        ['`AS13335` - 300 visible prefixes', 'AS13335 - 300 visible prefixes'],
+        ['**10**-20 prefixes withdrawn', '10-20 prefixes withdrawn'],
+        ['Traffic change: __-5%__', 'Traffic change: -5%'],
+        ['AS13335 announced =\u0338 false', 'AS13335 announced \u2260 false'],
+        ['Outage observed on\nJan 5, 2026, 14:30 UTC', 'Outage observed on Jan 5, 2026, 14:30 UTC'],
+        ['Outage observed on\n5 January 2026, 14:30', 'Outage observed on 5 January 2026, 14:30'],
+        ['Outage observed on\n1/5/2026, 14:30', 'Outage observed on 1/5/2026, 14:30'],
+        ['Status: outage from 13:00\nto 14:30 UTC', 'Status: outage from 13:00 to 14:30 UTC'],
+        ['Status: outage between 13:00\nand 14:30 UTC', 'Status: outage between 13:00 and 14:30 UTC'],
+      ] as const).entries()) {
+        const svc = new ClaimVerificationService(makeConfigService('test-key'), undefined, undefined, [
+          makeSingleAdapter('Observer', snippet),
+        ]);
+        installMockLlm(svc, {
+          status: 'verified',
+          confidence: 0.9,
+          supporting: [{ source: 'Observer', excerpt: cited, credibility: 'high' }],
+          contradicting: [],
+          reasoning: `Case 46a accept #${idx}`,
+          caveats: [],
+        });
+        expect((await svc.verifySingleClaim(makeClaim({ claim: `Case 46a accept #${idx}` }))).status).toBe('verified');
+      }
+
+      for (const [idx, citedSrc] of ([
+        'RIPEstat: AS13335; ASN: as 15169 network',
+        'RIPEstat: AS13335, as 15169 routers',
+        'RIPEstat: AS13335, as 15169 network',
+        'RIPEstat: AS13335; Google (as 15169 network)',
+        'RIPEstat: AS13335 Cloudflare Inc, as 15169 Google',
+      ] as const).entries()) {
+        const svc = new ClaimVerificationService(makeConfigService('test-key'), undefined, undefined, [
+          makeSingleAdapter('RIPEstat: AS13335', '300 visible originating prefixes in RIPE RIS', 'https://stat.ripe.net/AS13335'),
+        ]);
+        const cap: { calls?: number } = {};
+        installMockLlm(
+          svc,
+          {
+            status: 'verified',
+            confidence: 0.9,
+            supporting: [{ source: citedSrc, excerpt: '300 visible originating prefixes in RIPE RIS', credibility: 'high' }],
+            contradicting: [],
+            reasoning: `Case 46b reject ASN #${idx}`,
+            caveats: [],
+          },
+          cap,
+        );
+        expect((await svc.verifySingleClaim(makeClaim({ claim: `Case 46b reject ASN #${idx}` }))).status).toBe('unverified');
+        expect(cap.calls).toBe(1);
+      }
+
+      {
+        const svc = new ClaimVerificationService(makeConfigService('test-key'), undefined, undefined, [
+          makeSingleAdapter('GDELT: reuters.com', 'Global outage coverage report.', 'https://reuters.com/a'),
+        ]);
+        installMockLlm(svc, {
+          status: 'verified',
+          confidence: 0.9,
+          supporting: [
+            {
+              source: 'GDELT: reuters.com',
+              url: '[INTERNET OUTAGE AS 40 COUNTRIES GO DARK](https://reuters.com/a)',
+              excerpt: 'Global outage coverage report.',
+              credibility: 'high',
+            },
+          ],
+          contradicting: [],
+          reasoning: 'Case 46b accept all-caps headline',
+          caveats: [],
+        });
+        expect((await svc.verifySingleClaim(makeClaim({ claim: 'Case 46b accept all-caps headline' }))).status).toBe('verified');
+      }
+
+      {
+        const svc = new ClaimVerificationService(makeConfigService('test-key'), undefined, undefined, [
+          makeSingleAdapter('GDELT: reuters.com', 'Global outage coverage report.', 'https://reuters.com/a'),
+        ]);
+        const cap: { calls?: number } = {};
+        installMockLlm(
+          svc,
+          {
+            status: 'verified',
+            confidence: 0.9,
+            supporting: [
+              {
+                source: 'GDELT: reuters.com',
+                url: '[Domain: \u201cX.Ma\u201d](https://reuters.com/a)',
+                excerpt: 'Global outage coverage report.',
+                credibility: 'high',
+              },
+            ],
+            contradicting: [],
+            reasoning: 'Case 46b reject quoted host initial',
+            caveats: [],
+          },
+          cap,
+        );
+        expect((await svc.verifySingleClaim(makeClaim({ claim: 'Case 46b reject quoted host initial' }))).status).toBe('unverified');
+        expect(cap.calls).toBe(1);
+      }
     });
   });
 });

@@ -5407,6 +5407,32 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
       expect(inferredDisjoint2.baselineV4Prefixes).toBe(550);
       expect(inferredDisjoint2.prefixDropPct).toBe(81.8);
       expect(inferredDisjoint2.isAnomaly).toBe(true);
+
+      // Round 33: genuine 5m and 10m cadences are not discarded by tiny boundary-offset filtering (Codex P1-1, Claude P2-2).
+      const cadence5m = [
+        { v4_prefixes_ris: 1000, asns_ris: 100, timeline: [{ starttime: new Date(baseMs).toISOString(), endtime: new Date(baseMs + 30 * 60_000).toISOString() }] },
+        ...([35, 40, 45, 50] as const).map((m) => ({
+          v4_prefixes_ris: 100,
+          asns_ris: 10,
+          timeline: [{ starttime: new Date(baseMs + m * 60_000).toISOString(), endtime: new Date(baseMs + m * 60_000).toISOString() }],
+        })),
+      ];
+      for (const opts of [{}, { resolution: '5m' }]) {
+        const h5 = analyzeCountryRoutingHealth('IR', cadence5m, opts)!;
+        expect(h5.baselineV4Prefixes).toBe(1000);
+        expect(h5.prefixDropPct).toBe(90);
+        expect(h5.isAnomaly).toBe(true);
+      }
+      const cadence10m = [
+        { v4_prefixes_ris: 1000, asns_ris: 100, timeline: [{ starttime: new Date(baseMs).toISOString(), endtime: new Date(baseMs + 40 * 60_000).toISOString() }] },
+        { v4_prefixes_ris: 500, asns_ris: 50, timeline: [{ starttime: new Date(baseMs + 50 * 60_000).toISOString(), endtime: new Date(baseMs + 130 * 60_000).toISOString() }] },
+      ];
+      for (const opts of [{}, { resolution: '10m' }]) {
+        const h10 = analyzeCountryRoutingHealth('IR', cadence10m, opts)!;
+        expect(h10.baselineV4Prefixes).toBe(500);
+        expect(h10.prefixDropPct).toBe(0);
+        expect(h10.isAnomaly).toBe(false);
+      }
     });
   });
 });

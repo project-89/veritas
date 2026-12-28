@@ -401,12 +401,14 @@ export function analyzeCountryRoutingHealth(
           if (obsGap > 0 && obsGap < minObservedGap) minObservedGap = obsGap;
         }
       }
-      const significantInterGaps =
-        rawDurs.some((d) => d >= 30 * 60_000) && rawDurs.every((d) => d >= 15 * 60_000)
-          ? interSpanGaps.filter((g) => g >= 15 * 60_000)
-          : interSpanGaps.some((g) => g >= 30 * 60_000) && rawDurs.some((d) => d >= 15 * 60_000)
-            ? interSpanGaps.filter((g) => g >= 15 * 60_000)
-            : interSpanGaps;
+      const isTinyBoundaryOffsetSeries =
+        rawDurs.length > 0 &&
+        rawDurs.every((d) => d >= 30 * 60_000) &&
+        (interSpanGaps.some((g) => g >= 30 * 60_000) ||
+          (interSpanGaps.length === 1 && rawDurs.length >= 2));
+      const significantInterGaps = isTinyBoundaryOffsetSeries
+        ? interSpanGaps.filter((g) => g > 2 * 60_000)
+        : interSpanGaps;
       const sortedInterGaps = [...significantInterGaps].sort((a, b) => a - b);
       const medianInterGap =
         sortedInterGaps.length > 0
