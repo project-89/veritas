@@ -127,7 +127,7 @@ describe('VF-07 NetOpsGlobeLayer', () => {
         expect.objectContaining({
           category: 'network',
           limit: 200,
-          since: expect.stringMatching(/^\d{4}-\d{2}-\d{2}T/),
+          since: expect.stringMatching(/^\d{4}-\d{2}-\d{2}T\d{2}:\d[05]:00\.000Z$/),
           signal: expect.any(AbortSignal),
         }),
       );

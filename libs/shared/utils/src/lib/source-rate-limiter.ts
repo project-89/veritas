@@ -192,22 +192,33 @@ export class SourceRateLimiter {
   ): Promise<void> {
     const signal = options?.signal;
     const maxWaitMs = options?.maxWaitMs;
+    const acquireStartedAt = Date.now();
 
-    // Wait until a concurrency slot is free.
+    // Wait until a concurrency slot is free, bounding queue wait by maxWaitMs too.
     while (state.inFlight >= state.config.maxConcurrent) {
       if (signal?.aborted) {
         throw makeAbortError(signal);
       }
-      if (maxWaitMs !== undefined) {
-        const remainingWait = Math.max(state.nextAllowedAt, state.cooldownUntil) - Date.now();
-        if (remainingWait > maxWaitMs) {
-          throw new RateLimitCooldownError(platform, remainingWait);
+      const elapsed = Date.now() - acquireStartedAt;
+      const remainingBudget = maxWaitMs !== undefined ? maxWaitMs - elapsed : undefined;
+      if (remainingBudget !== undefined) {
+        if (remainingBudget <= 0) {
+          throw new RateLimitCooldownError(platform, elapsed);
+        }
+        const remainingCooldown = Math.max(state.nextAllowedAt, state.cooldownUntil) - Date.now();
+        if (remainingCooldown > remainingBudget) {
+          throw new RateLimitCooldownError(platform, remainingCooldown);
         }
       }
       await new Promise<void>((resolve, reject) => {
+        let budgetTimer: ReturnType<typeof setTimeout> | undefined;
+        const cleanup = () => {
+          signal?.removeEventListener('abort', onAbort);
+          if (budgetTimer) clearTimeout(budgetTimer);
+        };
         const waiter: QueueWaiter = {
           resolve: () => {
-            signal?.removeEventListener('abort', onAbort);
+            cleanup();
             resolve();
           },
           cancelled: false,
@@ -216,8 +227,19 @@ export class SourceRateLimiter {
           waiter.cancelled = true;
           const idx = state.queue.indexOf(waiter);
           if (idx !== -1) state.queue.splice(idx, 1);
+          cleanup();
           reject(makeAbortError(signal));
         };
+        if (remainingBudget !== undefined) {
+          budgetTimer = setTimeout(() => {
+            waiter.cancelled = true;
+            const idx = state.queue.indexOf(waiter);
+            if (idx !== -1) state.queue.splice(idx, 1);
+            cleanup();
+            reject(new RateLimitCooldownError(platform, Date.now() - acquireStartedAt));
+          }, remainingBudget);
+          budgetTimer.unref?.();
+        }
         state.queue.push(waiter);
         signal?.addEventListener('abort', onAbort, { once: true });
       });
@@ -235,8 +257,11 @@ export class SourceRateLimiter {
         const waitUntil = Math.max(state.nextAllowedAt, state.cooldownUntil);
         if (waitUntil <= now) break;
         const waitMs = waitUntil - now;
-        if (maxWaitMs !== undefined && waitMs > maxWaitMs) {
-          throw new RateLimitCooldownError(platform, waitMs);
+        if (maxWaitMs !== undefined) {
+          const remainingBudget = maxWaitMs - (now - acquireStartedAt);
+          if (remainingBudget <= 0 || waitMs > remainingBudget) {
+            throw new RateLimitCooldownError(platform, waitMs);
+          }
         }
         await sleep(waitMs, signal);
       }

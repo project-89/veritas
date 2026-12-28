@@ -18,6 +18,7 @@ export const ISO_COUNTRY_CENTROIDS: Readonly<Record<string, Omit<CountryCentroid
   AL: { name: 'Albania', lat: 41.15, lng: 20.17 },
   AM: { name: 'Armenia', lat: 40.07, lng: 45.04 },
   AO: { name: 'Angola', lat: -11.2, lng: 17.87 },
+  AQ: { name: 'Antarctica', lat: -82.86, lng: 135.0 },
   AR: { name: 'Argentina', lat: -38.42, lng: -63.62 },
   AS: { name: 'American Samoa', lat: -14.27, lng: -170.13 },
   AT: { name: 'Austria', lat: 47.52, lng: 14.55 },
@@ -42,6 +43,7 @@ export const ISO_COUNTRY_CENTROIDS: Readonly<Record<string, Omit<CountryCentroid
   BR: { name: 'Brazil', lat: -14.24, lng: -51.93 },
   BS: { name: 'Bahamas', lat: 25.03, lng: -77.4 },
   BT: { name: 'Bhutan', lat: 27.51, lng: 90.43 },
+  BV: { name: 'Bouvet Island', lat: -54.42, lng: 3.36 },
   BW: { name: 'Botswana', lat: -22.33, lng: 24.68 },
   BY: { name: 'Belarus', lat: 53.71, lng: 27.95 },
   BZ: { name: 'Belize', lat: 17.19, lng: -88.5 },
@@ -97,11 +99,13 @@ export const ISO_COUNTRY_CENTROIDS: Readonly<Record<string, Omit<CountryCentroid
   GP: { name: 'Guadeloupe', lat: 16.27, lng: -61.55 },
   GQ: { name: 'Equatorial Guinea', lat: 1.65, lng: 10.27 },
   GR: { name: 'Greece', lat: 39.07, lng: 21.82 },
+  GS: { name: 'South Georgia and the South Sandwich Islands', lat: -54.43, lng: -36.59 },
   GT: { name: 'Guatemala', lat: 15.78, lng: -90.23 },
   GU: { name: 'Guam', lat: 13.44, lng: 144.79 },
   GW: { name: 'Guinea-Bissau', lat: 11.8, lng: -15.18 },
   GY: { name: 'Guyana', lat: 4.86, lng: -58.93 },
   HK: { name: 'Hong Kong', lat: 22.32, lng: 114.17 },
+  HM: { name: 'Heard Island and McDonald Islands', lat: -53.08, lng: 73.5 },
   HN: { name: 'Honduras', lat: 15.2, lng: -86.24 },
   HR: { name: 'Croatia', lat: 45.1, lng: 15.2 },
   HT: { name: 'Haiti', lat: 18.97, lng: -72.29 },
@@ -206,6 +210,7 @@ export const ISO_COUNTRY_CENTROIDS: Readonly<Record<string, Omit<CountryCentroid
   SG: { name: 'Singapore', lat: 1.35, lng: 103.82 },
   SH: { name: 'Saint Helena', lat: -15.97, lng: -5.71 },
   SI: { name: 'Slovenia', lat: 46.15, lng: 14.99 },
+  SJ: { name: 'Svalbard and Jan Mayen', lat: 77.55, lng: 23.67 },
   SK: { name: 'Slovakia', lat: 48.67, lng: 19.7 },
   SL: { name: 'Sierra Leone', lat: 8.46, lng: -11.78 },
   SM: { name: 'San Marino', lat: 43.94, lng: 12.46 },
@@ -220,6 +225,7 @@ export const ISO_COUNTRY_CENTROIDS: Readonly<Record<string, Omit<CountryCentroid
   SZ: { name: 'Eswatini', lat: -26.52, lng: 31.47 },
   TC: { name: 'Turks and Caicos Islands', lat: 21.69, lng: -71.8 },
   TD: { name: 'Chad', lat: 15.45, lng: 18.73 },
+  TF: { name: 'French Southern Territories', lat: -49.28, lng: 69.35 },
   TG: { name: 'Togo', lat: 8.62, lng: 0.82 },
   TH: { name: 'Thailand', lat: 15.87, lng: 100.99 },
   TJ: { name: 'Tajikistan', lat: 38.86, lng: 71.28 },
@@ -235,6 +241,7 @@ export const ISO_COUNTRY_CENTROIDS: Readonly<Record<string, Omit<CountryCentroid
   TZ: { name: 'Tanzania', lat: -6.37, lng: 34.89 },
   UA: { name: 'Ukraine', lat: 48.38, lng: 31.17 },
   UG: { name: 'Uganda', lat: 1.37, lng: 32.29 },
+  UM: { name: 'United States Minor Outlying Islands', lat: 19.28, lng: 166.65 },
   US: { name: 'United States', lat: 37.09, lng: -95.71 },
   UY: { name: 'Uruguay', lat: -32.52, lng: -55.77 },
   UZ: { name: 'Uzbekistan', lat: 41.38, lng: 64.59 },
@@ -265,7 +272,9 @@ const COUNTRY_NAME_ALIASES: Readonly<Record<string, string>> = {
   turkiye: 'TR',
   'ivory coast': 'CI',
   drc: 'CD',
+  'dr congo': 'CD',
   'democratic republic of congo': 'CD',
+  'republic of georgia': 'GE',
   'republic of korea': 'KR',
   'russian federation': 'RU',
   'islamic republic of iran': 'IR',
@@ -347,14 +356,51 @@ export function resolveCountryCentroid(input: string | null | undefined): Countr
   return null;
 }
 
+// Phrases masked before free-text country extraction to prevent US state / region false hits.
+const AMBIGUOUS_FREE_TEXT_PHRASES = [
+  'new jersey',
+  'new mexico',
+  'northern ireland',
+  'west virginia',
+  'new england',
+  'georgia tech',
+  'atlanta georgia',
+  'savannah georgia',
+  'state of georgia',
+  'georgia usa',
+  'georgia us',
+];
+
+const SORTED_FREE_TEXT_COUNTRY_ENTRIES = [...NORMALIZED_NAME_TO_CODE.entries()]
+  .filter(
+    ([name]) =>
+      name !== 'georgia' && (name.length >= 4 || name === 'usa' || name === 'uk' || name === 'drc'),
+  )
+  .sort((a, b) => b[0].length - a[0].length);
+
 export function extractMentionedCountryCodes(text: string): string[] {
   const found = new Set<string>();
-  const lower = ` ${text.toLowerCase().replace(/[^a-z'\s-]/g, ' ')} `;
-  for (const [name, code] of NORMALIZED_NAME_TO_CODE.entries()) {
-    if (name.length < 4 && name !== 'usa' && name !== 'uk' && name !== 'drc') continue;
-    if (lower.includes(` ${name} `)) {
-      found.add(code);
+  let remaining = ` ${text.toLowerCase().replace(/[^a-z'\s-]/g, ' ').replace(/\s+/g, ' ')} `;
+
+  // Mask ambiguous sub-national / US-state phrases before matching countries.
+  for (const phrase of AMBIGUOUS_FREE_TEXT_PHRASES) {
+    const token = ` ${phrase} `;
+    while (remaining.includes(token)) {
+      remaining = remaining.replace(token, ' ');
     }
   }
+
+  // Match longest country names first and consume matched spans so
+  // "south sudan" -> ["SS"] (not ["SD", "SS"]) and "papua new guinea" -> ["PG"].
+  for (const [name, code] of SORTED_FREE_TEXT_COUNTRY_ENTRIES) {
+    const token = ` ${name} `;
+    if (remaining.includes(token)) {
+      found.add(code);
+      while (remaining.includes(token)) {
+        remaining = remaining.replace(token, ' ');
+      }
+    }
+  }
+
   return [...found];
 }

@@ -52,7 +52,7 @@ export class NetOpsTtlCache {
   }
 }
 
-export interface NetOpsHttpRequestOptions {
+export interface NetOpsHttpRequestOptions<T = unknown> {
   platform: NetOpsPlatform;
   url: string;
   cacheKey?: string;
@@ -63,6 +63,8 @@ export interface NetOpsHttpRequestOptions {
   maxRedirects?: number;
   maxWaitMs?: number;
   signal?: AbortSignal;
+  /** Runs after JSON.parse and before caching; throw NetOpsHttpError to reject app-level error envelopes. */
+  validate?: (parsed: T) => void;
 }
 
 export interface NetOpsHttpClientDeps {
@@ -84,6 +86,7 @@ export class NetOpsHttpError extends Error {
 }
 
 interface InFlightEntry {
+  cacheKey: string;
   promise: Promise<unknown>;
   controller: AbortController;
   waiters: number;
@@ -183,6 +186,10 @@ async function readBodyBounded(
           throw makeAbortError(signal);
         }
         const { done, value } = await reader.read();
+        if (signal.aborted) {
+          await reader.cancel().catch(() => undefined);
+          throw makeAbortError(signal);
+        }
         if (done) break;
         if (!value) continue;
         totalBytes += value.byteLength;
@@ -193,6 +200,9 @@ async function readBodyBounded(
         chunks.push(decoder.decode(value, { stream: true }));
       }
       chunks.push(decoder.decode());
+      if (signal.aborted) {
+        throw makeAbortError(signal);
+      }
       return chunks.join('');
     } finally {
       signal.removeEventListener('abort', onAbort);
@@ -238,7 +248,7 @@ export class NetOpsHttpClient {
     this.cache.clear();
   }
 
-  async getJson<T>(options: NetOpsHttpRequestOptions): Promise<T> {
+  async getJson<T>(options: NetOpsHttpRequestOptions<T>): Promise<T> {
     if (options.signal?.aborted) {
       throw makeAbortError(options.signal);
     }
@@ -252,15 +262,23 @@ export class NetOpsHttpClient {
     }
 
     let entry = this.inFlight.get(cacheKey);
+    if (entry && entry.controller.signal.aborted) {
+      this.inFlight.delete(cacheKey);
+      entry = undefined;
+    }
     if (!entry) {
       const controller = new AbortController();
       const created: InFlightEntry = {
+        cacheKey,
         promise: Promise.resolve(undefined),
         controller,
         waiters: 0,
       };
       created.promise = this.executeWithRedirects<T>(options, controller.signal)
         .then((parsed) => {
+          if (controller.signal.aborted) {
+            throw makeAbortError(controller.signal);
+          }
           if (ttlMs > 0) {
             this.cache.set(cacheKey, parsed, ttlMs);
           }
@@ -288,6 +306,9 @@ export class NetOpsHttpClient {
       released = true;
       entry.waiters -= 1;
       if (aborted && entry.waiters <= 0) {
+        if (this.inFlight.get(entry.cacheKey) === entry) {
+          this.inFlight.delete(entry.cacheKey);
+        }
         entry.controller.abort(makeAbortError(signal));
       }
     };
@@ -323,7 +344,7 @@ export class NetOpsHttpClient {
   }
 
   private async executeWithRedirects<T>(
-    options: NetOpsHttpRequestOptions,
+    options: NetOpsHttpRequestOptions<T>,
     sharedSignal: AbortSignal,
   ): Promise<T> {
     const maxBytes = options.maxBytes ?? DEFAULT_MAX_BYTES;
@@ -407,6 +428,9 @@ export class NetOpsHttpClient {
             }
 
             const bodyText = await readBodyBounded(response, maxBytes, combined.signal);
+            if (combined.signal.aborted || sharedSignal.aborted) {
+              throw makeAbortError(combined.signal.aborted ? combined.signal : sharedSignal);
+            }
             let parsed: T;
             try {
               parsed = JSON.parse(bodyText) as T;
@@ -416,6 +440,9 @@ export class NetOpsHttpClient {
                 response.status,
                 options.platform,
               );
+            }
+            if (options.validate) {
+              options.validate(parsed);
             }
             return { kind: 'json', value: parsed };
           } catch (err) {

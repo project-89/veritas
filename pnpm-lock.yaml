@@ -477,6 +477,9 @@ importers:
       '@veritas/shared/utils':
         specifier: workspace:*
         version: link:../../libs/shared/utils
+      tldts:
+        specifier: ^7.0.28
+        version: 7.0.28
 
 packages:
 

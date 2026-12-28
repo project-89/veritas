@@ -6,7 +6,7 @@ import {
   WELL_KNOWN_ASN_COUNTRIES,
 } from './country-centroids';
 import type { NetOpsAdapterHealth } from './ioda.adapter';
-import { isAbortError, NetOpsHttpClient } from './netops-http';
+import { isAbortError, NetOpsHttpClient, NetOpsHttpError } from './netops-http';
 import { normalizeAsn } from './netops-validation';
 
 const CF_OUTAGES_URL = 'https://api.cloudflare.com/client/v4/radar/annotations/outages';
@@ -323,13 +323,25 @@ export class CloudflareRadarSignalAdapter implements SignalAdapter {
         cacheTtlMs: CF_CACHE_TTL_MS,
         headers,
         signal: params.signal,
+        validate: (p) => {
+          if (!p || p.success !== true || !Array.isArray(p.result?.annotations)) {
+            throw new NetOpsHttpError(
+              'cloudflare-radar outages returned invalid or unsuccessful envelope',
+              200,
+              'cloudflare-radar',
+            );
+          }
+        },
       });
       succeeded += 1;
-      if (outagesPayload?.success && Array.isArray(outagesPayload.result?.annotations)) {
-        out.push(...mapCloudflareOutages(outagesPayload.result.annotations, ingestedAt));
-      }
+      out.push(...mapCloudflareOutages(outagesPayload.result!.annotations!, ingestedAt));
     } catch (err) {
       if (isAbortError(err) || params.signal?.aborted) {
+        this.health = {
+          degraded: true,
+          lastError: 'Cloudflare Radar poll timed out or aborted',
+          lastSuccessAt: this.health.lastSuccessAt,
+        };
         throw err;
       }
       failed += 1;
@@ -338,6 +350,11 @@ export class CloudflareRadarSignalAdapter implements SignalAdapter {
     }
 
     if (params.signal?.aborted) {
+      this.health = {
+        degraded: true,
+        lastError: 'Cloudflare Radar poll timed out or aborted',
+        lastSuccessAt: this.health.lastSuccessAt,
+      };
       throw new DOMException('The operation was aborted.', 'AbortError');
     }
 
@@ -357,13 +374,25 @@ export class CloudflareRadarSignalAdapter implements SignalAdapter {
         cacheTtlMs: CF_CACHE_TTL_MS,
         headers,
         signal: params.signal,
+        validate: (p) => {
+          if (!p || p.success !== true || !Array.isArray(p.result?.trafficAnomalies)) {
+            throw new NetOpsHttpError(
+              'cloudflare-radar anomalies returned invalid or unsuccessful envelope',
+              200,
+              'cloudflare-radar',
+            );
+          }
+        },
       });
       succeeded += 1;
-      if (anomaliesPayload?.success && Array.isArray(anomaliesPayload.result?.trafficAnomalies)) {
-        out.push(...mapCloudflareAnomalies(anomaliesPayload.result.trafficAnomalies, ingestedAt));
-      }
+      out.push(...mapCloudflareAnomalies(anomaliesPayload.result!.trafficAnomalies!, ingestedAt));
     } catch (err) {
       if (isAbortError(err) || params.signal?.aborted) {
+        this.health = {
+          degraded: true,
+          lastError: 'Cloudflare Radar poll timed out or aborted',
+          lastSuccessAt: this.health.lastSuccessAt,
+        };
         throw err;
       }
       failed += 1;

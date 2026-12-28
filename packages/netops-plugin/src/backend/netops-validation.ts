@@ -1,3 +1,4 @@
+import { parse as parseDomain } from 'tldts';
 import {
   extractMentionedCountryCodes,
   resolveCountryCentroid,
@@ -8,10 +9,15 @@ const DOMAIN_LABEL_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
 const IPV4_RE = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/;
 const ASN_TOKEN_RE = /\bAS(\d{1,10})\b/gi;
 const IPV4_TOKEN_RE = /\b(?:\d{1,3}\.){3}\d{1,3}\b/g;
-const DOMAIN_TOKEN_RE = /\b((?:[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?\.)+[a-zA-Z]{2,24})\b/g;
+const DOMAIN_TOKEN_RE =
+  /\b((?:[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?\.)+(?:xn--[a-zA-Z0-9-]{2,59}|[a-zA-Z]{2,24}))\b/g;
 const URL_TOKEN_RE = /https?:\/\/[^\s"'<>)\]]+/gi;
 
-const NON_DOMAIN_TLDS = new Set([
+/**
+ * File-extension denylist applied ONLY to bare-text tokens (never explicit URLs
+ * such as https://crt.sh/ or https://docs.example.md/).
+ */
+const BARE_TEXT_FILE_EXTENSIONS = new Set([
   'js',
   'ts',
   'tsx',
@@ -19,6 +25,10 @@ const NON_DOMAIN_TLDS = new Set([
   'mjs',
   'cjs',
   'py',
+  'pl',
+  'rs',
+  'go',
+  'so',
   'md',
   'txt',
   'json',
@@ -64,16 +74,6 @@ const NON_DOMAIN_TLDS = new Set([
   'map',
   'lock',
   'env',
-  'svc',
-  'corp',
-  'local',
-  'internal',
-  'localhost',
-  'arpa',
-  'home',
-  'lan',
-  'test',
-  'invalid',
 ]);
 
 const RESERVED_HOSTNAMES = new Set(['localhost', 'localhost.localdomain', 'metadata.google.internal']);
@@ -94,72 +94,6 @@ const BLOCKED_HOST_SUFFIXES = [
   '.localtest.me',
   '.lvh.me',
 ];
-
-const MULTI_PART_PUBLIC_SUFFIXES = new Set([
-  'co.uk',
-  'org.uk',
-  'ac.uk',
-  'gov.uk',
-  'com.au',
-  'net.au',
-  'org.au',
-  'edu.au',
-  'gov.au',
-  'com.br',
-  'net.br',
-  'org.br',
-  'gov.br',
-  'co.jp',
-  'ac.jp',
-  'go.jp',
-  'or.jp',
-  'ne.jp',
-  'co.kr',
-  'or.kr',
-  'go.kr',
-  'co.in',
-  'net.in',
-  'org.in',
-  'gov.in',
-  'co.nz',
-  'org.nz',
-  'govt.nz',
-  'co.za',
-  'org.za',
-  'gov.za',
-  'com.cn',
-  'net.cn',
-  'org.cn',
-  'edu.cn',
-  'gov.cn',
-  'com.mx',
-  'org.mx',
-  'gob.mx',
-  'com.tr',
-  'gov.tr',
-  'edu.tr',
-  'com.sg',
-  'edu.sg',
-  'gov.sg',
-  'com.hk',
-  'edu.hk',
-  'gov.hk',
-  'com.tw',
-  'edu.tw',
-  'gov.tw',
-  'com.ar',
-  'gob.ar',
-  'co.il',
-  'org.il',
-  'gov.il',
-  'com.ua',
-  'gov.ua',
-  'org.ua',
-  'com.ru',
-  'co.ir',
-  'ac.ir',
-  'gov.ir',
-]);
 
 export function normalizeAsn(raw: unknown): string | null {
   if (typeof raw === 'number') {
@@ -193,6 +127,7 @@ function isPrivateOrReservedIpv4Octets(o: [number, number, number, number]): boo
   if (a === 172 && b >= 16 && b <= 31) return true; // RFC1918
   if (a === 192 && b === 0 && c === 0) return true; // IETF protocol assignments
   if (a === 192 && b === 0 && c === 2) return true; // TEST-NET-1
+  if (a === 192 && b === 88 && c === 99) return true; // deprecated 6to4 relay 192.88.99.0/24
   if (a === 192 && b === 168) return true; // RFC1918
   if (a === 198 && (b === 18 || b === 19)) return true; // benchmarking
   if (a === 198 && b === 51 && c === 100) return true; // TEST-NET-2
@@ -212,7 +147,6 @@ function expandIpv6(raw: string): number[] | null {
   if (!cleaned || !cleaned.includes(':') || cleaned.includes('%')) return null;
 
   let working = cleaned;
-  // Handle trailing dotted-quad IPv4-mapped form (e.g. ::ffff:192.0.2.1)
   const lastColon = working.lastIndexOf(':');
   if (lastColon !== -1 && working.slice(lastColon + 1).includes('.')) {
     const octets = parseIpv4Octets(working.slice(lastColon + 1));
@@ -253,19 +187,17 @@ function expandIpv6(raw: string): number[] | null {
 
 /**
  * Strict Global Unicast allowlist (2000::/3) minus special-purpose ranges
- * (docs, 6to4, Teredo, benchmarking, ORCHID/ORCHIDv2). Rejects IPv4-compatible
- * (`::7f00:1`), NAT64 (`64:ff9b::`), site-local (`fec0::`), loopback, ULA,
- * link-local, multicast, and IPv4-mapped addresses.
+ * (docs 2001:db8::/32 & 3fff::/20, 6to4, Teredo, benchmarking, ORCHID/ORCHIDv2).
  */
 export function isPublicIpv6(raw: string): boolean {
   const g = expandIpv6(raw);
   if (!g) return false;
   const [g0, g1] = g as [number, number];
 
-  // Must be within IANA Global Unicast block 2000::/3.
   if ((g0 & 0xe000) !== 0x2000) return false;
-  if (g0 === 0x2002) return false; // 6to4 (can embed private IPv4)
+  if (g0 === 0x2002) return false; // 6to4
   if (g0 === 0x2001 && g1 === 0x0db8) return false; // documentation 2001:db8::/32
+  if (g0 === 0x3fff && (g1 & 0xf000) === 0x0000) return false; // documentation 3fff::/20 (RFC 9637)
   if (g0 === 0x2001 && g1 === 0x0000) return false; // Teredo 2001:0000::/32
   if (g0 === 0x2001 && g1 === 0x0002) return false; // benchmarking 2001:2::/48
   if (g0 === 0x2001 && (g1 & 0xfff0) === 0x0010) return false; // ORCHID 2001:10::/28
@@ -279,14 +211,21 @@ export function isPublicIp(raw: string): boolean {
   return trimmed.includes(':') ? isPublicIpv6(trimmed) : isPublicIpv4(trimmed);
 }
 
-export function normalizeDomain(raw: string): string | null {
+export function normalizeDomain(
+  raw: string,
+  options: { fromUrl?: boolean } = {},
+): string | null {
   if (typeof raw !== 'string') return null;
-  let candidate = raw.trim().toLowerCase();
-  if (!candidate) return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+
+  let fromUrl = Boolean(options.fromUrl);
+  let candidate = trimmed.toLowerCase();
 
   if (candidate.startsWith('http://') || candidate.startsWith('https://')) {
+    fromUrl = true;
     try {
-      candidate = new URL(candidate).hostname.toLowerCase();
+      candidate = new URL(trimmed).hostname.toLowerCase();
     } catch {
       return null;
     }
@@ -302,21 +241,27 @@ export function normalizeDomain(raw: string): string | null {
   for (const label of labels) {
     if (!DOMAIN_LABEL_RE.test(label)) return null;
   }
+
   const tld = labels[labels.length - 1] ?? '';
-  if (!/^[a-z]{2,24}$/.test(tld)) return null;
-  if (NON_DOMAIN_TLDS.has(tld)) return null;
+  if (!/^(?:xn--[a-z0-9-]{2,59}|[a-z]{2,24})$/.test(tld)) return null;
+
+  // Validate against ICANN public suffix list via tldts (rejects .the, .go, .local, .svc, etc.).
+  const parsed = parseDomain(candidate, { allowIcannDomains: true, allowPrivateDomains: false });
+  if (!parsed.isIcann || !parsed.domain) return null;
+
+  // Apply file-extension denylist only to bare-text tokens, never explicit URLs.
+  if (!fromUrl && BARE_TEXT_FILE_EXTENSIONS.has(tld)) return null;
   return candidate;
 }
 
 export function extractRegistrableDomain(domain: string): string {
-  const normalized = normalizeDomain(domain) ?? domain.trim().toLowerCase().replace(/\.+$/, '');
-  const labels = normalized.split('.').filter(Boolean);
-  if (labels.length <= 2) return normalized;
-  const lastTwo = `${labels[labels.length - 2]}.${labels[labels.length - 1]}`;
-  if (MULTI_PART_PUBLIC_SUFFIXES.has(lastTwo) && labels.length >= 3) {
-    return `${labels[labels.length - 3]}.${lastTwo}`;
+  const normalized = domain.trim().toLowerCase().replace(/\.+$/, '');
+  const parsed = parseDomain(normalized, { allowIcannDomains: true, allowPrivateDomains: false });
+  if (parsed.isIcann && parsed.domain) {
+    return parsed.domain;
   }
-  return lastTwo;
+  const labels = normalized.split('.').filter(Boolean);
+  return labels.length <= 2 ? normalized : labels.slice(-2).join('.');
 }
 
 export interface NetOpsTargets {
@@ -348,7 +293,6 @@ export function extractNetOpsTargets(
     if (isPublicIpv4(ip)) ips.add(ip);
   }
 
-  // Check explicit entity items for IPv6 literals, bare ASNs, domains, and country codes.
   for (const entity of entities) {
     if (typeof entity !== 'string') continue;
     const trimmed = entity.trim();
@@ -370,20 +314,24 @@ export function extractNetOpsTargets(
     if (entityDomain) domains.add(entityDomain);
   }
 
+  // Mask explicit URLs before bare-text domain matching so URL hostnames keep fromUrl: true.
+  let remainingText = haystack;
   for (const match of haystack.matchAll(URL_TOKEN_RE)) {
-    const normalized = normalizeDomain(match[0].replace(/[.,)]+$/, ''));
+    const cleaned = match[0].replace(/[.,)]+$/, '');
+    const normalized = normalizeDomain(cleaned, { fromUrl: true });
     if (normalized) domains.add(normalized);
+    remainingText = remainingText.replace(match[0], ' ');
   }
-  for (const match of haystack.matchAll(DOMAIN_TOKEN_RE)) {
+
+  for (const match of remainingText.matchAll(DOMAIN_TOKEN_RE)) {
     const rawToken = match[1] ?? '';
     const lastDot = rawToken.lastIndexOf('.');
     const rawTld = lastDot >= 0 ? rawToken.slice(lastDot + 1) : '';
-    // Skip sentence-spliced tokens like "left.Then" where the TLD starts uppercase
-    // without being all-uppercase.
-    if (!rawTld || (rawTld !== rawTld.toLowerCase() && rawTld !== rawTld.toUpperCase())) {
+    const isPunycodeTld = /^xn--[a-z0-9-]{2,59}$/i.test(rawTld);
+    if (!rawTld || (!isPunycodeTld && rawTld !== rawTld.toLowerCase() && rawTld !== rawTld.toUpperCase())) {
       continue;
     }
-    const normalized = normalizeDomain(rawToken);
+    const normalized = normalizeDomain(rawToken, { fromUrl: false });
     if (normalized) domains.add(normalized);
   }
 

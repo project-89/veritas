@@ -14,6 +14,7 @@ const NETOPS_LAYER_ID = 'netops-outages';
 const NETOPS_POLL_MS = 60_000;
 const NETOPS_REQUEST_TIMEOUT_MS = 15_000;
 const NETOPS_LOOKBACK_MS = 24 * 60 * 60 * 1000;
+const NETOPS_SINCE_BUCKET_MS = 5 * 60 * 1000;
 const NETOPS_EVENTS_ENDPOINT = '/api/events/recent';
 const DEFAULT_ACCENT = '#B388FF';
 const CRITICAL_COLOR = '#FF1744';
@@ -155,7 +156,8 @@ export function NetOpsGlobeLayer({
       }, NETOPS_REQUEST_TIMEOUT_MS);
       setLoading(true);
       try {
-        const since = new Date(Date.now() - NETOPS_LOOKBACK_MS).toISOString();
+        const sinceMs = Math.floor((Date.now() - NETOPS_LOOKBACK_MS) / NETOPS_SINCE_BUCKET_MS) * NETOPS_SINCE_BUCKET_MS;
+        const since = new Date(sinceMs).toISOString();
         let payload: unknown;
         if (fetchEventsRef.current) {
           payload = await fetchEventsRef.current({
@@ -220,9 +222,9 @@ export function NetOpsGlobeLayer({
     const points = mapNetworkEventsToGlobePoints(events);
     const layer: GlobeLayerDefinition<NetOpsGlobeEvent> = {
       id: NETOPS_LAYER_ID,
-      name: 'Network Outages & BGP',
+      name: 'Network Outages (24h)',
       shortLabel: 'NETOPS',
-      description: 'Open internet outage alerts and BGP routing anomalies (IODA, RIPEstat, Cloudflare Radar).',
+      description: 'Recent 24h internet outage alerts and BGP routing anomalies (IODA, RIPEstat, Cloudflare Radar).',
       kind: 'points',
       accentColor: DEFAULT_ACCENT,
       enabled: Boolean(active),

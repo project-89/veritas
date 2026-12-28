@@ -20,6 +20,7 @@ export interface EvidenceAdapter {
     claim: string;
     entities: string[];
     timeRange?: { start: string; end: string };
+    signal?: AbortSignal;
   }): Promise<EvidenceSource[]>;
 }
 

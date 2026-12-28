@@ -8,7 +8,7 @@ import type {
 import type { TelemetryProvenance } from '@veritas/shared/types';
 import { resolveCountryCentroid } from './country-centroids';
 import type { NetOpsAdapterHealth } from './ioda.adapter';
-import { isAbortError, NetOpsHttpClient } from './netops-http';
+import { isAbortError, NetOpsHttpClient, NetOpsHttpError } from './netops-http';
 import { extractNetOpsTargets } from './netops-validation';
 
 const RIPESTAT_BASE = 'https://stat.ripe.net/data';
@@ -20,12 +20,20 @@ const MAX_WATCHLIST_COUNTRIES = 15;
 const DEFAULT_PREFIX_DROP_THRESHOLD_PCT = 8;
 const DEFAULT_ASN_DROP_THRESHOLD_PCT = 10;
 
-// Tight country-level routing claim detector (avoids off-topic "oil exports drop" / "internet startups" / app blocks).
 const COUNTRY_OUTAGE_CLAIM_RE =
   /\b(internet\s+(?:outage|blackout|shutdown|disruption|cut\s*off)|bgp\s+(?:drop|outage|withdrawal|route\s+leak|hijack)|routing\s+(?:drop|outage|disruption)|network\s+(?:outage|blackout|shutdown)|connectivity\s+(?:outage|blackout|drop|loss)|country[- ]wide\s+(?:outage|blackout|shutdown)|nationwide\s+(?:outage|blackout|shutdown))\b/i;
 
 const NEGATION_RE =
-  /\b(no|not|without|never|denied|denies|false|debunked|resolved|restored|ended|no\s+evidence\s+of|unlikely)\b/i;
+  /\b(?:no|not|without|never|denied|denies|false|fake|hoax|rumors?|debunked|resolved|restored|ended|over|lifted|unlikely|isn't|aren't|wasn't|weren't|hasn't|haven't|hadn't|doesn't|don't|didn't|won't|wouldn't|couldn't|can't|cannot|no\s+evidence\s+of)\b/i;
+
+const QUESTION_RE =
+  /\?|^\s*(?:is|are|was|were|did|do|does|has|have|had|will|would|could|can|may|might)\b/i;
+
+const SPECULATIVE_RE =
+  /\b(?:might|may|could|would|will|likely\s+to|possible|possibly|expected\s+to|threatens?\s+to|plans?\s+to|tomorrow|next\s+(?:week|month|year)|upcoming|soon|if)\b/i;
+
+const RELATIVE_PAST_RE =
+  /\b(?:last\s+(?:week|month|year|night|monday|tuesday|wednesday|thursday|friday|saturday|sunday)|yesterday|ago|previously|formerly|earlier\s+(?:this|last)\s+(?:week|month|year)|suffered|experienced|had\s+(?:an?|the)\s+(?:internet|network|bgp|nationwide|country[- ]wide)|was\s+(?:cut\s*off|offline|down))\b/i;
 
 const AFFIRMATIVE_OUTAGE_SCOPE_RE =
   /\b(internet\s+(?:outage|blackout|shutdown)|bgp\s+(?:drop|outage|withdrawal)|network\s+(?:outage|blackout|shutdown)|nationwide\s+(?:outage|blackout|shutdown))\b/i;
@@ -94,6 +102,12 @@ export function isRipeStatOk<T>(payload: RipeStatEnvelope<T> | null | undefined)
   return payload.data !== undefined && payload.data !== null && typeof payload.data === 'object';
 }
 
+function assertRipeStatOk<T>(payload: RipeStatEnvelope<T>, label: string): void {
+  if (!isRipeStatOk(payload)) {
+    throw new NetOpsHttpError(`RIPEstat returned error envelope for ${label}`, 200, 'ripestat');
+  }
+}
+
 function median(values: number[]): number {
   if (values.length === 0) return 0;
   const sorted = [...values].sort((a, b) => a - b);
@@ -128,17 +142,26 @@ function referencesHistoricalYear(claim: string, nowMs: number): boolean {
   return false;
 }
 
+/**
+ * Conservative stance classifier:
+ * - Never emits `contradicts` from stable BGP alone.
+ * - Emits `supports` only for an affirmative, non-speculative, non-interrogative,
+ *   present-tense country-wide routing outage claim matching a real BGP anomaly.
+ */
 export function classifyCountryRoutingStance(
   claim: string,
   health: CountryRoutingHealth,
   nowMs: number,
   hasExplicitTimeRange: boolean,
 ): EvidenceSource['stance'] {
-  // Never infer 'contradicts' from stable BGP alone (throttling, app blocks, mobile shutdowns do not withdraw prefixes).
   if (!health.isAnomaly) return 'neutral';
   if (!AFFIRMATIVE_OUTAGE_SCOPE_RE.test(claim)) return 'neutral';
+  if (QUESTION_RE.test(claim)) return 'neutral';
   if (NEGATION_RE.test(claim)) return 'neutral';
-  if (!hasExplicitTimeRange && referencesHistoricalYear(claim, nowMs)) return 'neutral';
+  if (SPECULATIVE_RE.test(claim)) return 'neutral';
+  if (!hasExplicitTimeRange && (referencesHistoricalYear(claim, nowMs) || RELATIVE_PAST_RE.test(claim))) {
+    return 'neutral';
+  }
   return 'supports';
 }
 
@@ -154,6 +177,8 @@ export function analyzeCountryRoutingHealth(
 
   const valid = stats.filter(
     (s) =>
+      s &&
+      typeof s === 'object' &&
       typeof s.v4_prefixes_ris === 'number' &&
       Number.isFinite(s.v4_prefixes_ris) &&
       s.v4_prefixes_ris >= 0 &&
@@ -290,6 +315,11 @@ export class RipeStatSignalAdapter implements SignalAdapter {
     signal?: AbortSignal;
   }): Promise<ExternalSignal[]> {
     if (params.signal?.aborted) {
+      this.health = {
+        ...this.health,
+        degraded: true,
+        lastError: 'RIPEstat poll aborted before start',
+      };
       throw new DOMException('The operation was aborted.', 'AbortError');
     }
 
@@ -304,6 +334,11 @@ export class RipeStatSignalAdapter implements SignalAdapter {
 
     for (const countryCode of countries) {
       if (params.signal?.aborted) {
+        this.health = {
+          ...this.health,
+          degraded: true,
+          lastError: 'RIPEstat poll timed out or aborted',
+        };
         throw new DOMException('The operation was aborted.', 'AbortError');
       }
       const url = new URL(`${RIPESTAT_BASE}/country-routing-stats/data.json`);
@@ -318,24 +353,27 @@ export class RipeStatSignalAdapter implements SignalAdapter {
           cacheKey: `ripestat:country-stats:${countryCode}:${startIso.slice(0, 13)}`,
           cacheTtlMs: COUNTRY_STATS_CACHE_TTL_MS,
           signal: params.signal,
+          validate: (p) => assertRipeStatOk(p, `country-routing-stats:${countryCode}`),
         });
-        if (!isRipeStatOk(payload)) {
-          failed += 1;
-          lastError = new Error(`RIPEstat returned error status for ${countryCode}`);
-          continue;
-        }
         succeeded += 1;
-        const stats = payload?.data?.stats;
+        const stats = payload.data?.stats;
         if (!Array.isArray(stats)) continue;
         const health = analyzeCountryRoutingHealth(countryCode, stats);
         const signal = health ? mapRipeStatCountryAnomaly(health, ingestedAt) : null;
         if (signal) out.push(signal);
       } catch (err) {
         if (isAbortError(err) || params.signal?.aborted) {
+          this.health = {
+            ...this.health,
+            degraded: true,
+            lastError: 'RIPEstat poll timed out or aborted',
+          };
           throw err;
         }
         failed += 1;
-        lastError = err;
+        if (!lastError || (err instanceof Error && err.name !== 'RateLimitCooldownError')) {
+          lastError = err;
+        }
         const msg = err instanceof Error ? err.message : String(err);
         this.logger.warn(`RIPEstat country-routing-stats failed for ${countryCode}: ${msg}`);
       }
@@ -365,10 +403,15 @@ export class RipeStatEvidenceAdapter implements EvidenceAdapter {
   private readonly logger = new Logger(RipeStatEvidenceAdapter.name);
   private readonly http: NetOpsHttpClient;
   private readonly nowFn: () => number;
+  private health: NetOpsAdapterHealth = { degraded: false, lastError: null, lastSuccessAt: null };
 
   constructor(options: Pick<RipeStatAdapterOptions, 'http' | 'nowFn'> = {}) {
     this.http = options.http ?? new NetOpsHttpClient({ nowFn: options.nowFn });
     this.nowFn = options.nowFn ?? Date.now;
+  }
+
+  getHealth(): NetOpsAdapterHealth {
+    return { ...this.health };
   }
 
   canVerify(claim: string, entities: string[]): boolean {
@@ -381,39 +424,65 @@ export class RipeStatEvidenceAdapter implements EvidenceAdapter {
     claim: string;
     entities: string[];
     timeRange?: { start: string; end: string };
+    signal?: AbortSignal;
   }): Promise<EvidenceSource[]> {
     const targets = extractNetOpsTargets(params.claim, params.entities);
     const nowMs = this.nowFn();
     const retrievedAt = new Date(nowMs).toISOString();
     const out: EvidenceSource[] = [];
+    let anyDegraded = false;
+    let lastError: string | null = null;
 
     for (const asn of targets.asns.slice(0, 2)) {
-      const ev = await this.fetchAsnEvidence(asn, retrievedAt);
-      if (ev) out.push(ev);
+      if (params.signal?.aborted) break;
+      const ev = await this.fetchAsnEvidence(asn, retrievedAt, params.signal);
+      if (ev) {
+        if ((ev.data['provenance'] as TelemetryProvenance | undefined)?.degradedMode) {
+          anyDegraded = true;
+        }
+        out.push(ev);
+      }
     }
 
     for (const ip of targets.ips.slice(0, 2)) {
-      const ev = await this.fetchIpEvidence(ip, retrievedAt);
+      if (params.signal?.aborted) break;
+      const ev = await this.fetchIpEvidence(ip, retrievedAt, params.signal);
       if (ev) out.push(ev);
     }
 
     if (COUNTRY_OUTAGE_CLAIM_RE.test(params.claim)) {
       for (const cc of targets.countryCodes.slice(0, 2)) {
+        if (params.signal?.aborted) break;
         const ev = await this.fetchCountryEvidence(
           params.claim,
           cc,
           params.timeRange,
           nowMs,
           retrievedAt,
+          params.signal,
         );
         if (ev) out.push(ev);
       }
     }
 
+    if (params.signal?.aborted) {
+      anyDegraded = true;
+      lastError = 'Evidence lookup timed out or aborted';
+    }
+    this.health = {
+      degraded: anyDegraded,
+      lastError,
+      lastSuccessAt: out.length > 0 ? retrievedAt : this.health.lastSuccessAt,
+    };
+
     return out;
   }
 
-  private async fetchAsnEvidence(asn: string, retrievedAt: string): Promise<EvidenceSource | null> {
+  private async fetchAsnEvidence(
+    asn: string,
+    retrievedAt: string,
+    signal?: AbortSignal,
+  ): Promise<EvidenceSource | null> {
     const overviewUrl = `${RIPESTAT_BASE}/as-overview/data.json?resource=AS${encodeURIComponent(asn)}&sourceapp=${SOURCE_APP}`;
     const countsUrl = `${RIPESTAT_BASE}/ris-prefixes/data.json?resource=AS${encodeURIComponent(asn)}&types=o&sourceapp=${SOURCE_APP}`;
 
@@ -424,12 +493,16 @@ export class RipeStatEvidenceAdapter implements EvidenceAdapter {
           url: overviewUrl,
           cacheKey: `ripestat:as-overview:${asn}`,
           cacheTtlMs: ENTITY_LOOKUP_CACHE_TTL_MS,
+          signal,
+          validate: (p) => assertRipeStatOk(p, `as-overview:AS${asn}`),
         }),
         this.http.getJson<RipeStatEnvelope<RipeStatRisPrefixesData>>({
           platform: 'ripestat',
           url: countsUrl,
           cacheKey: `ripestat:ris-prefixes-count:${asn}`,
           cacheTtlMs: ENTITY_LOOKUP_CACHE_TTL_MS,
+          signal,
+          validate: (p) => assertRipeStatOk(p, `ris-prefixes:AS${asn}`),
         }),
       ]);
 
@@ -496,7 +569,11 @@ export class RipeStatEvidenceAdapter implements EvidenceAdapter {
     }
   }
 
-  private async fetchIpEvidence(ip: string, retrievedAt: string): Promise<EvidenceSource | null> {
+  private async fetchIpEvidence(
+    ip: string,
+    retrievedAt: string,
+    signal?: AbortSignal,
+  ): Promise<EvidenceSource | null> {
     const netInfoUrl = `${RIPESTAT_BASE}/network-info/data.json?resource=${encodeURIComponent(ip)}&sourceapp=${SOURCE_APP}`;
     try {
       const payload = await this.http.getJson<RipeStatEnvelope<RipeStatNetworkInfoData>>({
@@ -504,8 +581,9 @@ export class RipeStatEvidenceAdapter implements EvidenceAdapter {
         url: netInfoUrl,
         cacheKey: `ripestat:network-info:${ip}`,
         cacheTtlMs: ENTITY_LOOKUP_CACHE_TTL_MS,
+        signal,
+        validate: (p) => assertRipeStatOk(p, `network-info:${ip}`),
       });
-      if (!isRipeStatOk(payload)) return null;
       const data = payload.data;
       if (!data || (!data.prefix && (!data.asns || data.asns.length === 0))) return null;
 
@@ -538,7 +616,9 @@ export class RipeStatEvidenceAdapter implements EvidenceAdapter {
         retrievedAt,
       };
     } catch (err) {
-      this.logger.warn(`RIPEstat IP evidence failed for ${ip}: ${err instanceof Error ? err.message : String(err)}`);
+      if (!isAbortError(err)) {
+        this.logger.warn(`RIPEstat IP evidence failed for ${ip}: ${err instanceof Error ? err.message : String(err)}`);
+      }
       return null;
     }
   }
@@ -549,6 +629,7 @@ export class RipeStatEvidenceAdapter implements EvidenceAdapter {
     timeRange: { start: string; end: string } | undefined,
     nowMs: number,
     retrievedAt: string,
+    signal?: AbortSignal,
   ): Promise<EvidenceSource | null> {
     const startMs = timeRange?.start ? Date.parse(timeRange.start) : Number.NaN;
     const endMs = timeRange?.end ? Date.parse(timeRange.end) : Number.NaN;
@@ -570,8 +651,9 @@ export class RipeStatEvidenceAdapter implements EvidenceAdapter {
         url: url.toString(),
         cacheKey: `ripestat:country-ev:${countryCode}:${startIso.slice(0, 13)}:${Number.isFinite(endMs) ? new Date(endMs).toISOString().slice(0, 13) : 'now'}`,
         cacheTtlMs: COUNTRY_STATS_CACHE_TTL_MS,
+        signal,
+        validate: (p) => assertRipeStatOk(p, `country-routing-stats:${countryCode}`),
       });
-      if (!isRipeStatOk(payload)) return null;
       const stats = payload.data?.stats;
       if (!Array.isArray(stats)) return null;
 
@@ -607,7 +689,9 @@ export class RipeStatEvidenceAdapter implements EvidenceAdapter {
         retrievedAt,
       };
     } catch (err) {
-      this.logger.warn(`RIPEstat country evidence failed for ${countryCode}: ${err instanceof Error ? err.message : String(err)}`);
+      if (!isAbortError(err)) {
+        this.logger.warn(`RIPEstat country evidence failed for ${countryCode}: ${err instanceof Error ? err.message : String(err)}`);
+      }
       return null;
     }
   }

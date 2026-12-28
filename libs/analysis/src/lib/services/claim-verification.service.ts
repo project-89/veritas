@@ -403,16 +403,22 @@ export class ClaimVerificationService {
     if (matchingAdapters.length > 0) {
       const evidenceResults = await Promise.allSettled(
         matchingAdapters.map((adapter) => {
+          const controller = new AbortController();
           const invoke = Promise.resolve().then(() =>
-            adapter.fetchEvidence({ claim: claim.claim, entities: entityValues }),
+            adapter.fetchEvidence({
+              claim: claim.claim,
+              entities: entityValues,
+              signal: controller.signal,
+            }),
           );
           invoke.catch(() => undefined);
           let timer: ReturnType<typeof setTimeout> | undefined;
           const timeoutPromise = new Promise<never>((_, reject) => {
-            timer = setTimeout(
-              () => reject(new Error(`timed out after ${EVIDENCE_ADAPTER_TIMEOUT_MS}ms`)),
-              EVIDENCE_ADAPTER_TIMEOUT_MS,
-            );
+            timer = setTimeout(() => {
+              const err = new Error(`timed out after ${EVIDENCE_ADAPTER_TIMEOUT_MS}ms`);
+              controller.abort(err);
+              reject(err);
+            }, EVIDENCE_ADAPTER_TIMEOUT_MS);
             timer.unref?.();
           });
           return Promise.race([invoke, timeoutPromise]).finally(() => {
@@ -673,12 +679,7 @@ Rules:
         contextKey,
         generate: () => model.generateContent(prompt).then((r) => r.response.text()),
       });
-      return this.parseLlmResponse(
-        claim.claim,
-        responseText,
-        sourcesChecked,
-        kept.map((s) => s.text),
-      );
+      return this.parseLlmResponse(claim.claim, responseText, sourcesChecked, kept);
     } catch (err) {
       if (err instanceof LlmBudgetExceededError) {
         this.logger.warn(`Claim verification degraded to heuristic — ${err.message}`);
@@ -694,7 +695,7 @@ Rules:
     claimText: string,
     responseText: string,
     sourcesChecked: string[],
-    sentSnippets: string[],
+    sentSnippets: RetrievedSnippet[],
   ): VerificationResult {
     // Extract the first balanced JSON object. A greedy /\{[\s\S]*\}/ breaks on
     // "thinking" models (e.g. gemini-3.x) that append reasoning or a second
@@ -718,7 +719,7 @@ Rules:
     claimText: string,
     raw: Record<string, unknown>,
     sourcesChecked: string[],
-    sentSnippets: string[],
+    sentSnippets: RetrievedSnippet[],
   ): VerificationResult {
     const validStatuses = new Set(['verified', 'disputed', 'unverified', 'mixed', 'false']);
 
@@ -770,7 +771,7 @@ Rules:
    */
   private applyGroundingCheck(
     result: VerificationResult,
-    sentSnippets: string[],
+    sentSnippets: RetrievedSnippet[],
   ): VerificationResult {
     const citedCount = result.evidence.supporting.length + result.evidence.contradicting.length;
 
@@ -809,12 +810,19 @@ Rules:
   private checkAndLogGrounding(
     item: EvidenceItem,
     side: 'supporting' | 'contradicting',
-    sentSnippets: string[],
+    sentSnippets: RetrievedSnippet[],
   ): boolean {
-    const grounded = this.isExcerptGrounded(item.excerpt, sentSnippets);
+    const eligibleTexts = sentSnippets
+      .filter((s) =>
+        side === 'supporting'
+          ? s.stance !== 'neutral' && s.stance !== 'contradicts'
+          : s.stance !== 'neutral' && s.stance !== 'supports',
+      )
+      .map((s) => s.text);
+    const grounded = this.isExcerptGrounded(item.excerpt, eligibleTexts);
     if (!grounded) {
       this.logger.debug(
-        `Dropping ungrounded ${side} citation from "${item.source}": excerpt not found in retrieved evidence ("${item.excerpt.slice(0, 100)}")`,
+        `Dropping ungrounded ${side} citation from "${item.source}": excerpt not found in eligible retrieved evidence ("${item.excerpt.slice(0, 100)}")`,
       );
     }
     return grounded;
@@ -1285,12 +1293,12 @@ Rules:
     let weightedConfidence = 0;
 
     for (const es of adapterEvidence) {
+      if (es.stance === 'neutral') continue;
       const typeWeight = sourceTypeWeights[es.sourceType] ?? 0.5;
       const evidenceWeight = typeWeight * es.credibilityScore * es.relevance;
       totalWeight += evidenceWeight;
       weightedConfidence +=
-        evidenceWeight *
-        (es.stance === 'supports' ? 1.0 : es.stance === 'contradicts' ? -0.5 : 0.3);
+        evidenceWeight * (es.stance === 'supports' ? 1.0 : -0.5);
     }
 
     if (totalWeight === 0) return confidence;

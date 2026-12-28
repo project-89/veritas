@@ -1,7 +1,8 @@
 import { Logger } from '@nestjs/common';
 import type { EvidenceAdapter, EvidenceSource } from '@veritas/analysis';
 import type { TelemetryProvenance } from '@veritas/shared/types';
-import { NetOpsHttpClient, NetOpsHttpError } from './netops-http';
+import type { NetOpsAdapterHealth } from './ioda.adapter';
+import { isAbortError, NetOpsHttpClient, NetOpsHttpError } from './netops-http';
 import {
   assertSafeHttpsUrl,
   extractNetOpsTargets,
@@ -48,7 +49,7 @@ export interface RdapEntity {
   handle?: string;
   roles?: string[];
   vcardArray?: unknown;
-  entities?: RdapEntity[];
+  entities?: Array<RdapEntity | null>;
 }
 
 export interface RdapRecord {
@@ -61,11 +62,11 @@ export interface RdapRecord {
   endAddress?: string;
   startAutnum?: number;
   endAutnum?: number;
-  status?: string[];
-  events?: Array<{ eventAction?: string; eventDate?: string }>;
-  nameservers?: Array<{ ldhName?: string }>;
-  entities?: RdapEntity[];
-  links?: Array<{ rel?: string; href?: string }>;
+  status?: unknown[];
+  events?: Array<{ eventAction?: string; eventDate?: string } | null>;
+  nameservers?: Array<{ ldhName?: string } | null>;
+  entities?: Array<RdapEntity | null>;
+  links?: Array<{ rel?: string; href?: string } | null>;
 }
 
 export interface RdapSummary {
@@ -113,8 +114,17 @@ function resolveObservedAt(candidateIso: string | null | undefined, retrievedAt:
   const candidateMs = Date.parse(candidateIso);
   const retrievedMs = Date.parse(retrievedAt);
   if (!Number.isFinite(candidateMs) || !Number.isFinite(retrievedMs)) return retrievedAt;
-  // Never report a future date (e.g. certificate expiry or future skew) as observedAt.
   return candidateMs <= retrievedMs ? new Date(candidateMs).toISOString() : retrievedAt;
+}
+
+function isRdapNotFound(reason: unknown): boolean {
+  return reason instanceof NetOpsHttpError && reason.status === 404;
+}
+
+function assertRipeStatOk(payload: RipeStatEnvelope<unknown>, label: string): void {
+  if (!isRipeStatOk(payload)) {
+    throw new NetOpsHttpError(`RIPEstat returned error envelope for ${label}`, 200, 'ripestat');
+  }
 }
 
 export function summarizeCrtShRecords(
@@ -173,8 +183,8 @@ export function summarizeCrtShRecords(
   };
 }
 
-function extractVcardFn(entity: RdapEntity | undefined): string | null {
-  if (!entity || !Array.isArray(entity.vcardArray)) return null;
+function extractVcardFn(entity: RdapEntity | null | undefined): string | null {
+  if (!entity || typeof entity !== 'object' || !Array.isArray(entity.vcardArray)) return null;
   const props = entity.vcardArray[1];
   if (!Array.isArray(props)) return null;
   for (const prop of props) {
@@ -186,12 +196,13 @@ function extractVcardFn(entity: RdapEntity | undefined): string | null {
 }
 
 function findEntityNameByRole(
-  entities: ReadonlyArray<RdapEntity> | undefined,
+  entities: ReadonlyArray<RdapEntity | null> | undefined,
   preferredRoles: ReadonlyArray<string>,
 ): string | null {
   if (!Array.isArray(entities)) return null;
   for (const role of preferredRoles) {
     for (const entity of entities) {
+      if (!entity || typeof entity !== 'object') continue;
       if (Array.isArray(entity.roles) && entity.roles.includes(role)) {
         const fn = extractVcardFn(entity);
         if (fn) return fn;
@@ -199,6 +210,7 @@ function findEntityNameByRole(
     }
   }
   for (const entity of entities) {
+    if (!entity || typeof entity !== 'object') continue;
     const fn = extractVcardFn(entity);
     if (fn) return fn;
   }
@@ -208,7 +220,13 @@ function findEntityNameByRole(
 export function summarizeRdapRecord(record: RdapRecord): RdapSummary {
   const events = Array.isArray(record.events) ? record.events : [];
   const getEventDate = (action: string): string | null => {
-    const match = events.find((e) => e.eventAction?.toLowerCase() === action.toLowerCase());
+    const match = events.find(
+      (e) =>
+        e &&
+        typeof e === 'object' &&
+        typeof e.eventAction === 'string' &&
+        e.eventAction.toLowerCase() === action.toLowerCase(),
+    );
     return match ? normalizeDateIso(match.eventDate) : null;
   };
 
@@ -220,7 +238,9 @@ export function summarizeRdapRecord(record: RdapRecord): RdapSummary {
   }
 
   const rawSelf = Array.isArray(record.links)
-    ? record.links.find((l) => l.rel === 'self' && typeof l.href === 'string')?.href ?? null
+    ? record.links.find(
+        (l) => l && typeof l === 'object' && l.rel === 'self' && typeof l.href === 'string',
+      )?.href ?? null
     : null;
 
   return {
@@ -238,6 +258,7 @@ export function summarizeRdapRecord(record: RdapRecord): RdapSummary {
       : [],
     nameservers: Array.isArray(record.nameservers)
       ? record.nameservers
+          .filter((n): n is { ldhName?: string } => Boolean(n && typeof n === 'object'))
           .map((n) => n.ldhName)
           .filter((n): n is string => typeof n === 'string' && n.length > 0)
           .slice(0, 10)
@@ -262,10 +283,15 @@ export class InfraPivotEvidenceAdapter implements EvidenceAdapter {
   private readonly logger = new Logger(InfraPivotEvidenceAdapter.name);
   private readonly http: NetOpsHttpClient;
   private readonly nowFn: () => number;
+  private health: NetOpsAdapterHealth = { degraded: false, lastError: null, lastSuccessAt: null };
 
   constructor(options: InfraPivotAdapterOptions = {}) {
     this.http = options.http ?? new NetOpsHttpClient({ nowFn: options.nowFn });
     this.nowFn = options.nowFn ?? Date.now;
+  }
+
+  getHealth(): NetOpsAdapterHealth {
+    return { ...this.health };
   }
 
   canVerify(claim: string, entities: string[]): boolean {
@@ -277,30 +303,63 @@ export class InfraPivotEvidenceAdapter implements EvidenceAdapter {
     claim: string;
     entities: string[];
     timeRange?: { start: string; end: string };
+    signal?: AbortSignal;
   }): Promise<EvidenceSource[]> {
     const targets = extractNetOpsTargets(params.claim, params.entities);
     const retrievedAt = new Date(this.nowFn()).toISOString();
     const out: EvidenceSource[] = [];
+    let anyDegraded = false;
+    let lastError: string | null = null;
+
+    const collect = async (label: string, fn: () => Promise<EvidenceSource | null>) => {
+      if (params.signal?.aborted) return;
+      try {
+        const ev = await fn();
+        if (ev) {
+          if ((ev.data['provenance'] as TelemetryProvenance | undefined)?.degradedMode) {
+            anyDegraded = true;
+          }
+          out.push(ev);
+        }
+      } catch (err) {
+        if (!isAbortError(err)) {
+          anyDegraded = true;
+          lastError = err instanceof Error ? err.message : String(err);
+          this.logger.warn(`InfraPivot failed for ${label}: ${lastError}`);
+        }
+      }
+    };
 
     for (const domain of targets.domains.slice(0, 2)) {
-      const ev = await this.pivotDomain(domain, retrievedAt);
-      if (ev) out.push(ev);
+      await collect(`domain:${domain}`, () => this.pivotDomain(domain, retrievedAt, params.signal));
     }
 
     for (const ip of targets.ips.slice(0, 2)) {
-      const ev = await this.pivotIp(ip, retrievedAt);
-      if (ev) out.push(ev);
+      await collect(`ip:${ip}`, () => this.pivotIp(ip, retrievedAt, params.signal));
     }
 
     for (const asn of targets.asns.slice(0, 2)) {
-      const ev = await this.pivotAsn(asn, retrievedAt);
-      if (ev) out.push(ev);
+      await collect(`asn:${asn}`, () => this.pivotAsn(asn, retrievedAt, params.signal));
     }
+
+    if (params.signal?.aborted) {
+      anyDegraded = true;
+      lastError = 'InfraPivot lookup timed out or aborted';
+    }
+    this.health = {
+      degraded: anyDegraded,
+      lastError,
+      lastSuccessAt: out.length > 0 ? retrievedAt : this.health.lastSuccessAt,
+    };
 
     return out;
   }
 
-  private async pivotDomain(domain: string, retrievedAt: string): Promise<EvidenceSource | null> {
+  private async pivotDomain(
+    domain: string,
+    retrievedAt: string,
+    signal?: AbortSignal,
+  ): Promise<EvidenceSource | null> {
     const registrableDomain = extractRegistrableDomain(domain);
     const crtUrl = new URL(CRTSH_URL);
     crtUrl.searchParams.set('q', domain);
@@ -318,6 +377,12 @@ export class InfraPivotEvidenceAdapter implements EvidenceAdapter {
         cacheTtlMs: PIVOT_CACHE_TTL_MS,
         maxBytes: CRTSH_MAX_BYTES,
         timeoutMs: 12_000,
+        signal,
+        validate: (p) => {
+          if (!Array.isArray(p)) {
+            throw new NetOpsHttpError('crt.sh returned non-array JSON payload', 200, 'crtsh');
+          }
+        },
       }),
       this.http.getJson<RdapRecord>({
         platform: 'rdap',
@@ -325,6 +390,7 @@ export class InfraPivotEvidenceAdapter implements EvidenceAdapter {
         cacheKey: `rdap:domain:${registrableDomain}`,
         cacheTtlMs: PIVOT_CACHE_TTL_MS,
         maxRedirects: 3,
+        signal,
       }),
     ]);
 
@@ -337,15 +403,12 @@ export class InfraPivotEvidenceAdapter implements EvidenceAdapter {
         ? summarizeRdapRecord(rdapRes.value)
         : null;
 
-    const rdapNotFound =
-      rdapRes.status === 'rejected' &&
-      rdapRes.reason instanceof NetOpsHttpError &&
-      rdapRes.reason.status === 404;
+    const rdapNotFound = rdapRes.status === 'rejected' && isRdapNotFound(rdapRes.reason);
 
-    if (crtRes.status === 'rejected') {
+    if (crtRes.status === 'rejected' && !isAbortError(crtRes.reason)) {
       this.logger.warn(`crt.sh pivot failed for ${domain}: ${crtRes.reason instanceof Error ? crtRes.reason.message : String(crtRes.reason)}`);
     }
-    if (rdapRes.status === 'rejected' && !rdapNotFound) {
+    if (rdapRes.status === 'rejected' && !rdapNotFound && !isAbortError(rdapRes.reason)) {
       this.logger.warn(`RDAP domain pivot failed for ${registrableDomain}: ${rdapRes.reason instanceof Error ? rdapRes.reason.message : String(rdapRes.reason)}`);
     }
 
@@ -398,7 +461,11 @@ export class InfraPivotEvidenceAdapter implements EvidenceAdapter {
     };
   }
 
-  private async pivotIp(ip: string, retrievedAt: string): Promise<EvidenceSource | null> {
+  private async pivotIp(
+    ip: string,
+    retrievedAt: string,
+    signal?: AbortSignal,
+  ): Promise<EvidenceSource | null> {
     const ripeUrl = `${RIPESTAT_BASE}/network-info/data.json?resource=${encodeURIComponent(ip)}&sourceapp=${SOURCE_APP}`;
     const rdapUrl = `${RDAP_BASE}/ip/${encodeURIComponent(ip)}`;
 
@@ -408,6 +475,8 @@ export class InfraPivotEvidenceAdapter implements EvidenceAdapter {
         url: ripeUrl,
         cacheKey: `ripestat:network-info:${ip}`,
         cacheTtlMs: PIVOT_CACHE_TTL_MS,
+        signal,
+        validate: (p) => assertRipeStatOk(p, `network-info:${ip}`),
       }),
       this.http.getJson<RdapRecord>({
         platform: 'rdap',
@@ -415,6 +484,7 @@ export class InfraPivotEvidenceAdapter implements EvidenceAdapter {
         cacheKey: `rdap:ip:${ip}`,
         cacheTtlMs: PIVOT_CACHE_TTL_MS,
         maxRedirects: 3,
+        signal,
       }),
     ]);
 
@@ -432,13 +502,12 @@ export class InfraPivotEvidenceAdapter implements EvidenceAdapter {
       rdapRes.status === 'fulfilled' && rdapRes.value && typeof rdapRes.value === 'object'
         ? summarizeRdapRecord(rdapRes.value)
         : null;
+    const rdapNotFound = rdapRes.status === 'rejected' && isRdapNotFound(rdapRes.reason);
 
     if (!ripeData && !rdapSummary) return null;
 
     const degradedMode =
-      ripeRes.status === 'rejected' ||
-      (ripeRes.status === 'fulfilled' && !isRipeStatOk(ripeRes.value)) ||
-      rdapRes.status === 'rejected';
+      ripeRes.status === 'rejected' || (rdapRes.status === 'rejected' && !rdapNotFound);
     const refUrl = rdapSummary?.selfUrl ?? `https://stat.ripe.net/${encodeURIComponent(ip)}`;
     const excerptParts: string[] = [];
     if (ripeData?.prefix) {
@@ -473,6 +542,7 @@ export class InfraPivotEvidenceAdapter implements EvidenceAdapter {
         ip,
         ripestat: ripeData ?? null,
         rdap: rdapSummary,
+        rdapNotFound,
         provenance,
       },
       excerpt: excerptParts.join('; '),
@@ -483,7 +553,11 @@ export class InfraPivotEvidenceAdapter implements EvidenceAdapter {
     };
   }
 
-  private async pivotAsn(asn: string, retrievedAt: string): Promise<EvidenceSource | null> {
+  private async pivotAsn(
+    asn: string,
+    retrievedAt: string,
+    signal?: AbortSignal,
+  ): Promise<EvidenceSource | null> {
     const ripeUrl = `${RIPESTAT_BASE}/as-overview/data.json?resource=AS${encodeURIComponent(asn)}&sourceapp=${SOURCE_APP}`;
     const rdapUrl = `${RDAP_BASE}/autnum/${encodeURIComponent(asn)}`;
 
@@ -493,6 +567,8 @@ export class InfraPivotEvidenceAdapter implements EvidenceAdapter {
         url: ripeUrl,
         cacheKey: `ripestat:as-overview:${asn}`,
         cacheTtlMs: PIVOT_CACHE_TTL_MS,
+        signal,
+        validate: (p) => assertRipeStatOk(p, `as-overview:AS${asn}`),
       }),
       this.http.getJson<RdapRecord>({
         platform: 'rdap',
@@ -500,6 +576,7 @@ export class InfraPivotEvidenceAdapter implements EvidenceAdapter {
         cacheKey: `rdap:autnum:${asn}`,
         cacheTtlMs: PIVOT_CACHE_TTL_MS,
         maxRedirects: 3,
+        signal,
       }),
     ]);
 
@@ -516,13 +593,12 @@ export class InfraPivotEvidenceAdapter implements EvidenceAdapter {
       rdapRes.status === 'fulfilled' && rdapRes.value && typeof rdapRes.value === 'object'
         ? summarizeRdapRecord(rdapRes.value)
         : null;
+    const rdapNotFound = rdapRes.status === 'rejected' && isRdapNotFound(rdapRes.reason);
 
     if (!ripeData && !rdapSummary) return null;
 
     const degradedMode =
-      ripeRes.status === 'rejected' ||
-      (ripeRes.status === 'fulfilled' && !isRipeStatOk(ripeRes.value)) ||
-      rdapRes.status === 'rejected';
+      ripeRes.status === 'rejected' || (rdapRes.status === 'rejected' && !rdapNotFound);
     const refUrl = rdapSummary?.selfUrl ?? `https://stat.ripe.net/AS${asn}`;
     const excerptParts: string[] = [];
     if (ripeData?.holder) {
@@ -554,6 +630,7 @@ export class InfraPivotEvidenceAdapter implements EvidenceAdapter {
         asn: `AS${asn}`,
         ripestat: ripeData ?? null,
         rdap: rdapSummary,
+        rdapNotFound,
         provenance,
       },
       excerpt: excerptParts.join('; '),

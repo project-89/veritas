@@ -13,6 +13,7 @@
   "dependencies": {
     "@veritas/analysis": "workspace:*",
     "@veritas/shared/types": "workspace:*",
-    "@veritas/shared/utils": "workspace:*"
+    "@veritas/shared/utils": "workspace:*",
+    "tldts": "^7.0.28"
   }
 }

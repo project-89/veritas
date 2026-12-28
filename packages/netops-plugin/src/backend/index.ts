@@ -61,7 +61,11 @@ export function buildNetOpsCapabilities(): VeritasPluginCapabilityEntry[] {
   const cfTokenSet = Boolean(process.env['CLOUDFLARE_RADAR_API_TOKEN']?.trim());
   const iodaHealth = iodaSignalAdapter.getHealth();
   const cfHealth = cloudflareRadarSignalAdapter.getHealth();
-  const ripeHealth = ripeStatSignalAdapter.getHealth();
+  const ripeSigHealth = ripeStatSignalAdapter.getHealth();
+  const ripeEvHealth = ripeStatEvidenceAdapter.getHealth();
+  const ripeDegraded = ripeSigHealth.degraded || ripeEvHealth.degraded;
+  const ripeError = ripeSigHealth.lastError ?? ripeEvHealth.lastError;
+  const pivotHealth = infraPivotEvidenceAdapter.getHealth();
 
   return [
     {
@@ -72,7 +76,12 @@ export function buildNetOpsCapabilities(): VeritasPluginCapabilityEntry[] {
       status: iodaHealth.degraded ? 'degraded' : 'live',
       detail: iodaHealth.degraded
         ? `IODA degraded: ${iodaHealth.lastError ?? 'recent fetch failed'}`
-        : 'Keyless regional and ASN internet outage alerts.',
+        : iodaHealth.unlocatedCount && iodaHealth.unlocatedCount > 0
+          ? `Keyless regional and ASN outage alerts (${iodaHealth.unlocatedCount} unlocated active alert(s) omitted).`
+          : 'Keyless regional and ASN internet outage alerts.',
+      ...(iodaHealth.unlocatedCount !== undefined
+        ? { metadata: { unlocatedCount: iodaHealth.unlocatedCount } }
+        : {}),
     },
     {
       pluginId: PLUGIN_ID,
@@ -105,9 +114,9 @@ export function buildNetOpsCapabilities(): VeritasPluginCapabilityEntry[] {
       key: 'netops-ripestat',
       available: true,
       source: 'RIPEstat (RIPE NCC)',
-      status: ripeHealth.degraded ? 'degraded' : 'live',
-      detail: ripeHealth.degraded
-        ? `RIPEstat degraded: ${ripeHealth.lastError ?? 'recent fetch failed'}`
+      status: ripeDegraded ? 'degraded' : 'live',
+      detail: ripeDegraded
+        ? `RIPEstat degraded: ${ripeError ?? 'recent fetch failed'}`
         : 'Keyless BGP routing visibility, prefixes, and country routing health.',
     },
     {
@@ -115,8 +124,10 @@ export function buildNetOpsCapabilities(): VeritasPluginCapabilityEntry[] {
       key: 'netops-infra-pivot',
       available: true,
       source: 'RIPEstat + crt.sh + RDAP',
-      status: 'live',
-      detail: 'Keyless domain, IP, and ASN infrastructure pivot evidence.',
+      status: pivotHealth.degraded ? 'degraded' : 'live',
+      detail: pivotHealth.degraded
+        ? `InfraPivot degraded: ${pivotHealth.lastError ?? 'recent lookup degraded'}`
+        : 'Keyless domain, IP, and ASN infrastructure pivot evidence.',
     },
   ];
 }

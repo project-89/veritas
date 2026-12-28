@@ -14,6 +14,7 @@ import {
   assertSafeHttpsUrl,
   classifyCountryRoutingStance,
   CloudflareRadarSignalAdapter,
+  extractMentionedCountryCodes,
   extractNetOpsTargets,
   extractRegistrableDomain,
   InfraPivotEvidenceAdapter,
@@ -31,6 +32,7 @@ import {
   NetOpsTtlCache,
   normalizeAsn,
   normalizeDomain,
+  resolveCountryCentroid,
   RipeStatEvidenceAdapter,
   RipeStatSignalAdapter,
   selectActiveIodaAlerts,
@@ -150,8 +152,13 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
       expect(isPublicIp('2002:7f00:1::')).toBe(false);
       expect(isPublicIp('fec0::1')).toBe(false);
       expect(isPublicIp('2001:0000::1')).toBe(false);
+      expect(isPublicIp('3fff::1')).toBe(false);
+      expect(isPublicIp('192.88.99.1')).toBe(false);
 
       expect(normalizeDomain('https://Sub.Example.COM/path')).toBe('sub.example.com');
+      expect(normalizeDomain('https://crt.sh/', { fromUrl: true })).toBe('crt.sh');
+      expect(normalizeDomain('https://docs.example.md/', { fromUrl: true })).toBe('docs.example.md');
+      expect(normalizeDomain('xn--e1afmkfd.xn--p1ai')).toBe('xn--e1afmkfd.xn--p1ai');
       expect(normalizeDomain('localhost')).toBeNull();
       expect(normalizeDomain('api.internal')).toBeNull();
       expect(normalizeDomain('printer.lan')).toBeNull();
@@ -160,11 +167,27 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
       expect(normalizeDomain('index.ts')).toBeNull();
       expect(normalizeDomain('index.html')).toBeNull();
       expect(normalizeDomain('setup.exe')).toBeNull();
+      expect(normalizeDomain('down.the')).toBeNull();
+      expect(normalizeDomain('main.go')).toBeNull();
+      expect(normalizeDomain('app.rs')).toBeNull();
       expect(normalizeDomain('1.1.1.1')).toBeNull();
 
       expect(extractRegistrableDomain('www.example.com')).toBe('example.com');
       expect(extractRegistrableDomain('a.b.example.co.uk')).toBe('example.co.uk');
+      expect(extractRegistrableDomain('www.example.co.id')).toBe('example.co.id');
+      expect(extractRegistrableDomain('shop.example.com.ve')).toBe('example.com.ve');
       expect(extractRegistrableDomain('ioda.inetintel.cc.gatech.edu')).toBe('gatech.edu');
+
+      // Country disambiguation & ISO territory coverage (R3)
+      expect(extractMentionedCountryCodes('Nationwide internet blackout in South Sudan')).toEqual(['SS']);
+      expect(extractMentionedCountryCodes('Outage reported in DR Congo')).toEqual(['CD']);
+      expect(extractMentionedCountryCodes('Fiber cut in Papua New Guinea')).toEqual(['PG']);
+      expect(extractMentionedCountryCodes('Shutdown in Equatorial Guinea')).toEqual(['GQ']);
+      expect(extractMentionedCountryCodes('Outage in New Jersey, New Mexico, Northern Ireland, and Atlanta, Georgia')).toEqual([]);
+      expect(extractMentionedCountryCodes('Outage in Republic of Georgia')).toEqual(['GE']);
+      for (const cc of ['AQ', 'BV', 'GS', 'HM', 'SJ', 'TF', 'UM']) {
+        expect(resolveCountryCentroid(cc)).not.toBeNull();
+      }
 
       expect(() => assertSafeHttpsUrl('http://rdap.org/ip/1.1.1.1')).toThrow(/HTTPS/);
       expect(() => assertSafeHttpsUrl('https://127.0.0.1/secret')).toThrow(/IPv4/);
@@ -184,12 +207,13 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
       );
 
       const targets = extractNetOpsTargets(
-        'Outage on AS14593 affecting 1.1.1.1, 10.0.0.5, index.html, setup.exe, left.Then and starlink.com in Iran',
+        'Outage on AS14593 affecting 1.1.1.1, 10.0.0.5, index.html, setup.exe, left.Then, down.the, main.go, app.rs, https://crt.sh/, xn--e1afmkfd.xn--p1ai and starlink.com in Iran',
         ['DE'],
       );
       expect(targets.asns).toEqual(['14593']);
       expect(targets.ips).toEqual(['1.1.1.1']);
-      expect(targets.domains).toEqual(['starlink.com']);
+      expect(targets.domains).toEqual(expect.arrayContaining(['crt.sh', 'xn--e1afmkfd.xn--p1ai', 'starlink.com']));
+      expect(targets.domains).not.toEqual(expect.arrayContaining(['down.the', 'main.go', 'app.rs']));
       expect(targets.countryCodes).toEqual(expect.arrayContaining(['DE', 'IR']));
     });
   });
@@ -439,6 +463,92 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         }),
       ).rejects.toThrow(/IPv4/);
     });
+
+    it('rejects timed-out open streams without caching, retries cleanly after sole-waiter abort, and bounds queue wait time', async () => {
+      // 1) Stream emits valid JSON then hangs until timeout -> must throw and NOT cache.
+      const hangingStream = new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(new TextEncoder().encode('{"ok":true}'));
+          // never close
+        },
+      });
+      const cache = new NetOpsTtlCache(16);
+      const streamClient = new NetOpsHttpClient({
+        cache,
+        rateLimiter: fastLimiter(),
+        fetchFn: jest.fn(async () => ({
+          ok: true,
+          status: 200,
+          headers: new Headers({ 'content-type': 'application/json' }),
+          body: hangingStream,
+        })) as unknown as typeof fetch,
+      });
+      await expect(
+        streamClient.getJson({
+          platform: 'ioda',
+          url: 'https://api.ioda.inetintel.cc.gatech.edu/v2/outages/alerts',
+          cacheKey: 'hang-json',
+          cacheTtlMs: 60_000,
+          timeoutMs: 40,
+        }),
+      ).rejects.toThrow();
+      expect(cache.get('hang-json')).toBeUndefined();
+
+      // 2) Immediate retry after an in-flight sole waiter aborts starts a fresh request and succeeds.
+      let attempt = 0;
+      let releaseFirst!: (r: Response) => void;
+      let markFirstStarted!: () => void;
+      const firstStarted = new Promise<void>((resolve) => {
+        markFirstStarted = resolve;
+      });
+      const retryClient = new NetOpsHttpClient({
+        rateLimiter: fastLimiter(),
+        fetchFn: jest.fn(() => {
+          attempt += 1;
+          if (attempt === 1) {
+            markFirstStarted();
+            return new Promise<Response>((resolve) => {
+              releaseFirst = resolve;
+            });
+          }
+          return Promise.resolve(jsonResponse({ ok: 'fresh' }));
+        }) as unknown as typeof fetch,
+      });
+      const ac2 = new AbortController();
+      const sole = retryClient.getJson({
+        platform: 'ripestat',
+        url: 'https://stat.ripe.net/data/network-info/data.json?resource=8.8.8.8',
+        cacheKey: 'sole-key',
+        signal: ac2.signal,
+      });
+      await firstStarted;
+      ac2.abort();
+      await expect(sole).rejects.toMatchObject({ name: 'AbortError' });
+      await expect(
+        retryClient.getJson({
+          platform: 'ripestat',
+          url: 'https://stat.ripe.net/data/network-info/data.json?resource=8.8.8.8',
+          cacheKey: 'sole-key',
+        }),
+      ).resolves.toEqual({ ok: 'fresh' });
+      releaseFirst?.(jsonResponse({ ok: 'stale' }));
+      expect(attempt).toBe(2);
+
+      // 3) Queue wait counts against maxWaitMs on concurrency=1 limiter.
+      const tightLimiter = new SourceRateLimiter({ rdap: { minIntervalMs: 0, maxConcurrent: 1 } });
+      let releaseHolder!: () => void;
+      const holder = tightLimiter.schedule(
+        'rdap',
+        () => new Promise<void>((resolve) => { releaseHolder = resolve; }),
+      );
+      const t0 = Date.now();
+      await expect(
+        tightLimiter.schedule('rdap', async () => 'late', { maxWaitMs: 40 }),
+      ).rejects.toBeInstanceOf(RateLimitCooldownError);
+      expect(Date.now() - t0).toBeLessThan(250);
+      releaseHolder();
+      await holder;
+    });
   });
 
   describe('IODA SignalAdapter', () => {
@@ -581,6 +691,86 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         }),
       ).rejects.toThrow(/503/);
       expect(failAdapter.getHealth().degraded).toBe(true);
+
+      // HTTP 200 application-level error envelope fails validation, is not cached, and degrades health.
+      const appErrCache = new NetOpsTtlCache(16);
+      const appErrAdapter = new IodaSignalAdapter({
+        http: new NetOpsHttpClient({
+          cache: appErrCache,
+          fetchFn: jest.fn(async () =>
+            jsonResponse({ error: 'upstream failed', data: null }, 200),
+          ) as unknown as typeof fetch,
+          rateLimiter: fastLimiter(),
+        }),
+      });
+      await expect(
+        appErrAdapter.fetchSignals({
+          keywords: [],
+          startDate: '2026-12-28T00:00:00.000Z',
+          endDate: '2026-12-28T05:40:00.000Z',
+        }),
+      ).rejects.toThrow(/upstream failed/);
+      expect(appErrAdapter.getHealth().degraded).toBe(true);
+      expect(appErrCache.size).toBe(0);
+
+      // Cached ASN resolution does not burn maxAsnLookups across polls, and enrichment timeout still returns located alerts.
+      let ripeCalls = 0;
+      const cacheAsnAdapter = new IodaSignalAdapter({
+        maxAsnLookups: 1,
+        enrichmentBudgetMs: 80,
+        http: new NetOpsHttpClient({
+          rateLimiter: fastLimiter(),
+          fetchFn: jest.fn(async (url: string | URL | Request) => {
+            const u = new URL(String(url));
+            if (u.hostname === 'stat.ripe.net') {
+              ripeCalls += 1;
+              const resource = u.searchParams.get('resource');
+              return jsonResponse({
+                status: 'ok',
+                status_code: 200,
+                data: { located_resources: [{ resource: '1', location: resource === 'AS262663' ? 'BR' : 'DE' }] },
+              });
+            }
+            if (u.searchParams.get('entityType') === 'country') {
+              return jsonResponse({ data: [frozenIodaAlerts[2]] });
+            }
+            return jsonResponse({
+              data: [
+                frozenIodaAlerts[4],
+                {
+                  datasource: 'bgp',
+                  entity: { code: '24940', name: 'AS24940', type: 'asn', attrs: {} },
+                  time: 1798351000,
+                  level: 'critical',
+                  value: 10,
+                  historyValue: 100,
+                },
+                {
+                  datasource: 'bgp',
+                  entity: { code: '12345', name: 'AS12345', type: 'asn', attrs: {} },
+                  time: 1798351000,
+                  level: 'critical',
+                  value: 10,
+                  historyValue: 100,
+                },
+              ],
+            });
+          }) as unknown as typeof fetch,
+        }),
+      });
+      await cacheAsnAdapter.fetchSignals({
+        keywords: [],
+        startDate: '2026-12-28T00:00:00.000Z',
+        endDate: '2026-12-28T05:40:00.000Z',
+      });
+      expect(ripeCalls).toBe(1);
+      await cacheAsnAdapter.fetchSignals({
+        keywords: [],
+        startDate: '2026-12-28T00:00:00.000Z',
+        endDate: '2026-12-28T05:40:00.000Z',
+      });
+      // Poll 2 should look up AS12345 instead of re-spending its 1-lookup cap on AS262663.
+      expect(ripeCalls).toBe(2);
     });
   });
 
@@ -695,6 +885,26 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
       expect(JSON.stringify(warnSpy.mock.calls)).not.toContain(secret);
       expect(JSON.stringify(signals)).not.toContain(secret);
       expect(adapter.getHealth().degraded).toBe(true);
+
+      // HTTP 200 { success: false } envelope marks degraded and throws without caching.
+      const cfBadCache = new NetOpsTtlCache(16);
+      const cfBad = new CloudflareRadarSignalAdapter({
+        getToken: () => secret,
+        http: new NetOpsHttpClient({
+          cache: cfBadCache,
+          rateLimiter: fastLimiter(),
+          fetchFn: jest.fn(async () => jsonResponse({ success: false, errors: [{}] })) as unknown as typeof fetch,
+        }),
+      });
+      await expect(
+        cfBad.fetchSignals({
+          keywords: [],
+          startDate: '2026-12-27T00:00:00Z',
+          endDate: '2026-12-28T00:00:00Z',
+        }),
+      ).rejects.toThrow(/invalid or unsuccessful/);
+      expect(cfBad.getHealth().degraded).toBe(true);
+      expect(cfBadCache.size).toBe(0);
     });
   });
 
@@ -728,19 +938,23 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
       expect(classifyCountryRoutingStance('Iran has an internet outage', dropHealth, nowMs, false)).toBe(
         'supports',
       );
-      // Negated claim + BGP drop -> neutral
-      expect(
-        classifyCountryRoutingStance('There is no internet outage in Iran', dropHealth, nowMs, false),
-      ).toBe('neutral');
-      // Historical claim without explicit timeRange -> neutral
-      expect(
-        classifyCountryRoutingStance(
-          'Iran suffered a nationwide internet shutdown in November 2019',
-          dropHealth,
-          nowMs,
-          false,
-        ),
-      ).toBe('neutral');
+      // Negated / contraction / speculative / interrogative / relative-past claims -> neutral
+      for (const nonAffirmative of [
+        'There is no internet outage in Iran',
+        "There isn't an internet outage in Iran",
+        "Iran hasn't imposed an internet shutdown",
+        'Iran could impose a nationwide internet shutdown next week',
+        'Iran might have an internet outage tomorrow',
+        'Will Iran order an internet shutdown?',
+        'Did Iran experience an internet outage last week?',
+        'Rumors of an internet blackout in Iran are fake',
+        'The internet blackout in Iran is over',
+        'Iran suffered an internet blackout last month',
+        'Iran had an internet outage last month',
+        'Iran suffered a nationwide internet shutdown in November 2019',
+      ]) {
+        expect(classifyCountryRoutingStance(nonAffirmative, dropHealth, nowMs, false)).toBe('neutral');
+      }
 
       // Stable BGP -> ALWAYS neutral (never contradicts)
       const stableHealth = analyzeCountryRoutingHealth('IR', makeStats(7990, 500))!;
@@ -932,6 +1146,45 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
       expect(ipEv.data['ripestat']).toBeNull();
       expect((ipEv.data['provenance'] as { degradedMode: boolean }).degradedMode).toBe(true);
       expect(ipEv.url).toBe('https://stat.ripe.net/1.1.1.1');
+
+      // Malformed RDAP entities: [null] must not throw, and RDAP 404 on IP/ASN must not degrade when RIPEstat succeeds.
+      expect(
+        summarizeRdapRecord({
+          objectClassName: 'domain',
+          ldhName: 'EXAMPLE.COM',
+          entities: [null],
+          events: [null],
+          nameservers: [null],
+          links: [null],
+        }).registrarOrOrg,
+      ).toBeNull();
+
+      const okRipe404Rdap = new InfraPivotEvidenceAdapter({
+        nowFn: () => Date.parse(fixedNow),
+        http: new NetOpsHttpClient({
+          rateLimiter: fastLimiter(),
+          fetchFn: jest.fn(async (url: string | URL | Request) => {
+            const s = String(url);
+            if (s.includes('network-info')) {
+              return jsonResponse({ status: 'ok', status_code: 200, data: { asns: ['13335'], prefix: '1.1.1.0/24' } });
+            }
+            if (s.includes('as-overview')) {
+              return jsonResponse({ status: 'ok', status_code: 200, data: { resource: '13335', holder: 'CLOUDFLARENET', announced: true } });
+            }
+            return jsonResponse({}, 404);
+          }) as unknown as typeof fetch,
+        }),
+      });
+      const nonDegraded = await okRipe404Rdap.fetchEvidence({
+        claim: 'Check 1.1.1.1 and AS13335',
+        entities: [],
+      });
+      expect(nonDegraded).toHaveLength(2);
+      for (const item of nonDegraded) {
+        expect(item.data['rdapNotFound']).toBe(true);
+        expect((item.data['provenance'] as { degradedMode: boolean }).degradedMode).toBe(false);
+      }
+      expect(okRipe404Rdap.getHealth().degraded).toBe(false);
     });
   });
 
@@ -1062,6 +1315,58 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         expect(res.evidence.contradicting).toHaveLength(0);
         expect(res.evidenceSources).toHaveLength(1);
         expect(res.evidenceSources?.[0]?.stance).toBe('neutral');
+
+        // LLM grounding must reject a neutral snippet cited as supporting evidence (downgrade verified -> unverified).
+        const groundingCheck = (
+          verifier as unknown as {
+            applyGroundingCheck: (
+              r: Record<string, unknown>,
+              snippets: Array<{ text: string; source: string; credibility: 'high'; stance?: 'neutral' | 'supports' | 'contradicts' }>,
+            ) => { status: string; evidence: { supporting: unknown[]; contradicting: unknown[] }; droppedUngroundedCitations: number };
+          }
+        ).applyGroundingCheck(
+          {
+            claim: 'Iran has an internet outage',
+            status: 'verified',
+            confidence: 0.9,
+            analysisMode: 'llm',
+            evidence: {
+              supporting: [{ source: 'RIPEstat', excerpt: 'Iran routing health is stable.', credibility: 'high' }],
+              contradicting: [],
+            },
+            reasoning: 'cited neutral record',
+            caveats: [],
+            sourcesChecked: ['RIPEstat'],
+          },
+          [{ text: 'Iran routing health is stable.', source: 'RIPEstat', credibility: 'high', stance: 'neutral' }],
+        );
+        expect(groundingCheck.status).toBe('unverified');
+        expect(groundingCheck.evidence.supporting).toHaveLength(0);
+        expect(groundingCheck.droppedUngroundedCitations).toBe(1);
+
+        // applyPlatformCredibilityWeighting ignores neutral evidence completely.
+        const credVerifier = new ClaimVerificationService(
+          { get: () => undefined } as unknown as ConfigService,
+          { getPlatformScore: () => 0.5 } as never,
+        );
+        const blended = (
+          credVerifier as unknown as {
+            applyPlatformCredibilityWeighting: (c: number, ev: unknown[]) => number;
+          }
+        ).applyPlatformCredibilityWeighting(0.1, [
+          {
+            source: 'RDAP',
+            sourceType: 'network',
+            credibilityScore: 0.95,
+            data: {},
+            excerpt: 'Registration info',
+            relevance: 0.9,
+            freshness: 0.9,
+            stance: 'neutral',
+            retrievedAt: '2026-12-28T05:00:00.000Z',
+          },
+        ]);
+        expect(blended).toBe(0.1);
       } finally {
         await moduleRef.close();
       }
