@@ -275,6 +275,7 @@ const COUNTRY_NAME_ALIASES: Readonly<Record<string, string>> = {
   'dr congo': 'CD',
   'democratic republic of congo': 'CD',
   'republic of georgia': 'GE',
+  'tbilisi georgia': 'GE',
   'republic of korea': 'KR',
   'russian federation': 'RU',
   'islamic republic of iran': 'IR',
@@ -333,6 +334,14 @@ export const WELL_KNOWN_ASN_COUNTRIES: Readonly<Record<string, string>> = {
   '3360': 'US', // DXC
 };
 
+function normalizeCountryText(raw: string): string {
+  return raw
+    .normalize('NFKD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/[\u2018\u2019\u201A\u201B\u02BC\u2032`]/g, "'")
+    .toLowerCase();
+}
+
 export function resolveCountryCentroid(input: string | null | undefined): CountryCentroid | null {
   if (typeof input !== 'string') return null;
   const trimmed = input.trim();
@@ -344,7 +353,7 @@ export function resolveCountryCentroid(input: string | null | undefined): Countr
     return { code: upper, name: direct.name, lat: direct.lat, lng: direct.lng };
   }
 
-  const normalizedName = trimmed.toLowerCase().replace(/\s+/g, ' ');
+  const normalizedName = normalizeCountryText(trimmed).replace(/\s+/g, ' ');
   const aliasCode = NORMALIZED_NAME_TO_CODE.get(normalizedName);
   if (aliasCode) {
     const entry = ISO_COUNTRY_CENTROIDS[aliasCode];
@@ -358,6 +367,7 @@ export function resolveCountryCentroid(input: string | null | undefined): Countr
 
 // Phrases masked before free-text country extraction to prevent US state / region false hits.
 const AMBIGUOUS_FREE_TEXT_PHRASES = [
+  'jersey city',
   'new jersey',
   'new mexico',
   'northern ireland',
@@ -380,7 +390,10 @@ const SORTED_FREE_TEXT_COUNTRY_ENTRIES = [...NORMALIZED_NAME_TO_CODE.entries()]
 
 export function extractMentionedCountryCodes(text: string): string[] {
   const found = new Set<string>();
-  let remaining = ` ${text.toLowerCase().replace(/[^a-z'\s-]/g, ' ').replace(/\s+/g, ' ')} `;
+  let remaining = ` ${normalizeCountryText(text)
+    .replace(/\b([a-z]+)'s\b/g, '$1')
+    .replace(/[^a-z'\s-]/g, ' ')
+    .replace(/\s+/g, ' ')} `;
 
   // Mask ambiguous sub-national / US-state phrases before matching countries.
   for (const phrase of AMBIGUOUS_FREE_TEXT_PHRASES) {

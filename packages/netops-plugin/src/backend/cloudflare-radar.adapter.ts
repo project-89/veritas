@@ -298,6 +298,11 @@ export class CloudflareRadarSignalAdapter implements SignalAdapter {
       return [];
     }
     if (params.signal?.aborted) {
+      this.health = {
+        degraded: true,
+        lastError: 'Cloudflare Radar poll aborted before start',
+        lastSuccessAt: this.health.lastSuccessAt,
+      };
       throw new DOMException('The operation was aborted.', 'AbortError');
     }
 

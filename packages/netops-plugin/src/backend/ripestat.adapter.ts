@@ -19,26 +19,40 @@ const DEFAULT_WATCHLIST = ['IR', 'UA', 'SD', 'MM', 'VE', 'SY', 'YE', 'RU'] as co
 const MAX_WATCHLIST_COUNTRIES = 15;
 const DEFAULT_PREFIX_DROP_THRESHOLD_PCT = 8;
 const DEFAULT_ASN_DROP_THRESHOLD_PCT = 10;
+const RIPESTAT_POLL_BUDGET_MS = 38_000;
 
 const COUNTRY_OUTAGE_CLAIM_RE =
   /\b(internet\s+(?:outage|blackout|shutdown|disruption|cut\s*off)|bgp\s+(?:drop|outage|withdrawal|route\s+leak|hijack)|routing\s+(?:drop|outage|disruption)|network\s+(?:outage|blackout|shutdown)|connectivity\s+(?:outage|blackout|drop|loss)|country[- ]wide\s+(?:outage|blackout|shutdown)|nationwide\s+(?:outage|blackout|shutdown))\b/i;
 
 const NEGATION_RE =
-  /\b(?:no|not|without|never|denied|denies|false|fake|hoax|rumors?|debunked|resolved|restored|ended|over|lifted|unlikely|isn't|aren't|wasn't|weren't|hasn't|haven't|hadn't|doesn't|don't|didn't|won't|wouldn't|couldn't|can't|cannot|no\s+evidence\s+of)\b/i;
+  /\b(?:\w+n't|no|none|nothing|neither|nor|not|without|never|deny|denied|denies|refutes?|false(?:\s+alarm)?|fake|hoax|rumou?rs?|rumou?red|debunked|unconfirmed|resolved|restored|recovered|recovery|ended|ends|over|lifted|back\s+(?:online|up)|averted|avoided|prevented|unlikely|cannot|no\s+evidence\s+of)\b/i;
 
 const QUESTION_RE =
-  /\?|^\s*(?:is|are|was|were|did|do|does|has|have|had|will|would|could|can|may|might)\b/i;
+  /\?|^\s*(?:is|are|was|were|did|do|does|has|have|had|will|would|could|can|may|might|whether)\b/i;
 
 const SPECULATIVE_RE =
-  /\b(?:might|may|could|would|will|likely\s+to|possible|possibly|expected\s+to|threatens?\s+to|plans?\s+to|tomorrow|next\s+(?:week|month|year)|upcoming|soon|if)\b/i;
+  /\b(?:might|may|could|would|will|should|potential(?:ly)?|risk(?:s|ing)?\s+of|at\s+risk\s+of|threat(?:s|en(?:s|ed|ing)?)?|warn(?:s|ed|ing)?\s+(?:of|about)|fear(?:s|ed|ing)?\s+(?:of|a|an)|imminent|looming|planned|propos(?:ed|ing)|consider(?:s|ing)|mull(?:s|ing)|weigh(?:s|ing)|prepar(?:es?|ing)\s+to|about\s+to|whether|hypothetical(?:ly)?|speculat(?:ion|ing|ed)|alleged(?:ly)?|likely\s+to|possible|possibly|expected\s+to|plans?\s+to|tomorrow|next\s+(?:week|month|year)|upcoming|soon|if)\b/i;
 
-const RELATIVE_PAST_RE =
-  /\b(?:last\s+(?:week|month|year|night|monday|tuesday|wednesday|thursday|friday|saturday|sunday)|yesterday|ago|previously|formerly|earlier\s+(?:this|last)\s+(?:week|month|year)|suffered|experienced|had\s+(?:an?|the)\s+(?:internet|network|bgp|nationwide|country[- ]wide)|was\s+(?:cut\s*off|offline|down))\b/i;
+const PAST_TENSE_RE =
+  /\b(?:last\s+(?:week|month|year|night|monday|tuesday|wednesday|thursday|friday|saturday|sunday)|yesterday|ago|previously|formerly|earlier\s+(?:this|last)\s+(?:week|month|year)|in\s+(?:january|february|march|april|may|june|july|august|september|october|november|december)\s+(?:199\d|20[012]\d)|was|were|had|did|occurred|happened|suffered|experienced|endured|faced|imposed|ordered|struck|hit|lasted|ended|went\s+(?:down|offline|dark))\b/i;
+
+const PRESENT_AFFIRMATIVE_RE =
+  /\b(?:is|are|has|have|experiencing|suffering|facing|faces|undergoing|ongoing|underway|continues|continuing|active|currently|now|today|hits|strikes|affects|affecting|disrupts|disrupting|cuts?\s+off|shuts?\s+down|blocks?|blocking|confirmed|detected|observed|reported|in\s+progress)\b/i;
+
+const PAST_AFFIRMATIVE_RE =
+  /\b(?:was|were|had|suffered|experienced|endured|occurred|happened|hit|struck|imposed|ordered|went\s+(?:down|offline|dark))\b/i;
 
 const AFFIRMATIVE_OUTAGE_SCOPE_RE =
   /\b(internet\s+(?:outage|blackout|shutdown)|bgp\s+(?:drop|outage|withdrawal)|network\s+(?:outage|blackout|shutdown)|nationwide\s+(?:outage|blackout|shutdown))\b/i;
 
 const HISTORICAL_YEAR_RE = /\b(199\d|20[01]\d|202\d)\b/g;
+
+function normalizeClaimForStance(claim: string): string {
+  return claim
+    .normalize('NFKD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/[\u2018\u2019\u201A\u201B\u02BC\u2032`]/g, "'");
+}
 
 export interface RipeStatEnvelope<T> {
   status?: string;
@@ -155,11 +169,21 @@ export function classifyCountryRoutingStance(
   hasExplicitTimeRange: boolean,
 ): EvidenceSource['stance'] {
   if (!health.isAnomaly) return 'neutral';
-  if (!AFFIRMATIVE_OUTAGE_SCOPE_RE.test(claim)) return 'neutral';
-  if (QUESTION_RE.test(claim)) return 'neutral';
-  if (NEGATION_RE.test(claim)) return 'neutral';
-  if (SPECULATIVE_RE.test(claim)) return 'neutral';
-  if (!hasExplicitTimeRange && (referencesHistoricalYear(claim, nowMs) || RELATIVE_PAST_RE.test(claim))) {
+  const normalized = normalizeClaimForStance(claim);
+  if (!AFFIRMATIVE_OUTAGE_SCOPE_RE.test(normalized)) return 'neutral';
+  if (QUESTION_RE.test(normalized)) return 'neutral';
+  if (NEGATION_RE.test(normalized)) return 'neutral';
+  if (SPECULATIVE_RE.test(normalized)) return 'neutral';
+  if (!hasExplicitTimeRange) {
+    if (referencesHistoricalYear(normalized, nowMs) || PAST_TENSE_RE.test(normalized)) {
+      return 'neutral';
+    }
+    if (!PRESENT_AFFIRMATIVE_RE.test(normalized)) {
+      return 'neutral';
+    }
+    return 'supports';
+  }
+  if (!PRESENT_AFFIRMATIVE_RE.test(normalized) && !PAST_AFFIRMATIVE_RE.test(normalized)) {
     return 'neutral';
   }
   return 'supports';
@@ -284,6 +308,14 @@ export interface RipeStatAdapterOptions {
   http?: NetOpsHttpClient;
   watchlist?: () => string[];
   nowFn?: () => number;
+  pollBudgetMs?: number;
+}
+
+interface LookupOutcome {
+  evidence: EvidenceSource | null;
+  degraded: boolean;
+  error: string | null;
+  isCooldown?: boolean;
 }
 
 export class RipeStatSignalAdapter implements SignalAdapter {
@@ -296,12 +328,14 @@ export class RipeStatSignalAdapter implements SignalAdapter {
   private readonly http: NetOpsHttpClient;
   private readonly getWatchlist: () => string[];
   private readonly nowFn: () => number;
+  private readonly pollBudgetMs: number;
   private health: NetOpsAdapterHealth = { degraded: false, lastError: null, lastSuccessAt: null };
 
   constructor(options: RipeStatAdapterOptions = {}) {
     this.http = options.http ?? new NetOpsHttpClient({ nowFn: options.nowFn });
     this.getWatchlist = options.watchlist ?? resolveWatchlist;
     this.nowFn = options.nowFn ?? Date.now;
+    this.pollBudgetMs = options.pollBudgetMs ?? RIPESTAT_POLL_BUDGET_MS;
   }
 
   getHealth(): NetOpsAdapterHealth {
@@ -331,52 +365,85 @@ export class RipeStatSignalAdapter implements SignalAdapter {
     let succeeded = 0;
     let failed = 0;
     let lastError: unknown = null;
+    let aborted = false;
+    let budgetElapsed = false;
 
-    for (const countryCode of countries) {
+    const pollController = new AbortController();
+    const onParentAbort = () => {
+      pollController.abort(new DOMException('The operation was aborted.', 'AbortError'));
+    };
+    params.signal?.addEventListener('abort', onParentAbort, { once: true });
+    const budgetTimer = setTimeout(() => {
+      budgetElapsed = true;
+      pollController.abort(new DOMException('RIPEstat poll budget elapsed', 'TimeoutError'));
+    }, this.pollBudgetMs);
+    budgetTimer.unref?.();
+
+    try {
+      for (const countryCode of countries) {
+        if (params.signal?.aborted || pollController.signal.aborted) {
+          aborted = true;
+          break;
+        }
+        const url = new URL(`${RIPESTAT_BASE}/country-routing-stats/data.json`);
+        url.searchParams.set('resource', countryCode);
+        url.searchParams.set('starttime', startIso);
+        url.searchParams.set('sourceapp', SOURCE_APP);
+
+        try {
+          const payload = await this.http.getJson<RipeStatEnvelope<RipeStatCountryRoutingData>>({
+            platform: 'ripestat',
+            url: url.toString(),
+            cacheKey: `ripestat:country-stats:${countryCode}:${startIso.slice(0, 13)}`,
+            cacheTtlMs: COUNTRY_STATS_CACHE_TTL_MS,
+            signal: pollController.signal,
+            validate: (p) => assertRipeStatOk(p, `country-routing-stats:${countryCode}`),
+          });
+          succeeded += 1;
+          const stats = payload.data?.stats;
+          if (!Array.isArray(stats)) continue;
+          const health = analyzeCountryRoutingHealth(countryCode, stats);
+          const signal = health ? mapRipeStatCountryAnomaly(health, ingestedAt) : null;
+          if (signal) out.push(signal);
+        } catch (err) {
+          if (
+            isAbortError(err) ||
+            params.signal?.aborted ||
+            pollController.signal.aborted ||
+            budgetElapsed
+          ) {
+            aborted = true;
+            break;
+          }
+          failed += 1;
+          if (!lastError || (err instanceof Error && err.name !== 'RateLimitCooldownError')) {
+            lastError = err;
+          }
+          const msg = err instanceof Error ? err.message : String(err);
+          this.logger.warn(`RIPEstat country-routing-stats failed for ${countryCode}: ${msg}`);
+        }
+      }
+    } finally {
+      clearTimeout(budgetTimer);
+      params.signal?.removeEventListener('abort', onParentAbort);
+    }
+
+    if (aborted) {
+      const abortMessage = budgetElapsed
+        ? 'RIPEstat poll budget elapsed before completing watchlist'
+        : 'RIPEstat poll timed out or aborted';
+      this.health = {
+        degraded: true,
+        lastError: abortMessage,
+        lastSuccessAt: succeeded > 0 ? ingestedAt : this.health.lastSuccessAt,
+      };
+      if (succeeded > 0) {
+        return out;
+      }
       if (params.signal?.aborted) {
-        this.health = {
-          ...this.health,
-          degraded: true,
-          lastError: 'RIPEstat poll timed out or aborted',
-        };
         throw new DOMException('The operation was aborted.', 'AbortError');
       }
-      const url = new URL(`${RIPESTAT_BASE}/country-routing-stats/data.json`);
-      url.searchParams.set('resource', countryCode);
-      url.searchParams.set('starttime', startIso);
-      url.searchParams.set('sourceapp', SOURCE_APP);
-
-      try {
-        const payload = await this.http.getJson<RipeStatEnvelope<RipeStatCountryRoutingData>>({
-          platform: 'ripestat',
-          url: url.toString(),
-          cacheKey: `ripestat:country-stats:${countryCode}:${startIso.slice(0, 13)}`,
-          cacheTtlMs: COUNTRY_STATS_CACHE_TTL_MS,
-          signal: params.signal,
-          validate: (p) => assertRipeStatOk(p, `country-routing-stats:${countryCode}`),
-        });
-        succeeded += 1;
-        const stats = payload.data?.stats;
-        if (!Array.isArray(stats)) continue;
-        const health = analyzeCountryRoutingHealth(countryCode, stats);
-        const signal = health ? mapRipeStatCountryAnomaly(health, ingestedAt) : null;
-        if (signal) out.push(signal);
-      } catch (err) {
-        if (isAbortError(err) || params.signal?.aborted) {
-          this.health = {
-            ...this.health,
-            degraded: true,
-            lastError: 'RIPEstat poll timed out or aborted',
-          };
-          throw err;
-        }
-        failed += 1;
-        if (!lastError || (err instanceof Error && err.name !== 'RateLimitCooldownError')) {
-          lastError = err;
-        }
-        const msg = err instanceof Error ? err.message : String(err);
-        this.logger.warn(`RIPEstat country-routing-stats failed for ${countryCode}: ${msg}`);
-      }
+      throw new DOMException(abortMessage, 'TimeoutError');
     }
 
     if (succeeded === 0 && failed > 0) {
@@ -430,50 +497,64 @@ export class RipeStatEvidenceAdapter implements EvidenceAdapter {
     const nowMs = this.nowFn();
     const retrievedAt = new Date(nowMs).toISOString();
     const out: EvidenceSource[] = [];
+    let attempted = 0;
     let anyDegraded = false;
     let lastError: string | null = null;
+    let lastErrorIsCooldown = false;
+
+    const record = (res: LookupOutcome) => {
+      if (res.degraded) {
+        anyDegraded = true;
+        if (res.error && (!lastError || (lastErrorIsCooldown && !res.isCooldown))) {
+          lastError = res.error;
+          lastErrorIsCooldown = Boolean(res.isCooldown);
+        }
+      }
+      if (res.evidence) {
+        out.push(res.evidence);
+      }
+    };
 
     for (const asn of targets.asns.slice(0, 2)) {
       if (params.signal?.aborted) break;
-      const ev = await this.fetchAsnEvidence(asn, retrievedAt, params.signal);
-      if (ev) {
-        if ((ev.data['provenance'] as TelemetryProvenance | undefined)?.degradedMode) {
-          anyDegraded = true;
-        }
-        out.push(ev);
-      }
+      attempted += 1;
+      record(await this.fetchAsnEvidence(asn, retrievedAt, params.signal));
     }
 
     for (const ip of targets.ips.slice(0, 2)) {
       if (params.signal?.aborted) break;
-      const ev = await this.fetchIpEvidence(ip, retrievedAt, params.signal);
-      if (ev) out.push(ev);
+      attempted += 1;
+      record(await this.fetchIpEvidence(ip, retrievedAt, params.signal));
     }
 
     if (COUNTRY_OUTAGE_CLAIM_RE.test(params.claim)) {
       for (const cc of targets.countryCodes.slice(0, 2)) {
         if (params.signal?.aborted) break;
-        const ev = await this.fetchCountryEvidence(
-          params.claim,
-          cc,
-          params.timeRange,
-          nowMs,
-          retrievedAt,
-          params.signal,
+        attempted += 1;
+        record(
+          await this.fetchCountryEvidence(
+            params.claim,
+            cc,
+            params.timeRange,
+            nowMs,
+            retrievedAt,
+            params.signal,
+          ),
         );
-        if (ev) out.push(ev);
       }
     }
 
     if (params.signal?.aborted) {
       anyDegraded = true;
-      lastError = 'Evidence lookup timed out or aborted';
+      lastError = lastError ?? 'Evidence lookup timed out or aborted';
     }
-    this.health = {
-      degraded: anyDegraded,
-      lastError,
-      lastSuccessAt: out.length > 0 ? retrievedAt : this.health.lastSuccessAt,
-    };
+    if (attempted > 0 || params.signal?.aborted) {
+      this.health = {
+        degraded: anyDegraded,
+        lastError: anyDegraded ? (lastError ?? 'RIPEstat lookup degraded') : null,
+        lastSuccessAt: !anyDegraded || out.length > 0 ? retrievedAt : this.health.lastSuccessAt,
+      };
+    }
 
     return out;
   }
@@ -482,7 +563,7 @@ export class RipeStatEvidenceAdapter implements EvidenceAdapter {
     asn: string,
     retrievedAt: string,
     signal?: AbortSignal,
-  ): Promise<EvidenceSource | null> {
+  ): Promise<LookupOutcome> {
     const overviewUrl = `${RIPESTAT_BASE}/as-overview/data.json?resource=AS${encodeURIComponent(asn)}&sourceapp=${SOURCE_APP}`;
     const countsUrl = `${RIPESTAT_BASE}/ris-prefixes/data.json?resource=AS${encodeURIComponent(asn)}&types=o&sourceapp=${SOURCE_APP}`;
 
@@ -506,6 +587,23 @@ export class RipeStatEvidenceAdapter implements EvidenceAdapter {
         }),
       ]);
 
+      const overviewFailed = overviewRes.status === 'rejected';
+      const countsFailed = countsRes.status === 'rejected';
+      let firstError: string | null = null;
+      let firstIsCooldown = false;
+      for (const settled of [overviewRes, countsRes]) {
+        if (settled.status !== 'rejected') continue;
+        const msg = settled.reason instanceof Error ? settled.reason.message : String(settled.reason);
+        const isCooldown = settled.reason instanceof Error && settled.reason.name === 'RateLimitCooldownError';
+        if (!firstError || (firstIsCooldown && !isCooldown)) {
+          firstError = msg;
+          firstIsCooldown = isCooldown;
+        }
+        if (!isAbortError(settled.reason)) {
+          this.logger.warn(`RIPEstat ASN evidence failed for AS${asn}: ${msg}`);
+        }
+      }
+
       const overview =
         overviewRes.status === 'fulfilled' && isRipeStatOk(overviewRes.value)
           ? overviewRes.value.data
@@ -522,7 +620,14 @@ export class RipeStatEvidenceAdapter implements EvidenceAdapter {
       const totalPrefixCount =
         v4Count !== null || v6Count !== null ? (v4Count ?? 0) + (v6Count ?? 0) : null;
 
-      if (!overview && totalPrefixCount === null) return null;
+      if (!overview && totalPrefixCount === null) {
+        return {
+          evidence: null,
+          degraded: overviewFailed || countsFailed,
+          error: firstError,
+          isCooldown: firstIsCooldown,
+        };
+      }
 
       const holder = overview?.holder?.trim() || 'Unknown holder';
       const announced = overview?.announced;
@@ -543,29 +648,42 @@ export class RipeStatEvidenceAdapter implements EvidenceAdapter {
       };
 
       return {
-        source: `RIPEstat: AS${asn}`,
-        sourceType: 'network',
-        credibilityScore: 0.92,
-        url: `https://stat.ripe.net/AS${asn}`,
-        data: {
-          asn: `AS${asn}`,
-          holder,
-          announced: announced ?? null,
-          announcedPrefixCount: totalPrefixCount,
-          v4OriginatingPrefixes: v4Count,
-          v6OriginatingPrefixes: v6Count,
-          block: overview?.block ?? null,
-          provenance,
+        evidence: {
+          source: `RIPEstat: AS${asn}`,
+          sourceType: 'network',
+          credibilityScore: 0.92,
+          url: `https://stat.ripe.net/AS${asn}`,
+          data: {
+            asn: `AS${asn}`,
+            holder,
+            announced: announced ?? null,
+            announcedPrefixCount: totalPrefixCount,
+            v4OriginatingPrefixes: v4Count,
+            v6OriginatingPrefixes: v6Count,
+            block: overview?.block ?? null,
+            provenance,
+          },
+          excerpt: `AS${asn} (${holder}) — announced=${announced ?? 'unknown'}, ${prefixClause}.`,
+          relevance: 0.9,
+          freshness: 0.95,
+          stance: 'neutral',
+          retrievedAt,
         },
-        excerpt: `AS${asn} (${holder}) — announced=${announced ?? 'unknown'}, ${prefixClause}.`,
-        relevance: 0.9,
-        freshness: 0.95,
-        stance: 'neutral',
-        retrievedAt,
+        degraded: overviewFailed || countsFailed || degradedMode,
+        error: firstError,
+        isCooldown: firstIsCooldown,
       };
     } catch (err) {
-      this.logger.warn(`RIPEstat ASN evidence failed for AS${asn}: ${err instanceof Error ? err.message : String(err)}`);
-      return null;
+      const msg = err instanceof Error ? err.message : String(err);
+      if (!isAbortError(err)) {
+        this.logger.warn(`RIPEstat ASN evidence failed for AS${asn}: ${msg}`);
+      }
+      return {
+        evidence: null,
+        degraded: true,
+        error: msg,
+        isCooldown: err instanceof Error && err.name === 'RateLimitCooldownError',
+      };
     }
   }
 
@@ -573,7 +691,7 @@ export class RipeStatEvidenceAdapter implements EvidenceAdapter {
     ip: string,
     retrievedAt: string,
     signal?: AbortSignal,
-  ): Promise<EvidenceSource | null> {
+  ): Promise<LookupOutcome> {
     const netInfoUrl = `${RIPESTAT_BASE}/network-info/data.json?resource=${encodeURIComponent(ip)}&sourceapp=${SOURCE_APP}`;
     try {
       const payload = await this.http.getJson<RipeStatEnvelope<RipeStatNetworkInfoData>>({
@@ -585,7 +703,9 @@ export class RipeStatEvidenceAdapter implements EvidenceAdapter {
         validate: (p) => assertRipeStatOk(p, `network-info:${ip}`),
       });
       const data = payload.data;
-      if (!data || (!data.prefix && (!data.asns || data.asns.length === 0))) return null;
+      if (!data || (!data.prefix && (!data.asns || data.asns.length === 0))) {
+        return { evidence: null, degraded: false, error: null };
+      }
 
       const asns = Array.isArray(data.asns) ? data.asns.slice(0, 10) : [];
       const provenance: TelemetryProvenance = {
@@ -599,27 +719,37 @@ export class RipeStatEvidenceAdapter implements EvidenceAdapter {
       };
 
       return {
-        source: `RIPEstat: ${ip}`,
-        sourceType: 'network',
-        credibilityScore: 0.9,
-        url: `https://stat.ripe.net/${encodeURIComponent(ip)}`,
-        data: {
-          ip,
-          prefix: data.prefix ?? null,
-          originAsns: asns,
-          provenance,
+        evidence: {
+          source: `RIPEstat: ${ip}`,
+          sourceType: 'network',
+          credibilityScore: 0.9,
+          url: `https://stat.ripe.net/${encodeURIComponent(ip)}`,
+          data: {
+            ip,
+            prefix: data.prefix ?? null,
+            originAsns: asns,
+            provenance,
+          },
+          excerpt: `IP ${ip} maps to routed prefix ${data.prefix ?? 'unknown'} originated by ${asns.length > 0 ? asns.map((a) => `AS${a}`).join(', ') : 'no visible ASN'}.`,
+          relevance: 0.88,
+          freshness: 0.95,
+          stance: 'neutral',
+          retrievedAt,
         },
-        excerpt: `IP ${ip} maps to routed prefix ${data.prefix ?? 'unknown'} originated by ${asns.length > 0 ? asns.map((a) => `AS${a}`).join(', ') : 'no visible ASN'}.`,
-        relevance: 0.88,
-        freshness: 0.95,
-        stance: 'neutral',
-        retrievedAt,
+        degraded: false,
+        error: null,
       };
     } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
       if (!isAbortError(err)) {
-        this.logger.warn(`RIPEstat IP evidence failed for ${ip}: ${err instanceof Error ? err.message : String(err)}`);
+        this.logger.warn(`RIPEstat IP evidence failed for ${ip}: ${msg}`);
       }
-      return null;
+      return {
+        evidence: null,
+        degraded: true,
+        error: msg,
+        isCooldown: err instanceof Error && err.name === 'RateLimitCooldownError',
+      };
     }
   }
 
@@ -630,7 +760,7 @@ export class RipeStatEvidenceAdapter implements EvidenceAdapter {
     nowMs: number,
     retrievedAt: string,
     signal?: AbortSignal,
-  ): Promise<EvidenceSource | null> {
+  ): Promise<LookupOutcome> {
     const startMs = timeRange?.start ? Date.parse(timeRange.start) : Number.NaN;
     const endMs = timeRange?.end ? Date.parse(timeRange.end) : Number.NaN;
     const hasExplicitTimeRange = Number.isFinite(startMs) || Number.isFinite(endMs);
@@ -655,10 +785,14 @@ export class RipeStatEvidenceAdapter implements EvidenceAdapter {
         validate: (p) => assertRipeStatOk(p, `country-routing-stats:${countryCode}`),
       });
       const stats = payload.data?.stats;
-      if (!Array.isArray(stats)) return null;
+      if (!Array.isArray(stats)) {
+        return { evidence: null, degraded: false, error: null };
+      }
 
       const health = analyzeCountryRoutingHealth(countryCode, stats);
-      if (!health) return null;
+      if (!health) {
+        return { evidence: null, degraded: false, error: null };
+      }
 
       const stance = classifyCountryRoutingStance(claim, health, nowMs, hasExplicitTimeRange);
 
@@ -674,25 +808,35 @@ export class RipeStatEvidenceAdapter implements EvidenceAdapter {
       };
 
       return {
-        source: `RIPEstat Country Routing: ${health.countryCode}`,
-        sourceType: 'network',
-        credibilityScore: 0.92,
-        url: refUrl,
-        data: { ...health, provenance },
-        excerpt:
-          `${health.countryName} (${health.countryCode}) RIS routing health as of ${health.latestObservedAt}: ` +
-          `${health.latestV4Prefixes} IPv4 prefixes (baseline ${health.baselineV4Prefixes}, ${health.prefixDropPct}% drop), ` +
-          `${health.latestAsns} ASNs (baseline ${health.baselineAsns}, ${health.asnDropPct}% drop).`,
-        relevance: 0.85,
-        freshness: 0.92,
-        stance,
-        retrievedAt,
+        evidence: {
+          source: `RIPEstat Country Routing: ${health.countryCode}`,
+          sourceType: 'network',
+          credibilityScore: 0.92,
+          url: refUrl,
+          data: { ...health, provenance },
+          excerpt:
+            `${health.countryName} (${health.countryCode}) RIS routing health as of ${health.latestObservedAt}: ` +
+            `${health.latestV4Prefixes} IPv4 prefixes (baseline ${health.baselineV4Prefixes}, ${health.prefixDropPct}% drop), ` +
+            `${health.latestAsns} ASNs (baseline ${health.baselineAsns}, ${health.asnDropPct}% drop).`,
+          relevance: 0.85,
+          freshness: 0.92,
+          stance,
+          retrievedAt,
+        },
+        degraded: false,
+        error: null,
       };
     } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
       if (!isAbortError(err)) {
-        this.logger.warn(`RIPEstat country evidence failed for ${countryCode}: ${err instanceof Error ? err.message : String(err)}`);
+        this.logger.warn(`RIPEstat country evidence failed for ${countryCode}: ${msg}`);
       }
-      return null;
+      return {
+        evidence: null,
+        degraded: true,
+        error: msg,
+        isCooldown: err instanceof Error && err.name === 'RateLimitCooldownError',
+      };
     }
   }
 }

@@ -9,8 +9,7 @@ const DOMAIN_LABEL_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
 const IPV4_RE = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/;
 const ASN_TOKEN_RE = /\bAS(\d{1,10})\b/gi;
 const IPV4_TOKEN_RE = /\b(?:\d{1,3}\.){3}\d{1,3}\b/g;
-const DOMAIN_TOKEN_RE =
-  /\b((?:[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?\.)+(?:xn--[a-zA-Z0-9-]{2,59}|[a-zA-Z]{2,24}))\b/g;
+const HOST_CANDIDATE_RE = /[a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)+/g;
 const URL_TOKEN_RE = /https?:\/\/[^\s"'<>)\]]+/gi;
 
 /**
@@ -323,8 +322,16 @@ export function extractNetOpsTargets(
     remainingText = remainingText.replace(match[0], ' ');
   }
 
-  for (const match of remainingText.matchAll(DOMAIN_TOKEN_RE)) {
-    const rawToken = match[1] ?? '';
+  for (const match of remainingText.matchAll(HOST_CANDIDATE_RE)) {
+    const rawToken = match[0];
+    if (!rawToken || rawToken.length > 253) continue;
+    const startIdx = match.index ?? 0;
+    const endIdx = startIdx + rawToken.length;
+    const prev = startIdx > 0 ? remainingText[startIdx - 1] ?? '' : '';
+    const next = endIdx < remainingText.length ? remainingText[endIdx] ?? '' : '';
+    if (/[a-zA-Z0-9_.-]/.test(prev) || /[a-zA-Z0-9_-]/.test(next)) {
+      continue;
+    }
     const lastDot = rawToken.lastIndexOf('.');
     const rawTld = lastDot >= 0 ? rawToken.slice(lastDot + 1) : '';
     const isPunycodeTld = /^xn--[a-z0-9-]{2,59}$/i.test(rawTld);

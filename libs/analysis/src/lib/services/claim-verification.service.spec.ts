@@ -707,5 +707,106 @@ describe('ClaimVerificationService', () => {
       expect(result.groundingScore).toBe(1);
       expect(result.droppedUngroundedCitations).toBe(0);
     });
+
+    it('should allow neutral adapter snippets (e.g. SEC EDGAR) to ground verbatim citations while blocking opposite-stance citations', async () => {
+      const secExcerpt = 'Acme Corp filed 8-K on 2026-01-15: Item 1.01 Material Definitive Agreement';
+      const neutralAdapter = {
+        name: 'Neutral SEC Adapter',
+        sourceType: 'governmental' as const,
+        claimDomains: ['sec'],
+        canVerify: () => true,
+        fetchEvidence: async () => [
+          {
+            source: 'SEC EDGAR: Acme Corp (8-K)',
+            sourceType: 'governmental' as const,
+            credibilityScore: 0.95,
+            url: 'https://www.sec.gov/example-8k',
+            data: {},
+            excerpt: secExcerpt,
+            relevance: 0.9,
+            freshness: 0.95,
+            stance: 'neutral' as const,
+            retrievedAt: '2026-01-16T00:00:00.000Z',
+          },
+        ],
+      };
+
+      const llmService = new ClaimVerificationService(
+        makeConfigService('test-key'),
+        undefined,
+        undefined,
+        [neutralAdapter],
+      );
+      installMockLlm(llmService, {
+        status: 'verified',
+        confidence: 0.9,
+        supporting: [
+          {
+            source: 'SEC EDGAR: Acme Corp (8-K)',
+            excerpt: secExcerpt,
+            credibility: 'high',
+          },
+        ],
+        contradicting: [],
+        reasoning: 'Verbatim 8-K citation supports the filing claim.',
+        caveats: ['Automated assessment.'],
+      });
+      mockEvidenceFetch(fetchSpy, [], []);
+
+      const okRes = await llmService.verifySingleClaim(
+        makeClaim({ claim: 'Acme Corp filed an 8-K in January 2026' }),
+      );
+      expect(okRes.status).toBe('verified');
+      expect(okRes.confidence).toBeCloseTo(0.9);
+      expect(okRes.evidence.supporting).toHaveLength(1);
+      expect(okRes.droppedUngroundedCitations).toBe(0);
+
+      // Opposite-stance citation must still be dropped and downgrade the verdict.
+      const contraAdapter = {
+        name: 'Contra Adapter',
+        sourceType: 'governmental' as const,
+        claimDomains: ['sec'],
+        canVerify: () => true,
+        fetchEvidence: async () => [
+          {
+            source: 'Official Denial',
+            sourceType: 'governmental' as const,
+            credibilityScore: 0.95,
+            data: {},
+            excerpt: 'The company did not enter any agreement.',
+            relevance: 0.9,
+            freshness: 0.95,
+            stance: 'contradicts' as const,
+            retrievedAt: '2026-01-16T00:00:00.000Z',
+          },
+        ],
+      };
+      const oppService = new ClaimVerificationService(
+        makeConfigService('test-key'),
+        undefined,
+        undefined,
+        [contraAdapter],
+      );
+      installMockLlm(oppService, {
+        status: 'verified',
+        confidence: 0.85,
+        supporting: [
+          {
+            source: 'Official Denial',
+            excerpt: 'The company did not enter any agreement.',
+            credibility: 'high',
+          },
+        ],
+        contradicting: [],
+        reasoning: 'Inverted citation.',
+        caveats: [],
+      });
+      const oppRes = await oppService.verifySingleClaim(
+        makeClaim({ claim: 'Acme Corp entered an agreement' }),
+      );
+      expect(oppRes.status).toBe('unverified');
+      expect(oppRes.evidence.supporting).toHaveLength(0);
+      expect(oppRes.droppedUngroundedCitations).toBe(1);
+    });
   });
 });

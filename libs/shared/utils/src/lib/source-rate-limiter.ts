@@ -193,6 +193,8 @@ export class SourceRateLimiter {
     const signal = options?.signal;
     const maxWaitMs = options?.maxWaitMs;
     const acquireStartedAt = Date.now();
+    const deadlineAt = maxWaitMs !== undefined ? acquireStartedAt + maxWaitMs : undefined;
+    let waitedInQueue = false;
 
     // Wait until a concurrency slot is free, bounding queue wait by maxWaitMs too.
     while (state.inFlight >= state.config.maxConcurrent) {
@@ -210,6 +212,7 @@ export class SourceRateLimiter {
           throw new RateLimitCooldownError(platform, remainingCooldown);
         }
       }
+      waitedInQueue = true;
       await new Promise<void>((resolve, reject) => {
         let budgetTimer: ReturnType<typeof setTimeout> | undefined;
         const cleanup = () => {
@@ -254,6 +257,9 @@ export class SourceRateLimiter {
           throw makeAbortError(signal);
         }
         const now = Date.now();
+        if (deadlineAt !== undefined && (waitedInQueue ? now >= deadlineAt : now > deadlineAt)) {
+          throw new RateLimitCooldownError(platform, now - acquireStartedAt);
+        }
         const waitUntil = Math.max(state.nextAllowedAt, state.cooldownUntil);
         if (waitUntil <= now) break;
         const waitMs = waitUntil - now;

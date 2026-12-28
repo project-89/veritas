@@ -1,4 +1,5 @@
 import {
+  RateLimitCooldownError,
   SourceRateLimiter,
   type PlatformRateConfig,
 } from '@veritas/shared/utils';
@@ -111,5 +112,45 @@ describe('SourceRateLimiter', () => {
     expect(limiter.getConfig('reddit').maxConcurrent).toBe(1);
     // Unknown platforms fall back to the conservative default.
     expect(limiter.getConfig('unknown-source').maxConcurrent).toBe(2);
+  });
+
+  it('rejects a queued waiter whose maxWaitMs expired during an event-loop stall and wakes the next waiter', async () => {
+    const limiter = makeLimiter({ stalled: { minIntervalMs: 0, maxConcurrent: 1 } });
+    let markStarted!: () => void;
+    const firstStarted = new Promise<void>((resolve) => { markStarted = resolve; });
+    let releaseFirst!: () => void;
+    let expiredCallbackRan = false;
+
+    const first = limiter.schedule(
+      'stalled',
+      () => new Promise<string>((resolve) => {
+        markStarted();
+        releaseFirst = () => resolve('first');
+      }),
+    );
+    await firstStarted;
+
+    const expired = limiter.schedule(
+      'stalled',
+      async () => {
+        expiredCallbackRan = true;
+        return 'expired';
+      },
+      { maxWaitMs: 10 },
+    );
+    const expiredAssertion = expect(expired).rejects.toBeInstanceOf(RateLimitCooldownError);
+    const third = limiter.schedule('stalled', async () => 'third');
+
+    // Occupy the event loop synchronously past expired's maxWaitMs before releasing slot 1.
+    const stallUntil = Date.now() + 35;
+    while (Date.now() < stallUntil) {
+      // intentional busy-wait to simulate event-loop stall
+    }
+    releaseFirst();
+
+    await expect(first).resolves.toBe('first');
+    await expiredAssertion;
+    expect(expiredCallbackRan).toBe(false);
+    await expect(third).resolves.toBe('third');
   });
 });

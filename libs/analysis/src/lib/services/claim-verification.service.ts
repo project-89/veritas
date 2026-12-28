@@ -148,6 +148,9 @@ const GROUNDING_OVERLAP_THRESHOLD = 0.7;
 /** Max time allowed for a single evidence adapter call during claim verification. */
 const EVIDENCE_ADAPTER_TIMEOUT_MS = 15_000;
 
+/** Grace period between soft abort signal and hard timeout rejection so cooperative adapters can return partial results. */
+const EVIDENCE_ADAPTER_GRACE_MS = 1_000;
+
 /** Confidence ceiling for verdicts downgraded by the grounding check. */
 const DOWNGRADED_CONFIDENCE_CAP = 0.3;
 
@@ -228,6 +231,8 @@ export class ClaimVerificationService {
   private readonly chatModel: string = geminiChatModel();
   private readonly evidenceAdapters: EvidenceAdapter[] = [];
   private readonly platformCredibility: PlatformCredibilityService | null = null;
+  protected adapterTimeoutMs = EVIDENCE_ADAPTER_TIMEOUT_MS;
+  protected adapterGraceMs = EVIDENCE_ADAPTER_GRACE_MS;
 
   constructor(
     private readonly configService: ConfigService,
@@ -403,6 +408,9 @@ export class ClaimVerificationService {
     if (matchingAdapters.length > 0) {
       const evidenceResults = await Promise.allSettled(
         matchingAdapters.map((adapter) => {
+          const hardMs = Math.max(1, this.adapterTimeoutMs);
+          const graceMs = Math.min(this.adapterGraceMs, Math.floor(hardMs / 2));
+          const softMs = Math.max(0, hardMs - graceMs);
           const controller = new AbortController();
           const invoke = Promise.resolve().then(() =>
             adapter.fetchEvidence({
@@ -412,17 +420,30 @@ export class ClaimVerificationService {
             }),
           );
           invoke.catch(() => undefined);
-          let timer: ReturnType<typeof setTimeout> | undefined;
+          let softTimer: ReturnType<typeof setTimeout> | undefined;
+          let hardTimer: ReturnType<typeof setTimeout> | undefined;
           const timeoutPromise = new Promise<never>((_, reject) => {
-            timer = setTimeout(() => {
-              const err = new Error(`timed out after ${EVIDENCE_ADAPTER_TIMEOUT_MS}ms`);
-              controller.abort(err);
+            softTimer = setTimeout(() => {
+              controller.abort(
+                new DOMException(
+                  `Evidence adapter soft deadline (${softMs}ms) elapsed`,
+                  'AbortError',
+                ),
+              );
+            }, softMs);
+            softTimer.unref?.();
+            hardTimer = setTimeout(() => {
+              const err = new Error(`timed out after ${hardMs}ms`);
+              if (!controller.signal.aborted) {
+                controller.abort(err);
+              }
               reject(err);
-            }, EVIDENCE_ADAPTER_TIMEOUT_MS);
-            timer.unref?.();
+            }, hardMs);
+            hardTimer.unref?.();
           });
           return Promise.race([invoke, timeoutPromise]).finally(() => {
-            if (timer) clearTimeout(timer);
+            if (softTimer) clearTimeout(softTimer);
+            if (hardTimer) clearTimeout(hardTimer);
           });
         }),
       );
@@ -814,9 +835,7 @@ Rules:
   ): boolean {
     const eligibleTexts = sentSnippets
       .filter((s) =>
-        side === 'supporting'
-          ? s.stance !== 'neutral' && s.stance !== 'contradicts'
-          : s.stance !== 'neutral' && s.stance !== 'supports',
+        side === 'supporting' ? s.stance !== 'contradicts' : s.stance !== 'supports',
       )
       .map((s) => s.text);
     const grounded = this.isExcerptGrounded(item.excerpt, eligibleTexts);

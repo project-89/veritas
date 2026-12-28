@@ -275,6 +275,30 @@ export interface InfraPivotAdapterOptions {
   nowFn?: () => number;
 }
 
+interface PivotOutcome {
+  evidence: EvidenceSource | null;
+  degraded: boolean;
+  error: string | null;
+  isCooldown?: boolean;
+}
+
+function selectPrimaryError(
+  entries: ReadonlyArray<{ failed: boolean; reason: unknown }>,
+): { error: string | null; isCooldown: boolean } {
+  let error: string | null = null;
+  let isCooldown = false;
+  for (const entry of entries) {
+    if (!entry.failed) continue;
+    const msg = entry.reason instanceof Error ? entry.reason.message : String(entry.reason);
+    const cooldown = entry.reason instanceof Error && entry.reason.name === 'RateLimitCooldownError';
+    if (!error || (isCooldown && !cooldown)) {
+      error = msg;
+      isCooldown = cooldown;
+    }
+  }
+  return { error, isCooldown };
+}
+
 export class InfraPivotEvidenceAdapter implements EvidenceAdapter {
   readonly name = 'NetOps Infrastructure Pivot';
   readonly sourceType = 'network' as const;
@@ -308,24 +332,36 @@ export class InfraPivotEvidenceAdapter implements EvidenceAdapter {
     const targets = extractNetOpsTargets(params.claim, params.entities);
     const retrievedAt = new Date(this.nowFn()).toISOString();
     const out: EvidenceSource[] = [];
+    let attempted = 0;
     let anyDegraded = false;
     let lastError: string | null = null;
+    let lastErrorIsCooldown = false;
 
-    const collect = async (label: string, fn: () => Promise<EvidenceSource | null>) => {
+    const collect = async (label: string, fn: () => Promise<PivotOutcome>) => {
       if (params.signal?.aborted) return;
+      attempted += 1;
       try {
-        const ev = await fn();
-        if (ev) {
-          if ((ev.data['provenance'] as TelemetryProvenance | undefined)?.degradedMode) {
-            anyDegraded = true;
+        const res = await fn();
+        if (res.degraded) {
+          anyDegraded = true;
+          if (res.error && (!lastError || (lastErrorIsCooldown && !res.isCooldown))) {
+            lastError = res.error;
+            lastErrorIsCooldown = Boolean(res.isCooldown);
           }
-          out.push(ev);
+        }
+        if (res.evidence) {
+          out.push(res.evidence);
         }
       } catch (err) {
         if (!isAbortError(err)) {
           anyDegraded = true;
-          lastError = err instanceof Error ? err.message : String(err);
-          this.logger.warn(`InfraPivot failed for ${label}: ${lastError}`);
+          const msg = err instanceof Error ? err.message : String(err);
+          const cooldown = err instanceof Error && err.name === 'RateLimitCooldownError';
+          if (!lastError || (lastErrorIsCooldown && !cooldown)) {
+            lastError = msg;
+            lastErrorIsCooldown = cooldown;
+          }
+          this.logger.warn(`InfraPivot failed for ${label}: ${msg}`);
         }
       }
     };
@@ -344,13 +380,15 @@ export class InfraPivotEvidenceAdapter implements EvidenceAdapter {
 
     if (params.signal?.aborted) {
       anyDegraded = true;
-      lastError = 'InfraPivot lookup timed out or aborted';
+      lastError = lastError ?? 'InfraPivot lookup timed out or aborted';
     }
-    this.health = {
-      degraded: anyDegraded,
-      lastError,
-      lastSuccessAt: out.length > 0 ? retrievedAt : this.health.lastSuccessAt,
-    };
+    if (attempted > 0 || params.signal?.aborted) {
+      this.health = {
+        degraded: anyDegraded,
+        lastError: anyDegraded ? (lastError ?? 'InfraPivot lookup degraded') : null,
+        lastSuccessAt: !anyDegraded || out.length > 0 ? retrievedAt : this.health.lastSuccessAt,
+      };
+    }
 
     return out;
   }
@@ -359,7 +397,7 @@ export class InfraPivotEvidenceAdapter implements EvidenceAdapter {
     domain: string,
     retrievedAt: string,
     signal?: AbortSignal,
-  ): Promise<EvidenceSource | null> {
+  ): Promise<PivotOutcome> {
     const registrableDomain = extractRegistrableDomain(domain);
     const crtUrl = new URL(CRTSH_URL);
     crtUrl.searchParams.set('q', domain);
@@ -403,18 +441,26 @@ export class InfraPivotEvidenceAdapter implements EvidenceAdapter {
         ? summarizeRdapRecord(rdapRes.value)
         : null;
 
+    const crtFailed = crtRes.status === 'rejected';
     const rdapNotFound = rdapRes.status === 'rejected' && isRdapNotFound(rdapRes.reason);
+    const rdapFailed = rdapRes.status === 'rejected' && !rdapNotFound;
+    const degradedMode = crtFailed || rdapFailed;
+    const { error, isCooldown } = selectPrimaryError([
+      { failed: crtFailed, reason: crtRes.status === 'rejected' ? crtRes.reason : null },
+      { failed: rdapFailed, reason: rdapRes.status === 'rejected' ? rdapRes.reason : null },
+    ]);
 
-    if (crtRes.status === 'rejected' && !isAbortError(crtRes.reason)) {
+    if (crtFailed && !isAbortError(crtRes.reason)) {
       this.logger.warn(`crt.sh pivot failed for ${domain}: ${crtRes.reason instanceof Error ? crtRes.reason.message : String(crtRes.reason)}`);
     }
-    if (rdapRes.status === 'rejected' && !rdapNotFound && !isAbortError(rdapRes.reason)) {
+    if (rdapFailed && !isAbortError(rdapRes.reason)) {
       this.logger.warn(`RDAP domain pivot failed for ${registrableDomain}: ${rdapRes.reason instanceof Error ? rdapRes.reason.message : String(rdapRes.reason)}`);
     }
 
-    if (!crtSummary && !rdapSummary) return null;
+    if (!crtSummary && !rdapSummary) {
+      return { evidence: null, degraded: degradedMode, error, isCooldown };
+    }
 
-    const degradedMode = crtRes.status === 'rejected' || (rdapRes.status === 'rejected' && !rdapNotFound);
     const refUrl = rdapSummary?.selfUrl ?? `https://crt.sh/?q=${encodeURIComponent(domain)}`;
     const excerptParts: string[] = [];
     if (rdapSummary) {
@@ -441,23 +487,28 @@ export class InfraPivotEvidenceAdapter implements EvidenceAdapter {
     };
 
     return {
-      source: `Infra Pivot (Domain): ${domain}`,
-      sourceType: 'network',
-      credibilityScore: 0.88,
-      url: refUrl,
-      data: {
-        domain,
-        registrableDomain,
-        crtsh: crtSummary,
-        rdap: rdapSummary,
-        rdapNotFound,
-        provenance,
+      evidence: {
+        source: `Infra Pivot (Domain): ${domain}`,
+        sourceType: 'network',
+        credibilityScore: 0.88,
+        url: refUrl,
+        data: {
+          domain,
+          registrableDomain,
+          crtsh: crtSummary,
+          rdap: rdapSummary,
+          rdapNotFound,
+          provenance,
+        },
+        excerpt: excerptParts.join('; '),
+        relevance: 0.85,
+        freshness: 0.9,
+        stance: 'neutral',
+        retrievedAt,
       },
-      excerpt: excerptParts.join('; '),
-      relevance: 0.85,
-      freshness: 0.9,
-      stance: 'neutral',
-      retrievedAt,
+      degraded: degradedMode,
+      error,
+      isCooldown,
     };
   }
 
@@ -465,7 +516,7 @@ export class InfraPivotEvidenceAdapter implements EvidenceAdapter {
     ip: string,
     retrievedAt: string,
     signal?: AbortSignal,
-  ): Promise<EvidenceSource | null> {
+  ): Promise<PivotOutcome> {
     const ripeUrl = `${RIPESTAT_BASE}/network-info/data.json?resource=${encodeURIComponent(ip)}&sourceapp=${SOURCE_APP}`;
     const rdapUrl = `${RDAP_BASE}/ip/${encodeURIComponent(ip)}`;
 
@@ -502,12 +553,27 @@ export class InfraPivotEvidenceAdapter implements EvidenceAdapter {
       rdapRes.status === 'fulfilled' && rdapRes.value && typeof rdapRes.value === 'object'
         ? summarizeRdapRecord(rdapRes.value)
         : null;
+
+    const ripeFailed = ripeRes.status === 'rejected';
     const rdapNotFound = rdapRes.status === 'rejected' && isRdapNotFound(rdapRes.reason);
+    const rdapFailed = rdapRes.status === 'rejected' && !rdapNotFound;
+    const degradedMode = ripeFailed || rdapFailed;
+    const { error, isCooldown } = selectPrimaryError([
+      { failed: ripeFailed, reason: ripeRes.status === 'rejected' ? ripeRes.reason : null },
+      { failed: rdapFailed, reason: rdapRes.status === 'rejected' ? rdapRes.reason : null },
+    ]);
 
-    if (!ripeData && !rdapSummary) return null;
+    if (ripeFailed && !isAbortError(ripeRes.reason)) {
+      this.logger.warn(`RIPEstat IP pivot failed for ${ip}: ${ripeRes.reason instanceof Error ? ripeRes.reason.message : String(ripeRes.reason)}`);
+    }
+    if (rdapFailed && !isAbortError(rdapRes.reason)) {
+      this.logger.warn(`RDAP IP pivot failed for ${ip}: ${rdapRes.reason instanceof Error ? rdapRes.reason.message : String(rdapRes.reason)}`);
+    }
 
-    const degradedMode =
-      ripeRes.status === 'rejected' || (rdapRes.status === 'rejected' && !rdapNotFound);
+    if (!ripeData && !rdapSummary) {
+      return { evidence: null, degraded: degradedMode, error, isCooldown };
+    }
+
     const refUrl = rdapSummary?.selfUrl ?? `https://stat.ripe.net/${encodeURIComponent(ip)}`;
     const excerptParts: string[] = [];
     if (ripeData?.prefix) {
@@ -534,22 +600,27 @@ export class InfraPivotEvidenceAdapter implements EvidenceAdapter {
     };
 
     return {
-      source: `Infra Pivot (IP): ${ip}`,
-      sourceType: 'network',
-      credibilityScore: 0.9,
-      url: refUrl,
-      data: {
-        ip,
-        ripestat: ripeData ?? null,
-        rdap: rdapSummary,
-        rdapNotFound,
-        provenance,
+      evidence: {
+        source: `Infra Pivot (IP): ${ip}`,
+        sourceType: 'network',
+        credibilityScore: 0.9,
+        url: refUrl,
+        data: {
+          ip,
+          ripestat: ripeData ?? null,
+          rdap: rdapSummary,
+          rdapNotFound,
+          provenance,
+        },
+        excerpt: excerptParts.join('; '),
+        relevance: 0.87,
+        freshness: 0.92,
+        stance: 'neutral',
+        retrievedAt,
       },
-      excerpt: excerptParts.join('; '),
-      relevance: 0.87,
-      freshness: 0.92,
-      stance: 'neutral',
-      retrievedAt,
+      degraded: degradedMode,
+      error,
+      isCooldown,
     };
   }
 
@@ -557,7 +628,7 @@ export class InfraPivotEvidenceAdapter implements EvidenceAdapter {
     asn: string,
     retrievedAt: string,
     signal?: AbortSignal,
-  ): Promise<EvidenceSource | null> {
+  ): Promise<PivotOutcome> {
     const ripeUrl = `${RIPESTAT_BASE}/as-overview/data.json?resource=AS${encodeURIComponent(asn)}&sourceapp=${SOURCE_APP}`;
     const rdapUrl = `${RDAP_BASE}/autnum/${encodeURIComponent(asn)}`;
 
@@ -593,12 +664,27 @@ export class InfraPivotEvidenceAdapter implements EvidenceAdapter {
       rdapRes.status === 'fulfilled' && rdapRes.value && typeof rdapRes.value === 'object'
         ? summarizeRdapRecord(rdapRes.value)
         : null;
+
+    const ripeFailed = ripeRes.status === 'rejected';
     const rdapNotFound = rdapRes.status === 'rejected' && isRdapNotFound(rdapRes.reason);
+    const rdapFailed = rdapRes.status === 'rejected' && !rdapNotFound;
+    const degradedMode = ripeFailed || rdapFailed;
+    const { error, isCooldown } = selectPrimaryError([
+      { failed: ripeFailed, reason: ripeRes.status === 'rejected' ? ripeRes.reason : null },
+      { failed: rdapFailed, reason: rdapRes.status === 'rejected' ? rdapRes.reason : null },
+    ]);
 
-    if (!ripeData && !rdapSummary) return null;
+    if (ripeFailed && !isAbortError(ripeRes.reason)) {
+      this.logger.warn(`RIPEstat ASN pivot failed for AS${asn}: ${ripeRes.reason instanceof Error ? ripeRes.reason.message : String(ripeRes.reason)}`);
+    }
+    if (rdapFailed && !isAbortError(rdapRes.reason)) {
+      this.logger.warn(`RDAP ASN pivot failed for AS${asn}: ${rdapRes.reason instanceof Error ? rdapRes.reason.message : String(rdapRes.reason)}`);
+    }
 
-    const degradedMode =
-      ripeRes.status === 'rejected' || (rdapRes.status === 'rejected' && !rdapNotFound);
+    if (!ripeData && !rdapSummary) {
+      return { evidence: null, degraded: degradedMode, error, isCooldown };
+    }
+
     const refUrl = rdapSummary?.selfUrl ?? `https://stat.ripe.net/AS${asn}`;
     const excerptParts: string[] = [];
     if (ripeData?.holder) {
@@ -622,22 +708,27 @@ export class InfraPivotEvidenceAdapter implements EvidenceAdapter {
     };
 
     return {
-      source: `Infra Pivot (ASN): AS${asn}`,
-      sourceType: 'network',
-      credibilityScore: 0.9,
-      url: refUrl,
-      data: {
-        asn: `AS${asn}`,
-        ripestat: ripeData ?? null,
-        rdap: rdapSummary,
-        rdapNotFound,
-        provenance,
+      evidence: {
+        source: `Infra Pivot (ASN): AS${asn}`,
+        sourceType: 'network',
+        credibilityScore: 0.9,
+        url: refUrl,
+        data: {
+          asn: `AS${asn}`,
+          ripestat: ripeData ?? null,
+          rdap: rdapSummary,
+          rdapNotFound,
+          provenance,
+        },
+        excerpt: excerptParts.join('; '),
+        relevance: 0.88,
+        freshness: 0.92,
+        stance: 'neutral',
+        retrievedAt,
       },
-      excerpt: excerptParts.join('; '),
-      relevance: 0.88,
-      freshness: 0.92,
-      stance: 'neutral',
-      retrievedAt,
+      degraded: degradedMode,
+      error,
+      isCooldown,
     };
   }
 }
