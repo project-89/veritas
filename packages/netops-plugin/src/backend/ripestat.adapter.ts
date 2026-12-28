@@ -560,7 +560,10 @@ export class RipeStatEvidenceAdapter implements EvidenceAdapter {
         };
       }
 
-      const holder = overview?.holder?.trim() || 'Unknown holder';
+      const holder =
+        typeof overview?.holder === 'string' && overview.holder.trim()
+          ? overview.holder.trim()
+          : 'Unknown holder';
       const announced = overview?.announced;
       const degradedMode = overviewFailed || countsFailed;
       const prefixClause =
@@ -634,11 +637,20 @@ export class RipeStatEvidenceAdapter implements EvidenceAdapter {
         validate: (p) => assertRipeStatOk(p, `network-info:${ip}`),
       });
       const data = payload.data;
-      if (!data || (!data.prefix && (!data.asns || data.asns.length === 0))) {
+      const prefix =
+        typeof data?.prefix === 'string' && data.prefix.trim().length > 0
+          ? data.prefix.trim()
+          : null;
+      const asns = Array.isArray(data?.asns)
+        ? data.asns
+            .map((a) => (typeof a === 'string' || typeof a === 'number' ? String(a).trim() : ''))
+            .filter((a) => a.length > 0)
+            .slice(0, 10)
+        : [];
+      if (!prefix && asns.length === 0) {
         return { evidence: null, degraded: false, error: null };
       }
 
-      const asns = Array.isArray(data.asns) ? data.asns.slice(0, 10) : [];
       const provenance: TelemetryProvenance = {
         sourceTier: 'tier-1',
         observationType: 'sensor',
@@ -657,11 +669,11 @@ export class RipeStatEvidenceAdapter implements EvidenceAdapter {
           url: `https://stat.ripe.net/${encodeURIComponent(ip)}`,
           data: {
             ip,
-            prefix: data.prefix ?? null,
+            prefix,
             originAsns: asns,
             provenance,
           },
-          excerpt: `IP ${ip} maps to routed prefix ${data.prefix ?? 'unknown'} originated by ${asns.length > 0 ? asns.map((a) => `AS${a}`).join(', ') : 'no visible ASN'}.`,
+          excerpt: `IP ${ip} maps to routed prefix ${prefix ?? 'unknown'} originated by ${asns.length > 0 ? asns.map((a) => `AS${a}`).join(', ') : 'no visible ASN'}.`,
           relevance: 0.88,
           freshness: 0.95,
           stance: 'neutral',

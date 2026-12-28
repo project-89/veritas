@@ -198,13 +198,20 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
       expect(extractMentionedCountryCodes('An Iran-wide internet shutdown is ongoing')).toEqual(['IR']);
       expect(extractMentionedCountryCodes("'Iran is under internet blackout'")).toEqual(['IR']);
       expect(extractMentionedCountryCodes('Outage reported in UAE')).toEqual(['AE']);
+      expect(extractMentionedCountryCodes('Iran-Iraq internet outage')).toEqual(
+        expect.arrayContaining(['IR', 'IQ']),
+      );
+      expect(extractMentionedCountryCodes('Iran-Iraq internet outage')).toHaveLength(2);
+      expect(extractMentionedCountryCodes('U.S. Virgin Islands internet outage')).toEqual(['VI']);
+      expect(extractMentionedCountryCodes('Guinea-Bissau internet outage')).toEqual(['GW']);
+      expect(extractMentionedCountryCodes('Timor-Leste internet outage')).toEqual(['TL']);
       expect(resolveCountryCentroid('T\u00fcrkiye')?.code).toBe('TR');
       expect(resolveCountryCentroid('UAE')?.code).toBe('AE');
       for (const cc of ['AQ', 'BV', 'GS', 'HM', 'SJ', 'TF', 'UM']) {
         expect(resolveCountryCentroid(cc)).not.toBeNull();
       }
 
-      // Linear-time host candidate extraction on adversarial dot-separated, URL, and oversized entity inputs.
+      // Linear-time host candidate, quote, NFKD expansion, backtick, colon, and oversized entity extraction.
       const advStart = Date.now();
       const advTargets = extractNetOpsTargets(`${'a.'.repeat(16_000)}com`, []);
       expect(extractNetOpsTargets('x'.repeat(50_000), []).domains).toEqual([]);
@@ -212,9 +219,38 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
       expect(extractNetOpsTargets(`a${'.'.repeat(40_000)}com`, []).domains).toEqual([]);
       expect(extractNetOpsTargets(`http://a${'.'.repeat(65_000)}a`, []).domains).toEqual([]);
       expect(extractNetOpsTargets('check', [`x/a${'.'.repeat(150_000)}a`]).domains).toEqual([]);
+      expect(extractNetOpsTargets(`a${"'".repeat(65_000)}b`, []).countryCodes).toEqual([]);
+      expect(extractMentionedCountryCodes(`a${'\u2057'.repeat(65_000)}b`)).toEqual([]);
+      expect(extractMentionedCountryCodes(`a${'`'.repeat(65_000)}b`)).toEqual([]);
+      expect(extractNetOpsTargets(`a${':'.repeat(65_000)}b`, []).ips).toEqual([]);
       expect(Date.now() - advStart).toBeLessThan(100);
       expect(advTargets.domains).toEqual([]);
       expect(extractNetOpsTargets('Report from bbc.co.uk about outages', []).countryCodes).toEqual([]);
+
+      // Entity truncation & cap guards must never manufacture partial targets or exceed bounds.
+      expect(extractNetOpsTargets('check', [`${'x'.repeat(500)}/example.com.au`]).domains).toEqual([]);
+      expect(extractNetOpsTargets('check', [`${'x'.repeat(504)}/AS12345678`]).asns).toEqual([]);
+      expect(extractNetOpsTargets('check', [`https://example.com/${'a'.repeat(2100)}`]).domains).toEqual([]);
+      expect(extractNetOpsTargets(`${' '.repeat(65_526)}example.com.au`, []).domains).toEqual([]);
+      expect(extractNetOpsTargets(`${'a '.repeat(33_000)}example.com`, []).domains).toEqual([]);
+      expect(extractNetOpsTargets('check', [...Array(100).fill('noise'), 'example.com']).domains).toEqual([]);
+      expect(extractNetOpsTargets('check', [...Array(99).fill('noise'), 'example.com']).domains).toEqual(['example.com']);
+      expect(extractNetOpsTargets('check', [`${'x'.repeat(513)} Iran`]).countryCodes).toEqual([]);
+
+      // Free-text IPv6 extraction (bare, bracketed+port, URL, trailing dot) and masking of non-public IPv6 / timestamps.
+      expect(extractNetOpsTargets('An outage affected 2606:4700:4700::1111', []).ips).toEqual([
+        '2606:4700:4700::1111',
+      ]);
+      expect(extractNetOpsTargets('Check [2606:4700:4700::1111]:443 now', []).ips).toEqual([
+        '2606:4700:4700::1111',
+      ]);
+      expect(extractNetOpsTargets('Status at https://[2606:4700:4700::1111]/status', []).ips).toEqual([
+        '2606:4700:4700::1111',
+      ]);
+      expect(extractNetOpsTargets('Reached 2606:4700:4700::1111.', []).ips).toEqual([
+        '2606:4700:4700::1111',
+      ]);
+      expect(extractNetOpsTargets('Ignore ::ffff:1.1.1.1 and 2001:db8::1.1.1.1 at 12:34:56', []).ips).toEqual([]);
 
       expect(() => assertSafeHttpsUrl('http://rdap.org/ip/1.1.1.1')).toThrow(/HTTPS/);
       expect(() => assertSafeHttpsUrl('https://127.0.0.1/secret')).toThrow(/IPv4/);
@@ -1242,6 +1278,217 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
       expect(timeoutAsnCalls).toBe(2);
       expect(singleTimeoutSignals.map((s) => s.metadata['countryCode'])).toEqual(['DE']);
       expect(singleTimeoutAdapter.getHealth().degraded).toBe(true);
+
+      // Invalid/empty IODA attrs ({ country: '' } / { cc: 'ZZ' }) must fall through to RIPEstat enrichment.
+      for (const badAttrs of [{ country: '' }, { cc: 'ZZ' }]) {
+        const attrFallbackAdapter = new IodaSignalAdapter({
+          http: new NetOpsHttpClient({
+            rateLimiter: fastLimiter(),
+            fetchFn: jest.fn(async (url: string | URL | Request) => {
+              const u = new URL(String(url));
+              if (u.hostname === 'stat.ripe.net') {
+                return jsonResponse({
+                  status: 'ok',
+                  status_code: 200,
+                  data: { located_resources: [{ resource: '61001', location: 'CA' }] },
+                });
+              }
+              if (u.searchParams.get('entityType') === 'country') return jsonResponse({ data: [] });
+              return jsonResponse({
+                data: [
+                  {
+                    datasource: 'bgp',
+                    entity: { code: '61001', name: 'AS61001', type: 'asn', attrs: badAttrs },
+                    time: 1798351000,
+                    level: 'critical',
+                    value: 10,
+                    historyValue: 100,
+                  },
+                ],
+              });
+            }) as unknown as typeof fetch,
+          }),
+        });
+        const attrOut = await attrFallbackAdapter.fetchSignals({
+          keywords: [],
+          startDate: '2026-12-28T00:00:00Z',
+          endDate: '2026-12-28T05:40:00Z',
+        });
+        expect(attrOut).toHaveLength(1);
+        expect(attrOut[0]?.metadata['countryCode']).toBe('CA');
+        expect(attrFallbackAdapter.getHealth().unlocatedCount).toBe(0);
+        expect(attrFallbackAdapter.getHealth().degraded).toBe(false);
+      }
+
+      // Official RIR regional codes EU and AP stay healthy and use the 1h negative cache.
+      const regionalCalls: string[] = [];
+      const regionalAdapter = new IodaSignalAdapter({
+        http: new NetOpsHttpClient({
+          rateLimiter: fastLimiter(),
+          fetchFn: jest.fn(async (url: string | URL | Request) => {
+            const u = new URL(String(url));
+            if (u.hostname === 'stat.ripe.net') {
+              const asnNum = (u.searchParams.get('resource') ?? '').replace(/^AS/i, '');
+              regionalCalls.push(asnNum);
+              const loc = asnNum === '248' ? 'EU' : 'AP';
+              return jsonResponse({
+                status: 'ok',
+                status_code: 200,
+                data: { located_resources: [{ resource: asnNum, location: loc }] },
+              });
+            }
+            if (u.searchParams.get('entityType') === 'country') return jsonResponse({ data: [] });
+            return jsonResponse({
+              data: ['248', '136209'].map((code) => ({
+                datasource: 'bgp',
+                entity: { code, name: `AS${code}`, type: 'asn', attrs: {} },
+                time: 1798351000,
+                level: 'critical',
+                value: 10,
+                historyValue: 100,
+              })),
+            });
+          }) as unknown as typeof fetch,
+        }),
+      });
+      for (let i = 0; i < 4; i++) {
+        const regOut = await regionalAdapter.fetchSignals({
+          keywords: [],
+          startDate: '2026-12-28T00:00:00Z',
+          endDate: '2026-12-28T05:40:00Z',
+        });
+        expect(regOut).toEqual([]);
+        expect(regionalAdapter.getHealth().degraded).toBe(false);
+        expect(regionalAdapter.getHealth().unlocatedCount).toBe(2);
+      }
+      expect(regionalCalls.sort()).toEqual(['136209', '248']);
+
+      // Already-cached background backfill batch must never permanently lock backfillInFlight.
+      let cachedBatchPoll = 0;
+      let syncLockNow = Date.parse('2026-12-28T05:40:00.000Z');
+      let syncLockAdapter!: IodaSignalAdapter;
+      syncLockAdapter = new IodaSignalAdapter({
+        maxAsnLookups: 1,
+        backgroundBackfill: true,
+        nowFn: () => syncLockNow,
+        http: new NetOpsHttpClient({
+          nowFn: () => syncLockNow,
+          rateLimiter: fastLimiter(),
+          fetchFn: jest.fn(async (url: string | URL | Request) => {
+            const u = new URL(String(url));
+            if (u.hostname === 'stat.ripe.net') {
+              const asnNum = (u.searchParams.get('resource') ?? '').replace(/^AS/i, '');
+              if (asnNum === '64001') {
+                // Simulate an overlapping backfill resolving 64002 before Poll 1 launches its own backfill.
+                (
+                  syncLockAdapter as unknown as {
+                    rememberAsnCountry: (asn: string, cc: string | null, ms: number) => void;
+                  }
+                ).rememberAsnCountry('64002', 'DE', syncLockNow);
+              }
+              return jsonResponse({
+                status: 'ok',
+                status_code: 200,
+                data: { located_resources: [{ resource: asnNum, location: 'DE' }] },
+              });
+            }
+            if (u.searchParams.get('entityType') === 'country') return jsonResponse({ data: [] });
+            const list = cachedBatchPoll === 0 ? ['64001', '64002'] : ['64001', '64003', '64004'];
+            return jsonResponse({
+              data: list.map((code) => ({
+                datasource: 'bgp',
+                entity: { code, name: `AS${code}`, type: 'asn', attrs: {} },
+                time: 1798351000,
+                level: 'critical',
+                value: 10,
+                historyValue: 100,
+              })),
+            });
+          }) as unknown as typeof fetch,
+        }),
+      });
+      await syncLockAdapter.fetchSignals({
+        keywords: [],
+        startDate: '2026-12-28T00:00:00Z',
+        endDate: '2026-12-28T05:40:00Z',
+      });
+      await new Promise((resolve) => setTimeout(resolve, 30));
+      expect(syncLockAdapter.getHealth().backfillPending).toBe(false);
+      cachedBatchPoll = 1;
+      syncLockNow += 10 * 60 * 1000;
+      await syncLockAdapter.fetchSignals({
+        keywords: [],
+        startDate: '2026-12-28T00:10:00Z',
+        endDate: '2026-12-28T05:50:00Z',
+      });
+      await new Promise((resolve) => setTimeout(resolve, 40));
+      syncLockNow += 10 * 60 * 1000;
+      const syncLockFinal = await syncLockAdapter.fetchSignals({
+        keywords: [],
+        startDate: '2026-12-28T00:20:00Z',
+        endDate: '2026-12-28T06:00:00Z',
+      });
+      syncLockAdapter.stopBackgroundBackfill();
+      expect(syncLockAdapter.getHealth().backfillPending).toBe(false);
+      expect(syncLockFinal.map((s) => s.metadata['asn']).sort()).toEqual(['64001', '64003', '64004']);
+
+      // Background backfill failure must call markAsnFailed so fresh ASNs take precedence on next poll.
+      const bgDeprioCalls: string[] = [];
+      let bgDeprioPoll = 0;
+      let bgDeprioNow = Date.parse('2026-12-28T05:40:00.000Z');
+      const bgDeprioAdapter = new IodaSignalAdapter({
+        maxAsnLookups: 1,
+        backgroundBackfill: true,
+        nowFn: () => bgDeprioNow,
+        http: new NetOpsHttpClient({
+          nowFn: () => bgDeprioNow,
+          rateLimiter: fastLimiter(),
+          fetchFn: jest.fn(async (url: string | URL | Request) => {
+            const u = new URL(String(url));
+            if (u.hostname === 'stat.ripe.net') {
+              const asnNum = (u.searchParams.get('resource') ?? '').replace(/^AS/i, '');
+              bgDeprioCalls.push(asnNum);
+              if (asnNum === '63002') {
+                return jsonResponse({ status: 'error', status_code: 500, data: {} });
+              }
+              return jsonResponse({
+                status: 'ok',
+                status_code: 200,
+                data: { located_resources: [{ resource: asnNum, location: 'DE' }] },
+              });
+            }
+            if (u.searchParams.get('entityType') === 'country') return jsonResponse({ data: [] });
+            const list = bgDeprioPoll === 0 ? ['63001', '63002'] : ['63002', '63003'];
+            return jsonResponse({
+              data: list.map((code) => ({
+                datasource: 'bgp',
+                entity: { code, name: `AS${code}`, type: 'asn', attrs: {} },
+                time: 1798351000,
+                level: 'critical',
+                value: 10,
+                historyValue: 100,
+              })),
+            });
+          }) as unknown as typeof fetch,
+        }),
+      });
+      await bgDeprioAdapter.fetchSignals({
+        keywords: [],
+        startDate: '2026-12-28T00:00:00Z',
+        endDate: '2026-12-28T05:40:00Z',
+      });
+      await new Promise((resolve) => setTimeout(resolve, 40));
+      bgDeprioPoll = 1;
+      bgDeprioNow += 10 * 60 * 1000;
+      const bgDeprioSecond = await bgDeprioAdapter.fetchSignals({
+        keywords: [],
+        startDate: '2026-12-28T00:10:00Z',
+        endDate: '2026-12-28T05:50:00Z',
+      });
+      await new Promise((resolve) => setTimeout(resolve, 40));
+      bgDeprioAdapter.stopBackgroundBackfill();
+      expect(bgDeprioCalls.slice(0, 3)).toEqual(['63001', '63002', '63003']);
+      expect(bgDeprioSecond.map((s) => s.metadata['asn'])).toEqual(['63003']);
     });
   });
 
@@ -1838,6 +2085,144 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
       expect(err404Res[0]?.data['rdap']).toBeNull();
       expect(err404Res[0]?.data['rdapNotFound']).toBe(true);
       expect(err404Rdap.getHealth().degraded).toBe(false);
+
+      // Placeholder/empty RDAP objects ({ links: [null] }, { events: [{}] }, { nameservers: [{}] }, { objectClassName: 'autnum' })
+      // fail validation before caching, emit no placeholder evidence, and degrade health.
+      for (const placeholderRdap of [
+        { links: [null] },
+        { events: [{}] },
+        { nameservers: [{}] },
+        { objectClassName: 'autnum' },
+      ]) {
+        let rdapCalls = 0;
+        const placeholderAdapter = new InfraPivotEvidenceAdapter({
+          nowFn: () => Date.parse(fixedNow),
+          http: new NetOpsHttpClient({
+            rateLimiter: fastLimiter(),
+            fetchFn: jest.fn(async (url: string | URL | Request) => {
+              if (String(url).includes('rdap.org')) {
+                rdapCalls += 1;
+                return jsonResponse(placeholderRdap);
+              }
+              return jsonResponse({ status: 'ok', status_code: 200, data: {} });
+            }) as unknown as typeof fetch,
+          }),
+        });
+        expect(await placeholderAdapter.fetchEvidence({ claim: 'Check AS61001', entities: [] })).toEqual([]);
+        expect(placeholderAdapter.getHealth().degraded).toBe(true);
+        await placeholderAdapter.fetchEvidence({ claim: 'Check AS61001', entities: [] });
+        expect(rdapCalls).toBe(2);
+      }
+
+      // Malformed RIPEstat field types (non-array asns, non-string holder) must not discard valid RDAP evidence or throw.
+      const malformedRipePivot = new InfraPivotEvidenceAdapter({
+        nowFn: () => Date.parse(fixedNow),
+        http: new NetOpsHttpClient({
+          rateLimiter: fastLimiter(),
+          fetchFn: jest.fn(async (url: string | URL | Request) => {
+            const s = String(url);
+            if (s.includes('network-info')) {
+              return jsonResponse({ status: 'ok', status_code: 200, data: { prefix: '1.1.1.0/24', asns: '13335' } });
+            }
+            if (s.includes('as-overview')) {
+              return jsonResponse({ status: 'ok', status_code: 200, data: { holder: 5, announced: true } });
+            }
+            if (s.includes('rdap.org/ip/')) {
+              return jsonResponse({ objectClassName: 'ip network', name: 'APNIC-LABS', handle: 'NET-1-1-1-0-1' });
+            }
+            return jsonResponse({ objectClassName: 'autnum', name: 'CLOUDFLARENET', handle: 'AS13335' });
+          }) as unknown as typeof fetch,
+        }),
+      });
+      const malformedPivotOut = await malformedRipePivot.fetchEvidence({
+        claim: 'Check 1.1.1.1 and AS13335',
+        entities: [],
+      });
+      expect(malformedPivotOut).toHaveLength(2);
+      expect(malformedPivotOut.find((e) => e.source === 'Infra Pivot (IP): 1.1.1.1')?.excerpt).toContain('RDAP: APNIC-LABS');
+      expect(malformedPivotOut.find((e) => e.source === 'Infra Pivot (ASN): AS13335')?.excerpt).toContain('RDAP: CLOUDFLARENET');
+      expect(malformedRipePivot.getHealth().degraded).toBe(false);
+
+      const malformedRipeEv = new RipeStatEvidenceAdapter({
+        nowFn: () => Date.parse(fixedNow),
+        http: new NetOpsHttpClient({
+          rateLimiter: fastLimiter(),
+          fetchFn: jest.fn(async (url: string | URL | Request) => {
+            const s = String(url);
+            if (s.includes('network-info')) {
+              return jsonResponse({ status: 'ok', status_code: 200, data: { prefix: '1.1.1.0/24', asns: '13335' } });
+            }
+            if (s.includes('as-overview')) {
+              return jsonResponse({ status: 'ok', status_code: 200, data: { holder: 5, announced: true } });
+            }
+            return jsonResponse({ status: 'ok', status_code: 200, data: { counts: { v4: { originating: 1 } } } });
+          }) as unknown as typeof fetch,
+        }),
+      });
+      const malformedRipeOut = await malformedRipeEv.fetchEvidence({
+        claim: 'Check 1.1.1.1 and AS13335',
+        entities: [],
+      });
+      expect(malformedRipeOut).toHaveLength(2);
+      expect(malformedRipeOut.find((e) => e.source === 'RIPEstat: AS13335')?.excerpt).toContain('Unknown holder');
+
+      // IPv6-only claim reaches both NetOps evidence adapters, and RDAP preserves literal colons per RFC 9082.
+      const ipv6Claim = 'An outage affected 2606:4700:4700::1111';
+      const ipv6Urls: string[] = [];
+      const ipv6Http = new NetOpsHttpClient({
+        rateLimiter: fastLimiter(),
+        fetchFn: jest.fn(async (url: string | URL | Request) => {
+          const s = String(url);
+          ipv6Urls.push(s);
+          if (s.includes('network-info')) {
+            return jsonResponse({
+              status: 'ok',
+              status_code: 200,
+              data: { prefix: '2606:4700::/32', asns: ['13335'] },
+            });
+          }
+          if (s.includes('rdap.org/ip/')) {
+            return jsonResponse({
+              objectClassName: 'ip network',
+              name: 'CLOUDFLARENET',
+              startAddress: '2606:4700::',
+              endAddress: '2606:4700:ffff:ffff:ffff:ffff:ffff:ffff',
+            });
+          }
+          return jsonResponse({}, 404);
+        }) as unknown as typeof fetch,
+      });
+      const ipv6Ripe = new RipeStatEvidenceAdapter({ http: ipv6Http, nowFn: () => Date.parse(fixedNow) });
+      const ipv6Pivot = new InfraPivotEvidenceAdapter({ http: ipv6Http, nowFn: () => Date.parse(fixedNow) });
+      expect(ipv6Ripe.canVerify(ipv6Claim, [])).toBe(true);
+      expect(ipv6Pivot.canVerify(ipv6Claim, [])).toBe(true);
+      const ipv6Verifier = new ClaimVerificationService(
+        { get: () => undefined } as unknown as ConfigService,
+        undefined,
+        undefined,
+        [ipv6Ripe, ipv6Pivot],
+      );
+      jest.spyOn(ipv6Verifier, 'searchWikipedia').mockResolvedValue([]);
+      jest.spyOn(ipv6Verifier, 'searchGdelt').mockResolvedValue([]);
+      const ipv6Res = await ipv6Verifier.verifySingleClaim({
+        claim: ipv6Claim,
+        type: 'factual',
+        verifiability: 'verifiable',
+        sources: [],
+        firstSeen: fixedNow,
+        frequency: 1,
+      });
+      expect(ipv6Res.sourcesChecked).toEqual(
+        expect.arrayContaining([ipv6Ripe.name, ipv6Pivot.name]),
+      );
+      expect(ipv6Res.evidenceSources?.map((e) => e.source)).toEqual(
+        expect.arrayContaining([
+          'RIPEstat: 2606:4700:4700::1111',
+          'Infra Pivot (IP): 2606:4700:4700::1111',
+        ]),
+      );
+      expect(ipv6Urls).toContain('https://rdap.org/ip/2606:4700:4700::1111');
+      expect(ipv6Urls.some((u) => u.includes('rdap.org/ip/') && /%3a/i.test(u))).toBe(false);
 
       // buildNetOpsCapabilities surfaces degraded evidence-adapter health.
       const ripeHealthSpy = jest

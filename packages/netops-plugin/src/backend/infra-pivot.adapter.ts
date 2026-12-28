@@ -133,6 +133,22 @@ function trimTrailingDots(value: string): string {
   return end === value.length ? value : value.slice(0, end);
 }
 
+function hasUsableRdapContent(summary: RdapSummary): boolean {
+  return Boolean(
+    summary.handle ||
+      summary.name ||
+      summary.country ||
+      summary.range ||
+      summary.registrarOrOrg ||
+      summary.status.length > 0 ||
+      summary.nameservers.length > 0 ||
+      summary.registeredAt ||
+      summary.lastChangedAt ||
+      summary.expiresAt ||
+      summary.selfUrl,
+  );
+}
+
 function validateRdapRecord(payload: unknown): void {
   if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
     throw new NetOpsHttpError('RDAP returned non-object JSON payload', 200, 'rdap');
@@ -141,22 +157,8 @@ function validateRdapRecord(payload: unknown): void {
   if (typeof r['errorCode'] === 'number') {
     throw new NetOpsHttpError(`RDAP returned errorCode ${r['errorCode']}`, r['errorCode'], 'rdap');
   }
-  const hasNonEmptyString = (key: string) =>
-    typeof r[key] === 'string' && (r[key] as string).trim().length > 0;
-  const hasNonEmptyArray = (key: string) => Array.isArray(r[key]) && (r[key] as unknown[]).length > 0;
-  const hasIdentity =
-    hasNonEmptyString('objectClassName') ||
-    hasNonEmptyString('handle') ||
-    hasNonEmptyString('ldhName') ||
-    hasNonEmptyString('name') ||
-    hasNonEmptyString('startAddress') ||
-    hasNonEmptyString('endAddress') ||
-    typeof r['startAutnum'] === 'number' ||
-    hasNonEmptyArray('entities') ||
-    hasNonEmptyArray('events') ||
-    hasNonEmptyArray('nameservers') ||
-    hasNonEmptyArray('links');
-  if (!hasIdentity) {
+  const summary = summarizeRdapRecord(r as RdapRecord);
+  if (!hasUsableRdapContent(summary)) {
     throw new NetOpsHttpError('RDAP returned empty or unrecognized JSON payload', 200, 'rdap');
   }
 }
@@ -267,9 +269,19 @@ export function summarizeRdapRecord(record: RdapRecord): RdapSummary {
   };
 
   let range: string | null = null;
-  if (record.startAddress && record.endAddress) {
-    range = `${record.startAddress} - ${record.endAddress}`;
-  } else if (typeof record.startAutnum === 'number' && typeof record.endAutnum === 'number') {
+  if (
+    typeof record.startAddress === 'string' &&
+    record.startAddress.trim().length > 0 &&
+    typeof record.endAddress === 'string' &&
+    record.endAddress.trim().length > 0
+  ) {
+    range = `${record.startAddress.trim()} - ${record.endAddress.trim()}`;
+  } else if (
+    typeof record.startAutnum === 'number' &&
+    Number.isFinite(record.startAutnum) &&
+    typeof record.endAutnum === 'number' &&
+    Number.isFinite(record.endAutnum)
+  ) {
     range = `AS${record.startAutnum} - AS${record.endAutnum}`;
   }
 
@@ -280,23 +292,34 @@ export function summarizeRdapRecord(record: RdapRecord): RdapSummary {
     : null;
 
   return {
-    objectClassName: typeof record.objectClassName === 'string' ? record.objectClassName : null,
-    handle: typeof record.handle === 'string' ? record.handle : null,
+    objectClassName:
+      typeof record.objectClassName === 'string' && record.objectClassName.trim()
+        ? record.objectClassName.trim()
+        : null,
+    handle:
+      typeof record.handle === 'string' && record.handle.trim() ? record.handle.trim() : null,
     name:
       (typeof record.ldhName === 'string' && record.ldhName.trim()) ||
       (typeof record.name === 'string' && record.name.trim()) ||
       null,
-    country: typeof record.country === 'string' ? record.country.trim().toUpperCase() : null,
+    country:
+      typeof record.country === 'string' && record.country.trim()
+        ? record.country.trim().toUpperCase()
+        : null,
     range,
     registrarOrOrg: findEntityNameByRole(record.entities, ['registrar', 'registrant', 'administrative']),
     status: Array.isArray(record.status)
-      ? record.status.filter((s): s is string => typeof s === 'string').slice(0, 10)
+      ? record.status
+          .filter((s): s is string => typeof s === 'string' && s.trim().length > 0)
+          .map((s) => s.trim())
+          .slice(0, 10)
       : [],
     nameservers: Array.isArray(record.nameservers)
       ? record.nameservers
           .filter((n): n is { ldhName?: string } => Boolean(n && typeof n === 'object'))
           .map((n) => n.ldhName)
-          .filter((n): n is string => typeof n === 'string' && n.length > 0)
+          .filter((n): n is string => typeof n === 'string' && n.trim().length > 0)
+          .map((n) => n.trim())
           .slice(0, 10)
       : [],
     registeredAt: getEventDate('registration'),
@@ -558,7 +581,8 @@ export class InfraPivotEvidenceAdapter implements EvidenceAdapter {
     signal?: AbortSignal,
   ): Promise<PivotOutcome> {
     const ripeUrl = `${RIPESTAT_BASE}/network-info/data.json?resource=${encodeURIComponent(ip)}&sourceapp=${SOURCE_APP}`;
-    const rdapUrl = `${RDAP_BASE}/ip/${encodeURIComponent(ip)}`;
+    // Preserve literal colons in IPv6 RDAP paths per RFC 9082 §3.1.1 (rdap.org rejects %3A with HTTP 400).
+    const rdapUrl = `${RDAP_BASE}/ip/${encodeURIComponent(ip).replace(/%3A/gi, ':')}`;
 
     const [ripeRes, rdapRes] = await Promise.allSettled([
       this.http.getJson<RipeStatEnvelope<RipeStatNetworkInfoData>>({
@@ -584,11 +608,19 @@ export class InfraPivotEvidenceAdapter implements EvidenceAdapter {
       ripeRes.status === 'fulfilled' && isRipeStatOk(ripeRes.value)
         ? ripeRes.value.data
         : undefined;
+    const ripePrefix =
+      typeof rawRipeData?.prefix === 'string' && rawRipeData.prefix.trim().length > 0
+        ? rawRipeData.prefix.trim()
+        : null;
+    const ripeAsns = Array.isArray(rawRipeData?.asns)
+      ? rawRipeData.asns
+          .map((a) => (typeof a === 'string' || typeof a === 'number' ? String(a).trim() : ''))
+          .filter((a) => a.length > 0)
+          .slice(0, 10)
+      : [];
     const ripeData =
-      rawRipeData &&
-      (Boolean(rawRipeData.prefix) ||
-        (Array.isArray(rawRipeData.asns) && rawRipeData.asns.length > 0))
-        ? rawRipeData
+      ripePrefix || ripeAsns.length > 0
+        ? { ...rawRipeData, prefix: ripePrefix ?? undefined, asns: ripeAsns }
         : undefined;
     const rdapSummary =
       rdapRes.status === 'fulfilled' && rdapRes.value && typeof rdapRes.value === 'object'
@@ -619,7 +651,7 @@ export class InfraPivotEvidenceAdapter implements EvidenceAdapter {
     const excerptParts: string[] = [];
     if (ripeData) {
       excerptParts.push(
-        `RIPEstat: prefix ${ripeData.prefix ?? 'unknown'}, ASNs ${ripeData.asns?.map((a) => `AS${a}`).join(', ') || 'none'}`,
+        `RIPEstat: prefix ${ripePrefix ?? 'unknown'}, ASNs ${ripeAsns.length > 0 ? ripeAsns.map((a) => `AS${a}`).join(', ') : 'none'}`,
       );
     }
     if (rdapSummary) {
@@ -700,10 +732,15 @@ export class InfraPivotEvidenceAdapter implements EvidenceAdapter {
       ripeRes.status === 'fulfilled' && isRipeStatOk(ripeRes.value)
         ? ripeRes.value.data
         : undefined;
+    const ripeHolder =
+      typeof rawRipeData?.holder === 'string' && rawRipeData.holder.trim().length > 0
+        ? rawRipeData.holder.trim()
+        : null;
+    const ripeAnnounced =
+      typeof rawRipeData?.announced === 'boolean' ? rawRipeData.announced : undefined;
     const ripeData =
-      rawRipeData &&
-      (Boolean(rawRipeData.holder) || typeof rawRipeData.announced === 'boolean')
-        ? rawRipeData
+      ripeHolder !== null || ripeAnnounced !== undefined
+        ? { ...rawRipeData, holder: ripeHolder ?? '', announced: ripeAnnounced }
         : undefined;
     const rdapSummary =
       rdapRes.status === 'fulfilled' && rdapRes.value && typeof rdapRes.value === 'object'
@@ -734,7 +771,7 @@ export class InfraPivotEvidenceAdapter implements EvidenceAdapter {
     const excerptParts: string[] = [];
     if (ripeData) {
       excerptParts.push(
-        `RIPEstat: AS${asn} ${ripeData.holder?.trim() || 'unassigned/unknown holder'} (announced=${ripeData.announced ?? 'unknown'})`,
+        `RIPEstat: AS${asn} ${ripeHolder ?? 'unassigned/unknown holder'} (announced=${ripeAnnounced ?? 'unknown'})`,
       );
     }
     if (rdapSummary) {

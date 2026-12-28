@@ -2,6 +2,7 @@ import { Logger } from '@nestjs/common';
 import type { ExternalSignal, SignalAdapter, SignalCacheStore } from '@veritas/analysis';
 import type { TelemetryProvenance } from '@veritas/shared/types';
 import {
+  type CountryCentroid,
   resolveCountryCentroid,
   WELL_KNOWN_ASN_COUNTRIES,
 } from './country-centroids';
@@ -23,6 +24,7 @@ const ASN_ENRICHMENT_CONCURRENCY = 2;
 const MAX_BACKGROUND_BACKFILL = 60;
 const IODA_POLL_BUDGET_MS = 20_000;
 const IODA_RAW_REF = 'https://ioda.inetintel.cc.gatech.edu/';
+const VALID_RIR_REGIONAL_CODES = new Set(['EU', 'AP']);
 
 export interface IodaAlertEntity {
   code?: string;
@@ -106,16 +108,21 @@ function resolveIodaLocation(
   if (type === 'asn') {
     const asn = normalizeAsn(code);
     if (!asn) return null;
-    const attrCountry =
-      typeof entity.attrs?.['country'] === 'string'
-        ? entity.attrs['country']
-        : typeof entity.attrs?.['countryCode'] === 'string'
-          ? entity.attrs['countryCode']
-          : typeof entity.attrs?.['cc'] === 'string'
-            ? entity.attrs['cc']
-            : undefined;
-    const fallbackCountry = attrCountry ?? asnCountryMap?.[asn] ?? WELL_KNOWN_ASN_COUNTRIES[asn];
-    const centroid = resolveCountryCentroid(fallbackCountry);
+    const candidates = [
+      typeof entity.attrs?.['country'] === 'string' ? entity.attrs['country'] : undefined,
+      typeof entity.attrs?.['countryCode'] === 'string' ? entity.attrs['countryCode'] : undefined,
+      typeof entity.attrs?.['cc'] === 'string' ? entity.attrs['cc'] : undefined,
+      asnCountryMap?.[asn],
+      WELL_KNOWN_ASN_COUNTRIES[asn],
+    ];
+    let centroid: CountryCentroid | null = null;
+    for (const candidate of candidates) {
+      const resolved = resolveCountryCentroid(candidate);
+      if (resolved) {
+        centroid = resolved;
+        break;
+      }
+    }
     if (!centroid) return null;
     return {
       lat: centroid.lat,
@@ -442,14 +449,17 @@ export class IodaSignalAdapter implements SignalAdapter {
           );
         }
         for (const entry of p.data.located_resources) {
+          const loc =
+            entry && typeof entry === 'object' && typeof entry.location === 'string'
+              ? entry.location.trim().toUpperCase()
+              : '';
           if (
             !entry ||
             typeof entry !== 'object' ||
             typeof entry.resource !== 'string' ||
-            typeof entry.location !== 'string' ||
-            entry.location.trim().length === 0 ||
+            loc.length === 0 ||
             normalizeAsn(entry.resource) !== asn ||
-            resolveCountryCentroid(entry.location) === null
+            (resolveCountryCentroid(loc) === null && !VALID_RIR_REGIONAL_CODES.has(loc))
           ) {
             throw new NetOpsHttpError(
               'ripestat rir-stats-country returned malformed, mismatched, or unresolvable located_resources entry',
@@ -460,9 +470,14 @@ export class IodaSignalAdapter implements SignalAdapter {
         }
       },
     });
-    const cc = payload.data!.located_resources![0]?.location;
-    const validCc =
-      typeof cc === 'string' && resolveCountryCentroid(cc) ? cc.trim().toUpperCase() : null;
+    let validCc: string | null = null;
+    for (const entry of payload.data!.located_resources!) {
+      const resolved = resolveCountryCentroid(entry.location);
+      if (resolved) {
+        validCc = resolved.code;
+        break;
+      }
+    }
     this.recentlyFailedAsns.delete(asn);
     this.rememberAsnCountry(asn, validCc, this.nowFn());
     return validCc;
@@ -474,7 +489,9 @@ export class IodaSignalAdapter implements SignalAdapter {
     const controller = new AbortController();
     this.backfillAbort = controller;
 
+    let task: Promise<void> | null = null;
     const run = async () => {
+      await Promise.resolve();
       let bgFailed = 0;
       let bgLastError: string | null = null;
       try {
@@ -498,7 +515,9 @@ export class IodaSignalAdapter implements SignalAdapter {
         if (this.backfillAbort === controller) {
           this.backfillAbort = null;
         }
-        this.backfillInFlight = null;
+        if (this.backfillInFlight === task) {
+          this.backfillInFlight = null;
+        }
         if (!controller.signal.aborted) {
           const degraded = this.health.degraded || bgFailed > 0;
           const lastError =
@@ -515,7 +534,8 @@ export class IodaSignalAdapter implements SignalAdapter {
     };
 
     // Detach from poll lifecycle without risking unhandled rejections.
-    this.backfillInFlight = run().catch(() => undefined);
+    task = run().catch(() => undefined);
+    this.backfillInFlight = task;
     const yieldTimer = setTimeout(() => undefined, 0);
     yieldTimer.unref?.();
   }

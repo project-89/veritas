@@ -926,7 +926,10 @@ describe('ClaimVerificationService', () => {
       expect(res2.droppedUngroundedCitations).toBe(1);
 
       // Case 3: Misattributed fuzzy quote attributed to neutral IQ when stronger match (100% overlap) is supporting IR.
-      installMockLlm(case2, {
+      // Fresh service + distinct claim prevents hitting Case 2's LlmGateway cache.
+      const case3 = new ClaimVerificationService(makeConfigService('test-key'), undefined, undefined, [siblingAdapter]);
+      const case3Sentinel = 'Misattributed fuzzy quote (case 3 sentinel).';
+      installMockLlm(case3, {
         status: 'false',
         confidence: 0.9,
         supporting: [],
@@ -937,14 +940,15 @@ describe('ClaimVerificationService', () => {
             credibility: 'high',
           },
         ],
-        reasoning: 'Misattributed fuzzy quote.',
+        reasoning: case3Sentinel,
         caveats: [],
       });
-      const res3 = await case2.verifySingleClaim(
+      const res3 = await case3.verifySingleClaim(
         makeClaim({
-          claim: 'Iran is experiencing a nationwide internet shutdown while neighbouring Iraq stays online',
+          claim: 'Distinct Case 3 claim: Iran BGP prefix drop occurred while Iraq routing stayed steady',
         }),
       );
+      expect(res3.reasoning).toBe(case3Sentinel);
       expect(res3.status).toBe('unverified');
       expect(res3.evidence.contradicting).toHaveLength(0);
       expect(res3.droppedUngroundedCitations).toBe(1);
@@ -994,6 +998,164 @@ describe('ClaimVerificationService', () => {
       expect(res4.status).toBe('verified');
       expect(res4.evidence.supporting.length).toBeGreaterThanOrEqual(1);
       expect(res4.droppedUngroundedCitations).toBe(0);
+
+      // Case 5: Neutral sibling excerpts (IR anomalous, IQ baseline) must reject misattributed citations (verbatim & fuzzy)
+      // while keeping properly attributed citations grounded.
+      const neutralSiblingAdapter = {
+        name: 'RIPEstat Neutral Sibling Adapter',
+        sourceType: 'network' as const,
+        claimDomains: ['internet'],
+        canVerify: () => true,
+        fetchEvidence: async () => [
+          {
+            source: 'RIPEstat Country Routing: IR',
+            sourceType: 'network' as const,
+            credibilityScore: 0.92,
+            data: {},
+            excerpt: irExcerpt,
+            relevance: 0.85,
+            freshness: 0.92,
+            stance: 'neutral' as const,
+            retrievedAt: '2026-12-28T05:00:00.000Z',
+          },
+          {
+            source: 'RIPEstat Country Routing: IQ',
+            sourceType: 'network' as const,
+            credibilityScore: 0.92,
+            data: {},
+            excerpt: iqExcerpt,
+            relevance: 0.85,
+            freshness: 0.92,
+            stance: 'neutral' as const,
+            retrievedAt: '2026-12-28T05:00:00.000Z',
+          },
+        ],
+      };
+
+      const case5Verbatim = new ClaimVerificationService(
+        makeConfigService('test-key'),
+        undefined,
+        undefined,
+        [neutralSiblingAdapter],
+      );
+      const case5VerbatimSentinel = 'Neutral verbatim IR misattributed to IQ.';
+      installMockLlm(case5Verbatim, {
+        status: 'false',
+        confidence: 0.9,
+        supporting: [],
+        contradicting: [{ source: 'RIPEstat Country Routing: IQ', excerpt: irExcerpt, credibility: 'high' }],
+        reasoning: case5VerbatimSentinel,
+        caveats: [],
+      });
+      const res5v = await case5Verbatim.verifySingleClaim(
+        makeClaim({ claim: 'Case 5 verbatim: Iran and Iraq neutral BGP routing telemetry check' }),
+      );
+      expect(res5v.reasoning).toBe(case5VerbatimSentinel);
+      expect(res5v.status).toBe('unverified');
+      expect(res5v.groundingScore).toBe(0);
+      expect(res5v.droppedUngroundedCitations).toBe(1);
+
+      const case5Fuzzy = new ClaimVerificationService(
+        makeConfigService('test-key'),
+        undefined,
+        undefined,
+        [neutralSiblingAdapter],
+      );
+      const case5FuzzySentinel = 'Neutral fuzzy IR misattributed to IQ.';
+      installMockLlm(case5Fuzzy, {
+        status: 'false',
+        confidence: 0.9,
+        supporting: [],
+        contradicting: [
+          {
+            source: 'RIPEstat Country Routing: IQ',
+            excerpt: 'Iran RIS routing health as of 2026-12-28T05:00:00.000Z: 4000 IPv4 prefixes (baseline 8000, 50% drop)',
+            credibility: 'high',
+          },
+        ],
+        reasoning: case5FuzzySentinel,
+        caveats: [],
+      });
+      const res5f = await case5Fuzzy.verifySingleClaim(
+        makeClaim({ claim: 'Case 5 fuzzy: Iran and Iraq neutral BGP routing telemetry check' }),
+      );
+      expect(res5f.reasoning).toBe(case5FuzzySentinel);
+      expect(res5f.status).toBe('unverified');
+      expect(res5f.groundingScore).toBe(0);
+      expect(res5f.droppedUngroundedCitations).toBe(1);
+
+      const case5Ok = new ClaimVerificationService(
+        makeConfigService('test-key'),
+        undefined,
+        undefined,
+        [neutralSiblingAdapter],
+      );
+      const case5OkSentinel = 'Neutral verbatim IR properly attributed to IR.';
+      installMockLlm(case5Ok, {
+        status: 'false',
+        confidence: 0.9,
+        supporting: [],
+        contradicting: [{ source: 'RIPEstat Country Routing: IR', excerpt: irExcerpt, credibility: 'high' }],
+        reasoning: case5OkSentinel,
+        caveats: [],
+      });
+      const res5ok = await case5Ok.verifySingleClaim(
+        makeClaim({ claim: 'Case 5 valid attribution: Iran and Iraq neutral BGP telemetry' }),
+      );
+      expect(res5ok.reasoning).toBe(case5OkSentinel);
+      expect(res5ok.groundingScore).toBe(1);
+      expect(res5ok.droppedUngroundedCitations).toBe(0);
+
+      // Case 6: Exact source attribution ("Etherscan" contradicts) takes precedence over prefix match ("Etherscan: Backup" supports).
+      const exactPrecAdapter = {
+        name: 'Exact Source Precedence Adapter',
+        sourceType: 'on-chain' as const,
+        claimDomains: ['eth'],
+        canVerify: () => true,
+        fetchEvidence: async () => [
+          {
+            source: 'Etherscan',
+            sourceType: 'on-chain' as const,
+            credibilityScore: 0.95,
+            data: {},
+            excerpt: sharedText,
+            relevance: 0.9,
+            freshness: 0.95,
+            stance: 'contradicts' as const,
+            retrievedAt: '2026-12-28T05:00:00.000Z',
+          },
+          {
+            source: 'Etherscan: Backup',
+            sourceType: 'on-chain' as const,
+            credibilityScore: 0.95,
+            data: {},
+            excerpt: sharedText,
+            relevance: 0.9,
+            freshness: 0.95,
+            stance: 'supports' as const,
+            retrievedAt: '2026-12-28T05:00:00.000Z',
+          },
+        ],
+      };
+      const case6 = new ClaimVerificationService(makeConfigService('test-key'), undefined, undefined, [exactPrecAdapter]);
+      const case6Sentinel = 'Exact source contradicts despite supporting prefix sibling.';
+      installMockLlm(case6, {
+        status: 'verified',
+        confidence: 0.9,
+        supporting: [{ source: 'Etherscan', excerpt: sharedText, credibility: 'high' }],
+        contradicting: [],
+        reasoning: case6Sentinel,
+        caveats: [],
+      });
+      const res6 = await case6.verifySingleClaim(
+        makeClaim({ claim: 'Case 6 exact source precedence for 100 ETH transfer' }),
+      );
+      expect(res6.reasoning).toBe(case6Sentinel);
+      expect(res6.status).toBe('unverified');
+      // Auto-appended adapter evidence ("Etherscan: Backup", stance: 'supports') remains,
+      // while the LLM's exact-source "Etherscan" (contradicts) citation must be dropped.
+      expect(res6.evidence.supporting.some((e) => e.source === 'Etherscan')).toBe(false);
+      expect(res6.droppedUngroundedCitations).toBe(1);
     });
   });
 });

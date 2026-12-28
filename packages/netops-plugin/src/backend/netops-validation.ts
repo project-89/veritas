@@ -13,8 +13,18 @@ const MAX_URL_TOKEN_CHARS = 2_048;
 const MAX_ENTITIES = 100;
 const MAX_ENTITY_CHARS = 512;
 const IPV4_TOKEN_RE = /\b(?:\d{1,3}\.){3}\d{1,3}\b/g;
+const IPV6_CANDIDATE_RE = /[0-9a-fA-F:.\[\]%]+/g;
 const TOKEN_RUN_RE = /[a-zA-Z0-9._-]+/g;
-const URL_TOKEN_RE = /https?:\/\/[^\s"'<>)\]]+/gi;
+const URL_TOKEN_RE = /https?:\/\/(?:\[[0-9a-fA-F:.]+\][^\s"'<>)\]]*|[^\s"'<>)\]\[][^\s"'<>)\]]*)/gi;
+
+function sliceOnWhitespaceBoundary(text: string, maxLen: number): string {
+  if (text.length <= maxLen) return text;
+  let end = maxLen;
+  if (end > 0 && !/\s/.test(text[end - 1]!) && !/\s/.test(text[end]!)) {
+    while (end > 0 && !/\s/.test(text[end - 1]!)) end--;
+  }
+  return text.slice(0, end);
+}
 
 function trimEdgeChars(str: string, chars: string): string {
   let start = 0;
@@ -288,6 +298,52 @@ export interface NetOpsTargets {
   countryCodes: string[];
 }
 
+function parseIpv6Token(rawToken: string): { ip: string; isPublic: boolean } | null {
+  if (!rawToken.includes(':') || rawToken.length > 64) return null;
+  let tok = trimTrailingChars(rawToken, '.');
+  if (!tok.includes(':')) return null;
+
+  let candidate: string;
+  if (tok.startsWith('[')) {
+    const closeIdx = tok.indexOf(']');
+    if (closeIdx === -1) return null;
+    const rest = tok.slice(closeIdx + 1);
+    if (rest !== '' && rest !== ':' && !/^:\d{1,5}$/.test(rest)) return null;
+    candidate = tok.slice(1, closeIdx);
+  } else {
+    if (tok.includes('[') || tok.includes(']')) return null;
+    if (tok.startsWith(':') && !tok.startsWith('::')) tok = tok.slice(1);
+    if (tok.endsWith(':') && !tok.endsWith('::')) tok = tok.slice(0, -1);
+    candidate = tok;
+  }
+
+  if (!candidate || candidate.length > 45 || !candidate.includes(':')) return null;
+  if (!expandIpv6(candidate)) return null;
+  return { ip: candidate.toLowerCase(), isPublic: isPublicIpv6(candidate) };
+}
+
+function extractUrlTarget(rawUrl: string, domains: Set<string>, ips: Set<string>): void {
+  if (rawUrl.length > MAX_URL_TOKEN_CHARS) return;
+  const cleaned = trimTrailingChars(rawUrl, '.,)');
+  try {
+    const parsed = new URL(cleaned);
+    const hostname = parsed.hostname.toLowerCase();
+    if ((hostname.startsWith('[') && hostname.endsWith(']')) || hostname.includes(':')) {
+      const host = hostname.replace(/^\[|\]$/g, '');
+      if (isPublicIpv6(host)) ips.add(host);
+      return;
+    }
+    if (isPublicIpv4(hostname)) {
+      ips.add(hostname);
+      return;
+    }
+  } catch {
+    return;
+  }
+  const normalized = normalizeDomain(cleaned, { fromUrl: true });
+  if (normalized) domains.add(normalized);
+}
+
 export function extractNetOpsTargets(
   claim: string,
   entities: ReadonlyArray<string>,
@@ -298,67 +354,86 @@ export function extractNetOpsTargets(
   const countryCodes = new Set<string>();
 
   const boundedClaim =
-    typeof claim === 'string'
-      ? claim.length > MAX_EXTRACT_CHARS
-        ? claim.slice(0, MAX_EXTRACT_CHARS)
-        : claim
-      : '';
+    typeof claim === 'string' ? sliceOnWhitespaceBoundary(claim, MAX_EXTRACT_CHARS) : '';
   const boundedEntities = entities
     .slice(0, MAX_ENTITIES)
     .filter((s): s is string => typeof s === 'string' && s.length > 0);
-  const parts = [
-    boundedClaim,
-    ...boundedEntities.map((s) => (s.length > MAX_ENTITY_CHARS ? s.slice(0, MAX_ENTITY_CHARS) : s)),
-  ].filter((s) => s.trim().length > 0);
-  const rawHaystack = parts.join(' ');
-  const haystack = rawHaystack.length > MAX_EXTRACT_CHARS ? rawHaystack.slice(0, MAX_EXTRACT_CHARS) : rawHaystack;
 
-  for (const match of haystack.matchAll(ASN_TOKEN_RE)) {
-    const asn = normalizeAsn(match[1]);
-    if (asn) asns.add(asn);
-  }
-
-  for (const match of haystack.matchAll(IPV4_TOKEN_RE)) {
-    const ip = match[0];
-    if (isPublicIpv4(ip)) ips.add(ip);
-  }
-
+  const entityPhrases: string[] = [];
   for (const entity of boundedEntities) {
     if (entity.length > MAX_URL_TOKEN_CHARS) continue;
     const trimmed = entity.trim();
     if (!trimmed) continue;
-    const isUrl = trimmed.startsWith('http://') || trimmed.startsWith('https://');
-    if (!isUrl && trimmed.length > 253) continue;
-    if (!isUrl && trimmed.includes(':') && isPublicIpv6(trimmed)) {
-      ips.add(trimmed.replace(/^\[|\]$/g, '').toLowerCase());
+    const lower = trimmed.toLowerCase();
+    const isUrl = lower.startsWith('http://') || lower.startsWith('https://');
+    if (isUrl) {
+      extractUrlTarget(trimmed, domains, ips);
       continue;
     }
-    if (/^[A-Za-z]{2}$/.test(trimmed)) {
-      const resolved = resolveCountryCentroid(trimmed);
-      if (resolved) countryCodes.add(resolved.code);
-      continue;
+    if (trimmed.length > MAX_ENTITY_CHARS) continue;
+    if (trimmed.length <= 253) {
+      const ipv6 = parseIpv6Token(trimmed);
+      if (ipv6) {
+        if (ipv6.isPublic) ips.add(ipv6.ip);
+        continue;
+      }
+      if (isPublicIpv4(trimmed)) {
+        ips.add(trimmed);
+        continue;
+      }
+      if (/^[A-Za-z]{2}$/.test(trimmed)) {
+        const resolved = resolveCountryCentroid(trimmed);
+        if (resolved) countryCodes.add(resolved.code);
+        continue;
+      }
+      const bareAsn = /^AS\d{1,10}$/i.test(trimmed) ? normalizeAsn(trimmed) : null;
+      if (bareAsn) {
+        asns.add(bareAsn);
+        continue;
+      }
+      const entityDomain = normalizeDomain(trimmed);
+      if (entityDomain) {
+        domains.add(entityDomain);
+        continue;
+      }
     }
-    const bareAsn = /^AS\d{1,10}$/i.test(trimmed) ? normalizeAsn(trimmed) : null;
-    if (bareAsn) {
-      asns.add(bareAsn);
-      continue;
-    }
-    const entityDomain = normalizeDomain(trimmed);
-    if (entityDomain) domains.add(entityDomain);
+    entityPhrases.push(trimmed);
   }
 
-  // Mask explicit URLs in one linear pass so URL hostnames keep fromUrl: true.
+  let haystack = boundedClaim;
+  for (const phrase of entityPhrases) {
+    const sep = haystack.length > 0 ? ' ' : '';
+    if (haystack.length + sep.length + phrase.length > MAX_EXTRACT_CHARS) break;
+    haystack += `${sep}${phrase}`;
+  }
+
+  // Mask explicit URLs in one linear pass so URL hostnames keep fromUrl: true and URL IP literals are handled directly.
   const withoutUrls = haystack.replace(URL_TOKEN_RE, (rawUrl) => {
-    if (rawUrl.length > MAX_URL_TOKEN_CHARS) return ' ';
-    const cleaned = trimTrailingChars(rawUrl, '.,)');
-    const normalized = normalizeDomain(cleaned, { fromUrl: true });
-    if (normalized) domains.add(normalized);
+    extractUrlTarget(rawUrl, domains, ips);
     return ' ';
   });
 
+  for (const match of withoutUrls.matchAll(ASN_TOKEN_RE)) {
+    const asn = normalizeAsn(match[1]);
+    if (asn) asns.add(asn);
+  }
+
+  // Extract public IPv6 literals from free text and mask all IPv6 literals (including ::ffff:1.1.1.1) before IPv4 scanning.
+  const withoutIpv6 = withoutUrls.replace(IPV6_CANDIDATE_RE, (tok) => {
+    const parsed = parseIpv6Token(tok);
+    if (!parsed) return tok;
+    if (parsed.isPublic) ips.add(parsed.ip);
+    return ' ';
+  });
+
+  for (const match of withoutIpv6.matchAll(IPV4_TOKEN_RE)) {
+    const ip = match[0];
+    if (isPublicIpv4(ip)) ips.add(ip);
+  }
+
   // Consume each candidate token run once (O(n) with index-loop edge trimming) and strip valid domains
   // before free-text country scanning (so e.g. bbc.co.uk does not inject GB).
-  const withoutDomains = withoutUrls.replace(TOKEN_RUN_RE, (rawRun) => {
+  const withoutDomains = withoutIpv6.replace(TOKEN_RUN_RE, (rawRun) => {
     const trimmedRun = trimEdgeChars(rawRun, '.');
     if (!trimmedRun || trimmedRun.length > 253 || !trimmedRun.includes('.') || trimmedRun.includes('_')) {
       return rawRun;

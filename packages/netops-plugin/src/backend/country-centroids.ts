@@ -288,6 +288,10 @@ const COUNTRY_NAME_ALIASES: Readonly<Record<string, string>> = {
   'bolivarian republic of venezuela': 'VE',
   'taiwan, province of china': 'TW',
   'viet nam': 'VN',
+  'us virgin islands': 'VI',
+  'u s virgin islands': 'VI',
+  'guinea bissau': 'GW',
+  'timor leste': 'TL',
 };
 
 const NORMALIZED_NAME_TO_CODE = new Map<string, string>();
@@ -384,24 +388,56 @@ const AMBIGUOUS_FREE_TEXT_PHRASES = [
 
 const MAX_COUNTRY_SCAN_CHARS = 65_536;
 
-const SORTED_FREE_TEXT_COUNTRY_ENTRIES = [...NORMALIZED_NAME_TO_CODE.entries()]
-  .filter(
-    ([name]) =>
-      name !== 'georgia' &&
-      (name.length >= 4 || name === 'usa' || name === 'uk' || name === 'drc' || name === 'uae'),
-  )
-  .sort((a, b) => b[0].length - a[0].length);
+function sliceOnWhitespaceBoundary(text: string, maxLen: number): string {
+  if (text.length <= maxLen) return text;
+  let end = maxLen;
+  if (end > 0 && !/\s/.test(text[end - 1]!) && !/\s/.test(text[end]!)) {
+    while (end > 0 && !/\s/.test(text[end - 1]!)) end--;
+  }
+  return text.slice(0, end);
+}
+
+function tokenizeCountryScanText(raw: string): string {
+  const preBounded = sliceOnWhitespaceBoundary(raw, MAX_COUNTRY_SCAN_CHARS);
+  const normalized = sliceOnWhitespaceBoundary(normalizeCountryText(preBounded), MAX_COUNTRY_SCAN_CHARS);
+  const rawTokens = normalized.match(/[a-z']+/g);
+  if (!rawTokens) return ' ';
+  const tokens: string[] = [];
+  for (const tok of rawTokens) {
+    let start = 0;
+    let end = tok.length;
+    while (start < end && tok[start] === "'") start++;
+    while (end > start && tok[end - 1] === "'") end--;
+    if (start >= end) continue;
+    let cleaned = start === 0 && end === tok.length ? tok : tok.slice(start, end);
+    if (cleaned.length > 2 && cleaned.endsWith("'s")) {
+      cleaned = cleaned.slice(0, -2);
+      let trimmedEnd = cleaned.length;
+      while (trimmedEnd > 0 && cleaned[trimmedEnd - 1] === "'") trimmedEnd--;
+      cleaned = trimmedEnd === cleaned.length ? cleaned : cleaned.slice(0, trimmedEnd);
+    }
+    if (cleaned) tokens.push(cleaned);
+  }
+  return tokens.length > 0 ? ` ${tokens.join(' ')} ` : ' ';
+}
+
+const seenNormalizedCountryKeys = new Set<string>();
+const SORTED_FREE_TEXT_COUNTRY_ENTRIES: Array<[string, string]> = [];
+for (const [name, code] of NORMALIZED_NAME_TO_CODE.entries()) {
+  const key = tokenizeCountryScanText(name).trim();
+  if (!key || key === 'georgia') continue;
+  if (!(key.length >= 4 || key === 'usa' || key === 'uk' || key === 'drc' || key === 'uae')) {
+    continue;
+  }
+  if (seenNormalizedCountryKeys.has(key)) continue;
+  seenNormalizedCountryKeys.add(key);
+  SORTED_FREE_TEXT_COUNTRY_ENTRIES.push([key, code]);
+}
+SORTED_FREE_TEXT_COUNTRY_ENTRIES.sort((a, b) => b[0].length - a[0].length);
 
 export function extractMentionedCountryCodes(text: string): string[] {
   const found = new Set<string>();
-  const bounded = text.length > MAX_COUNTRY_SCAN_CHARS ? text.slice(0, MAX_COUNTRY_SCAN_CHARS) : text;
-  let remaining = ` ${normalizeCountryText(bounded)
-    .replace(/\b([a-z]+)-wide\b/g, '$1')
-    .replace(/\b([a-z]+)'s\b/g, '$1')
-    .replace(/\b([a-z]+s)'(?=\s|$|[^a-z])/g, '$1')
-    .replace(/[^a-z'\s-]/g, ' ')
-    .replace(/(?:^|\s)'+|'+(?=\s|$)/g, ' ')
-    .replace(/\s+/g, ' ')} `;
+  let remaining = tokenizeCountryScanText(text);
 
   // Mask ambiguous sub-national / US-state phrases before matching countries.
   for (const phrase of AMBIGUOUS_FREE_TEXT_PHRASES) {
