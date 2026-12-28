@@ -2,7 +2,7 @@ import {
   RateLimitCooldownError,
   SourceRateLimiter,
   type PlatformRateConfig,
-} from '@veritas/shared/utils';
+} from '../src/lib';
 
 describe('SourceRateLimiter', () => {
   afterEach(() => {

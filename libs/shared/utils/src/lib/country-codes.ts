@@ -982,7 +982,7 @@ function normalizeShortCountryInitialisms(raw: string): string {
     'usa',
   );
   const step2 = step1.replace(
-    /(?<![A-Za-z0-9_.-])u\.s\.(?!\s+virgin\s+islands\b)(?=(?:'s\b|\s|$|[-,;:!?)}\]'"\u2013\u2014\u201d\u2019/]))/gi,
+    /(?<![A-Za-z0-9_.-])u\.s\.(?!\s+(?:virgin\s+islands|dollars?|cents?|treasur(?:y|ies)|gdp)\b)(?=(?:'s\b|\s|$|[-,;:!?)}\]'"\u2013\u2014\u201d\u2019/]))/gi,
     'usa',
   );
   const step3 = step2

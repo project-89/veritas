@@ -151,6 +151,7 @@ export const NETOPS_CAPABILITY_PROVIDER: VeritasPluginCapabilityProvider = {
   getCapabilities: () => buildNetOpsCapabilities(),
 };
 
+export * from '../manifest';
 export * from './cloudflare-radar.adapter';
 export * from './country-centroids';
 export * from './infra-pivot.adapter';

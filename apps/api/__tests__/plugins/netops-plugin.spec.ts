@@ -8,7 +8,7 @@ import {
   GlobalEventAggregationService,
   type EvidenceAdapter,
 } from '@veritas/analysis';
-import { IngestionService, WebSearchService } from '@veritas/ingestion';
+import { GlobalEventModel, IngestionService, WebSearchService } from '@veritas/ingestion';
 import {
   ISO_COUNTRY_CENTROIDS,
   analyzeCountryRoutingHealth,
@@ -34,6 +34,7 @@ import {
   NETOPS_SIGNAL_ADAPTERS,
   NetOpsHttpClient,
   NetOpsTtlCache,
+  netopsPluginManifest,
   normalizeAsn,
   normalizeDomain,
   resolveCountryCentroid,
@@ -51,8 +52,6 @@ import {
 } from '@veritas/shared/types';
 import { RateLimitCooldownError, resolveCountryIso2, SourceRateLimiter } from '@veritas/shared/utils';
 import mongoose from 'mongoose';
-import { netopsPluginManifest } from '../../../../packages/netops-plugin/src/manifest';
-import { GlobalEventModel } from '../../../../libs/ingestion/src/lib/schemas/global-event.schema';
 import {
   CAPABILITY_PROVIDER_TIMEOUT_MS,
   CapabilitiesController,
@@ -1303,10 +1302,13 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
 
       // Cached ASN resolution does not burn maxAsnLookups across polls, and enrichment timeout still returns located alerts.
       let ripeCalls = 0;
+      const cacheAsnNow = () => Date.parse('2026-12-28T05:40:00.000Z');
       const cacheAsnAdapter = new IodaSignalAdapter({
+        nowFn: cacheAsnNow,
         maxAsnLookups: 1,
         enrichmentBudgetMs: 80,
         http: new NetOpsHttpClient({
+          nowFn: cacheAsnNow,
           rateLimiter: fastLimiter(),
           fetchFn: jest.fn(async (url: string | URL | Request) => {
             const u = new URL(String(url));
@@ -1931,8 +1933,7 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
       let cachedBatchPoll = 0;
       let syncLockNow = Date.parse('2026-12-28T05:40:00.000Z');
       const syncLockFetchedAsns: string[] = [];
-      let syncLockAdapter!: IodaSignalAdapter;
-      syncLockAdapter = new IodaSignalAdapter({
+      const syncLockAdapter: IodaSignalAdapter = new IodaSignalAdapter({
         maxAsnLookups: 1,
         backgroundBackfill: true,
         nowFn: () => syncLockNow,
@@ -2065,8 +2066,10 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
     it('degrades cleanly to unavailable with zero fetch calls when token is unset or whitespace', async () => {
       delete process.env['CLOUDFLARE_RADAR_API_TOKEN'];
       const fetchFn = jest.fn() as unknown as typeof fetch;
+      const cfFixtureNow = () => Date.parse('2026-12-28T05:40:00.000Z');
       const adapter = new CloudflareRadarSignalAdapter({
-        http: new NetOpsHttpClient({ fetchFn, rateLimiter: fastLimiter() }),
+        nowFn: cfFixtureNow,
+        http: new NetOpsHttpClient({ nowFn: cfFixtureNow, fetchFn, rateLimiter: fastLimiter() }),
       });
 
       expect(adapter.isAvailable()).toBe(false);
@@ -2176,8 +2179,10 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         throw new Error(`upstream echoed ${secret}`);
       }) as unknown as typeof fetch;
 
+      const cfFixtureNow = () => Date.parse('2026-12-28T05:40:00.000Z');
       const adapter = new CloudflareRadarSignalAdapter({
-        http: new NetOpsHttpClient({ fetchFn, rateLimiter: fastLimiter() }),
+        nowFn: cfFixtureNow,
+        http: new NetOpsHttpClient({ nowFn: cfFixtureNow, fetchFn, rateLimiter: fastLimiter() }),
       });
       const signals = await adapter.fetchSignals({
         keywords: [],
@@ -2515,15 +2520,19 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
   describe('InfraPivotEvidenceAdapter (RIPEstat + crt.sh + RDAP)', () => {
     it('filters invalid crt.sh names, counts before slicing, and validates RDAP self URLs', () => {
       const manyNames = Array.from({ length: 30 }, (_, i) => `h${i}.example.com`).join('\n');
-      const crt = summarizeCrtShRecords('example.com', [
-        {
-          issuer_name: "C=US, O=Let's Encrypt, CN=R10",
-          common_name: '*.example.com',
-          name_value: `${manyNames}\nuser@example.com\nas207960 test intermediate - example.com\nevil.com`,
-          not_before: '2026-01-01T00:00:00',
-          not_after: '2035-01-01T00:00:00',
-        },
-      ]);
+      const crt = summarizeCrtShRecords(
+        'example.com',
+        [
+          {
+            issuer_name: "C=US, O=Let's Encrypt, CN=R10",
+            common_name: '*.example.com',
+            name_value: `${manyNames}\nuser@example.com\nas207960 test intermediate - example.com\nevil.com`,
+            not_before: '2026-01-01T00:00:00',
+            not_after: '2035-01-01T00:00:00',
+          },
+        ],
+        Date.parse('2026-12-28T05:40:00.000Z'),
+      );
       expect(crt.certificateCount).toBe(1);
       expect(crt.uniqueHostnameCount).toBe(31); // example.com + h0..h29
       expect(crt.subdomains).toHaveLength(25);
@@ -4517,6 +4526,32 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
       expect(extractNetOpsTargets('Internet outage in US Virgin Islands', []).countryCodes).toEqual(['VI']);
       expect(extractNetOpsTargets('Internet outage cost 50 million US Dollars', []).countryCodes).toEqual([]);
       expect(extractNetOpsTargets('Internet outage, US GDP unchanged', []).countryCodes).toEqual([]);
+      // Round 22: RIPEstat timeline-compression invariance (Codex P1-5) & dotted U.S. currency guard.
+      const baseMs = Date.parse('2026-12-27T00:00:00Z');
+      const expanded24 = [990, 1000, 1010, ...Array.from({ length: 21 }, () => 100)].map((v4, h) => ({
+        v4_prefixes_ris: v4,
+        asns_ris: Math.round(v4 / 10),
+        timeline: [{ starttime: new Date(baseMs + h * 3_600_000).toISOString(), endtime: new Date(baseMs + h * 3_600_000).toISOString() }],
+      }));
+      const compressed4 = [
+        ...[990, 1000, 1010].map((v4, h) => ({
+          v4_prefixes_ris: v4,
+          asns_ris: Math.round(v4 / 10),
+          timeline: [{ starttime: new Date(baseMs + h * 3_600_000).toISOString(), endtime: new Date(baseMs + h * 3_600_000).toISOString() }],
+        })),
+        {
+          v4_prefixes_ris: 100,
+          asns_ris: 10,
+          timeline: [{ starttime: new Date(baseMs + 3 * 3_600_000).toISOString(), endtime: new Date(baseMs + 23 * 3_600_000).toISOString() }],
+        },
+      ];
+      const expandedHealth = analyzeCountryRoutingHealth('IR', expanded24, { resolution: '1h' })!;
+      const compressedHealth = analyzeCountryRoutingHealth('IR', compressed4, { resolution: '1h' })!;
+      expect(expandedHealth.baselineV4Prefixes).toBe(100);
+      expect(compressedHealth.baselineV4Prefixes).toBe(100);
+      expect(compressedHealth.prefixDropPct).toBe(0);
+      expect(compressedHealth.isAnomaly).toBe(false);
+      expect(extractNetOpsTargets('Internet outage cost 50 million U.S. dollars', []).countryCodes).toEqual([]);
     });
   });
 });

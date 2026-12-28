@@ -1,6 +1,6 @@
 const URL_SCHEME_RE = /https?:\/\//gi;
 const USERINFO_STOP_RE =
-  /[\s/?#\[\]<>()"'{}\|,;\u2013\u2014\u2026\u2018\u2019\u201C\u201D\u3001\u3002\uFF0C\uFF09\u300D\uFF1A\uFF1B\uFF01\uFF1F\u3011\u300B\u300F\u00BB\u2192\u2022]/;
+  /[\s/?#[\]<>()"'{}|,;\u2013\u2014\u2026\u2018\u2019\u201C\u201D\u3001\u3002\uFF0C\uFF09\u300D\uFF1A\uFF1B\uFF01\uFF1F\u3011\u300B\u300F\u00BB\u2192\u2022]/;
 const HOST_RUN_RE = /[\p{L}\p{N}\p{M}._-]+/uy;
 const HOST_SYMBOL_PEEK_RE = /[\p{L}\p{N}\p{M}\p{So}._-]+/uy;
 const SYMBOL_OTHER_RE = /\p{So}/u;

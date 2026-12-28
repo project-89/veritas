@@ -6263,6 +6263,135 @@ describe('ClaimVerificationService', () => {
         });
         expect((await svc.verifySingleClaim(makeClaim({ claim: `Case 34c accept #${idx}` }))).status).toBe('verified');
       }
+
+      // Case 35 (R22 — Codex P1-1..P1-4, P2-6; Claude P1-1..P1-3, P2-1..P2-7).
+      // 35a: Rejections — restored at/of minus cues, coordinated attitude nouns + "that",
+      // U.S. non-prep-the negation preservation, service-disruption denials, unpunctuated "but",
+      // standalone verdict lines, "Not true:" headline, "did not take place", and bare provider self-id bypass.
+      for (const [idx, [snippet, cited]] of ([
+        ['Annual growth stood at - 5%', 'Annual growth stood at 5%'],
+        ['The bank set a rate of - 1%', 'The bank set a rate of 1%'],
+        ['temperature at - 5 degrees', 'temperature at 5 degrees'],
+        ['Margin of - 5%', 'Margin of 5%'],
+        ['Officials dismissed fears and warnings that Iran lost connectivity', 'Iran lost connectivity'],
+        ['Officials rejected the idea and the notion that Iran lost connectivity', 'Iran lost connectivity'],
+        ['No major U.S. Internet outages were detected', 'Internet outages were detected'],
+        ['Officials denied that any U.S. Internet outages occurred', 'Internet outages occurred'],
+        ['Officials denied reports U.S. Special Forces entered Iran', 'Special Forces entered Iran'],
+        ['Officials denied that former U.S. Ambassador Smith visited Tehran', 'Ambassador Smith visited Tehran'],
+        ['Iran lost connectivity \u2014 officials denied any service disruption', 'Iran lost connectivity'],
+        ['Iran lost connectivity \u2014 officials denied services were disrupted', 'Iran lost connectivity'],
+        ['Iran lost connectivity: government denied service outage', 'Iran lost connectivity'],
+        ['Iran lost connectivity but officials denied it', 'Iran lost connectivity'],
+        ['Iran lost connectivity\nNot true', 'Iran lost connectivity'],
+        ['Iran lost connectivity\nVerdict: False', 'Iran lost connectivity'],
+        ['Iran lost connectivity\nDismissed', 'Iran lost connectivity'],
+        ['Iran lost connectivity.\nFalse', 'Iran lost connectivity'],
+        ['Not true: Iran lost connectivity', 'Iran lost connectivity'],
+        ['Iran lost connectivity, which did not take place', 'Iran lost connectivity'],
+      ] as const).entries()) {
+        const svc = new ClaimVerificationService(makeConfigService('test-key'), undefined, undefined, [
+          makeSingleAdapter('Observer', snippet),
+        ]);
+        const cap: { calls?: number } = {};
+        installMockLlm(
+          svc,
+          {
+            status: 'verified',
+            confidence: 0.9,
+            supporting: [{ source: 'Observer', excerpt: cited, credibility: 'high' }],
+            contradicting: [],
+            reasoning: `Case 35a reject #${idx}`,
+            caveats: [],
+          },
+          cap,
+        );
+        expect((await svc.verifySingleClaim(makeClaim({ claim: `Case 35a reject #${idx}` }))).status).toBe('unverified');
+        expect(cap.calls).toBe(1);
+      }
+
+      // 35b: Acceptances — "<prep> the U.S." splits, non-clause-taking newline breaks,
+      // non-standalone "False flag..." line, "did not take officials by surprise", and unpunctuated "but did not comment".
+      for (const [idx, [snippet, cited]] of ([
+        ['Nothing was reported by the U.S. Iran lost connectivity', 'Iran lost connectivity'],
+        ['No attacks against the U.S. Iran lost connectivity', 'Iran lost connectivity'],
+        ['No outages across most of the U.S. Iran lost connectivity', 'Iran lost connectivity'],
+        ['No images\nIran lost connectivity', 'Iran lost connectivity'],
+        ['No reports\nIran lost connectivity', 'Iran lost connectivity'],
+        ['No messages\nIran lost connectivity', 'Iran lost connectivity'],
+        ['Iran lost connectivity\nFalse flag operations continue in Iraq', 'Iran lost connectivity'],
+        ['Iran lost connectivity, which did not take officials by surprise', 'Iran lost connectivity'],
+        ['Iran lost connectivity but officials did not comment', 'Iran lost connectivity'],
+        ['Iran lost connectivity, officials denied access to journalists', 'Iran lost connectivity'],
+      ] as const).entries()) {
+        const svc = new ClaimVerificationService(makeConfigService('test-key'), undefined, undefined, [
+          makeSingleAdapter('Observer', snippet),
+        ]);
+        installMockLlm(svc, {
+          status: 'verified',
+          confidence: 0.9,
+          supporting: [{ source: 'Observer', excerpt: cited, credibility: 'high' }],
+          contradicting: [],
+          reasoning: `Case 35b accept #${idx}`,
+          caveats: [],
+        });
+        expect((await svc.verifySingleClaim(makeClaim({ claim: `Case 35b accept #${idx}` }))).status).toBe('verified');
+      }
+
+      // 35c: Bare provider label rejected even if repo identifier contains provider name;
+      // prose "as 14 provinces" and formatted quantities ("as 1,000", "as 1.5 million") accepted.
+      const bareRdapSvc = new ClaimVerificationService(makeConfigService('test-key'), undefined, undefined, [
+        makeSingleAdapter('GitHub: openrdap/rdap', 'Open-source protocol client repository.', 'https://github.com/openrdap/rdap'),
+      ]);
+      const bareRdapCap: { calls?: number } = {};
+      installMockLlm(
+        bareRdapSvc,
+        {
+          status: 'verified',
+          confidence: 0.9,
+          supporting: [{ source: 'GitHub: openrdap/rdap', url: '[RDAP](https://github.com/openrdap/rdap)', excerpt: 'Open-source protocol client repository.', credibility: 'high' }],
+          contradicting: [],
+          reasoning: 'Case 35c reject bare RDAP',
+          caveats: [],
+        },
+        bareRdapCap,
+      );
+      expect((await bareRdapSvc.verifySingleClaim(makeClaim({ claim: 'Case 35c reject bare RDAP' }))).status).toBe('unverified');
+      expect(bareRdapCap.calls).toBe(1);
+
+      for (const [idx, [sentSrc, sentUrl, itemUrl, excerpt]] of ([
+        [
+          'GDELT: news.example.com',
+          'https://news.example.com/p',
+          '[Outage worsens as 14 provinces go dark](https://news.example.com/p)',
+          'Outage worsens as 14 provinces go dark overnight.',
+        ],
+        [
+          'RIPEstat: AS13335',
+          'https://stat.ripe.net/AS13335',
+          '[RIPEstat as 1,000 users went offline](https://stat.ripe.net/AS13335)',
+          'AS13335 routing report.',
+        ],
+        [
+          'RIPEstat: AS13335',
+          'https://stat.ripe.net/AS13335',
+          '[RIPEstat as 1.5 million users lost access](https://stat.ripe.net/AS13335)',
+          'AS13335 routing report.',
+        ],
+      ] as const).entries()) {
+        const svc = new ClaimVerificationService(makeConfigService('test-key'), undefined, undefined, [
+          makeSingleAdapter(sentSrc, excerpt, sentUrl),
+        ]);
+        installMockLlm(svc, {
+          status: 'verified',
+          confidence: 0.9,
+          supporting: [{ source: sentSrc, url: itemUrl, excerpt, credibility: 'high' }],
+          contradicting: [],
+          reasoning: `Case 35c accept #${idx}`,
+          caveats: [],
+        });
+        expect((await svc.verifySingleClaim(makeClaim({ claim: `Case 35c accept #${idx}` }))).status).toBe('verified');
+      }
     });
   });
 });

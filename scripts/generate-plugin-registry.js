@@ -207,7 +207,8 @@ function buildSharedOutput(plugins, sharedOutput = getDefaultPaths().sharedOutpu
     symbols.push(alias);
   });
 
-  return `${imports.join('\n')}
+  return `/* eslint-disable @nx/enforce-module-boundaries */
+${imports.join('\n')}
 
 import type { VeritasPluginManifest } from '@veritas/shared/types';
 

@@ -389,13 +389,21 @@ export function analyzeCountryRoutingHealth(
   const weightOf = (item: { durationMs: number }): number =>
     anyHasSpan || explicitResMs !== null ? item.durationMs + sampleStepMs : 1;
 
-  const baselineSlice = ordered.length >= 4 ? ordered.slice(0, -1) : ordered;
-  const baselineV4Prefixes = weightedMedian(
-    baselineSlice.map((item) => ({ value: item.v4, weight: weightOf(item) })),
-  );
-  const baselineAsns = weightedMedian(
-    baselineSlice.map((item) => ({ value: item.asns, weight: weightOf(item) })),
-  );
+  const totalWeight = ordered.reduce((sum, item) => sum + weightOf(item), 0);
+  const latestWeight = weightOf(latestItem);
+  const buildBaselineEntries = (pick: (item: (typeof ordered)[number]) => number) => {
+    if (totalWeight < 4 * sampleStepMs) {
+      return ordered.map((item) => ({ value: pick(item), weight: weightOf(item) }));
+    }
+    const entries = ordered.slice(0, -1).map((item) => ({ value: pick(item), weight: weightOf(item) }));
+    const latestExcessWeight = latestWeight - sampleStepMs;
+    if (latestExcessWeight > 0) {
+      entries.push({ value: pick(latestItem), weight: latestExcessWeight });
+    }
+    return entries;
+  };
+  const baselineV4Prefixes = weightedMedian(buildBaselineEntries((item) => item.v4));
+  const baselineAsns = weightedMedian(buildBaselineEntries((item) => item.asns));
 
   const latestV4Prefixes = latestItem.v4;
   const latestAsns = latestItem.asns;

@@ -52,7 +52,7 @@ export function applyFiltersToEventBackedLayer(
 ): GlobeLayerDefinition {
   if (!isEventBackedNetworkLayer(layer)) return layer;
 
-  const rawPoints = layer.points ?? [];
+  const rawPoints = Array.isArray(layer.points) ? layer.points : [];
   if (!filters.categories.has('network')) {
     return { ...layer, points: [], itemCount: 0 };
   }
@@ -100,7 +100,7 @@ export function collectRenderedOverlayObjectIds(
   let globalRemaining = GLOBAL_MAX_OVERLAY_OBJECTS;
 
   for (const layer of layers) {
-    if (!layer.enabled || layer.capability.status !== 'available' || globalRemaining <= 0) {
+    if (!layer || typeof layer !== 'object' || !layer.enabled || layer.capability?.status !== 'available' || globalRemaining <= 0) {
       continue;
     }
     const budget = resolveLayerBudget(layer.kind, layer.budget, fpsScale);
@@ -109,7 +109,7 @@ export function collectRenderedOverlayObjectIds(
 
     if (layer.kind === 'points') {
       const { items } = normalizePointLayerObjects(
-        layer.points ?? [],
+        Array.isArray(layer.points) ? layer.points : [],
         layerMaxObjects,
         layer.accentColor,
       );
@@ -117,7 +117,7 @@ export function collectRenderedOverlayObjectIds(
       globalRemaining -= items.length;
     } else if (layer.kind === 'polylines') {
       const { items } = normalizePolylineLayerObjects(
-        layer.polylines ?? [],
+        Array.isArray(layer.polylines) ? layer.polylines : [],
         layerMaxObjects,
         budget.maxVertices,
         layer.accentColor,
@@ -126,7 +126,7 @@ export function collectRenderedOverlayObjectIds(
       globalRemaining -= items.length;
     } else if (layer.kind === 'polygons') {
       const { items } = normalizePolygonLayerObjects(
-        layer.polygons ?? [],
+        Array.isArray(layer.polygons) ? layer.polygons : [],
         layerMaxObjects,
         budget.maxVertices,
         layer.accentColor,
@@ -135,7 +135,7 @@ export function collectRenderedOverlayObjectIds(
       globalRemaining -= items.length;
     } else if (layer.kind === 'heat-cells') {
       const { items } = normalizeHeatCellLayerObjects(
-        layer.heatCells ?? [],
+        Array.isArray(layer.heatCells) ? layer.heatCells : [],
         layerMaxObjects,
         layer.accentColor,
       );
@@ -157,7 +157,7 @@ export function resolveLiveObjectSelection(
 ): GlobeObjectSelection {
   if (!layer) return selection;
   if (layer.kind === 'points') {
-    const rawPoints = layer.points ?? [];
+    const rawPoints = Array.isArray(layer.points) ? layer.points : [];
     const { items } = normalizePointLayerObjects(rawPoints, rawPoints.length, layer.accentColor);
     const pt = items.find((p) => p.id === selection.objectId);
     if (!pt) return selection;
@@ -172,7 +172,7 @@ export function resolveLiveObjectSelection(
     };
   }
   if (layer.kind === 'polylines') {
-    const rawLines = layer.polylines ?? [];
+    const rawLines = Array.isArray(layer.polylines) ? layer.polylines : [];
     const { items } = normalizePolylineLayerObjects(rawLines, rawLines.length, 0, layer.accentColor);
     const line = items.find((p) => p.id === selection.objectId);
     if (!line) return selection;
@@ -187,7 +187,7 @@ export function resolveLiveObjectSelection(
     };
   }
   if (layer.kind === 'polygons') {
-    const rawPolys = layer.polygons ?? [];
+    const rawPolys = Array.isArray(layer.polygons) ? layer.polygons : [];
     const { items } = normalizePolygonLayerObjects(rawPolys, rawPolys.length, 0, layer.accentColor);
     const poly = items.find((p) => p.id === selection.objectId);
     if (!poly) return selection;
@@ -204,7 +204,7 @@ export function resolveLiveObjectSelection(
     };
   }
   if (layer.kind === 'heat-cells') {
-    const rawCells = layer.heatCells ?? [];
+    const rawCells = Array.isArray(layer.heatCells) ? layer.heatCells : [];
     const { items } = normalizeHeatCellLayerObjects(rawCells, rawCells.length, layer.accentColor);
     const cell = items.find((c) => c.id === selection.objectId);
     if (!cell) return selection;

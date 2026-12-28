@@ -144,6 +144,7 @@ export function normalizePointLayerObjects(
   maxObjects: number,
   fallbackColor: string,
 ): { items: NormalizedPointObject[]; truncated: boolean } {
+  if (!Array.isArray(items)) return { items: [], truncated: false };
   const safeCap = Math.max(0, Math.floor(maxObjects));
   const out: NormalizedPointObject[] = [];
   let truncated = false;
@@ -181,6 +182,7 @@ export function normalizePolylineLayerObjects(
   maxVertices: number,
   fallbackColor: string,
 ): { items: NormalizedPolylineObject[]; truncated: boolean } {
+  if (!Array.isArray(items)) return { items: [], truncated: false };
   const safeObjCap = Math.max(0, Math.floor(maxObjects));
   const safeVertCap = maxVertices > 0 ? Math.floor(maxVertices) : Number.POSITIVE_INFINITY;
   const out: NormalizedPolylineObject[] = [];
@@ -227,6 +229,7 @@ export function normalizePolygonLayerObjects(
   maxVertices: number,
   fallbackColor: string,
 ): { items: NormalizedPolygonObject[]; truncated: boolean } {
+  if (!Array.isArray(items)) return { items: [], truncated: false };
   const safeObjCap = Math.max(0, Math.floor(maxObjects));
   const safeVertCap = maxVertices > 0 ? Math.floor(maxVertices) : Number.POSITIVE_INFINITY;
   const out: NormalizedPolygonObject[] = [];
@@ -280,6 +283,7 @@ export function normalizeHeatCellLayerObjects(
   maxObjects: number,
   fallbackColor: string,
 ): { items: NormalizedHeatCellObject[]; truncated: boolean } {
+  if (!Array.isArray(items)) return { items: [], truncated: false };
   const safeCap = Math.max(0, Math.floor(maxObjects));
   const out: NormalizedHeatCellObject[] = [];
   let truncated = false;
