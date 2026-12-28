@@ -2410,6 +2410,71 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
       const frBlank = blankCodeOrder.find((x) => x.id === 'cf-outage-de-fr-blank-code-alpha2-fr-FR')!;
       expect(frBlank.metadata['asn']).toBe('3320');
       expect(frBlank.metadata['place']).toBe('Test (AS3320, France)');
+
+      // Round 39: singular location resolves completely before plural locations fallback (Codex P2-9, Claude P2-6).
+      const singularWinsOrder = mapCloudflareOutages(
+        [
+          {
+            id: 'de-fr-singular-name-france',
+            startDate: '2026-01-01T00:00:00Z',
+            locations: ['DE', 'FR'],
+            asnsDetails: [
+              { asn: 3320, name: 'Test', location: { name: 'France' }, locations: { code: 'DE' } },
+            ],
+          },
+          {
+            id: 'de-only-singular-name-france',
+            startDate: '2026-01-01T00:00:00Z',
+            locations: ['DE'],
+            asnsDetails: [
+              { asn: 3320, name: 'Test', location: { name: 'France' }, locations: { code: 'DE' } },
+            ],
+          },
+          {
+            id: 'ir-only-singular-name-iran',
+            startDate: '2026-01-01T00:00:00Z',
+            locations: ['IR'],
+            asnsDetails: [
+              { asn: 64512, name: 'T', location: { name: 'Iran' }, locations: { code: 'FR' } },
+            ],
+          },
+          {
+            id: 'ir-fr-singular-name-iran',
+            startDate: '2026-01-01T00:00:00Z',
+            locations: ['IR', 'FR'],
+            asnsDetails: [
+              { asn: 64512, name: 'T', location: { name: 'Iran' }, locations: { code: 'FR' } },
+            ],
+          },
+        ],
+        '2026-01-01T00:10:00.000Z',
+      );
+      expect(singularWinsOrder.find((x) => x.id === 'cf-outage-de-fr-singular-name-france-DE')!.metadata['asn']).toBeUndefined();
+      expect(singularWinsOrder.find((x) => x.id === 'cf-outage-de-fr-singular-name-france-FR')!.metadata['asn']).toBe('3320');
+      expect(singularWinsOrder.find((x) => x.id === 'cf-outage-de-only-singular-name-france')!.metadata['asn']).toBeUndefined();
+      expect(singularWinsOrder.find((x) => x.id === 'cf-outage-ir-only-singular-name-iran')!.metadata['asn']).toBe('64512');
+      expect(singularWinsOrder.find((x) => x.id === 'cf-outage-ir-fr-singular-name-iran-IR')!.metadata['asn']).toBe('64512');
+      expect(singularWinsOrder.find((x) => x.id === 'cf-outage-ir-fr-singular-name-iran-FR')!.metadata['asn']).toBeUndefined();
+
+      const singularWinsAnom = mapCloudflareAnomalies(
+        [
+          {
+            uuid: 'anom-singular-name-iran',
+            startDate: '2026-01-01T00:00:00Z',
+            status: 'VERIFIED',
+            type: 'AS',
+            asnDetails: {
+              asn: 64512,
+              name: 'T',
+              location: { name: 'Iran' },
+              locations: { code: 'FR' },
+            },
+          },
+        ],
+        '2026-01-01T00:10:00.000Z',
+      );
+      expect(singularWinsAnom).toHaveLength(1);
+      expect(singularWinsAnom[0]?.metadata['countryCode']).toBe('IR');
     });
 
     it('sends bearer auth and redacts token in Logger warnings', async () => {
@@ -5868,6 +5933,60 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         expect(inf.baselineV4Prefixes).toBe(500);
         expect(inf.prefixDropPct).toBe(80);
         expect(inf.isAnomaly).toBe(true);
+        expect(inf.baselineV4Prefixes).toBe(exp.baselineV4Prefixes);
+        expect(inf.prefixDropPct).toBe(exp.prefixDropPct);
+        expect(inf.isAnomaly).toBe(exp.isAnomaly);
+      }
+
+      // Round 39: require >= 2 exact gap hits for corroborated cadence (Codex P1-1, Claude P2-5)
+      // and handle opposing +-6s endpoint jitter (Codex P2-4).
+      for (const offsetM of [15, 30, 60, 120, 180, 240]) {
+        const dailyOffRows: ReadonlyArray<readonly [number, number, number]> = [
+          [0, 1440, 1000],
+          [2880, 2880, 100],
+          [2880 + offsetM, 2880 + offsetM, 100],
+          [4320, 4320, 100],
+          [5760, 5760, 100],
+          [7200, 7200, 100],
+          [8640, 8640, 100],
+          [10080, 10080, 100],
+        ];
+        const inf = analyzeCountryRoutingHealth('IR', spanSeries(dailyOffRows), {})!;
+        const exp = analyzeCountryRoutingHealth('IR', spanSeries(dailyOffRows), { resolution: '1d' })!;
+        expect(inf.baselineV4Prefixes).toBe(100);
+        expect(inf.prefixDropPct).toBe(0);
+        expect(inf.isAnomaly).toBe(false);
+        expect(inf).toEqual(exp);
+      }
+      for (const rows of [
+        [[0, 0, 100], [480, 480, 800], [960, 1860, 900], [1920, 1920, 800]],
+        [[0, 5220, 1000], [6720, 6720, 900], [7200, 12900, 100], [12960, 12960, 800]],
+      ] as const) {
+        const inf = analyzeCountryRoutingHealth('IR', spanSeries(rows), {})!;
+        const exp = analyzeCountryRoutingHealth('IR', spanSeries(rows), { resolution: '8h' })!;
+        expect(inf).toEqual(exp);
+      }
+      for (const [unitM, res] of [
+        [5, '5m'],
+        [10, '10m'],
+        [15, '15m'],
+        [30, '30m'],
+        [60, '1h'],
+        [480, '8h'],
+      ] as const) {
+        const jitterRows: ReadonlyArray<readonly [number, number, number]> = [
+          [0, 4 * unitM, 1000],
+          [5 * unitM, 9 * unitM, 900],
+          [10 * unitM, 22 * unitM, 100],
+          [26 * unitM + 0.1, 26 * unitM + 0.1, 1000],
+          [30 * unitM - 0.1, 30 * unitM - 0.1, 1000],
+          [34 * unitM, 34 * unitM, 100],
+        ];
+        const inf = analyzeCountryRoutingHealth('IR', spanSeries(jitterRows), {})!;
+        const exp = analyzeCountryRoutingHealth('IR', spanSeries(jitterRows), { resolution: res })!;
+        expect(inf.baselineV4Prefixes).toBe(100);
+        expect(inf.prefixDropPct).toBe(0);
+        expect(inf.isAnomaly).toBe(false);
         expect(inf.baselineV4Prefixes).toBe(exp.baselineV4Prefixes);
         expect(inf.prefixDropPct).toBe(exp.prefixDropPct);
         expect(inf.isAnomaly).toBe(exp.isAnomaly);

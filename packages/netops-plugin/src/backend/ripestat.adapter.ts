@@ -408,9 +408,10 @@ export function analyzeCountryRoutingHealth(
         }
       }
       const snapSubMinuteJitter = (d: number): number => {
-        if (d < 55_000) return d;
+        if (d < 50_000) return d;
         const rounded = Math.round(d / 60_000) * 60_000;
-        const tol = Math.min(10_000, Math.floor(rounded * 0.05));
+        const maxTol = rounded >= 3 * 60_000 ? 20_000 : 10_000;
+        const tol = Math.min(maxTol, Math.floor(rounded * 0.1));
         return Math.abs(d - rounded) <= tol ? rounded : d;
       };
       const gcdMinutes = (arr: number[]): number | null => {
@@ -564,9 +565,8 @@ export function analyzeCountryRoutingHealth(
         allGcdMs % (5 * 60_000) === 0
       ) {
         const exactHits = snappedSigInterGaps.filter((g) => g === allGcdMs).length;
-        const minExactHits = allGcdMs < 15 * 60_000 ? 2 : 1;
         if (
-          exactHits >= minExactHits &&
+          exactHits >= 2 &&
           snappedRawDurs.every((d) => d % allGcdMs === 0) &&
           snappedSigInterGaps.every((g) => g % allGcdMs === 0)
         ) {

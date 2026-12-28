@@ -83,12 +83,12 @@ function resolveAsnLocation(detail: CloudflareAsnDetail | undefined): {
   code?: string;
   name?: string;
 } {
-  let validCode: string | undefined;
-  let fallbackCode: string | undefined;
-  let validName: string | undefined;
-  let fallbackName: string | undefined;
-  for (const loc of [detail?.location, detail?.locations]) {
-    if (!loc || typeof loc !== 'object') continue;
+  const resolveOne = (
+    loc: CloudflareAsnDetail['location'],
+  ): { code?: string; name?: string; resolved: boolean } => {
+    if (!loc || typeof loc !== 'object') return { resolved: false };
+    let validCode: string | undefined;
+    let fallbackCode: string | undefined;
     for (const raw of [loc.code, loc.alpha2]) {
       if (typeof raw !== 'string') continue;
       const trimmed = raw.trim();
@@ -98,19 +98,24 @@ function resolveAsnLocation(detail: CloudflareAsnDetail | undefined): {
         validCode = trimmed;
       }
     }
-    if (typeof loc.name === 'string') {
-      const trimmed = loc.name.trim();
-      if (trimmed) {
-        if (!fallbackName) fallbackName = trimmed;
-        if (!validName && resolveCountryCentroid(trimmed)) {
-          validName = trimmed;
-        }
-      }
+    const trimmedName =
+      typeof loc.name === 'string' && loc.name.trim() ? loc.name.trim() : undefined;
+    if (validCode) {
+      return { code: validCode, name: trimmedName, resolved: true };
     }
-  }
+    if (trimmedName && resolveCountryCentroid(trimmedName)) {
+      return { code: undefined, name: trimmedName, resolved: true };
+    }
+    return { code: fallbackCode, name: trimmedName, resolved: false };
+  };
+
+  const primary = resolveOne(detail?.location);
+  if (primary.resolved) return { code: primary.code, name: primary.name };
+  const fallback = resolveOne(detail?.locations);
+  if (fallback.resolved) return { code: fallback.code, name: fallback.name };
   return {
-    code: validCode ?? fallbackCode,
-    name: validName ?? fallbackName,
+    code: primary.code ?? fallback.code,
+    name: primary.name ?? fallback.name,
   };
 }
 
