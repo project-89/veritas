@@ -22,7 +22,7 @@ export interface BaseRateStore {
   findInWindow(
     startMs: number,
     endMs: number,
-    filter?: { category?: string; severity?: string },
+    filter?: { category?: string; categories?: readonly string[]; severity?: string },
   ): Promise<ArchivedEvent[]>;
 
   /** Oldest and newest timestamps available, so sampling stays in range. */
@@ -33,7 +33,7 @@ export interface BaseRateOptions {
   /** How many matched control windows to draw. */
   samples?: number;
   /** Condition the null on the same category/severity as the observation. */
-  filter?: { category?: string; severity?: string };
+  filter?: { category?: string; categories?: readonly string[]; severity?: string };
   /** Which direction counts as extreme. */
   tail?: 'greater' | 'less' | 'two-sided';
   /** Deterministic sampling seed, so a finding can be reproduced exactly. */

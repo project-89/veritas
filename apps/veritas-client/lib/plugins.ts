@@ -72,7 +72,10 @@ export function getPluginsForSlot(
     | 'identity-panel'
     | 'dossier-panel'
     | 'investigation-action'
-    | 'monitor-card-action',
+    | 'monitor-card-action'
+    | 'globe-layer'
+    | 'evidence-renderer'
+    | 'sitrep-section',
 ) {
   return plugins.filter(
     (plugin) => plugin.status === 'installed' && (plugin.ui?.slots ?? []).includes(slot),

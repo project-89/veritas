@@ -48,7 +48,7 @@ export class BaseRateRepository implements BaseRateStore, OnModuleInit {
   async findInWindow(
     startMs: number,
     endMs: number,
-    filter?: { category?: string; severity?: string },
+    filter?: { category?: string; categories?: readonly string[]; severity?: string },
   ): Promise<ArchivedEvent[]> {
     if (!this.initialized) return [];
     try {
@@ -60,7 +60,12 @@ export class BaseRateRepository implements BaseRateStore, OnModuleInit {
         // returned 0, the Date form 2,975.
         timestamp: { $gte: new Date(startMs), $lt: new Date(endMs) },
       };
-      if (filter?.category) query['category'] = filter.category;
+      if (filter?.category) {
+        query['category'] = filter.category;
+      } else if (filter?.categories) {
+        if (filter.categories.length === 0) return [];
+        query['category'] = { $in: [...filter.categories] };
+      }
       if (filter?.severity) query['severity'] = filter.severity;
 
       const rows = await this.repo.find(query, { limit: 5000 });

@@ -1,4 +1,7 @@
+import type { EvidenceSeedKind, TelemetryProvenance } from '@veritas/shared/types';
 import type { GlobalEvent } from './global-event.types';
+
+export type { EvidenceSeedKind, TelemetryProvenance };
 // API service for the Veritas veritas-client app.
 // Provides a fetch-based client for narrative search, insights, and trends.
 
@@ -151,6 +154,9 @@ export interface PluginManifest {
       | 'dossier-panel'
       | 'investigation-action'
       | 'monitor-card-action'
+      | 'globe-layer'
+      | 'evidence-renderer'
+      | 'sitrep-section'
     >;
   };
   backend?: {
@@ -158,6 +164,11 @@ export interface PluginManifest {
     controllers?: string[];
     services?: string[];
     queueProcessors?: string[];
+    signalAdapters?: string[];
+    evidenceAdapters?: string[];
+    connectors?: string[];
+    mcpTools?: string[];
+    capabilityProviders?: string[];
   };
 }
 
@@ -785,22 +796,14 @@ export interface Investigation {
 
 export interface InvestigationEvidenceSeed {
   id: string;
-  kind:
-    | 'url'
-    | 'youtube'
-    | 'article'
-    | 'post'
-    | 'wallet'
-    | 'contract'
-    | 'domain'
-    | 'document'
-    | 'note';
+  kind: EvidenceSeedKind;
   value: string;
   label: string;
   status: 'pending' | 'fetched' | 'processed' | 'error';
   notes: string | null;
   metadata: Record<string, unknown>;
   extractedEntities: Array<{ type: string; value: string }>;
+  provenance?: TelemetryProvenance;
   createdAt: string;
   updatedAt: string;
 }
@@ -1057,6 +1060,7 @@ export async function addInvestigationEvidenceSeed(
     notes?: string | null;
     metadata?: Record<string, unknown>;
     extractedEntities?: InvestigationEvidenceSeed['extractedEntities'];
+    provenance?: TelemetryProvenance;
   },
 ): Promise<Investigation> {
   const result = await request<{ success: boolean; investigation: Investigation }>(
@@ -1278,17 +1282,124 @@ export interface SystemCapabilities {
     domesticAudience: number;
     languages: string[];
   };
-  signals: Array<{ name: string; kind: string; intervalMinutes: number }>;
+  signals: Array<{
+    name: string;
+    kind: string;
+    intervalMinutes: number;
+    pluginId?: string;
+    available?: boolean;
+  }>;
   analysis: {
     llm: { available: boolean; chatModel: string | null; reasoningModel: string | null };
     features: Record<string, string | boolean>;
   };
+  maritime?: {
+    events: {
+      available: boolean;
+      source: string;
+      eventTypes: string[];
+    };
+    vessels: {
+      available: boolean;
+      source: string;
+    };
+  };
+  plugins?: Record<
+    string,
+    {
+      pluginId: string;
+      key: string;
+      available: boolean;
+      source?: string;
+      status?: 'live' | 'degraded' | 'unavailable';
+      detail?: string;
+      missingEnv?: string[];
+      metadata?: Record<string, unknown>;
+    }
+  >;
   searchModes: string[];
   timeRangeFormats: string[];
 }
 
-export async function fetchCapabilities(): Promise<SystemCapabilities> {
-  return request<SystemCapabilities>('/api/capabilities');
+export async function fetchCapabilities(options?: {
+  signal?: AbortSignal;
+}): Promise<SystemCapabilities> {
+  return request<SystemCapabilities>('/api/capabilities', { signal: options?.signal });
+}
+
+export type VesselClass = 'cargo' | 'tanker' | 'other';
+
+export interface VesselRecord {
+  mmsi: number;
+  name: string;
+  shipClass: VesselClass;
+  lat: number;
+  lng: number;
+  sog?: number;
+  cog?: number;
+  destination?: string;
+  updatedAt: number;
+}
+
+export interface MaritimeVesselsResponse {
+  available: boolean;
+  count: number;
+  rawCount: number;
+  capped: boolean;
+  vessels: VesselRecord[];
+}
+
+function normalizeVesselRecord(raw: unknown): VesselRecord | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const r = raw as Record<string, unknown>;
+  const mmsi = r['mmsi'];
+  const name = r['name'];
+  const shipClass = r['shipClass'];
+  const lat = r['lat'];
+  const lng = r['lng'];
+  const updatedAt = r['updatedAt'];
+
+  if (typeof mmsi !== 'number' || !Number.isFinite(mmsi)) return null;
+  if (typeof name !== 'string') return null;
+  if (shipClass !== 'cargo' && shipClass !== 'tanker' && shipClass !== 'other') return null;
+  if (typeof lat !== 'number' || !Number.isFinite(lat) || lat < -90 || lat > 90) return null;
+  if (typeof lng !== 'number' || !Number.isFinite(lng) || lng < -180 || lng > 180) return null;
+  if (typeof updatedAt !== 'number' || !Number.isFinite(updatedAt) || updatedAt <= 0) return null;
+
+  const record: VesselRecord = { mmsi, name, shipClass, lat, lng, updatedAt };
+  if (typeof r['sog'] === 'number' && Number.isFinite(r['sog'])) record.sog = r['sog'];
+  if (typeof r['cog'] === 'number' && Number.isFinite(r['cog'])) record.cog = r['cog'];
+  if (typeof r['destination'] === 'string') record.destination = r['destination'];
+  return record;
+}
+
+export async function fetchMaritimeVessels(
+  limit = 500,
+  signal?: AbortSignal,
+): Promise<MaritimeVesselsResponse> {
+  const safeLimit =
+    Number.isFinite(limit) && limit > 0
+      ? Math.max(1, Math.min(Math.floor(limit), 2000))
+      : 500;
+  const raw = await request<unknown>(`/api/maritime/vessels?limit=${safeLimit}`, { signal });
+  if (
+    !raw ||
+    typeof raw !== 'object' ||
+    typeof (raw as { available?: unknown }).available !== 'boolean' ||
+    !Array.isArray((raw as { vessels?: unknown }).vessels)
+  ) {
+    throw new ApiError('Invalid maritime vessels payload', 502);
+  }
+  const available = (raw as { available: boolean }).available;
+  const rawVessels = (raw as { vessels: unknown[] }).vessels;
+  const rawCount = rawVessels.length;
+  const capped = rawCount >= safeLimit;
+  const vessels: VesselRecord[] = [];
+  for (const item of rawVessels) {
+    const normalized = normalizeVesselRecord(item);
+    if (normalized) vessels.push(normalized);
+  }
+  return { available, count: vessels.length, rawCount, capped, vessels };
 }
 
 /** Query refinement: vague natural language -> what it currently refers to +

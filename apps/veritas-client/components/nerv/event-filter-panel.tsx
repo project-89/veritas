@@ -15,7 +15,18 @@ export interface EventFilterPanelProps {
   onFilterChange: (filters: EventFilters) => void;
 }
 
-const CATEGORIES: EventCategory[] = ['environmental', 'political', 'economic', 'media', 'maritime'];
+const CATEGORIES: EventCategory[] = [
+  'environmental',
+  'political',
+  'economic',
+  'media',
+  'maritime',
+  'network',
+  'geoint',
+  'aviation',
+  'orbital',
+  'rf-comms',
+];
 const SEVERITIES: EventSeverity[] = ['low', 'medium', 'high', 'critical'];
 const TIME_RANGES = ['1h', '6h', '24h', '7d'] as const;
 
@@ -25,6 +36,11 @@ const CATEGORY_LABELS: Record<EventCategory, string> = {
   economic: 'ECON',
   media: 'MEDIA',
   maritime: 'SEA',
+  network: 'NET',
+  geoint: 'GEO',
+  aviation: 'AIR',
+  orbital: 'ORB',
+  'rf-comms': 'RF',
 };
 
 const SEVERITY_COLORS: Record<EventSeverity, string> = {
@@ -60,6 +76,11 @@ export function EventFilterPanel({ events, filters, onFilterChange }: EventFilte
     economic: 0,
     media: 0,
     maritime: 0,
+    network: 0,
+    geoint: 0,
+    aviation: 0,
+    orbital: 0,
+    'rf-comms': 0,
   };
   for (const ev of events) {
     if (categoryCounts[ev.category] !== undefined) {

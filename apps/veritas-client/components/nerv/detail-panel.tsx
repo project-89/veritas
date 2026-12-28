@@ -111,6 +111,16 @@ const EVIDENCE_SEED_OPTIONS: Array<{
   { value: 'post', label: 'Post', placeholder: 'https://x.com/... or source permalink' },
   { value: 'document', label: 'Document', placeholder: 'https://source.example/file.pdf' },
   { value: 'note', label: 'Note', placeholder: 'Analyst note or lead...' },
+  { value: 'asn', label: 'ASN', placeholder: 'AS13335' },
+  { value: 'ip', label: 'IP Address', placeholder: '198.51.100.42' },
+  { value: 'vessel-mmsi', label: 'Vessel MMSI', placeholder: '367123456' },
+  { value: 'aircraft-icao', label: 'Aircraft ICAO', placeholder: 'A1B2C3' },
+  { value: 'satellite-norad', label: 'Satellite NORAD', placeholder: '25544' },
+  { value: 'geo-bbox', label: 'Geo BBox', placeholder: '-122.6,37.6,-122.2,37.9' },
+  { value: 'rf-capture', label: 'RF Capture', placeholder: 'capture://144.39MHz/2026-12-27' },
+  { value: 'telemetry-packet', label: 'Telemetry Packet', placeholder: 'pkt://source/id' },
+  { value: 'imagery-scene', label: 'Imagery Scene', placeholder: 'S2A_MSIL2A_...' },
+  { value: 'filing', label: 'Filing', placeholder: 'SEC-0001234567-26-000001' },
 ];
 
 const DOSSIER_GROUP_LABELS: Record<string, string> = {
@@ -122,6 +132,16 @@ const DOSSIER_GROUP_LABELS: Record<string, string> = {
   telegram: 'Telegram',
   youtube_video: 'Videos',
   url: 'URLs',
+  asn: 'ASNs',
+  ip: 'IP Addresses',
+  vessel_mmsi: 'Vessels (MMSI)',
+  aircraft_icao: 'Aircraft (ICAO)',
+  satellite_norad: 'Satellites (NORAD)',
+  geo_bbox: 'Geo BBoxes',
+  rf_capture: 'RF Captures',
+  telemetry_packet: 'Telemetry Packets',
+  imagery_scene: 'Imagery Scenes',
+  filing: 'Filings',
 };
 
 const ONCHAIN_STATUS_VARIANT: Record<

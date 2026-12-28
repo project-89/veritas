@@ -34,6 +34,8 @@ export function EventDetailFlyout({ event, onClose }: EventDetailFlyoutProps) {
     return typeof val === 'string' && val.length > 0 ? val : undefined;
   };
   const ownership = stringMeta('feedOwnership');
+  const categoryColor = EVENT_COLORS[event.category] ?? '#8888a0';
+  const provenance = event.provenance;
   const audience = stringMeta('feedAudience');
   const originalTitle = stringMeta('originalTitle');
   const isTranslated = metadata['translated'] === true;
@@ -85,8 +87,8 @@ export function EventDetailFlyout({ event, onClose }: EventDetailFlyoutProps) {
           <span
             className="px-2 py-0.5 rounded-sm text-[11px] font-mono uppercase tracking-wider"
             style={{
-              background: `${EVENT_COLORS[event.category]}20`,
-              color: EVENT_COLORS[event.category],
+              background: `${categoryColor}20`,
+              color: categoryColor,
             }}
           >
             {event.category}
@@ -122,6 +124,54 @@ export function EventDetailFlyout({ event, onClose }: EventDetailFlyoutProps) {
             {isTranslated && originalTitle && (
               <div className="text-[12px] font-mono text-nerv-text-secondary leading-snug">
                 {originalTitle}
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* Telemetry provenance envelope */}
+        {provenance && (
+          <div className="bg-nerv-bg border border-nerv-border rounded-sm p-2.5 space-y-1">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-[11px] font-mono uppercase tracking-widest text-nerv-text-muted">
+                Provenance
+              </span>
+              {provenance.degradedMode && (
+                <span className="px-1.5 py-0.5 rounded-sm text-[10px] font-mono uppercase tracking-wider bg-nerv-amber/15 border border-nerv-amber/40 text-nerv-amber">
+                  Degraded
+                </span>
+              )}
+            </div>
+            <div className="flex items-center justify-between gap-2 text-[11px] font-mono">
+              <span className="uppercase tracking-wider text-nerv-text-muted">Tier / Type</span>
+              <span className="text-nerv-text-secondary">
+                {provenance.sourceTier} · {provenance.observationType}
+              </span>
+            </div>
+            <div className="flex items-center justify-between gap-2 text-[11px] font-mono">
+              <span className="uppercase tracking-wider text-nerv-text-muted">Observed</span>
+              <span className="text-nerv-text-secondary tabular-nums">
+                {formatTimestamp(provenance.observedAt)}
+              </span>
+            </div>
+            <div className="flex items-center justify-between gap-2 text-[11px] font-mono">
+              <span className="uppercase tracking-wider text-nerv-text-muted">Ingested</span>
+              <span className="text-nerv-text-secondary tabular-nums">
+                {formatTimestamp(provenance.ingestedAt)}
+              </span>
+            </div>
+            {provenance.privacyScope && (
+              <div className="flex items-center justify-between gap-2 text-[11px] font-mono">
+                <span className="uppercase tracking-wider text-nerv-text-muted">Scope</span>
+                <span className="text-nerv-text-secondary">{provenance.privacyScope}</span>
+              </div>
+            )}
+            {provenance.rawRef && (
+              <div className="flex items-center justify-between gap-2 text-[11px] font-mono">
+                <span className="uppercase tracking-wider text-nerv-text-muted">Raw Ref</span>
+                <span className="text-nerv-text-secondary truncate max-w-[180px]" title={provenance.rawRef}>
+                  {provenance.rawRef}
+                </span>
               </div>
             )}
           </div>

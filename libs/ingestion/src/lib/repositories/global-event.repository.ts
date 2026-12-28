@@ -1,6 +1,7 @@
 import { Injectable, Logger, OnModuleInit } from '@nestjs/common';
 import type { GlobalEvent } from '@veritas/analysis';
 import { DatabaseService, Repository } from '@veritas/database';
+import { normalizeIsoTimestamp, type TelemetryProvenance } from '@veritas/shared/types';
 import {
   type GlobalEventArchiveDoc,
   GlobalEventArchiveModel,
@@ -32,6 +33,15 @@ interface GlobalEventDoc {
   magnitude: number;
   metadata: Record<string, unknown>;
   expiresAt: Date;
+  provenance?: {
+    sourceTier: string;
+    observationType: string;
+    observedAt: Date | string;
+    ingestedAt: Date | string;
+    rawRef?: string | null;
+    degradedMode: boolean;
+    privacyScope?: string | null;
+  } | null;
   createdAt: Date;
 }
 
@@ -466,6 +476,7 @@ export class GlobalEventRepository implements OnModuleInit {
       magnitude: event.magnitude,
       metadata: event.metadata,
       expiresAt: new Date(event.expiresAt),
+      ...(event.provenance !== undefined ? { provenance: event.provenance } : {}),
     };
   }
 
@@ -532,6 +543,24 @@ export class GlobalEventRepository implements OnModuleInit {
   // ---------------------------------------------------------------------------
 
   private toGlobalEvent(doc: GlobalEventDoc): GlobalEvent {
+    const rawProv = doc.provenance;
+    const provenance: TelemetryProvenance | undefined =
+      rawProv && typeof rawProv === 'object'
+        ? {
+            sourceTier: rawProv.sourceTier as TelemetryProvenance['sourceTier'],
+            observationType: rawProv.observationType as TelemetryProvenance['observationType'],
+            observedAt: normalizeIsoTimestamp(rawProv.observedAt) ?? String(rawProv.observedAt),
+            ingestedAt: normalizeIsoTimestamp(rawProv.ingestedAt) ?? String(rawProv.ingestedAt),
+            degradedMode: rawProv.degradedMode,
+            ...(rawProv.rawRef !== undefined && rawProv.rawRef !== null
+              ? { rawRef: rawProv.rawRef }
+              : {}),
+            ...(rawProv.privacyScope !== undefined && rawProv.privacyScope !== null
+              ? { privacyScope: rawProv.privacyScope as TelemetryProvenance['privacyScope'] }
+              : {}),
+          }
+        : undefined;
+
     return {
       id: doc.eventId,
       source: doc.source,
@@ -544,6 +573,7 @@ export class GlobalEventRepository implements OnModuleInit {
       magnitude: doc.magnitude,
       metadata: doc.metadata,
       expiresAt: doc.expiresAt.toISOString(),
+      ...(provenance ? { provenance } : {}),
     };
   }
 

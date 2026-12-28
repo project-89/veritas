@@ -638,6 +638,74 @@ describe('InvestigationController', () => {
         }),
       ).rejects.toThrow(BadRequestException);
     });
+
+    it('should accept multi-INT seed kinds with valid provenance', async () => {
+      const provenance = {
+        sourceTier: 'tier-1' as const,
+        observationType: 'sensor' as const,
+        observedAt: '2026-12-27T12:00:00.000Z',
+        ingestedAt: '2026-12-27T12:00:05.000Z',
+        rawRef: 'ref://ais/1',
+        degradedMode: false,
+        privacyScope: 'local-only' as const,
+      };
+      mockEvidenceService.prepareSeed.mockImplementationOnce(async (seed: any) => ({
+        ...seed,
+        status: 'processed',
+      }));
+
+      await controller.addEvidenceSeed('inv-1', {
+        kind: 'vessel-mmsi',
+        value: '367123456',
+        provenance,
+      });
+
+      expect(mockEvidenceService.prepareSeed).toHaveBeenCalledWith(
+        expect.objectContaining({
+          kind: 'vessel-mmsi',
+          value: '367123456',
+          provenance,
+        }),
+      );
+      expect(mockRepository.addEvidenceSeed).toHaveBeenCalledWith(
+        'inv-1',
+        expect.objectContaining({
+          kind: 'vessel-mmsi',
+          provenance,
+        }),
+      );
+    });
+
+    it('should reject unknown evidence seed kinds and malformed provenance', async () => {
+      await expect(
+        controller.addEvidenceSeed('inv-1', {
+          kind: 'unknown-kind' as any,
+          value: 'AS13335',
+        }),
+      ).rejects.toThrow(BadRequestException);
+
+      await expect(
+        controller.addEvidenceSeed('inv-1', {
+          kind: 'asn',
+          value: 'AS13335',
+          provenance: {
+            sourceTier: 'tier-1',
+            observationType: 'registry',
+            observedAt: '2026-02-31T00:00:00Z',
+            ingestedAt: '2026-12-27T12:00:05.000Z',
+            degradedMode: false,
+          },
+        }),
+      ).rejects.toThrow(BadRequestException);
+
+      await expect(
+        controller.addEvidenceSeed('inv-1', {
+          kind: 'asn',
+          value: 'AS13335',
+          provenance: null as any,
+        }),
+      ).rejects.toThrow(BadRequestException);
+    });
   });
 
   describe('project dossier endpoints', () => {

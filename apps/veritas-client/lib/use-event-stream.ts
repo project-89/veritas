@@ -1,3 +1,4 @@
+import { validateTelemetryProvenance } from '@veritas/shared/types';
 import { useEffect, useRef, useState } from 'react';
 import { buildEventStreamUrl, fetchRecentEventsApi } from './api';
 import type { GlobalEvent } from './global-event.types';
@@ -64,6 +65,9 @@ function isValidEvent(value: unknown): value is GlobalEvent {
     if (val !== undefined && val !== null && typeof val !== 'string') return false;
   }
   if (meta.translated !== undefined && meta.translated !== null && typeof meta.translated !== 'boolean') {
+    return false;
+  }
+  if (ev.provenance !== undefined && !validateTelemetryProvenance(ev.provenance).ok) {
     return false;
   }
   return true;

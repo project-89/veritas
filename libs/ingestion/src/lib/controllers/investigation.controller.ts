@@ -12,6 +12,11 @@ import {
   Put,
   Query,
 } from '@nestjs/common';
+import {
+  isValidEvidenceSeedKind,
+  validateTelemetryProvenance,
+  type TelemetryProvenance,
+} from '@veritas/shared/types';
 import { randomUUID } from 'crypto';
 import { AlertRepository } from '../repositories/alert.repository';
 import { AnalysisJobRepository } from '../repositories/analysis-job.repository';
@@ -294,14 +299,27 @@ export class InvestigationController {
       notes?: string | null;
       metadata?: Record<string, unknown>;
       extractedEntities?: EvidenceSeed['extractedEntities'];
+      provenance?: TelemetryProvenance;
     },
   ): Promise<{ success: boolean; investigation: InvestigationWithDossier }> {
     const existing = await this.investigationRepository.findById(id);
     if (!existing) {
       throw new NotFoundException(`Investigation not found: ${id}`);
     }
-    if (!body.kind || !body.value?.trim()) {
+    if (!body?.kind || typeof body.value !== 'string' || !body.value.trim()) {
       throw new BadRequestException('Evidence seed kind and value are required');
+    }
+    if (!isValidEvidenceSeedKind(body.kind)) {
+      throw new BadRequestException(`Invalid evidence seed kind: ${String(body.kind)}`);
+    }
+
+    let validatedProvenance: TelemetryProvenance | undefined;
+    if (body.provenance !== undefined) {
+      const provResult = validateTelemetryProvenance(body.provenance);
+      if (!provResult.ok) {
+        throw new BadRequestException(`Invalid evidence seed provenance: ${provResult.error}`);
+      }
+      validatedProvenance = provResult.value;
     }
 
     const now = new Date();
@@ -314,6 +332,7 @@ export class InvestigationController {
       notes: body.notes ?? null,
       metadata: body.metadata ?? {},
       extractedEntities: body.extractedEntities ?? [],
+      ...(validatedProvenance ? { provenance: validatedProvenance } : {}),
       createdAt: now,
       updatedAt: now,
     } satisfies EvidenceSeed);

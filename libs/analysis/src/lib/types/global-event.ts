@@ -2,7 +2,39 @@
 // GlobalEvent — real-time events from external signal sources (USGS, GDELT, ACLED)
 // ---------------------------------------------------------------------------
 
-export type EventCategory = 'environmental' | 'political' | 'economic' | 'media' | 'maritime';
+import {
+  BASE_RATE_ARCHIVE_CATEGORIES,
+  CORE_EVENT_CATEGORIES,
+  OBSERVATION_TYPES,
+  PLUGIN_INT_EVENT_CATEGORIES,
+  PRIVACY_SCOPES,
+  SOURCE_TIERS,
+  type BaseRateArchiveCategory,
+  type CoreEventCategory,
+  type ObservationType,
+  type PluginIntEventCategory,
+  type PrivacyScope,
+  type SourceTier,
+  type TelemetryProvenance,
+} from '@veritas/shared/types';
+
+export {
+  BASE_RATE_ARCHIVE_CATEGORIES,
+  CORE_EVENT_CATEGORIES,
+  OBSERVATION_TYPES,
+  PLUGIN_INT_EVENT_CATEGORIES,
+  PRIVACY_SCOPES,
+  SOURCE_TIERS,
+};
+export type {
+  BaseRateArchiveCategory,
+  ObservationType,
+  PluginIntEventCategory,
+  PrivacyScope,
+  SourceTier,
+  TelemetryProvenance,
+};
+export type EventCategory = CoreEventCategory;
 export type EventSeverity = 'low' | 'medium' | 'high' | 'critical';
 
 export interface GeoLocation {
@@ -25,4 +57,5 @@ export interface GlobalEvent {
   magnitude: number;
   metadata: Record<string, unknown>;
   expiresAt: string;
+  provenance?: TelemetryProvenance;
 }

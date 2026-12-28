@@ -36,5 +36,6 @@ export interface SignalAdapter {
     keywords: string[];
     startDate: string;
     endDate: string;
+    signal?: AbortSignal;
   }): Promise<ExternalSignal[]>;
 }

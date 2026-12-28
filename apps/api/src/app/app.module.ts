@@ -44,8 +44,20 @@ import { InvestigationController } from './controllers/investigation.controller'
 import { MonitorController } from './controllers/monitor.controller';
 import { PluginsController } from './controllers/plugins.controller';
 import {
+  PLUGIN_CAPABILITY_PROVIDERS,
+  PLUGIN_CONNECTORS,
+  PLUGIN_EVIDENCE_ADAPTERS,
+  PLUGIN_MCP_TOOLS,
+  PLUGIN_SIGNAL_ADAPTERS,
+} from '@veritas/shared/types';
+import {
   GENERATED_PLUGIN_APP_PROVIDERS,
+  GENERATED_PLUGIN_CAPABILITY_PROVIDERS,
+  GENERATED_PLUGIN_CONNECTORS,
   GENERATED_PLUGIN_CONTROLLERS,
+  GENERATED_PLUGIN_EVIDENCE_ADAPTERS,
+  GENERATED_PLUGIN_MCP_TOOLS,
+  GENERATED_PLUGIN_SIGNAL_ADAPTERS,
 } from './generated-plugin-backend';
 import { ApiKeyGuard } from './guards/api-key.guard';
 import { LoggingMiddleware } from './middleware/logging.middleware';
@@ -116,7 +128,10 @@ import { SchedulerService } from './services/scheduler.service';
     // Pass the RSS feed catalog into AnalysisModule's own scope so the
     // aggregation service actually receives it (a plain AppModule provider is
     // invisible to the child module and silently defaults to []).
-    AnalysisModule.forRoot({ rssFeeds: getAllFeeds() }),
+    AnalysisModule.forRoot({
+      rssFeeds: getAllFeeds(),
+      pluginSignalAdapters: GENERATED_PLUGIN_SIGNAL_ADAPTERS,
+    }),
     ContentClassificationModule.forRoot(),
   ],
   providers: [
@@ -150,6 +165,11 @@ import { SchedulerService } from './services/scheduler.service';
     { provide: CROSS_PLATFORM_SERVICE, useExisting: CrossPlatformIdentityService },
     { provide: SOURCE_CREDIBILITY_SERVICE, useExisting: SourceCredibilityService },
     { provide: GRAPH_BOT_DETECTION_SERVICE, useExisting: GraphBotDetectionService },
+    { provide: PLUGIN_SIGNAL_ADAPTERS, useValue: GENERATED_PLUGIN_SIGNAL_ADAPTERS },
+    { provide: PLUGIN_EVIDENCE_ADAPTERS, useValue: GENERATED_PLUGIN_EVIDENCE_ADAPTERS },
+    { provide: PLUGIN_CONNECTORS, useValue: GENERATED_PLUGIN_CONNECTORS },
+    { provide: PLUGIN_MCP_TOOLS, useValue: GENERATED_PLUGIN_MCP_TOOLS },
+    { provide: PLUGIN_CAPABILITY_PROVIDERS, useValue: GENERATED_PLUGIN_CAPABILITY_PROVIDERS },
     ...GENERATED_PLUGIN_APP_PROVIDERS,
     // Memgraph is now handled by GraphDatabaseService in AnalysisModule (auto-connects with graceful fallback).
     // Uncomment when Redis is available:

@@ -2,4 +2,5 @@
 // Export the types from the 'types.ts' file
 
 export * from './plugin-types';
+export * from './telemetry-types';
 export * from './types';

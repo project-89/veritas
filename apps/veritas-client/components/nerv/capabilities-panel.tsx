@@ -48,6 +48,8 @@ export function CapabilitiesPanel() {
 
   const live = caps.connectors.filter((c) => c.status === 'live');
   const down = caps.connectors.filter((c) => c.status !== 'live');
+  const liveSignals = caps.signals.filter((s) => s.available !== false);
+  const offlineSignals = caps.signals.filter((s) => s.available === false);
 
   return (
     <NervPanel title="System Capabilities" accent="orange" corners>
@@ -101,7 +103,10 @@ export function CapabilitiesPanel() {
             <li>
               {caps.feeds.domesticAudience} domestic-audience ({caps.feeds.languages.join(', ')})
             </li>
-            <li>{caps.signals.length} live signal sources (USGS, GDACS, EONET…)</li>
+            <li>
+              {liveSignals.length} live signal sources (USGS, GDACS, EONET…)
+              {offlineSignals.length > 0 ? ` · ${offlineSignals.length} offline` : ''}
+            </li>
           </ul>
         </div>
 
