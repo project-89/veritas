@@ -466,6 +466,18 @@ importers:
         specifier: workspace:*
         version: link:../../libs/shared/types
 
+  packages/netops-plugin:
+    dependencies:
+      '@veritas/analysis':
+        specifier: workspace:*
+        version: link:../../libs/analysis
+      '@veritas/shared/types':
+        specifier: workspace:*
+        version: link:../../libs/shared/types
+      '@veritas/shared/utils':
+        specifier: workspace:*
+        version: link:../../libs/shared/utils
+
 packages:
 
   '@alloc/quick-lru@5.2.0':

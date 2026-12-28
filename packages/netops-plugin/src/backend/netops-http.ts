@@ -5,6 +5,7 @@ export type NetOpsPlatform = 'ioda' | 'cloudflare-radar' | 'ripestat' | 'crtsh' 
 
 const DEFAULT_MAX_BYTES = 1_048_576; // 1 MiB
 const DEFAULT_TIMEOUT_MS = 12_000;
+const DEFAULT_MAX_WAIT_MS = 15_000;
 const DEFAULT_CACHE_MAX_ENTRIES = 256;
 const USER_AGENT = 'Veritas/2.0 NetOpsPlugin (+https://github.com/project-89/veritas)';
 
@@ -60,6 +61,7 @@ export interface NetOpsHttpRequestOptions {
   timeoutMs?: number;
   maxBytes?: number;
   maxRedirects?: number;
+  maxWaitMs?: number;
   signal?: AbortSignal;
 }
 
@@ -81,6 +83,23 @@ export class NetOpsHttpError extends Error {
   }
 }
 
+interface InFlightEntry {
+  promise: Promise<unknown>;
+  controller: AbortController;
+  waiters: number;
+}
+
+export function isAbortError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  return (err as { name?: unknown }).name === 'AbortError';
+}
+
+function makeAbortError(signal?: AbortSignal): Error {
+  const reason = signal?.reason;
+  if (reason instanceof Error) return reason;
+  return new DOMException('The operation was aborted.', 'AbortError');
+}
+
 function redactAuthMessage(msg: string, headers?: Record<string, string>): string {
   const auth = headers?.['Authorization'] ?? headers?.['authorization'];
   if (!auth) return msg;
@@ -89,34 +108,60 @@ function redactAuthMessage(msg: string, headers?: Record<string, string>): strin
   return msg.split(token).join('[REDACTED]');
 }
 
-function raceWithSignal<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
-  if (!signal) return promise;
-  if (signal.aborted) {
-    return Promise.reject(new DOMException('The operation was aborted.', 'AbortError'));
+function cancelResponseBody(response: Response | undefined): void {
+  try {
+    const body = response?.body;
+    const cancel = body?.cancel;
+    if (body && typeof cancel === 'function') {
+      void cancel.call(body).catch(() => undefined);
+    }
+  } catch {
+    // ignore body cancellation errors
   }
-  return new Promise<T>((resolve, reject) => {
-    const onAbort = () => {
-      reject(new DOMException('The operation was aborted.', 'AbortError'));
-    };
-    signal.addEventListener('abort', onAbort, { once: true });
-    promise.then(
-      (value) => {
-        signal.removeEventListener('abort', onAbort);
-        resolve(value);
-      },
-      (err) => {
-        signal.removeEventListener('abort', onAbort);
-        reject(err);
-      },
-    );
-  });
 }
 
-async function readBodyBounded(response: Response, maxBytes: number): Promise<string> {
+function createCombinedSignal(
+  parentSignal: AbortSignal,
+  timeoutMs: number,
+): { signal: AbortSignal; cleanup: () => void } {
+  const controller = new AbortController();
+  const onParentAbort = () => {
+    controller.abort(makeAbortError(parentSignal));
+  };
+  if (parentSignal.aborted) {
+    onParentAbort();
+  } else {
+    parentSignal.addEventListener('abort', onParentAbort, { once: true });
+  }
+  const timer = setTimeout(() => {
+    controller.abort(new DOMException('The operation was aborted due to timeout', 'TimeoutError'));
+  }, timeoutMs);
+  timer.unref?.();
+
+  return {
+    signal: controller.signal,
+    cleanup: () => {
+      clearTimeout(timer);
+      parentSignal.removeEventListener('abort', onParentAbort);
+    },
+  };
+}
+
+async function readBodyBounded(
+  response: Response,
+  maxBytes: number,
+  signal: AbortSignal,
+): Promise<string> {
+  if (signal.aborted) {
+    cancelResponseBody(response);
+    throw makeAbortError(signal);
+  }
+
   const contentLength = response.headers?.get?.('content-length');
   if (contentLength) {
     const parsedLen = Number(contentLength);
     if (Number.isFinite(parsedLen) && parsedLen > maxBytes) {
+      cancelResponseBody(response);
       throw new NetOpsHttpError(`Response exceeds byte limit (${maxBytes})`, response.status);
     }
   }
@@ -127,8 +172,16 @@ async function readBodyBounded(response: Response, maxBytes: number): Promise<st
     const decoder = new TextDecoder('utf-8');
     let totalBytes = 0;
     const chunks: string[] = [];
+    const onAbort = () => {
+      void reader.cancel().catch(() => undefined);
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
     try {
       for (;;) {
+        if (signal.aborted) {
+          await reader.cancel().catch(() => undefined);
+          throw makeAbortError(signal);
+        }
         const { done, value } = await reader.read();
         if (done) break;
         if (!value) continue;
@@ -142,11 +195,19 @@ async function readBodyBounded(response: Response, maxBytes: number): Promise<st
       chunks.push(decoder.decode());
       return chunks.join('');
     } finally {
-      reader.releaseLock();
+      signal.removeEventListener('abort', onAbort);
+      try {
+        reader.releaseLock();
+      } catch {
+        // ignore if already released/canceled
+      }
     }
   }
 
   const text = await response.text();
+  if (signal.aborted) {
+    throw makeAbortError(signal);
+  }
   if (Buffer.byteLength(text, 'utf8') > maxBytes) {
     throw new NetOpsHttpError(`Response exceeds byte limit (${maxBytes})`, response.status);
   }
@@ -161,7 +222,7 @@ export class NetOpsHttpClient {
   private readonly fetchFn: typeof fetch;
   private readonly rateLimiter: SourceRateLimiter;
   private readonly cache: NetOpsTtlCache;
-  private readonly inFlight = new Map<string, Promise<unknown>>();
+  private readonly inFlight = new Map<string, InFlightEntry>();
 
   constructor(deps: NetOpsHttpClientDeps = {}) {
     this.fetchFn = deps.fetchFn ?? fetch;
@@ -178,6 +239,10 @@ export class NetOpsHttpClient {
   }
 
   async getJson<T>(options: NetOpsHttpRequestOptions): Promise<T> {
+    if (options.signal?.aborted) {
+      throw makeAbortError(options.signal);
+    }
+
     const cacheKey = options.cacheKey ?? `${options.platform}:${options.url}`;
     const ttlMs = options.cacheTtlMs ?? 0;
 
@@ -186,30 +251,84 @@ export class NetOpsHttpClient {
       if (cached !== undefined) return cached;
     }
 
-    const existing = this.inFlight.get(cacheKey) as Promise<T> | undefined;
-    if (existing) {
-      // Caller aborts unsubscribe only this waiter; the shared upstream fetch continues.
-      return raceWithSignal(existing, options.signal);
+    let entry = this.inFlight.get(cacheKey);
+    if (!entry) {
+      const controller = new AbortController();
+      const created: InFlightEntry = {
+        promise: Promise.resolve(undefined),
+        controller,
+        waiters: 0,
+      };
+      created.promise = this.executeWithRedirects<T>(options, controller.signal)
+        .then((parsed) => {
+          if (ttlMs > 0) {
+            this.cache.set(cacheKey, parsed, ttlMs);
+          }
+          return parsed;
+        })
+        .finally(() => {
+          if (this.inFlight.get(cacheKey) === created) {
+            this.inFlight.delete(cacheKey);
+          }
+        });
+      // Always retain a rejection handler so aborting all callers never leaks unhandledRejection.
+      created.promise.catch(() => undefined);
+      this.inFlight.set(cacheKey, created);
+      entry = created;
     }
 
-    const run = this.executeWithRedirects<T>(options)
-      .then((parsed) => {
-        if (ttlMs > 0) {
-          this.cache.set(cacheKey, parsed, ttlMs);
-        }
-        return parsed;
-      })
-      .finally(() => {
-        this.inFlight.delete(cacheKey);
-      });
-
-    this.inFlight.set(cacheKey, run);
-    return raceWithSignal(run, options.signal);
+    return this.awaitInFlight<T>(entry, options.signal);
   }
 
-  private async executeWithRedirects<T>(options: NetOpsHttpRequestOptions): Promise<T> {
+  private awaitInFlight<T>(entry: InFlightEntry, signal?: AbortSignal): Promise<T> {
+    entry.waiters += 1;
+    let released = false;
+    const releaseWaiter = (aborted: boolean) => {
+      if (released) return;
+      released = true;
+      entry.waiters -= 1;
+      if (aborted && entry.waiters <= 0) {
+        entry.controller.abort(makeAbortError(signal));
+      }
+    };
+
+    if (!signal) {
+      return (entry.promise as Promise<T>).finally(() => releaseWaiter(false));
+    }
+
+    if (signal.aborted) {
+      releaseWaiter(true);
+      return Promise.reject(makeAbortError(signal));
+    }
+
+    return new Promise<T>((resolve, reject) => {
+      const onAbort = () => {
+        releaseWaiter(true);
+        reject(makeAbortError(signal));
+      };
+      signal.addEventListener('abort', onAbort, { once: true });
+      (entry.promise as Promise<T>).then(
+        (value) => {
+          signal.removeEventListener('abort', onAbort);
+          releaseWaiter(false);
+          resolve(value);
+        },
+        (err) => {
+          signal.removeEventListener('abort', onAbort);
+          releaseWaiter(false);
+          reject(err);
+        },
+      );
+    });
+  }
+
+  private async executeWithRedirects<T>(
+    options: NetOpsHttpRequestOptions,
+    sharedSignal: AbortSignal,
+  ): Promise<T> {
     const maxBytes = options.maxBytes ?? DEFAULT_MAX_BYTES;
     const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+    const maxWaitMs = options.maxWaitMs ?? Math.min(timeoutMs, DEFAULT_MAX_WAIT_MS);
     const maxRedirects = options.maxRedirects ?? 0;
 
     let currentUrl = assertSafeHttpsUrl(options.url);
@@ -221,87 +340,116 @@ export class NetOpsHttpClient {
     };
 
     for (let hop = 0; hop <= maxRedirects; hop++) {
-      const response = await this.rateLimiter.schedule(options.platform, () =>
-        this.fetchFn(currentUrl.toString(), {
-          method: 'GET',
-          headers: currentHeaders,
-          redirect: 'manual',
-          signal: AbortSignal.timeout(timeoutMs),
-        }),
+      if (sharedSignal.aborted) {
+        throw makeAbortError(sharedSignal);
+      }
+
+      const step = await this.rateLimiter.schedule<
+        { kind: 'json'; value: T } | { kind: 'redirect'; nextUrl: URL }
+      >(
+        options.platform,
+        async () => {
+          const combined = createCombinedSignal(sharedSignal, timeoutMs);
+          let response: Response | undefined;
+          try {
+            response = await this.fetchFn(currentUrl.toString(), {
+              method: 'GET',
+              headers: currentHeaders,
+              redirect: 'manual',
+              signal: combined.signal,
+            });
+
+            if (isRedirectStatus(response.status)) {
+              const location = response.headers?.get?.('location');
+              cancelResponseBody(response);
+              if (hop >= maxRedirects) {
+                throw new NetOpsHttpError(
+                  `${options.platform} exceeded max redirects (${maxRedirects})`,
+                  response.status,
+                  options.platform,
+                );
+              }
+              if (!location) {
+                throw new NetOpsHttpError(
+                  `${options.platform} returned HTTP ${response.status} without Location header`,
+                  response.status,
+                  options.platform,
+                );
+              }
+              const nextUrl = assertSafeHttpsUrl(new URL(location, currentUrl).toString());
+              return { kind: 'redirect', nextUrl };
+            }
+
+            if (response.status === 429 || response.status === 502 || response.status === 503) {
+              const retryAfterMs = response.headers
+                ? SourceRateLimiter.retryAfterMsFrom(response.headers)
+                : undefined;
+              const fallbackCooldown = response.status === 429 ? undefined : 15_000;
+              this.rateLimiter.notifyRateLimited(
+                options.platform,
+                retryAfterMs ?? fallbackCooldown,
+              );
+              cancelResponseBody(response);
+              throw new NetOpsHttpError(
+                `${options.platform} returned HTTP ${response.status}`,
+                response.status,
+                options.platform,
+              );
+            }
+
+            if (!response.ok) {
+              cancelResponseBody(response);
+              throw new NetOpsHttpError(
+                `${options.platform} returned HTTP ${response.status}`,
+                response.status,
+                options.platform,
+              );
+            }
+
+            const bodyText = await readBodyBounded(response, maxBytes, combined.signal);
+            let parsed: T;
+            try {
+              parsed = JSON.parse(bodyText) as T;
+            } catch {
+              throw new NetOpsHttpError(
+                `${options.platform} returned non-JSON response`,
+                response.status,
+                options.platform,
+              );
+            }
+            return { kind: 'json', value: parsed };
+          } catch (err) {
+            if (err instanceof NetOpsHttpError || isAbortError(err)) {
+              throw err;
+            }
+            const rawMsg = err instanceof Error ? err.message : String(err);
+            const redacted = redactAuthMessage(rawMsg, options.headers);
+            if (err instanceof Error && err.name === 'TimeoutError') {
+              const timeoutErr = new DOMException(redacted, 'TimeoutError');
+              throw timeoutErr;
+            }
+            throw new NetOpsHttpError(redacted, response?.status, options.platform);
+          } finally {
+            combined.cleanup();
+          }
+        },
+        { signal: sharedSignal, maxWaitMs },
       );
 
-      if (isRedirectStatus(response.status)) {
-        if (hop >= maxRedirects) {
-          throw new NetOpsHttpError(
-            `${options.platform} exceeded max redirects (${maxRedirects})`,
-            response.status,
-            options.platform,
-          );
+      if (step.kind === 'json') {
+        return step.value;
+      }
+
+      if (step.nextUrl.origin !== initialOrigin) {
+        const stripped: Record<string, string> = {};
+        for (const [k, v] of Object.entries(currentHeaders)) {
+          const lk = k.toLowerCase();
+          if (lk === 'authorization' || lk === 'cookie') continue;
+          stripped[k] = v;
         }
-        const location = response.headers?.get?.('location');
-        if (!location) {
-          throw new NetOpsHttpError(
-            `${options.platform} returned HTTP ${response.status} without Location header`,
-            response.status,
-            options.platform,
-          );
-        }
-        const nextUrl = assertSafeHttpsUrl(new URL(location, currentUrl).toString());
-        if (nextUrl.origin !== initialOrigin) {
-          const stripped: Record<string, string> = {};
-          for (const [k, v] of Object.entries(currentHeaders)) {
-            const lk = k.toLowerCase();
-            if (lk === 'authorization' || lk === 'cookie') continue;
-            stripped[k] = v;
-          }
-          currentHeaders = stripped;
-        }
-        currentUrl = nextUrl;
-        continue;
+        currentHeaders = stripped;
       }
-
-      if (response.status === 429 || response.status === 502 || response.status === 503) {
-        const retryAfterMs = response.headers
-          ? SourceRateLimiter.retryAfterMsFrom(response.headers)
-          : undefined;
-        const fallbackCooldown = response.status === 429 ? undefined : 15_000;
-        this.rateLimiter.notifyRateLimited(options.platform, retryAfterMs ?? fallbackCooldown);
-        throw new NetOpsHttpError(
-          `${options.platform} returned HTTP ${response.status}`,
-          response.status,
-          options.platform,
-        );
-      }
-
-      if (!response.ok) {
-        throw new NetOpsHttpError(
-          `${options.platform} returned HTTP ${response.status}`,
-          response.status,
-          options.platform,
-        );
-      }
-
-      let bodyText: string;
-      try {
-        bodyText = await readBodyBounded(response, maxBytes);
-      } catch (err) {
-        const rawMsg = err instanceof Error ? err.message : String(err);
-        throw new NetOpsHttpError(
-          redactAuthMessage(rawMsg, options.headers),
-          response.status,
-          options.platform,
-        );
-      }
-
-      try {
-        return JSON.parse(bodyText) as T;
-      } catch {
-        throw new NetOpsHttpError(
-          `${options.platform} returned non-JSON response`,
-          response.status,
-          options.platform,
-        );
-      }
+      currentUrl = step.nextUrl;
     }
 
     throw new NetOpsHttpError(

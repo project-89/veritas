@@ -8,7 +8,7 @@ const DOMAIN_LABEL_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
 const IPV4_RE = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/;
 const ASN_TOKEN_RE = /\bAS(\d{1,10})\b/gi;
 const IPV4_TOKEN_RE = /\b(?:\d{1,3}\.){3}\d{1,3}\b/g;
-const DOMAIN_TOKEN_RE = /\b((?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,24})\b/gi;
+const DOMAIN_TOKEN_RE = /\b((?:[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?\.)+[a-zA-Z]{2,24})\b/g;
 const URL_TOKEN_RE = /https?:\/\/[^\s"'<>)\]]+/gi;
 
 const NON_DOMAIN_TLDS = new Set([
@@ -32,6 +32,40 @@ const NON_DOMAIN_TLDS = new Set([
   'pdf',
   'csv',
   'zip',
+  'html',
+  'htm',
+  'exe',
+  'dll',
+  'sh',
+  'bat',
+  'php',
+  'css',
+  'xml',
+  'sql',
+  'log',
+  'cfg',
+  'ini',
+  'conf',
+  'bak',
+  'tar',
+  'gz',
+  'doc',
+  'docx',
+  'xls',
+  'xlsx',
+  'ppt',
+  'mp3',
+  'mp4',
+  'mov',
+  'webp',
+  'gif',
+  'ico',
+  'wasm',
+  'map',
+  'lock',
+  'env',
+  'svc',
+  'corp',
   'local',
   'internal',
   'localhost',
@@ -43,6 +77,89 @@ const NON_DOMAIN_TLDS = new Set([
 ]);
 
 const RESERVED_HOSTNAMES = new Set(['localhost', 'localhost.localdomain', 'metadata.google.internal']);
+
+const BLOCKED_HOST_SUFFIXES = [
+  '.local',
+  '.internal',
+  '.localhost',
+  '.arpa',
+  '.svc',
+  '.cluster.local',
+  '.lan',
+  '.home',
+  '.corp',
+  '.nip.io',
+  '.sslip.io',
+  '.xip.io',
+  '.localtest.me',
+  '.lvh.me',
+];
+
+const MULTI_PART_PUBLIC_SUFFIXES = new Set([
+  'co.uk',
+  'org.uk',
+  'ac.uk',
+  'gov.uk',
+  'com.au',
+  'net.au',
+  'org.au',
+  'edu.au',
+  'gov.au',
+  'com.br',
+  'net.br',
+  'org.br',
+  'gov.br',
+  'co.jp',
+  'ac.jp',
+  'go.jp',
+  'or.jp',
+  'ne.jp',
+  'co.kr',
+  'or.kr',
+  'go.kr',
+  'co.in',
+  'net.in',
+  'org.in',
+  'gov.in',
+  'co.nz',
+  'org.nz',
+  'govt.nz',
+  'co.za',
+  'org.za',
+  'gov.za',
+  'com.cn',
+  'net.cn',
+  'org.cn',
+  'edu.cn',
+  'gov.cn',
+  'com.mx',
+  'org.mx',
+  'gob.mx',
+  'com.tr',
+  'gov.tr',
+  'edu.tr',
+  'com.sg',
+  'edu.sg',
+  'gov.sg',
+  'com.hk',
+  'edu.hk',
+  'gov.hk',
+  'com.tw',
+  'edu.tw',
+  'gov.tw',
+  'com.ar',
+  'gob.ar',
+  'co.il',
+  'org.il',
+  'gov.il',
+  'com.ua',
+  'gov.ua',
+  'org.ua',
+  'com.ru',
+  'co.ir',
+  'ac.ir',
+  'gov.ir',
+]);
 
 export function normalizeAsn(raw: unknown): string | null {
   if (typeof raw === 'number') {
@@ -134,34 +251,25 @@ function expandIpv6(raw: string): number[] | null {
   return out.length === 8 ? out : null;
 }
 
+/**
+ * Strict Global Unicast allowlist (2000::/3) minus special-purpose ranges
+ * (docs, 6to4, Teredo, benchmarking, ORCHID/ORCHIDv2). Rejects IPv4-compatible
+ * (`::7f00:1`), NAT64 (`64:ff9b::`), site-local (`fec0::`), loopback, ULA,
+ * link-local, multicast, and IPv4-mapped addresses.
+ */
 export function isPublicIpv6(raw: string): boolean {
   const g = expandIpv6(raw);
   if (!g) return false;
-  const [g0, g1, g2, g3, g4, g5, g6, g7] = g as [
-    number,
-    number,
-    number,
-    number,
-    number,
-    number,
-    number,
-    number,
-  ];
-  const allZeroPrefix = g0 === 0 && g1 === 0 && g2 === 0 && g3 === 0 && g4 === 0;
-  if (allZeroPrefix && g5 === 0 && g6 === 0 && (g7 === 0 || g7 === 1)) return false; // :: or ::1
-  if (allZeroPrefix && g5 === 0xffff) {
-    const octets: [number, number, number, number] = [
-      (g6 >> 8) & 0xff,
-      g6 & 0xff,
-      (g7 >> 8) & 0xff,
-      g7 & 0xff,
-    ];
-    return !isPrivateOrReservedIpv4Octets(octets);
-  }
-  if ((g0 & 0xfe00) === 0xfc00) return false; // ULA fc00::/7
-  if ((g0 & 0xffc0) === 0xfe80) return false; // link-local fe80::/10
-  if ((g0 & 0xff00) === 0xff00) return false; // multicast ff00::/8
+  const [g0, g1] = g as [number, number];
+
+  // Must be within IANA Global Unicast block 2000::/3.
+  if ((g0 & 0xe000) !== 0x2000) return false;
+  if (g0 === 0x2002) return false; // 6to4 (can embed private IPv4)
   if (g0 === 0x2001 && g1 === 0x0db8) return false; // documentation 2001:db8::/32
+  if (g0 === 0x2001 && g1 === 0x0000) return false; // Teredo 2001:0000::/32
+  if (g0 === 0x2001 && g1 === 0x0002) return false; // benchmarking 2001:2::/48
+  if (g0 === 0x2001 && (g1 & 0xfff0) === 0x0010) return false; // ORCHID 2001:10::/28
+  if (g0 === 0x2001 && (g1 & 0xfff0) === 0x0020) return false; // ORCHIDv2 2001:20::/28
   return true;
 }
 
@@ -187,6 +295,7 @@ export function normalizeDomain(raw: string): string | null {
   if (!candidate || candidate.length > 253) return null;
   if (candidate.startsWith('[') || IPV4_RE.test(candidate)) return null;
   if (RESERVED_HOSTNAMES.has(candidate)) return null;
+  if (BLOCKED_HOST_SUFFIXES.some((suffix) => candidate.endsWith(suffix))) return null;
 
   const labels = candidate.split('.');
   if (labels.length < 2) return null;
@@ -197,6 +306,17 @@ export function normalizeDomain(raw: string): string | null {
   if (!/^[a-z]{2,24}$/.test(tld)) return null;
   if (NON_DOMAIN_TLDS.has(tld)) return null;
   return candidate;
+}
+
+export function extractRegistrableDomain(domain: string): string {
+  const normalized = normalizeDomain(domain) ?? domain.trim().toLowerCase().replace(/\.+$/, '');
+  const labels = normalized.split('.').filter(Boolean);
+  if (labels.length <= 2) return normalized;
+  const lastTwo = `${labels[labels.length - 2]}.${labels[labels.length - 1]}`;
+  if (MULTI_PART_PUBLIC_SUFFIXES.has(lastTwo) && labels.length >= 3) {
+    return `${labels[labels.length - 3]}.${lastTwo}`;
+  }
+  return lastTwo;
 }
 
 export interface NetOpsTargets {
@@ -228,7 +348,7 @@ export function extractNetOpsTargets(
     if (isPublicIpv4(ip)) ips.add(ip);
   }
 
-  // Check explicit entity items for IPv6 literals, bare ASNs, and country codes
+  // Check explicit entity items for IPv6 literals, bare ASNs, domains, and country codes.
   for (const entity of entities) {
     if (typeof entity !== 'string') continue;
     const trimmed = entity.trim();
@@ -239,9 +359,15 @@ export function extractNetOpsTargets(
     if (/^[A-Za-z]{2}$/.test(trimmed)) {
       const resolved = resolveCountryCentroid(trimmed);
       if (resolved) countryCodes.add(resolved.code);
+      continue;
     }
     const bareAsn = /^AS\d{1,10}$/i.test(trimmed) ? normalizeAsn(trimmed) : null;
-    if (bareAsn) asns.add(bareAsn);
+    if (bareAsn) {
+      asns.add(bareAsn);
+      continue;
+    }
+    const entityDomain = normalizeDomain(trimmed);
+    if (entityDomain) domains.add(entityDomain);
   }
 
   for (const match of haystack.matchAll(URL_TOKEN_RE)) {
@@ -249,7 +375,15 @@ export function extractNetOpsTargets(
     if (normalized) domains.add(normalized);
   }
   for (const match of haystack.matchAll(DOMAIN_TOKEN_RE)) {
-    const normalized = normalizeDomain(match[1] ?? '');
+    const rawToken = match[1] ?? '';
+    const lastDot = rawToken.lastIndexOf('.');
+    const rawTld = lastDot >= 0 ? rawToken.slice(lastDot + 1) : '';
+    // Skip sentence-spliced tokens like "left.Then" where the TLD starts uppercase
+    // without being all-uppercase.
+    if (!rawTld || (rawTld !== rawTld.toLowerCase() && rawTld !== rawTld.toUpperCase())) {
+      continue;
+    }
+    const normalized = normalizeDomain(rawToken);
     if (normalized) domains.add(normalized);
   }
 
@@ -285,19 +419,18 @@ export function assertSafeHttpsUrl(rawUrl: string): URL {
   if (!host || RESERVED_HOSTNAMES.has(host)) {
     throw new Error(`Blocked reserved host: ${host || '(empty)'}`);
   }
-  if (
-    host.endsWith('.local') ||
-    host.endsWith('.internal') ||
-    host.endsWith('.localhost') ||
-    host.endsWith('.arpa')
-  ) {
+  const bareHost = host.replace(/^\[|\]$/g, '');
+  const isIpv6Literal = bareHost.includes(':');
+  if (!isIpv6Literal && !bareHost.includes('.')) {
+    throw new Error(`Blocked single-label host: ${bareHost}`);
+  }
+  if (BLOCKED_HOST_SUFFIXES.some((suffix) => host.endsWith(suffix))) {
     throw new Error(`Blocked local/internal hostname: ${host}`);
   }
-  const bareHost = host.replace(/^\[|\]$/g, '');
   if (IPV4_RE.test(bareHost) && !isPublicIpv4(bareHost)) {
     throw new Error(`Blocked non-public IPv4 target: ${bareHost}`);
   }
-  if (bareHost.includes(':') && !isPublicIpv6(bareHost)) {
+  if (isIpv6Literal && !isPublicIpv6(bareHost)) {
     throw new Error(`Blocked non-public IPv6 target: ${bareHost}`);
   }
   return parsed;

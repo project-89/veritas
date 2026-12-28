@@ -127,6 +127,12 @@ export interface VeritasPluginGlobeLayerSlotProps {
   active?: boolean;
   onSelectObject?: (item: unknown) => void;
   onRegisterLayer?: (layer: GlobeLayerDefinition | null) => void;
+  fetchEvents?: (params: {
+    category?: string;
+    limit?: number;
+    since?: string;
+    signal?: AbortSignal;
+  }) => Promise<unknown[]>;
 }
 
 export interface VeritasPluginResultsTabSlotProps {

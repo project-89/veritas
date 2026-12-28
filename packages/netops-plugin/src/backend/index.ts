@@ -59,24 +59,32 @@ export const NETOPS_EVIDENCE_ADAPTERS: EvidenceAdapter[] = [
 
 export function buildNetOpsCapabilities(): VeritasPluginCapabilityEntry[] {
   const cfTokenSet = Boolean(process.env['CLOUDFLARE_RADAR_API_TOKEN']?.trim());
+  const iodaHealth = iodaSignalAdapter.getHealth();
+  const cfHealth = cloudflareRadarSignalAdapter.getHealth();
+  const ripeHealth = ripeStatSignalAdapter.getHealth();
+
   return [
     {
       pluginId: PLUGIN_ID,
       key: 'netops-ioda',
       available: true,
       source: 'IODA (Georgia Tech)',
-      status: 'live',
-      detail: 'Keyless regional and ASN internet outage alerts.',
+      status: iodaHealth.degraded ? 'degraded' : 'live',
+      detail: iodaHealth.degraded
+        ? `IODA degraded: ${iodaHealth.lastError ?? 'recent fetch failed'}`
+        : 'Keyless regional and ASN internet outage alerts.',
     },
     {
       pluginId: PLUGIN_ID,
       key: 'netops-cloudflare-radar',
       available: cfTokenSet,
       source: 'Cloudflare Radar',
-      status: cfTokenSet ? 'live' : 'unavailable',
-      detail: cfTokenSet
-        ? 'Verified traffic anomalies and outage annotations enabled.'
-        : 'Configure CLOUDFLARE_RADAR_API_TOKEN to enable Cloudflare Radar telemetry.',
+      status: !cfTokenSet ? 'unavailable' : cfHealth.degraded ? 'degraded' : 'live',
+      detail: !cfTokenSet
+        ? 'Configure CLOUDFLARE_RADAR_API_TOKEN to enable Cloudflare Radar telemetry.'
+        : cfHealth.degraded
+          ? `Cloudflare Radar degraded: ${cfHealth.lastError ?? 'recent fetch failed'}`
+          : 'Verified traffic anomalies and outage annotations enabled.',
       ...(cfTokenSet
         ? {}
         : {
@@ -97,8 +105,10 @@ export function buildNetOpsCapabilities(): VeritasPluginCapabilityEntry[] {
       key: 'netops-ripestat',
       available: true,
       source: 'RIPEstat (RIPE NCC)',
-      status: 'live',
-      detail: 'Keyless BGP routing visibility, prefixes, and country routing health.',
+      status: ripeHealth.degraded ? 'degraded' : 'live',
+      detail: ripeHealth.degraded
+        ? `RIPEstat degraded: ${ripeHealth.lastError ?? 'recent fetch failed'}`
+        : 'Keyless BGP routing visibility, prefixes, and country routing health.',
     },
     {
       pluginId: PLUGIN_ID,

@@ -145,6 +145,9 @@ const MAX_PROMPT_SNIPPETS = 12;
 /** Minimum token-overlap ratio for a cited excerpt to count as grounded. */
 const GROUNDING_OVERLAP_THRESHOLD = 0.7;
 
+/** Max time allowed for a single evidence adapter call during claim verification. */
+const EVIDENCE_ADAPTER_TIMEOUT_MS = 15_000;
+
 /** Confidence ceiling for verdicts downgraded by the grounding check. */
 const DOWNGRADED_CONFIDENCE_CAP = 0.3;
 
@@ -399,9 +402,23 @@ export class ClaimVerificationService {
 
     if (matchingAdapters.length > 0) {
       const evidenceResults = await Promise.allSettled(
-        matchingAdapters.map((adapter) =>
-          adapter.fetchEvidence({ claim: claim.claim, entities: entityValues }),
-        ),
+        matchingAdapters.map((adapter) => {
+          const invoke = Promise.resolve().then(() =>
+            adapter.fetchEvidence({ claim: claim.claim, entities: entityValues }),
+          );
+          invoke.catch(() => undefined);
+          let timer: ReturnType<typeof setTimeout> | undefined;
+          const timeoutPromise = new Promise<never>((_, reject) => {
+            timer = setTimeout(
+              () => reject(new Error(`timed out after ${EVIDENCE_ADAPTER_TIMEOUT_MS}ms`)),
+              EVIDENCE_ADAPTER_TIMEOUT_MS,
+            );
+            timer.unref?.();
+          });
+          return Promise.race([invoke, timeoutPromise]).finally(() => {
+            if (timer) clearTimeout(timer);
+          });
+        }),
       );
 
       for (let i = 0; i < evidenceResults.length; i++) {
@@ -409,7 +426,7 @@ export class ClaimVerificationService {
         const adapter = matchingAdapters[i];
         if (!result || !adapter) continue;
 
-        if (result.status === 'fulfilled' && result.value.length > 0) {
+        if (result.status === 'fulfilled' && Array.isArray(result.value) && result.value.length > 0) {
           sourcesChecked.push(adapter.name);
           adapterEvidenceSources.push(...result.value);
         } else if (result.status === 'rejected') {
@@ -418,7 +435,8 @@ export class ClaimVerificationService {
       }
     }
 
-    // Convert adapter evidence sources to EvidenceItems for the existing pipeline
+    // Convert directional adapter evidence sources to EvidenceItems.
+    // Neutral records remain in evidenceSources as context without implying support.
     const adapterSupporting: EvidenceItem[] = [];
     const adapterContradicting: EvidenceItem[] = [];
 
@@ -436,9 +454,6 @@ export class ClaimVerificationService {
         adapterSupporting.push(item);
       } else if (es.stance === 'contradicts') {
         adapterContradicting.push(item);
-      } else {
-        // Neutral evidence goes to supporting as context
-        adapterSupporting.push(item);
       }
     }
 

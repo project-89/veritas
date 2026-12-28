@@ -5,13 +5,17 @@ import {
   resolveCountryCentroid,
   WELL_KNOWN_ASN_COUNTRIES,
 } from './country-centroids';
-import { NetOpsHttpClient } from './netops-http';
+import { isAbortError, NetOpsHttpClient } from './netops-http';
 import { normalizeAsn } from './netops-validation';
 
 const IODA_ALERTS_URL = 'https://api.ioda.inetintel.cc.gatech.edu/v2/outages/alerts';
+const RIPESTAT_RIR_COUNTRY_URL = 'https://stat.ripe.net/data/rir-stats-country/data.json';
 const IODA_CACHE_TTL_MS = 5 * 60 * 1000;
+const ASN_COUNTRY_CACHE_TTL_MS = 24 * 60 * 60 * 1000;
 const IODA_DEFAULT_WINDOW_HOURS = 6;
-const IODA_MAX_ALERTS_PER_TYPE = 100;
+const IODA_PAGE_LIMIT = 500;
+const IODA_MAX_PAGES = 3;
+const MAX_ASN_COUNTRY_LOOKUPS = 15;
 const IODA_RAW_REF = 'https://ioda.inetintel.cc.gatech.edu/';
 
 export interface IodaAlertEntity {
@@ -38,7 +42,24 @@ interface IodaAlertsResponse {
   error?: unknown;
 }
 
-function resolveIodaLocation(entity: IodaAlertEntity): {
+interface RipeStatRirCountryResponse {
+  status?: string;
+  status_code?: number;
+  data?: {
+    located_resources?: Array<{ resource?: string; location?: string }>;
+  };
+}
+
+export interface NetOpsAdapterHealth {
+  degraded: boolean;
+  lastError: string | null;
+  lastSuccessAt: string | null;
+}
+
+function resolveIodaLocation(
+  entity: IodaAlertEntity,
+  asnCountryMap?: Readonly<Record<string, string>>,
+): {
   lat: number;
   lng: number;
   place: string;
@@ -61,7 +82,6 @@ function resolveIodaLocation(entity: IodaAlertEntity): {
   }
 
   if (type === 'geoasn') {
-    // Format: "<asn>-<CC>"
     const match = /^(\d+)-([A-Za-z]{2})$/.exec(code);
     if (!match || !match[1] || !match[2]) return null;
     const centroid = resolveCountryCentroid(match[2]);
@@ -86,7 +106,7 @@ function resolveIodaLocation(entity: IodaAlertEntity): {
           : typeof entity.attrs?.['cc'] === 'string'
             ? entity.attrs['cc']
             : undefined;
-    const fallbackCountry = attrCountry ?? WELL_KNOWN_ASN_COUNTRIES[asn];
+    const fallbackCountry = attrCountry ?? asnCountryMap?.[asn] ?? WELL_KNOWN_ASN_COUNTRIES[asn];
     const centroid = resolveCountryCentroid(fallbackCountry);
     if (!centroid) return null;
     return {
@@ -115,34 +135,93 @@ function computeDropPct(value: unknown, historyValue: unknown): number | null {
   return Math.round(Math.max(0, Math.min(100, pct)) * 10) / 10;
 }
 
-export function mapIodaAlerts(
-  alerts: ReadonlyArray<IodaAlert>,
-  ingestedAt = new Date().toISOString(),
-): ExternalSignal[] {
-  const out: ExternalSignal[] = [];
+function computeMagnitude(level: 'warning' | 'critical', dropPct: number | null): number {
+  if (dropPct === null) {
+    return level === 'critical' ? 0.7 : 0.55;
+  }
+  if (dropPct < 5) {
+    // Tiny dips (e.g. IODA `< 0.99` critical condition at 1.3%) stay low-severity.
+    return Math.round((0.35 + (dropPct / 5) * 0.1) * 100) / 100;
+  }
+  if (dropPct < 15) {
+    return Math.round((0.5 + ((dropPct - 5) / 10) * 0.18) * 100) / 100;
+  }
+  if (dropPct < 30) {
+    return Math.round((0.68 + ((dropPct - 15) / 15) * 0.16) * 100) / 100;
+  }
+  const base = level === 'critical' ? 0.86 : 0.76;
+  return Math.min(0.98, Math.round((base + ((dropPct - 30) / 70) * 0.12) * 100) / 100);
+}
 
+/**
+ * Collapses chronological alert streams per `(entityType, entityCode, datasource)`.
+ * If a subsequent `level === 'normal'` recovery appears for the same entity &
+ * datasource, the outage is considered closed and excluded from active alerts.
+ */
+export function selectActiveIodaAlerts(alerts: ReadonlyArray<IodaAlert>): IodaAlert[] {
+  const latestByKey = new Map<string, IodaAlert>();
   for (const alert of alerts) {
     if (!alert || typeof alert !== 'object' || !alert.entity) continue;
-    const level = typeof alert.level === 'string' ? alert.level.toLowerCase().trim() : '';
-    // Skip recovery/baseline notices.
-    if (level !== 'warning' && level !== 'critical') continue;
-
-    const location = resolveIodaLocation(alert.entity);
-    if (!location) continue;
-
     const timeSec =
       typeof alert.time === 'number' && Number.isFinite(alert.time) && alert.time > 0
         ? alert.time
         : null;
     if (timeSec === null) continue;
-    const observedAt = new Date(timeSec * 1000).toISOString();
+    const entityType = String(alert.entity.type ?? 'unknown').toLowerCase();
+    const entityCode = String(alert.entity.code ?? '').trim();
+    const datasource =
+      typeof alert.datasource === 'string' && alert.datasource.trim()
+        ? alert.datasource.trim()
+        : 'unknown';
+    if (!entityCode) continue;
+    const key = `${entityType}:${entityCode}:${datasource}`;
+    const prev = latestByKey.get(key);
+    const prevTime = typeof prev?.time === 'number' ? prev.time : -1;
+    if (!prev || timeSec >= prevTime) {
+      latestByKey.set(key, alert);
+    }
+  }
+  const active: IodaAlert[] = [];
+  for (const alert of latestByKey.values()) {
+    const level = typeof alert.level === 'string' ? alert.level.toLowerCase().trim() : '';
+    if (level === 'warning' || level === 'critical') {
+      active.push(alert);
+    }
+  }
+  return active;
+}
 
+export function mapIodaAlerts(
+  alerts: ReadonlyArray<IodaAlert>,
+  ingestedAt = new Date().toISOString(),
+  asnCountryMap?: Readonly<Record<string, string>>,
+): ExternalSignal[] {
+  const { signals } = mapIodaAlertsWithStats(alerts, ingestedAt, asnCountryMap);
+  return signals;
+}
+
+export function mapIodaAlertsWithStats(
+  alerts: ReadonlyArray<IodaAlert>,
+  ingestedAt = new Date().toISOString(),
+  asnCountryMap?: Readonly<Record<string, string>>,
+): { signals: ExternalSignal[]; unlocatedCount: number } {
+  const activeAlerts = selectActiveIodaAlerts(alerts);
+  const out: ExternalSignal[] = [];
+  let unlocatedCount = 0;
+
+  for (const alert of activeAlerts) {
+    if (!alert.entity) continue;
+    const level = String(alert.level ?? '').toLowerCase().trim() as 'warning' | 'critical';
+    const location = resolveIodaLocation(alert.entity, asnCountryMap);
+    if (!location) {
+      unlocatedCount += 1;
+      continue;
+    }
+
+    const timeSec = alert.time!;
+    const observedAt = new Date(timeSec * 1000).toISOString();
     const dropPct = computeDropPct(alert.value, alert.historyValue);
-    const dropFactor = dropPct !== null ? dropPct / 100 : 0.3;
-    const magnitude =
-      level === 'critical'
-        ? Math.min(0.98, Math.round((0.8 + dropFactor * 0.18) * 100) / 100)
-        : Math.min(0.75, Math.round((0.55 + dropFactor * 0.2) * 100) / 100);
+    const magnitude = computeMagnitude(level, dropPct);
 
     const datasource =
       typeof alert.datasource === 'string' && alert.datasource.trim()
@@ -194,13 +273,15 @@ export function mapIodaAlerts(
     });
   }
 
-  return out;
+  return { signals: out, unlocatedCount };
 }
 
 export interface IodaSignalAdapterOptions {
   http?: NetOpsHttpClient;
   cacheStore?: SignalCacheStore;
   nowFn?: () => number;
+  pageLimit?: number;
+  maxPages?: number;
 }
 
 export class IodaSignalAdapter implements SignalAdapter {
@@ -213,11 +294,68 @@ export class IodaSignalAdapter implements SignalAdapter {
   private readonly http: NetOpsHttpClient;
   private readonly cacheStore?: SignalCacheStore;
   private readonly nowFn: () => number;
+  private readonly pageLimit: number;
+  private readonly maxPages: number;
+  private health: NetOpsAdapterHealth = { degraded: false, lastError: null, lastSuccessAt: null };
 
   constructor(options: IodaSignalAdapterOptions = {}) {
     this.http = options.http ?? new NetOpsHttpClient({ nowFn: options.nowFn });
     this.cacheStore = options.cacheStore;
     this.nowFn = options.nowFn ?? Date.now;
+    this.pageLimit = options.pageLimit ?? IODA_PAGE_LIMIT;
+    this.maxPages = options.maxPages ?? IODA_MAX_PAGES;
+  }
+
+  getHealth(): NetOpsAdapterHealth {
+    return { ...this.health };
+  }
+
+  private async resolveMissingAsnCountries(
+    alerts: ReadonlyArray<IodaAlert>,
+    signal?: AbortSignal,
+  ): Promise<Record<string, string>> {
+    const resolved: Record<string, string> = {};
+    const candidates = new Set<string>();
+    for (const alert of selectActiveIodaAlerts(alerts)) {
+      if (signal?.aborted) break;
+      const entity = alert.entity;
+      if (!entity || String(entity.type ?? '').toLowerCase() !== 'asn') continue;
+      const asn = normalizeAsn(entity.code);
+      if (!asn) continue;
+      if (resolveIodaLocation(entity)) continue;
+      candidates.add(asn);
+      if (candidates.size >= MAX_ASN_COUNTRY_LOOKUPS) break;
+    }
+
+    for (const asn of candidates) {
+      if (signal?.aborted) {
+        throw new DOMException('The operation was aborted.', 'AbortError');
+      }
+      try {
+        const url = `${RIPESTAT_RIR_COUNTRY_URL}?resource=AS${encodeURIComponent(asn)}&sourceapp=veritas-osint`;
+        const payload = await this.http.getJson<RipeStatRirCountryResponse>({
+          platform: 'ripestat',
+          url,
+          cacheKey: `ripestat:rir-country:${asn}`,
+          cacheTtlMs: ASN_COUNTRY_CACHE_TTL_MS,
+          signal,
+        });
+        if (payload?.status && payload.status !== 'ok') continue;
+        const cc = payload?.data?.located_resources?.[0]?.location;
+        if (typeof cc === 'string' && resolveCountryCentroid(cc)) {
+          resolved[asn] = cc.trim().toUpperCase();
+        }
+      } catch (err) {
+        if (isAbortError(err) || signal?.aborted) {
+          throw err;
+        }
+        this.logger.debug(
+          `RIPEstat rir-stats-country lookup failed for AS${asn}: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+    }
+
+    return resolved;
   }
 
   async fetchSignals(params: {
@@ -226,6 +364,10 @@ export class IodaSignalAdapter implements SignalAdapter {
     endDate: string;
     signal?: AbortSignal;
   }): Promise<ExternalSignal[]> {
+    if (params.signal?.aborted) {
+      throw new DOMException('The operation was aborted.', 'AbortError');
+    }
+
     const nowMs = this.nowFn();
     const parsedEnd = Date.parse(params.endDate);
     const parsedStart = Date.parse(params.startDate);
@@ -253,35 +395,72 @@ export class IodaSignalAdapter implements SignalAdapter {
 
     const ingestedAt = new Date(nowMs).toISOString();
     const alerts: IodaAlert[] = [];
+    let succeededRequests = 0;
+    let failedRequests = 0;
+    let lastError: unknown = null;
 
-    for (const [entityType, limit] of [
-      ['country', IODA_MAX_ALERTS_PER_TYPE],
-      ['asn', 50],
-    ] as const) {
-      const url = new URL(IODA_ALERTS_URL);
-      url.searchParams.set('from', String(fromSec));
-      url.searchParams.set('until', String(untilSec));
-      url.searchParams.set('entityType', entityType);
-      url.searchParams.set('limit', String(limit));
-
-      try {
-        const payload = await this.http.getJson<IodaAlertsResponse>({
-          platform: 'ioda',
-          url: url.toString(),
-          cacheKey: `ioda:alerts:${entityType}:${Math.floor(fromSec / 300)}:${Math.floor(untilSec / 300)}`,
-          cacheTtlMs: IODA_CACHE_TTL_MS,
-          signal: params.signal,
-        });
-        if (Array.isArray(payload?.data)) {
-          alerts.push(...payload.data);
+    for (const entityType of ['country', 'asn'] as const) {
+      for (let page = 1; page <= this.maxPages; page++) {
+        if (params.signal?.aborted) {
+          throw new DOMException('The operation was aborted.', 'AbortError');
         }
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : String(err);
-        this.logger.warn(`IODA ${entityType} alerts fetch failed: ${msg}`);
+        const url = new URL(IODA_ALERTS_URL);
+        url.searchParams.set('from', String(fromSec));
+        url.searchParams.set('until', String(untilSec));
+        url.searchParams.set('entityType', entityType);
+        url.searchParams.set('limit', String(this.pageLimit));
+        if (page > 1) {
+          url.searchParams.set('page', String(page));
+        }
+
+        try {
+          const payload = await this.http.getJson<IodaAlertsResponse>({
+            platform: 'ioda',
+            url: url.toString(),
+            cacheKey: `ioda:alerts:${entityType}:${Math.floor(fromSec / 300)}:${Math.floor(untilSec / 300)}:p${page}:l${this.pageLimit}`,
+            cacheTtlMs: IODA_CACHE_TTL_MS,
+            signal: params.signal,
+          });
+          succeededRequests += 1;
+          const batch = Array.isArray(payload?.data) ? payload.data : [];
+          alerts.push(...batch);
+          if (batch.length < this.pageLimit) break;
+        } catch (err) {
+          if (isAbortError(err) || params.signal?.aborted) {
+            throw err;
+          }
+          failedRequests += 1;
+          if (!lastError || (err instanceof Error && err.name !== 'RateLimitCooldownError')) {
+            lastError = err;
+          }
+          const msg = err instanceof Error ? err.message : String(err);
+          this.logger.warn(`IODA ${entityType} alerts fetch failed (page ${page}): ${msg}`);
+          break;
+        }
       }
     }
 
-    const mapped = mapIodaAlerts(alerts, ingestedAt);
+    if (succeededRequests === 0 && failedRequests > 0) {
+      const errorMsg = lastError instanceof Error ? lastError.message : String(lastError);
+      this.health = { degraded: true, lastError: errorMsg, lastSuccessAt: this.health.lastSuccessAt };
+      throw lastError instanceof Error ? lastError : new Error(errorMsg);
+    }
+
+    const asnCountries = await this.resolveMissingAsnCountries(alerts, params.signal);
+    const { signals: mapped, unlocatedCount } = mapIodaAlertsWithStats(
+      alerts,
+      ingestedAt,
+      asnCountries,
+    );
+    if (unlocatedCount > 0) {
+      this.logger.debug(`IODA dropped ${unlocatedCount} unlocated active alert(s)`);
+    }
+
+    this.health = {
+      degraded: failedRequests > 0,
+      lastError: failedRequests > 0 ? (lastError instanceof Error ? lastError.message : String(lastError)) : null,
+      lastSuccessAt: ingestedAt,
+    };
 
     if (this.cacheStore && mapped.length > 0) {
       try {

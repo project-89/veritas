@@ -12,7 +12,9 @@ import { useEffect, useRef, useState } from 'react';
 
 const NETOPS_LAYER_ID = 'netops-outages';
 const NETOPS_POLL_MS = 60_000;
-const NETOPS_EVENTS_ENDPOINT = '/api/events/recent?category=network&limit=200';
+const NETOPS_REQUEST_TIMEOUT_MS = 15_000;
+const NETOPS_LOOKBACK_MS = 24 * 60 * 60 * 1000;
+const NETOPS_EVENTS_ENDPOINT = '/api/events/recent';
 const DEFAULT_ACCENT = '#B388FF';
 const CRITICAL_COLOR = '#FF1744';
 const CLOUDFLARE_COLOR = '#FF9100';
@@ -118,9 +120,12 @@ export function formatNetOpsObjectInspection(
 export function NetOpsGlobeLayer({
   active = false,
   onRegisterLayer,
+  fetchEvents,
 }: VeritasPluginGlobeLayerSlotProps) {
   const onRegisterLayerRef = useRef(onRegisterLayer);
   onRegisterLayerRef.current = onRegisterLayer;
+  const fetchEventsRef = useRef(fetchEvents);
+  fetchEventsRef.current = fetchEvents;
 
   const [events, setEvents] = useState<NetOpsGlobeEvent[]>([]);
   const [loading, setLoading] = useState(false);
@@ -137,19 +142,38 @@ export function NetOpsGlobeLayer({
     let cancelled = false;
     let timer: ReturnType<typeof setTimeout> | null = null;
     let controller: AbortController | null = null;
+    let timeoutTimer: ReturnType<typeof setTimeout> | null = null;
 
     const poll = async () => {
       if (cancelled) return;
-      controller = new AbortController();
+      const reqController = new AbortController();
+      controller = reqController;
+      let timedOut = false;
+      timeoutTimer = setTimeout(() => {
+        timedOut = true;
+        reqController.abort();
+      }, NETOPS_REQUEST_TIMEOUT_MS);
       setLoading(true);
       try {
-        const res = await fetch(NETOPS_EVENTS_ENDPOINT, { signal: controller.signal });
-        if (cancelled || controller.signal.aborted) return;
-        if (!res.ok) {
-          throw new Error(`HTTP ${res.status}`);
+        const since = new Date(Date.now() - NETOPS_LOOKBACK_MS).toISOString();
+        let payload: unknown;
+        if (fetchEventsRef.current) {
+          payload = await fetchEventsRef.current({
+            category: 'network',
+            limit: 200,
+            since,
+            signal: reqController.signal,
+          });
+        } else {
+          const url = `${NETOPS_EVENTS_ENDPOINT}?category=network&limit=200&since=${encodeURIComponent(since)}`;
+          const res = await fetch(url, { signal: reqController.signal });
+          if (cancelled || reqController.signal.aborted) return;
+          if (!res.ok) {
+            throw new Error(`HTTP ${res.status}`);
+          }
+          payload = (await res.json()) as unknown;
         }
-        const payload = (await res.json()) as unknown;
-        if (cancelled || controller.signal.aborted) return;
+        if (cancelled || reqController.signal.aborted) return;
         if (!Array.isArray(payload)) {
           throw new Error('Unexpected non-array response');
         }
@@ -162,10 +186,19 @@ export function NetOpsGlobeLayer({
         setUpdatedAt(Date.now());
         setError(null);
       } catch (err) {
-        if (cancelled || controller.signal.aborted) return;
-        const msg = err instanceof Error ? err.message : 'Failed to load network outages';
+        if (cancelled) return;
+        if (reqController.signal.aborted && !timedOut) return;
+        const msg = timedOut
+          ? 'Request timed out'
+          : err instanceof Error
+            ? err.message
+            : 'Failed to load network outages';
         setError(`NetOps: ${msg}`);
       } finally {
+        if (timeoutTimer) {
+          clearTimeout(timeoutTimer);
+          timeoutTimer = null;
+        }
         if (!cancelled) {
           setLoading(false);
           timer = setTimeout(poll, NETOPS_POLL_MS);
@@ -177,6 +210,7 @@ export function NetOpsGlobeLayer({
 
     return () => {
       cancelled = true;
+      if (timeoutTimer) clearTimeout(timeoutTimer);
       if (timer) clearTimeout(timer);
       controller?.abort();
     };

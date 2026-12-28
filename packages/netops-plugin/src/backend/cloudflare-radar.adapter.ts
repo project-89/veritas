@@ -5,13 +5,30 @@ import {
   resolveCountryCentroid,
   WELL_KNOWN_ASN_COUNTRIES,
 } from './country-centroids';
-import { NetOpsHttpClient } from './netops-http';
+import type { NetOpsAdapterHealth } from './ioda.adapter';
+import { isAbortError, NetOpsHttpClient } from './netops-http';
 import { normalizeAsn } from './netops-validation';
 
 const CF_OUTAGES_URL = 'https://api.cloudflare.com/client/v4/radar/annotations/outages';
 const CF_ANOMALIES_URL = 'https://api.cloudflare.com/client/v4/radar/traffic_anomalies';
 const CF_RAW_REF = 'https://radar.cloudflare.com/outage-center';
 const CF_CACHE_TTL_MS = 5 * 60 * 1000;
+const MAX_OUTAGE_COUNTRIES = 10;
+
+export interface CloudflareLocationRef {
+  code?: string;
+  name?: string;
+  alpha2?: string;
+}
+
+export interface CloudflareAsnDetail {
+  asn?: string | number;
+  name?: string;
+  /** Documented Cloudflare Radar field (singular `location`). */
+  location?: CloudflareLocationRef;
+  /** Optional fallback if an upstream payload carries plural `locations`. */
+  locations?: CloudflareLocationRef;
+}
 
 export interface CloudflareOutageAnnotation {
   id?: string;
@@ -23,7 +40,7 @@ export interface CloudflareOutageAnnotation {
   locations?: string[];
   locationsDetails?: Array<{ code?: string; name?: string }>;
   asns?: number[];
-  asnsDetails?: Array<{ asn?: string | number; name?: string; locations?: { alpha2?: string; name?: string } }>;
+  asnsDetails?: CloudflareAsnDetail[];
   outage?: { outageCause?: string; outageType?: string };
 }
 
@@ -32,12 +49,9 @@ export interface CloudflareTrafficAnomaly {
   startDate?: string;
   endDate?: string;
   status?: string;
+  /** Cloudflare Radar documents `'AS'` and `'LOCATION'` (accept `'ASN'` defensively). */
   type?: string;
-  asnDetails?: {
-    asn?: string | number;
-    name?: string;
-    locations?: { alpha2?: string; name?: string };
-  };
+  asnDetails?: CloudflareAsnDetail;
   locationDetails?: {
     code?: string;
     name?: string;
@@ -60,6 +74,17 @@ function resolveIso(raw: unknown): string | null {
   return Number.isFinite(ms) ? new Date(ms).toISOString() : null;
 }
 
+function resolveAsnLocation(detail: CloudflareAsnDetail | undefined): {
+  code?: string;
+  name?: string;
+} {
+  const loc = detail?.location ?? detail?.locations;
+  return {
+    code: loc?.code ?? loc?.alpha2,
+    name: loc?.name,
+  };
+}
+
 export function mapCloudflareOutages(
   annotations: ReadonlyArray<CloudflareOutageAnnotation>,
   ingestedAt = new Date().toISOString(),
@@ -71,64 +96,91 @@ export function mapCloudflareOutages(
     const observedAt = resolveIso(item.startDate);
     if (!observedAt) continue;
 
-    const firstLocDetail = item.locationsDetails?.[0];
-    const firstLocCode = item.locations?.[0];
     const firstAsnDetail = item.asnsDetails?.[0];
     const firstAsnRaw = firstAsnDetail?.asn ?? item.asns?.[0];
     const asn = normalizeAsn(firstAsnRaw);
+    const asnLoc = resolveAsnLocation(firstAsnDetail);
 
-    const countryCandidate =
-      firstLocDetail?.code ??
-      firstLocCode ??
-      firstAsnDetail?.locations?.alpha2 ??
-      (asn ? WELL_KNOWN_ASN_COUNTRIES[asn] : undefined);
-    const centroid =
-      resolveCountryCentroid(countryCandidate) ??
-      resolveCountryCentroid(firstLocDetail?.name) ??
-      resolveCountryCentroid(firstAsnDetail?.locations?.name);
-    if (!centroid) continue;
+    const targets = new Map<string, { code: string; name: string; lat: number; lng: number }>();
 
-    const id = `cf-outage-${item.id ?? `${centroid.code}-${asn ?? 'region'}-${observedAt}`}`;
+    if (Array.isArray(item.locationsDetails)) {
+      for (const detail of item.locationsDetails) {
+        const centroid = resolveCountryCentroid(detail?.code) ?? resolveCountryCentroid(detail?.name);
+        if (centroid && !targets.has(centroid.code)) {
+          targets.set(centroid.code, centroid);
+        }
+        if (targets.size >= MAX_OUTAGE_COUNTRIES) break;
+      }
+    }
+
+    if (targets.size === 0 && Array.isArray(item.locations)) {
+      for (const code of item.locations) {
+        const centroid = resolveCountryCentroid(code);
+        if (centroid && !targets.has(centroid.code)) {
+          targets.set(centroid.code, centroid);
+        }
+        if (targets.size >= MAX_OUTAGE_COUNTRIES) break;
+      }
+    }
+
+    if (targets.size === 0) {
+      const asnCentroid =
+        resolveCountryCentroid(asnLoc.code) ??
+        resolveCountryCentroid(asnLoc.name) ??
+        (asn ? resolveCountryCentroid(WELL_KNOWN_ASN_COUNTRIES[asn]) : null);
+      if (asnCentroid) {
+        targets.set(asnCentroid.code, asnCentroid);
+      }
+    }
+
+    if (targets.size === 0) continue;
+
     const outageType = item.outage?.outageType ?? item.eventType ?? 'outage';
     const cause = item.outage?.outageCause;
-    const place =
-      asn && firstAsnDetail?.name
-        ? `${firstAsnDetail.name} (AS${asn}, ${centroid.name})`
-        : firstLocDetail?.name || centroid.name;
-    const description =
-      (typeof item.description === 'string' && item.description.trim()) ||
-      `Cloudflare Radar reported a ${outageType} event affecting ${place}${cause ? ` (cause: ${cause})` : ''}.`;
+    const multiCountry = targets.size > 1;
 
-    const provenance: TelemetryProvenance = {
-      sourceTier: 'tier-1',
-      observationType: 'sensor',
-      observedAt,
-      ingestedAt,
-      rawRef: CF_RAW_REF,
-      degradedMode: false,
-      privacyScope: 'shareable',
-    };
+    for (const centroid of targets.values()) {
+      const baseId = item.id ?? `${centroid.code}-${asn ?? 'region'}-${observedAt}`;
+      const id = multiCountry ? `cf-outage-${baseId}-${centroid.code}` : `cf-outage-${baseId}`;
+      const place =
+        asn && firstAsnDetail?.name
+          ? `${firstAsnDetail.name} (AS${asn}, ${centroid.name})`
+          : centroid.name;
+      const description =
+        (typeof item.description === 'string' && item.description.trim()) ||
+        `Cloudflare Radar reported a ${outageType} event affecting ${place}${cause ? ` (cause: ${cause})` : ''}.`;
 
-    out.push({
-      id,
-      domain: 'social',
-      source: 'Cloudflare Radar',
-      title: `Cloudflare Radar ${outageType}: ${place}`,
-      description,
-      timestamp: observedAt,
-      magnitude: outageType.toUpperCase() === 'NATIONWIDE' ? 0.92 : 0.78,
-      metadata: {
-        category: 'network',
-        coordinates: { latitude: centroid.lat, longitude: centroid.lng },
-        place,
-        countryCode: centroid.code,
-        ...(asn ? { asn } : {}),
-        outageType,
-        ...(cause ? { outageCause: cause } : {}),
-        ...(item.endDate ? { endDate: resolveIso(item.endDate) ?? item.endDate } : {}),
-        provenance,
-      },
-    });
+      const provenance: TelemetryProvenance = {
+        sourceTier: 'tier-1',
+        observationType: 'sensor',
+        observedAt,
+        ingestedAt,
+        rawRef: CF_RAW_REF,
+        degradedMode: false,
+        privacyScope: 'shareable',
+      };
+
+      out.push({
+        id,
+        domain: 'social',
+        source: 'Cloudflare Radar',
+        title: `Cloudflare Radar ${outageType}: ${place}`,
+        description,
+        timestamp: observedAt,
+        magnitude: outageType.toUpperCase() === 'NATIONWIDE' ? 0.92 : 0.78,
+        metadata: {
+          category: 'network',
+          coordinates: { latitude: centroid.lat, longitude: centroid.lng },
+          place,
+          countryCode: centroid.code,
+          ...(asn ? { asn } : {}),
+          outageType,
+          ...(cause ? { outageCause: cause } : {}),
+          ...(item.endDate ? { endDate: resolveIso(item.endDate) ?? item.endDate } : {}),
+          provenance,
+        },
+      });
+    }
   }
 
   return out;
@@ -146,14 +198,13 @@ export function mapCloudflareAnomalies(
     if (!observedAt) continue;
 
     const asn = normalizeAsn(item.asnDetails?.asn);
-    const countryCandidate =
-      item.locationDetails?.code ??
-      item.asnDetails?.locations?.alpha2 ??
-      (asn ? WELL_KNOWN_ASN_COUNTRIES[asn] : undefined);
+    const asnLoc = resolveAsnLocation(item.asnDetails);
     const centroid =
-      resolveCountryCentroid(countryCandidate) ??
+      resolveCountryCentroid(item.locationDetails?.code) ??
+      resolveCountryCentroid(asnLoc.code) ??
       resolveCountryCentroid(item.locationDetails?.name) ??
-      resolveCountryCentroid(item.asnDetails?.locations?.name);
+      resolveCountryCentroid(asnLoc.name) ??
+      (asn ? resolveCountryCentroid(WELL_KNOWN_ASN_COUNTRIES[asn]) : null);
     if (!centroid) continue;
 
     const id = `cf-anomaly-${item.uuid ?? `${centroid.code}-${asn ?? 'loc'}-${observedAt}`}`;
@@ -213,11 +264,16 @@ export class CloudflareRadarSignalAdapter implements SignalAdapter {
   private readonly http: NetOpsHttpClient;
   private readonly getToken: () => string | undefined;
   private readonly nowFn: () => number;
+  private health: NetOpsAdapterHealth = { degraded: false, lastError: null, lastSuccessAt: null };
 
   constructor(options: CloudflareRadarAdapterOptions = {}) {
     this.http = options.http ?? new NetOpsHttpClient({ nowFn: options.nowFn });
     this.getToken = options.getToken ?? (() => process.env['CLOUDFLARE_RADAR_API_TOKEN']);
     this.nowFn = options.nowFn ?? Date.now;
+  }
+
+  getHealth(): NetOpsAdapterHealth {
+    return { ...this.health };
   }
 
   private resolveToken(): string | null {
@@ -241,10 +297,16 @@ export class CloudflareRadarSignalAdapter implements SignalAdapter {
     if (!token) {
       return [];
     }
+    if (params.signal?.aborted) {
+      throw new DOMException('The operation was aborted.', 'AbortError');
+    }
 
     const headers = { Authorization: `Bearer ${token}` };
     const ingestedAt = new Date(this.nowFn()).toISOString();
     const out: ExternalSignal[] = [];
+    let succeeded = 0;
+    let failed = 0;
+    let lastErrorMsg: string | null = null;
 
     try {
       const outagesUrl = new URL(CF_OUTAGES_URL);
@@ -262,12 +324,21 @@ export class CloudflareRadarSignalAdapter implements SignalAdapter {
         headers,
         signal: params.signal,
       });
+      succeeded += 1;
       if (outagesPayload?.success && Array.isArray(outagesPayload.result?.annotations)) {
         out.push(...mapCloudflareOutages(outagesPayload.result.annotations, ingestedAt));
       }
     } catch (err) {
-      const msg = redactToken(err instanceof Error ? err.message : String(err), token);
-      this.logger.warn(`Cloudflare Radar outages fetch failed: ${msg}`);
+      if (isAbortError(err) || params.signal?.aborted) {
+        throw err;
+      }
+      failed += 1;
+      lastErrorMsg = redactToken(err instanceof Error ? err.message : String(err), token);
+      this.logger.warn(`Cloudflare Radar outages fetch failed: ${lastErrorMsg}`);
+    }
+
+    if (params.signal?.aborted) {
+      throw new DOMException('The operation was aborted.', 'AbortError');
     }
 
     try {
@@ -287,13 +358,33 @@ export class CloudflareRadarSignalAdapter implements SignalAdapter {
         headers,
         signal: params.signal,
       });
+      succeeded += 1;
       if (anomaliesPayload?.success && Array.isArray(anomaliesPayload.result?.trafficAnomalies)) {
         out.push(...mapCloudflareAnomalies(anomaliesPayload.result.trafficAnomalies, ingestedAt));
       }
     } catch (err) {
-      const msg = redactToken(err instanceof Error ? err.message : String(err), token);
-      this.logger.warn(`Cloudflare Radar anomalies fetch failed: ${msg}`);
+      if (isAbortError(err) || params.signal?.aborted) {
+        throw err;
+      }
+      failed += 1;
+      lastErrorMsg = redactToken(err instanceof Error ? err.message : String(err), token);
+      this.logger.warn(`Cloudflare Radar anomalies fetch failed: ${lastErrorMsg}`);
     }
+
+    if (succeeded === 0 && failed > 0) {
+      this.health = {
+        degraded: true,
+        lastError: lastErrorMsg ?? 'Cloudflare Radar requests failed',
+        lastSuccessAt: this.health.lastSuccessAt,
+      };
+      throw new Error(this.health.lastError ?? 'Cloudflare Radar requests failed');
+    }
+
+    this.health = {
+      degraded: failed > 0,
+      lastError: lastErrorMsg,
+      lastSuccessAt: ingestedAt,
+    };
 
     return out;
   }

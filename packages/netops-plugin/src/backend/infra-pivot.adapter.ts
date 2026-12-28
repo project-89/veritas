@@ -1,12 +1,17 @@
 import { Logger } from '@nestjs/common';
 import type { EvidenceAdapter, EvidenceSource } from '@veritas/analysis';
 import type { TelemetryProvenance } from '@veritas/shared/types';
-import { NetOpsHttpClient } from './netops-http';
-import { extractNetOpsTargets } from './netops-validation';
-import type {
-  RipeStatAsOverviewData,
-  RipeStatEnvelope,
-  RipeStatNetworkInfoData,
+import { NetOpsHttpClient, NetOpsHttpError } from './netops-http';
+import {
+  assertSafeHttpsUrl,
+  extractNetOpsTargets,
+  extractRegistrableDomain,
+} from './netops-validation';
+import {
+  isRipeStatOk,
+  type RipeStatAsOverviewData,
+  type RipeStatEnvelope,
+  type RipeStatNetworkInfoData,
 } from './ripestat.adapter';
 
 const RIPESTAT_BASE = 'https://stat.ripe.net/data';
@@ -17,6 +22,7 @@ const PIVOT_CACHE_TTL_MS = 60 * 60 * 1000;
 const CRTSH_MAX_BYTES = 2 * 1024 * 1024;
 const MAX_SUBDOMAINS = 25;
 const MAX_ISSUERS = 10;
+const DNS_LABEL_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
 
 export interface CrtShRecord {
   id?: number;
@@ -31,6 +37,7 @@ export interface CrtShRecord {
 export interface CrtShSummary {
   domain: string;
   certificateCount: number;
+  uniqueHostnameCount: number;
   subdomains: string[];
   issuers: string[];
   earliestNotBefore: string | null;
@@ -83,11 +90,39 @@ function normalizeDateIso(raw: unknown): string | null {
   return Number.isFinite(ms) ? new Date(ms).toISOString() : null;
 }
 
+function isValidMatchingHostname(raw: string, baseDomain: string): boolean {
+  if (!raw || raw.length > 253) return false;
+  if (raw.includes('@') || /\s/.test(raw)) return false;
+  const labels = raw.split('.');
+  if (labels.length < 2) return false;
+  if (!labels.every((label) => DNS_LABEL_RE.test(label))) return false;
+  return raw === baseDomain || raw.endsWith(`.${baseDomain}`);
+}
+
+function safeHttpsSelfUrl(href: unknown): string | null {
+  if (typeof href !== 'string' || !href.trim()) return null;
+  try {
+    return assertSafeHttpsUrl(href.trim()).toString();
+  } catch {
+    return null;
+  }
+}
+
+function resolveObservedAt(candidateIso: string | null | undefined, retrievedAt: string): string {
+  if (!candidateIso) return retrievedAt;
+  const candidateMs = Date.parse(candidateIso);
+  const retrievedMs = Date.parse(retrievedAt);
+  if (!Number.isFinite(candidateMs) || !Number.isFinite(retrievedMs)) return retrievedAt;
+  // Never report a future date (e.g. certificate expiry or future skew) as observedAt.
+  return candidateMs <= retrievedMs ? new Date(candidateMs).toISOString() : retrievedAt;
+}
+
 export function summarizeCrtShRecords(
   domain: string,
   records: ReadonlyArray<CrtShRecord>,
 ): CrtShSummary {
-  const subdomains = new Set<string>();
+  const baseDomain = domain.trim().toLowerCase().replace(/\.+$/, '');
+  const hostnames = new Set<string>();
   const issuers = new Set<string>();
   let earliestMs = Number.POSITIVE_INFINITY;
   let latestMs = Number.NEGATIVE_INFINITY;
@@ -103,9 +138,9 @@ export function summarizeCrtShRecords(
     if (typeof rec.common_name === 'string') candidates.push(rec.common_name);
     if (typeof rec.name_value === 'string') candidates.push(...rec.name_value.split(/\r?\n/));
     for (const rawName of candidates) {
-      const cleaned = rawName.trim().toLowerCase().replace(/^\*\./, '');
-      if (cleaned && cleaned.length <= 253) {
-        subdomains.add(cleaned);
+      const cleaned = rawName.trim().toLowerCase().replace(/^\*\./, '').replace(/\.+$/, '');
+      if (isValidMatchingHostname(cleaned, baseDomain)) {
+        hostnames.add(cleaned);
       }
     }
     const nbIso = normalizeDateIso(rec.not_before);
@@ -126,10 +161,12 @@ export function summarizeCrtShRecords(
     }
   }
 
+  const sortedHostnames = [...hostnames].sort();
   return {
-    domain,
+    domain: baseDomain,
     certificateCount: records.length,
-    subdomains: [...subdomains].sort().slice(0, MAX_SUBDOMAINS),
+    uniqueHostnameCount: sortedHostnames.length,
+    subdomains: sortedHostnames.slice(0, MAX_SUBDOMAINS),
     issuers: [...issuers].sort().slice(0, MAX_ISSUERS),
     earliestNotBefore,
     latestNotAfter,
@@ -182,7 +219,7 @@ export function summarizeRdapRecord(record: RdapRecord): RdapSummary {
     range = `AS${record.startAutnum} - AS${record.endAutnum}`;
   }
 
-  const selfLink = Array.isArray(record.links)
+  const rawSelf = Array.isArray(record.links)
     ? record.links.find((l) => l.rel === 'self' && typeof l.href === 'string')?.href ?? null
     : null;
 
@@ -208,7 +245,7 @@ export function summarizeRdapRecord(record: RdapRecord): RdapSummary {
     registeredAt: getEventDate('registration'),
     lastChangedAt: getEventDate('last changed'),
     expiresAt: getEventDate('expiration'),
-    selfUrl: selfLink,
+    selfUrl: safeHttpsSelfUrl(rawSelf),
   };
 }
 
@@ -264,13 +301,14 @@ export class InfraPivotEvidenceAdapter implements EvidenceAdapter {
   }
 
   private async pivotDomain(domain: string, retrievedAt: string): Promise<EvidenceSource | null> {
+    const registrableDomain = extractRegistrableDomain(domain);
     const crtUrl = new URL(CRTSH_URL);
     crtUrl.searchParams.set('q', domain);
     crtUrl.searchParams.set('exclude', 'expired');
     crtUrl.searchParams.set('deduplicate', 'Y');
     crtUrl.searchParams.set('output', 'json');
 
-    const rdapUrl = `${RDAP_BASE}/domain/${encodeURIComponent(domain)}`;
+    const rdapUrl = `${RDAP_BASE}/domain/${encodeURIComponent(registrableDomain)}`;
 
     const [crtRes, rdapRes] = await Promise.allSettled([
       this.http.getJson<CrtShRecord[]>({
@@ -284,7 +322,7 @@ export class InfraPivotEvidenceAdapter implements EvidenceAdapter {
       this.http.getJson<RdapRecord>({
         platform: 'rdap',
         url: rdapUrl,
-        cacheKey: `rdap:domain:${domain}`,
+        cacheKey: `rdap:domain:${registrableDomain}`,
         cacheTtlMs: PIVOT_CACHE_TTL_MS,
         maxRedirects: 3,
       }),
@@ -299,35 +337,40 @@ export class InfraPivotEvidenceAdapter implements EvidenceAdapter {
         ? summarizeRdapRecord(rdapRes.value)
         : null;
 
+    const rdapNotFound =
+      rdapRes.status === 'rejected' &&
+      rdapRes.reason instanceof NetOpsHttpError &&
+      rdapRes.reason.status === 404;
+
     if (crtRes.status === 'rejected') {
       this.logger.warn(`crt.sh pivot failed for ${domain}: ${crtRes.reason instanceof Error ? crtRes.reason.message : String(crtRes.reason)}`);
     }
-    if (rdapRes.status === 'rejected') {
-      this.logger.warn(`RDAP domain pivot failed for ${domain}: ${rdapRes.reason instanceof Error ? rdapRes.reason.message : String(rdapRes.reason)}`);
+    if (rdapRes.status === 'rejected' && !rdapNotFound) {
+      this.logger.warn(`RDAP domain pivot failed for ${registrableDomain}: ${rdapRes.reason instanceof Error ? rdapRes.reason.message : String(rdapRes.reason)}`);
     }
 
     if (!crtSummary && !rdapSummary) return null;
 
-    const degradedMode = crtRes.status === 'rejected' || rdapRes.status === 'rejected';
+    const degradedMode = crtRes.status === 'rejected' || (rdapRes.status === 'rejected' && !rdapNotFound);
     const refUrl = rdapSummary?.selfUrl ?? `https://crt.sh/?q=${encodeURIComponent(domain)}`;
     const excerptParts: string[] = [];
     if (rdapSummary) {
       excerptParts.push(
-        `RDAP ${domain}: registrar/org=${rdapSummary.registrarOrOrg ?? 'unknown'}` +
+        `RDAP ${registrableDomain}: registrar/org=${rdapSummary.registrarOrOrg ?? 'unknown'}` +
           (rdapSummary.registeredAt ? `, registered=${rdapSummary.registeredAt.slice(0, 10)}` : '') +
           (rdapSummary.expiresAt ? `, expires=${rdapSummary.expiresAt.slice(0, 10)}` : ''),
       );
     }
     if (crtSummary) {
       excerptParts.push(
-        `crt.sh CT logs: ${crtSummary.certificateCount} active certs, ${crtSummary.subdomains.length} unique hostnames`,
+        `crt.sh CT logs: ${crtSummary.certificateCount} active certs, ${crtSummary.uniqueHostnameCount} unique hostnames`,
       );
     }
 
     const provenance: TelemetryProvenance = {
       sourceTier: 'tier-1',
       observationType: 'registry',
-      observedAt: rdapSummary?.lastChangedAt ?? crtSummary?.latestNotAfter ?? retrievedAt,
+      observedAt: resolveObservedAt(rdapSummary?.lastChangedAt, retrievedAt),
       ingestedAt: retrievedAt,
       rawRef: refUrl,
       degradedMode,
@@ -341,8 +384,10 @@ export class InfraPivotEvidenceAdapter implements EvidenceAdapter {
       url: refUrl,
       data: {
         domain,
+        registrableDomain,
         crtsh: crtSummary,
         rdap: rdapSummary,
+        rdapNotFound,
         provenance,
       },
       excerpt: excerptParts.join('; '),
@@ -373,7 +418,16 @@ export class InfraPivotEvidenceAdapter implements EvidenceAdapter {
       }),
     ]);
 
-    const ripeData = ripeRes.status === 'fulfilled' ? ripeRes.value?.data : undefined;
+    const rawRipeData =
+      ripeRes.status === 'fulfilled' && isRipeStatOk(ripeRes.value)
+        ? ripeRes.value.data
+        : undefined;
+    const ripeData =
+      rawRipeData &&
+      (Boolean(rawRipeData.prefix) ||
+        (Array.isArray(rawRipeData.asns) && rawRipeData.asns.length > 0))
+        ? rawRipeData
+        : undefined;
     const rdapSummary =
       rdapRes.status === 'fulfilled' && rdapRes.value && typeof rdapRes.value === 'object'
         ? summarizeRdapRecord(rdapRes.value)
@@ -381,7 +435,10 @@ export class InfraPivotEvidenceAdapter implements EvidenceAdapter {
 
     if (!ripeData && !rdapSummary) return null;
 
-    const degradedMode = ripeRes.status === 'rejected' || rdapRes.status === 'rejected';
+    const degradedMode =
+      ripeRes.status === 'rejected' ||
+      (ripeRes.status === 'fulfilled' && !isRipeStatOk(ripeRes.value)) ||
+      rdapRes.status === 'rejected';
     const refUrl = rdapSummary?.selfUrl ?? `https://stat.ripe.net/${encodeURIComponent(ip)}`;
     const excerptParts: string[] = [];
     if (ripeData?.prefix) {
@@ -400,7 +457,7 @@ export class InfraPivotEvidenceAdapter implements EvidenceAdapter {
     const provenance: TelemetryProvenance = {
       sourceTier: 'tier-1',
       observationType: 'registry',
-      observedAt: rdapSummary?.lastChangedAt ?? retrievedAt,
+      observedAt: resolveObservedAt(rdapSummary?.lastChangedAt, retrievedAt),
       ingestedAt: retrievedAt,
       rawRef: refUrl,
       degradedMode,
@@ -446,7 +503,15 @@ export class InfraPivotEvidenceAdapter implements EvidenceAdapter {
       }),
     ]);
 
-    const ripeData = ripeRes.status === 'fulfilled' ? ripeRes.value?.data : undefined;
+    const rawRipeData =
+      ripeRes.status === 'fulfilled' && isRipeStatOk(ripeRes.value)
+        ? ripeRes.value.data
+        : undefined;
+    const ripeData =
+      rawRipeData &&
+      (Boolean(rawRipeData.holder) || typeof rawRipeData.announced === 'boolean')
+        ? rawRipeData
+        : undefined;
     const rdapSummary =
       rdapRes.status === 'fulfilled' && rdapRes.value && typeof rdapRes.value === 'object'
         ? summarizeRdapRecord(rdapRes.value)
@@ -454,7 +519,10 @@ export class InfraPivotEvidenceAdapter implements EvidenceAdapter {
 
     if (!ripeData && !rdapSummary) return null;
 
-    const degradedMode = ripeRes.status === 'rejected' || rdapRes.status === 'rejected';
+    const degradedMode =
+      ripeRes.status === 'rejected' ||
+      (ripeRes.status === 'fulfilled' && !isRipeStatOk(ripeRes.value)) ||
+      rdapRes.status === 'rejected';
     const refUrl = rdapSummary?.selfUrl ?? `https://stat.ripe.net/AS${asn}`;
     const excerptParts: string[] = [];
     if (ripeData?.holder) {
@@ -470,7 +538,7 @@ export class InfraPivotEvidenceAdapter implements EvidenceAdapter {
     const provenance: TelemetryProvenance = {
       sourceTier: 'tier-1',
       observationType: 'registry',
-      observedAt: rdapSummary?.lastChangedAt ?? retrievedAt,
+      observedAt: resolveObservedAt(rdapSummary?.lastChangedAt, retrievedAt),
       ingestedAt: retrievedAt,
       rawRef: refUrl,
       degradedMode,

@@ -22,13 +22,35 @@ export interface PlatformRateConfig {
   maxConcurrent: number;
 }
 
+export interface ScheduleOptions {
+  /** Cancels waiting in the concurrency queue or pacing/cooldown sleep without invoking `fn`. */
+  signal?: AbortSignal;
+  /** Fails fast with `RateLimitCooldownError` if remaining pacing/cooldown wait exceeds this budget. */
+  maxWaitMs?: number;
+}
+
+export class RateLimitCooldownError extends Error {
+  constructor(
+    public readonly platform: string,
+    public readonly retryAfterMs: number,
+  ) {
+    super(`Platform "${platform}" rate-limit cooldown (${Math.ceil(retryAfterMs)}ms) exceeds wait budget`);
+    this.name = 'RateLimitCooldownError';
+  }
+}
+
+interface QueueWaiter {
+  resolve: () => void;
+  cancelled: boolean;
+}
+
 interface PlatformState {
   config: PlatformRateConfig;
   inFlight: number;
   nextAllowedAt: number;
   /** Server-signaled cooldown (429 etc.) — no requests until this time. */
   cooldownUntil: number;
-  queue: Array<() => void>;
+  queue: QueueWaiter[];
 }
 
 const DEFAULT_CONFIG: PlatformRateConfig = { minIntervalMs: 1000, maxConcurrent: 2 };
@@ -90,10 +112,20 @@ export class SourceRateLimiter {
    * Run `fn` when the platform has a free slot and its interval has elapsed.
    * All outbound source requests go through here.
    */
-  async schedule<T>(platform: string, fn: () => Promise<T>): Promise<T> {
+  async schedule<T>(
+    platform: string,
+    fn: () => Promise<T>,
+    options?: ScheduleOptions,
+  ): Promise<T> {
+    if (options?.signal?.aborted) {
+      throw makeAbortError(options.signal);
+    }
     const state = this.getState(platform);
-    await this.acquire(state);
+    await this.acquire(platform, state, options);
     try {
+      if (options?.signal?.aborted) {
+        throw makeAbortError(options.signal);
+      }
       return await fn();
     } finally {
       this.release(state);
@@ -153,29 +185,78 @@ export class SourceRateLimiter {
     return state;
   }
 
-  private async acquire(state: PlatformState): Promise<void> {
+  private async acquire(
+    platform: string,
+    state: PlatformState,
+    options?: ScheduleOptions,
+  ): Promise<void> {
+    const signal = options?.signal;
+    const maxWaitMs = options?.maxWaitMs;
+
     // Wait until a concurrency slot is free.
     while (state.inFlight >= state.config.maxConcurrent) {
-      await new Promise<void>((resolve) => state.queue.push(resolve));
+      if (signal?.aborted) {
+        throw makeAbortError(signal);
+      }
+      if (maxWaitMs !== undefined) {
+        const remainingWait = Math.max(state.nextAllowedAt, state.cooldownUntil) - Date.now();
+        if (remainingWait > maxWaitMs) {
+          throw new RateLimitCooldownError(platform, remainingWait);
+        }
+      }
+      await new Promise<void>((resolve, reject) => {
+        const waiter: QueueWaiter = {
+          resolve: () => {
+            signal?.removeEventListener('abort', onAbort);
+            resolve();
+          },
+          cancelled: false,
+        };
+        const onAbort = () => {
+          waiter.cancelled = true;
+          const idx = state.queue.indexOf(waiter);
+          if (idx !== -1) state.queue.splice(idx, 1);
+          reject(makeAbortError(signal));
+        };
+        state.queue.push(waiter);
+        signal?.addEventListener('abort', onAbort, { once: true });
+      });
     }
     state.inFlight++;
 
     // Wait out the pacing interval and any server-signaled cooldown.
     // Jitter (0–25% of the interval) prevents thundering-herd alignment.
-    for (;;) {
-      const now = Date.now();
-      const waitUntil = Math.max(state.nextAllowedAt, state.cooldownUntil);
-      if (waitUntil <= now) break;
-      await sleep(waitUntil - now);
+    try {
+      for (;;) {
+        if (signal?.aborted) {
+          throw makeAbortError(signal);
+        }
+        const now = Date.now();
+        const waitUntil = Math.max(state.nextAllowedAt, state.cooldownUntil);
+        if (waitUntil <= now) break;
+        const waitMs = waitUntil - now;
+        if (maxWaitMs !== undefined && waitMs > maxWaitMs) {
+          throw new RateLimitCooldownError(platform, waitMs);
+        }
+        await sleep(waitMs, signal);
+      }
+      const jitter = Math.random() * state.config.minIntervalMs * 0.25;
+      state.nextAllowedAt = Date.now() + state.config.minIntervalMs + jitter;
+    } catch (err) {
+      this.release(state);
+      throw err;
     }
-    const jitter = Math.random() * state.config.minIntervalMs * 0.25;
-    state.nextAllowedAt = Date.now() + state.config.minIntervalMs + jitter;
   }
 
   private release(state: PlatformState): void {
     state.inFlight--;
-    const next = state.queue.shift();
-    if (next) next();
+    while (state.queue.length > 0) {
+      const next = state.queue.shift();
+      if (next && !next.cancelled) {
+        next.resolve();
+        break;
+      }
+    }
   }
 
   private static parseEnvOverrides(): Record<string, Partial<PlatformRateConfig>> {
@@ -195,6 +276,25 @@ export class SourceRateLimiter {
   }
 }
 
-function sleep(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
+function makeAbortError(signal?: AbortSignal): Error {
+  const reason = signal?.reason;
+  if (reason instanceof Error) return reason;
+  return new DOMException('The operation was aborted.', 'AbortError');
+}
+
+function sleep(ms: number, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) {
+    return Promise.reject(makeAbortError(signal));
+  }
+  return new Promise((resolve, reject) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(makeAbortError(signal));
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
 }

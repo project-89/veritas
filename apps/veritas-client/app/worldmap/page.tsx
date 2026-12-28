@@ -14,6 +14,7 @@ import { VesselDetailFlyout } from '../../components/nerv/vessel-detail-flyout';
 import {
   fetchCapabilities,
   fetchMaritimeVessels,
+  fetchRecentEventsApi,
   type SystemCapabilities,
   type VesselRecord,
 } from '../../lib/api';
@@ -359,6 +360,12 @@ export default function WorldMapPage() {
     [events],
   );
 
+  const handleFetchPluginEvents = useCallback(
+    (params: { category?: string; limit?: number; since?: string; signal?: AbortSignal }) =>
+      fetchRecentEventsApi({ ...params, timeoutMs: 15_000 }),
+    [],
+  );
+
   const handleRegisterPluginLayer = useCallback(
     (slotKey: string, layer: GlobeLayerDefinition | null) => {
       setPluginLayers((prev) => {
@@ -476,6 +483,7 @@ export default function WorldMapPage() {
                     }
                   }}
                   onRegisterLayer={(layer) => handleRegisterPluginLayer(slotKey, layer)}
+                  fetchEvents={handleFetchPluginEvents}
                 />
               ))}
             </div>
