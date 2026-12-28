@@ -291,16 +291,26 @@ const UNICODE_RELATIONAL_OP_RE = new RegExp(`^${UNICODE_RELATIONAL_OP_TOKEN_SRC}
 
 const SOFT_WS_SRC = '(?:[\\t\\p{Zs}]|\\r?\\n(?![\\t\\p{Zs}]*\\r?\\n))';
 
-const ISO_CURRENCY_CODE_UPPER_SRC =
-  '(?:USD|EUR|GBP|JPY|CHF|CAD|AUD|NZD|CNY|RMB|HKD|SGD|KRW|INR|RUB|BRL|MXN|ZAR|SEK|NOK|DKK|PLN|ILS|SAR|AED|IRR|UAH|TWD|THB|IDR|MYR|VND|NGN|EGP|PKR|CZK|HUF|USDT|USDC|BTC|ETH)';
+const ISO_CURRENCY_CODE_NO_ETH_SRC =
+  '(?:usd|eur|gbp|jpy|chf|cad|aud|nzd|cny|rmb|hkd|sgd|krw|inr|rub|brl|mxn|zar|sek|nok|dkk|pln|ils|sar|aed|irr|uah|twd|thb|idr|myr|php|vnd|ngn|egp|pkr|czk|huf|usdt|usdc|btc)';
 
-const ISO_CURRENCY_CODE_SRC = ISO_CURRENCY_CODE_UPPER_SRC.toLowerCase();
+const ISO_CURRENCY_CODE_SRC = `(?:${ISO_CURRENCY_CODE_NO_ETH_SRC}|eth)`;
 
 const ISO_NUM_GUARD_SRC =
-  '(?!0x[0-9a-f]|\\d{1,3}(?:\\.\\d{1,3}){2,3}(?![\\d.])|\\d{4}-\\d{2}-\\d{2}|\\p{Nd}+[/:-][\\p{L}\\p{N}])';
+  '(?!0x[0-9a-f]|\\d{1,3}(?:\\.\\d{1,3}){2,3}(?![\\d.])|\\d{4}-\\d{2}-\\d{2})';
 
-const PURE_SCALAR_NUM_RE =
-  /^[-+\u00b1\u2213]?(?:(?:[a-z]{1,3})?\p{Sc})?(?:\p{Nd}+(?:,\p{Nd}{3})*(?:\.\p{Nd}+)?|\.\p{Nd}+)(?:(?:e|\^)[+-]?\p{Nd}+|x10\^[+-]?\p{Nd}+)?%?$/iu;
+const RANGE_UNIT_SUFFIX_SRC =
+  '(?:%|ms|us|ns|s|sec|secs|min|mins|hr|hrs|h|d|k|m|b|t|kb|mb|gb|tb|kbps|mbps|gbps|bps|hz|khz|mhz|ghz|km|cm|mm|mi|ft|lb|kg|g|c|f)';
+
+const PURE_SCALAR_NUM_RE = new RegExp(
+  `^[-+\\u00b1\\u2213]?(?:(?:[a-z]{1,3})?\\p{Sc}|${ISO_CURRENCY_CODE_NO_ETH_SRC})?(?:\\p{Nd}+(?:,\\p{Nd}{3})*(?:\\.\\p{Nd}+)?|\\.\\p{Nd}+)(?:(?:e|\\^)[+-]?\\p{Nd}+|x10\\^[+-]?\\p{Nd}+)?${RANGE_UNIT_SUFFIX_SRC}?$`,
+  'iu',
+);
+
+const STANDALONE_RANGE_UNIT_RE = new RegExp(
+  `^(?:${RANGE_UNIT_SUFFIX_SRC}|${ISO_CURRENCY_CODE_SRC})$`,
+  'iu',
+);
 
 const APPROX_OPERAND_RE = new RegExp(
   `^[-+\\u00b1\\u2213]?(?:(?:[a-z]{1,3})?\\p{Sc}|${ISO_CURRENCY_CODE_SRC})?(?:\\p{Nd}+(?:,\\p{Nd}{3})*(?:\\.\\p{Nd}+)?|\\.\\p{Nd}+)(?:(?:e|\\^)[+-]?\\p{Nd}+|x10\\^[+-]?\\p{Nd}+)?(?:%|[\\p{L}]+)?$`,
@@ -320,7 +330,12 @@ const CURRENCY_BEFORE_SIGN_RE = new RegExp(
 );
 
 const ISO_CURRENCY_BEFORE_SIGN_RE = new RegExp(
-  `(?<=${SIGN_LEFT_BOUNDARY_SRC})(?<!\\p{Nd}(?:\\.\\p{Nd}+)?[\\t\\p{Zs}]+)(${ISO_CURRENCY_CODE_UPPER_SRC})(?![\\p{L}])${SOFT_WS_SRC}*([-+\\u00b1\\u2213])${SOFT_WS_SRC}*${ISO_NUM_GUARD_SRC}(?=\\p{Nd}|\\.\\p{Nd})`,
+  `(?<=${SIGN_LEFT_BOUNDARY_SRC})(?<!\\p{Nd}(?:\\.\\p{Nd}+)?[\\t\\p{Zs}]+)(${ISO_CURRENCY_CODE_NO_ETH_SRC})(?![\\p{L}])${SOFT_WS_SRC}*([-+\\u00b1\\u2213])${SOFT_WS_SRC}*${ISO_NUM_GUARD_SRC}(?=\\p{Nd}|\\.\\p{Nd})`,
+  'giu',
+);
+
+const ETH_CURRENCY_BEFORE_SIGN_RE = new RegExp(
+  `(?<=${SIGN_LEFT_BOUNDARY_SRC})(?<!\\p{Nd}(?:\\.\\p{Nd}+)?[\\t\\p{Zs}]+)(ETH)(?![\\p{L}])${SOFT_WS_SRC}*([-+\\u00b1\\u2213])${SOFT_WS_SRC}*${ISO_NUM_GUARD_SRC}(?=\\p{Nd}|\\.\\p{Nd})`,
   'gu',
 );
 
@@ -330,7 +345,12 @@ const SPACED_MINUS_BEFORE_CURRENCY_RE = new RegExp(
 );
 
 const SPACED_MINUS_BEFORE_ISO_CURRENCY_RE = new RegExp(
-  `(?<=^|[\\s([,:";=<>!/'{^*\`_~\\u2014\\u201c\\u201d\\u2190-\\u2194\\u21d0-\\u21d4\\u27f5-\\u27fa\\uff08\\uff0c\\uff1a\\uff1b\\uff01\\uff0f\\uff3b\\u3001\\u300c\\u300e\\u3010]|${UNICODE_RELATIONAL_OP_TOKEN_SRC})-${SOFT_WS_SRC}+(?=${ISO_CURRENCY_CODE_UPPER_SRC}(?![\\p{L}])[\\t\\p{Zs}]*${ISO_NUM_GUARD_SRC}(?:\\p{Nd}|\\.\\p{Nd}))`,
+  `(?<=^|[\\s([,:";=<>!/'{^*\`_~\\u2014\\u201c\\u201d\\u2190-\\u2194\\u21d0-\\u21d4\\u27f5-\\u27fa\\uff08\\uff0c\\uff1a\\uff1b\\uff01\\uff0f\\uff3b\\u3001\\u300c\\u300e\\u3010]|${UNICODE_RELATIONAL_OP_TOKEN_SRC})-${SOFT_WS_SRC}+(?!php[\\t\\p{Zs}]+\\d+\\.\\d+(?!\\d))(?=${ISO_CURRENCY_CODE_NO_ETH_SRC}(?![\\p{L}])${SOFT_WS_SRC}*${ISO_NUM_GUARD_SRC}(?:\\p{Nd}|\\.\\p{Nd}))`,
+  'giu',
+);
+
+const SPACED_MINUS_BEFORE_ETH_CURRENCY_RE = new RegExp(
+  `(?<=^|[\\s([,:";=<>!/'{^*\`_~\\u2014\\u201c\\u201d\\u2190-\\u2194\\u21d0-\\u21d4\\u27f5-\\u27fa\\uff08\\uff0c\\uff1a\\uff1b\\uff01\\uff0f\\uff3b\\u3001\\u300c\\u300e\\u3010]|${UNICODE_RELATIONAL_OP_TOKEN_SRC})-${SOFT_WS_SRC}+(?=ETH(?![\\p{L}])${SOFT_WS_SRC}*${ISO_NUM_GUARD_SRC}(?:\\p{Nd}|\\.\\p{Nd}))`,
   'gu',
 );
 
@@ -340,7 +360,12 @@ const SPACED_MINUS_AFTER_OP_RE = new RegExp(
 );
 
 const SPACED_MINUS_AFTER_OP_ISO_RE = new RegExp(
-  `(?<=(?:[:=(,[<>^~\\u2190-\\u2194\\u21d0-\\u21d4\\u27f5-\\u27fa\\uff1a\\uff08\\uff0c\\uff3b]|${UNICODE_RELATIONAL_OP_TOKEN_SRC})[\\t\\p{Zs}]*(?:[*_\`~]+[\\t\\p{Zs}]*)?|\\b(?:was|were|is|are|be|been|equals?|at|by|of|to|from|minus)[\\t\\p{Zs}]+(?:[*_\`~]+[\\t\\p{Zs}]*)?)-${SOFT_WS_SRC}+(?=${ISO_CURRENCY_CODE_UPPER_SRC}(?![\\p{L}])[\\t\\p{Zs}]*${ISO_NUM_GUARD_SRC}(?:\\p{Nd}|\\.\\p{Nd}))`,
+  `(?<=(?:[:=(,[<>^~\\u2190-\\u2194\\u21d0-\\u21d4\\u27f5-\\u27fa\\uff1a\\uff08\\uff0c\\uff3b]|${UNICODE_RELATIONAL_OP_TOKEN_SRC})[\\t\\p{Zs}]*(?:[*_\`~]+[\\t\\p{Zs}]*)?|\\b(?:was|were|is|are|be|been|equals?|at|by|of|to|from|minus)[\\t\\p{Zs}]+(?:[*_\`~]+[\\t\\p{Zs}]*)?)-${SOFT_WS_SRC}+(?=${ISO_CURRENCY_CODE_NO_ETH_SRC}(?![\\p{L}])${SOFT_WS_SRC}*${ISO_NUM_GUARD_SRC}(?:\\p{Nd}|\\.\\p{Nd}))`,
+  'giu',
+);
+
+const SPACED_MINUS_AFTER_OP_ETH_RE = new RegExp(
+  `(?<=(?:[:=(,[<>^~\\u2190-\\u2194\\u21d0-\\u21d4\\u27f5-\\u27fa\\uff1a\\uff08\\uff0c\\uff3b]|${UNICODE_RELATIONAL_OP_TOKEN_SRC})[\\t\\p{Zs}]*(?:[*_\`~]+[\\t\\p{Zs}]*)?|\\b(?:was|were|is|are|be|been|equals?|at|by|of|to|from|minus)[\\t\\p{Zs}]+(?:[*_\`~]+[\\t\\p{Zs}]*)?)-${SOFT_WS_SRC}+(?=ETH(?![\\p{L}])${SOFT_WS_SRC}*${ISO_NUM_GUARD_SRC}(?:\\p{Nd}|\\.\\p{Nd}))`,
   'gu',
 );
 
@@ -350,7 +375,12 @@ const SPACED_PLUSMINUS_BEFORE_NUM_RE = new RegExp(
 );
 
 const SPACED_PLUSMINUS_BEFORE_ISO_RE = new RegExp(
-  `([\\u00b1\\u2213])${SOFT_WS_SRC}+(?=${ISO_CURRENCY_CODE_UPPER_SRC}(?![\\p{L}])[\\t\\p{Zs}]*${ISO_NUM_GUARD_SRC}(?:\\p{Nd}|\\.\\p{Nd}))`,
+  `([\\u00b1\\u2213])${SOFT_WS_SRC}+(?=${ISO_CURRENCY_CODE_NO_ETH_SRC}(?![\\p{L}])${SOFT_WS_SRC}*${ISO_NUM_GUARD_SRC}(?:\\p{Nd}|\\.\\p{Nd}))`,
+  'giu',
+);
+
+const SPACED_PLUSMINUS_BEFORE_ETH_RE = new RegExp(
+  `([\\u00b1\\u2213])${SOFT_WS_SRC}+(?=ETH(?![\\p{L}])${SOFT_WS_SRC}*${ISO_NUM_GUARD_SRC}(?:\\p{Nd}|\\.\\p{Nd}))`,
   'gu',
 );
 
@@ -360,7 +390,12 @@ const UNICODE_MINUS_BEFORE_NUM_RE = new RegExp(
 );
 
 const UNICODE_MINUS_BEFORE_ISO_RE = new RegExp(
-  `[\\u2212\\uff0d\\ufe63]${SOFT_WS_SRC}*(?=${ISO_CURRENCY_CODE_UPPER_SRC}(?![\\p{L}])[\\t\\p{Zs}]*${ISO_NUM_GUARD_SRC}(?:\\p{Nd}|\\.\\p{Nd}))`,
+  `[\\u2212\\uff0d\\ufe63]${SOFT_WS_SRC}*(?=${ISO_CURRENCY_CODE_NO_ETH_SRC}(?![\\p{L}])${SOFT_WS_SRC}*${ISO_NUM_GUARD_SRC}(?:\\p{Nd}|\\.\\p{Nd}))`,
+  'giu',
+);
+
+const UNICODE_MINUS_BEFORE_ETH_RE = new RegExp(
+  `[\\u2212\\uff0d\\ufe63]${SOFT_WS_SRC}*(?=ETH(?![\\p{L}])${SOFT_WS_SRC}*${ISO_NUM_GUARD_SRC}(?:\\p{Nd}|\\.\\p{Nd}))`,
   'gu',
 );
 
@@ -370,7 +405,12 @@ const DASH_BEFORE_NUM_RE = new RegExp(
 );
 
 const DASH_BEFORE_ISO_RE = new RegExp(
-  `[\\u2013\\u2011](?=${ISO_CURRENCY_CODE_UPPER_SRC}(?![\\p{L}])[\\t\\p{Zs}]*${ISO_NUM_GUARD_SRC}(?:\\p{Nd}|\\.\\p{Nd}))`,
+  `[\\u2013\\u2011](?=${ISO_CURRENCY_CODE_NO_ETH_SRC}(?![\\p{L}])${SOFT_WS_SRC}*${ISO_NUM_GUARD_SRC}(?:\\p{Nd}|\\.\\p{Nd}))`,
+  'giu',
+);
+
+const DASH_BEFORE_ETH_RE = new RegExp(
+  `[\\u2013\\u2011](?=ETH(?![\\p{L}])${SOFT_WS_SRC}*${ISO_NUM_GUARD_SRC}(?:\\p{Nd}|\\.\\p{Nd}))`,
   'gu',
 );
 
@@ -380,7 +420,12 @@ const CURRENCY_SPACE_NUM_RE = new RegExp(
 );
 
 const ISO_CURRENCY_SPACE_NUM_RE = new RegExp(
-  `(?<!\\p{Nd}(?:\\.\\p{Nd}+)?[\\t\\p{Zs}]+)(?<![\\p{L}\\p{N}])(${ISO_CURRENCY_CODE_UPPER_SRC})[\\t\\p{Zs}]+${ISO_NUM_GUARD_SRC}(?=\\p{Nd}|\\.\\p{Nd})`,
+  `(?<!\\p{Nd}(?:\\.\\p{Nd}+)?[\\t\\p{Zs}]+)(?<![\\p{L}\\p{N}])(${ISO_CURRENCY_CODE_NO_ETH_SRC})${SOFT_WS_SRC}+${ISO_NUM_GUARD_SRC}(?=\\p{Nd}|\\.\\p{Nd})`,
+  'giu',
+);
+
+const ETH_CURRENCY_SPACE_NUM_RE = new RegExp(
+  `(?<!\\p{Nd}(?:\\.\\p{Nd}+)?[\\t\\p{Zs}]+)(?<![\\p{L}\\p{N}])(ETH)${SOFT_WS_SRC}+${ISO_NUM_GUARD_SRC}(?=\\p{Nd}|\\.\\p{Nd})`,
   'gu',
 );
 
@@ -1983,11 +2028,14 @@ Rules:
       .replace(/\u2255(?!\u0338)/g, '=:')
       .replace(SPACED_PLUSMINUS_BEFORE_NUM_RE, '$1')
       .replace(SPACED_PLUSMINUS_BEFORE_ISO_RE, '$1')
+      .replace(SPACED_PLUSMINUS_BEFORE_ETH_RE, '$1')
       .replace(UNICODE_MINUS_BEFORE_NUM_RE, '-')
       .replace(UNICODE_MINUS_BEFORE_ISO_RE, '-')
+      .replace(UNICODE_MINUS_BEFORE_ETH_RE, '-')
       .replace(/[\u2212\uff0d\ufe63]/g, '-')
       .replace(DASH_BEFORE_NUM_RE, '-')
       .replace(DASH_BEFORE_ISO_RE, '-')
+      .replace(DASH_BEFORE_ETH_RE, '-')
       .replace(
         /(?<=\p{Nd})(?:[\t\p{Zs}]*\^[\t\p{Zs}]*([+-]?[\u207a\u207b]?[\t\p{Zs}]*[\u2070\u00b9\u00b2\u00b3\u2074-\u2079]+)|[\t\p{Zs}]+([\u207a\u207b][\t\p{Zs}]*[\u2070\u00b9\u00b2\u00b3\u2074-\u2079]+)|((?:[\u207a\u207b][\t\p{Zs}]*)?[\u2070\u00b9\u00b2\u00b3\u2074-\u2079]+))/gu,
         (_m, withCaret?: string, spacedSigned?: string, immediate?: string) =>
@@ -2001,12 +2049,16 @@ Rules:
       .replace(/(?<=\p{Nd})[\t\p{Zs}]*[\u00d7\u00b7\u22c5x][\t\p{Zs}]*(?=10\^[+-]?\p{Nd}+)/giu, 'x')
       .replace(CURRENCY_BEFORE_SIGN_RE, '$2$1')
       .replace(ISO_CURRENCY_BEFORE_SIGN_RE, '$2$1')
+      .replace(ETH_CURRENCY_BEFORE_SIGN_RE, '$2$1')
       .replace(SPACED_MINUS_BEFORE_CURRENCY_RE, '-')
       .replace(SPACED_MINUS_BEFORE_ISO_CURRENCY_RE, '-')
+      .replace(SPACED_MINUS_BEFORE_ETH_CURRENCY_RE, '-')
       .replace(SPACED_MINUS_AFTER_OP_RE, '-')
       .replace(SPACED_MINUS_AFTER_OP_ISO_RE, '-')
+      .replace(SPACED_MINUS_AFTER_OP_ETH_RE, '-')
       .replace(CURRENCY_SPACE_NUM_RE, '$1')
       .replace(ISO_CURRENCY_SPACE_NUM_RE, '$1')
+      .replace(ETH_CURRENCY_SPACE_NUM_RE, '$1')
       .replace(/[\u2018\u2019]/g, "'");
     const tokens: Array<{
       value: string;
@@ -2251,6 +2303,7 @@ Rules:
     const prev = snippetTokens[endIdx - 1];
     const after = snippetTokens[endIdx + 1];
     const afterAfter = snippetTokens[endIdx + 2];
+    const after3 = snippetTokens[endIdx + 3];
     const lastNum = /^\d{4}$/.test(last.value) ? Number(last.value) : null;
     const lastIsCalendarYear =
       lastNum !== null &&
@@ -2259,15 +2312,21 @@ Rules:
       Boolean(
         prev &&
           prev.sentenceIdx === last.sentenceIdx &&
-          /^(?:in|since|during|before|after|by|for|until|around|circa|year)$/i.test(prev.value),
+          /^(?:in|since|during|before|after|until|circa|year)$/i.test(prev.value),
       ) &&
-      !(
+      !(afterAfter && /^(?:\d{2}|\d{4})$/.test(afterAfter.value));
+    const lastIsSpacedUnitRange = Boolean(
+      prev &&
+        prev.sentenceIdx === last.sentenceIdx &&
+        PURE_SCALAR_NUM_RE.test(prev.value) &&
+        STANDALONE_RANGE_UNIT_RE.test(last.value) &&
         afterAfter &&
-        /^\d{4}$/.test(afterAfter.value) &&
-        Number(afterAfter.value) >= 1900 &&
-        Number(afterAfter.value) <= 2100
-      );
-    const lastIsRangeScalar = PURE_SCALAR_NUM_RE.test(last.value) && !lastIsCalendarYear;
+        afterAfter.sentenceIdx === last.sentenceIdx &&
+        (afterAfter.value.endsWith(last.value) ||
+          (after3 && after3.sentenceIdx === last.sentenceIdx && after3.value === last.value)),
+    );
+    const lastIsRangeScalar =
+      (PURE_SCALAR_NUM_RE.test(last.value) && !lastIsCalendarYear) || lastIsSpacedUnitRange;
     const isApproxNumericPrefix =
       after?.value === '~' &&
       !lastIsRangeScalar &&
@@ -2629,6 +2688,20 @@ Rules:
       },
     );
 
+    const hasNetOpsProviderHeader =
+      /^\s*(?:ripestat(?:\s+country\s+routing)?|ioda|cloudflare\s+radar|rdap|crt\.sh|infra\s+pivot(?:\s*\([^()]{1,32}\))?|rpki|whois|asn|autonomous\s+system)\s*[:/]/i.test(
+        text,
+      );
+    const firstSemiOrPipeIdx = (() => {
+      const semi = text.indexOf(';');
+      const pipe = text.indexOf('|');
+      if (semi === -1) return pipe;
+      if (pipe === -1) return semi;
+      return Math.min(semi, pipe);
+    })();
+    const countOrInfraLastWordRe =
+      /\b(?:operators?|networks?|cables?|providers?|isps?|carriers?|routers?|servers?|nodes?|towers?|links?|fibers?|lines?|countries|nations?|cities|provinces?|regions?|districts?|states|people|users|customers|subscribers|citizens|residents|victims|workers|troops|soldiers|officials|protesters|hospitals?|schools?|planes?|ships?|vessels?)\s*$/i;
+
     for (const match of text.matchAll(
       /(?<![a-z0-9])(?:asn[\s:#=-]*|as(?:[\s:#=-]+)?)(?=\d)(\d{1,10})(?![a-z0-9])/gi,
     )) {
@@ -2672,7 +2745,7 @@ Rules:
           before,
         );
         const beforeDelimAsnMatchRaw =
-          /\basn?\s*\d{1,10}(?:\s*\([^()]{1,40}\)|((?:\s+[a-z0-9][a-z0-9.&-]{0,24}){1,4}))?\s*$/i.exec(
+          /\basn?\s*\d{1,10}(?:\s*\([^()]{1,40}\)|((?:\s+[a-z0-9][a-z0-9.&-]{0,24}){1,4})(?:,?\s+(?:inc\.?|llc|ltd\.?|corp\.?|gmbh|plc|ag|co\.?))?(?:\s*\([^()]{1,40}\))?)?\s*$/i.exec(
             beforeDelimHeadRaw,
           );
         const beforeDelimAsnMatch = beforeDelimAsnMatchRaw;
@@ -2681,17 +2754,16 @@ Rules:
           .split(/\s+/)
           .filter(Boolean);
         const beforeDelimAsnWords = rawHolderWords.map((w) => w.toLowerCase());
+        const hasUnmistakableEventWord = beforeDelimAsnWords.some((w) =>
+          /^(?:outages?|drops?|dropped|falls?|fell|collaps(?:es?|ed|ing)|plung(?:es?|ed|ing)|plummets?|plummeted|declin(?:es?|ed|ing)|halved|fails?|failed|offline|blackout|disrupt(?:ed|ion)?|degraded|unreachable|hijack(?:s|ed|ing)?|leak(?:s|ed|ing)?)$/i.test(
+            w,
+          ),
+        );
         const isTitleCaseHolder =
           !isAllCapsText &&
           rawHolderWords.length >= 1 &&
-          rawHolderWords.every((w) => /^[A-Z]/.test(w));
-        const isLowercaseTrafficClause =
-          !isTitleCaseHolder &&
-          beforeDelimAsnWords.length >= 2 &&
-          /^traffic$/i.test(beforeDelimAsnWords[0]!) &&
-          !/^(?:overview|data|report|reports|stats|statistics|summary|metrics|status|chart|graph|log|logs|feed|monitor|monitoring|analysis|telemetry|profile|info|lookup|table|map|history|volume|rate|rates|level|levels|share|index)$/i.test(
-            beforeDelimAsnWords[1]!,
-          );
+          rawHolderWords.every((w) => /^[A-Z]/.test(w)) &&
+          !hasUnmistakableEventWord;
         const hasClauseEventOrVerbWord = beforeDelimAsnWords.some(
           (w, idx) =>
             /^(?:outages?|offline|online|down|up|fails?|failed|falling|fell|falls?|declin(?:es?|ed|ing)|slows?|slowed|recover(?:s|ed|ing)?|drops?|dropped|dips?|dipped|stalls?|stalled|halts?|halted|fades?|faded|tanks?|tanked|sinks?|sank|erodes?|eroded|shrinks?|grows?|vanish(?:es|ed)?|disrupt(?:ed|ion)?|degraded|unreachable|blackout|goes|went|cut|dark|loses?|lost|hits?|faces?|reacts?|leak(?:s|ed|ing)?|hijack(?:s|ed|ing)?|collaps(?:es?|ed|ing)|plung(?:es?|ed|ing)|surg(?:es?|ed|ing)|spik(?:es?|ed|ing)|crash(?:es|ed|ing)?|slump(?:s|ed|ing)?|tumbl(?:es?|ed|ing)|sever(?:s|ed|ing)?|affect(?:s|ed|ing)?|impact(?:s|ed|ing)?|see|sees|saw|experienc(?:es?|ed|ing)|suffer(?:s|ed|ing)?|warn(?:s|ed|ing)?|confirm(?:s|ed|ing)?|show(?:s|ed|n|ing)?|remain(?:s|ed|ing)?|stay(?:s|ed|ing)?|is|are|was|were|has|have|had|becomes?|became|gets?|got|leaves?|left|starts?|started|stops?|stopped|ends?|ended|begins?|began|rises?|rose|climbs?|climbed|jumps?|jumped|rebounds?|rebounded|restor(?:es?|ed|ing)|plummets?|plummeted|halved|returns?|returned)$/i.test(
@@ -2701,23 +2773,37 @@ Rules:
         );
         const hasStructuredIdBeforeDelim =
           Boolean(beforeDelimHead) &&
-          ((Boolean(beforeDelimAsnMatch) &&
-            (isTitleCaseHolder || (!hasClauseEventOrVerbWord && !isLowercaseTrafficClause))) ||
+          ((Boolean(beforeDelimAsnMatch) && (isTitleCaseHolder || !hasClauseEventOrVerbWord)) ||
             /\b(?:\d{1,3}\.){3}\d{1,3}\s*$/i.test(beforeDelimHead) ||
             knownProviders.some((kp) => kp && beforeDelimHead.endsWith(kp.toLowerCase())) ||
             RESERVED_PROVIDER_PHRASES.some((rp) => beforeDelimHead.endsWith(rp)));
-        const hasNetOpsRecordContextBefore =
-          /(?:^|[\s([/])(?:ripestat|ioda|cloudflare\s+radar|rdap|crt\.sh|infra\s+pivot|bgp|rpki|whois|asn|autonomous\s+system)\b[^;\n|]*[;|]/i.test(
-            before,
-          ) || /\basn?\s*\d{1,10}\b[^;\n|]*[;|]/i.test(before);
+        const hasNetOpsSemiOrPipeBefore =
+          hasNetOpsProviderHeader && firstSemiOrPipeIdx !== -1 && firstSemiOrPipeIdx < matchStart;
         const hasCorpOrOperatorSuffixBefore =
-          /\b(?:llc|inc|corp|corporation|ltd|limited|gmbh|plc|ag|sa|nv|bv|telecom|telekom|communications?|cogent|cloudflare|google|amazon|microsoft|meta|akamai|fastly|verizon|comcast|level\s*3|hurricane\s+electric|telia|ntt|vodafone|telefonica|orange|singtel|telstra|rogers|bell|at&t|t-mobile|sprint|centurylink|lumen|zayo|gtt)\s*[:/\-\u2013\u2014]?\s*$/i.test(
+          /\b(?:llc|inc|corp|corporation|ltd|limited|gmbh|plc|ag|sa|nv|bv|telecom|telekom|communications?|cogent|cloudflare|google|amazon|microsoft|meta|akamai|fastly|verizon|comcast|level\s*3|hurricane\s+electric|telia|ntt|vodafone|telefonica|orange|singtel|telstra|rogers|bell|at&t|t-mobile|sprint|centurylink|lumen|zayo|gtt)(?:\s*\([^()]{1,16}\))?\s*[:/\-\u2013\u2014]?\s*$/i.test(
+            localClauseBefore,
+          ) &&
+          !/\b(?:at|in|on|against|over|after|near|hits?|strikes?)\s+[a-z0-9.&-]+(?:\s+[a-z0-9.&-]+)?(?:\s*\([^()]{1,16}\))?\s*$/i.test(
             localClauseBefore,
           );
-        const hasCapitalizedHolderAfter =
-          !isAllCapsText &&
-          Boolean(beforeDelimAsnMatch) &&
-          /^\s+[A-Z][a-z]+(?:\s+[A-Z][a-z]+){0,3}(?:\s*$|[,;:|)\]])/.test(after);
+        const capHolderMatch =
+          !isAllCapsText && Boolean(beforeDelimAsnMatch)
+            ? /^\s+([A-Z][A-Za-z0-9.&-]*(?:\s+[A-Z][A-Za-z0-9.&-]*){0,3})(?:\s*\([^()]{1,24}\))?(?:\s*$|[,;:|)\]])/.exec(
+                after,
+              )
+            : null;
+        const hasCapitalizedHolderAfter = Boolean(
+          capHolderMatch && !countOrInfraLastWordRe.test(capHolderMatch[1]!),
+        );
+        const bareLowerHolderMatch =
+          !isAllCapsText && hasNetOpsProviderHeader && Boolean(beforeDelimAsnMatch)
+            ? /^\s+([a-z][a-z0-9.&-]*(?:\s+[a-z][a-z0-9.&-]*){0,2})(?:\s*\([^()]{1,24}\))?(?:\s*$|[,;:|)\]])/i.exec(
+                after,
+              )
+            : null;
+        const hasBareProviderHolderAfter = Boolean(
+          bareLowerHolderMatch && !countOrInfraLastWordRe.test(bareLowerHolderMatch[1]!),
+        );
         const hasNetOpsHeaderBefore =
           /^\s*(?:(?:ripestat|ioda|cloudflare\s+radar|rdap|crt\.sh|bgp|rpki|asn?|internet|global|ris)\s*[:/\-\u2013\u2014]?\s*)*(?:bgp|routing|prefixes?|routes?|peering)\s*$/i.test(
             localClauseBefore,
@@ -2738,6 +2824,8 @@ Rules:
         const hasStrictAsnContextBefore =
           (assumeStructuredIdentifier && /^\s*$/.test(before)) ||
           hasStructuredIdBeforeDelim ||
+          hasNetOpsSemiOrPipeBefore ||
+          hasCorpOrOperatorSuffixBefore ||
           hasNetOpsHeaderBefore ||
           /[:([/]\s*$/.test(before) ||
           /\b(?:rpki|whois|asn|autonomous\s+system|lookup|origin|overview|upstream|downstream|provider|owner|holder|announced|unannounced)\s*$/i.test(
@@ -2747,6 +2835,7 @@ Rules:
           knownProviders.some((kp) => kp && beforeTrimmed.endsWith(kp.toLowerCase())) ||
           RESERVED_PROVIDER_PHRASES.some((rp) => beforeTrimmed.endsWith(rp)) ||
           hasCapitalizedHolderAfter ||
+          hasBareProviderHolderAfter ||
           hasNetOpsPrepositionBefore;
         if (
           /^\s*(?:%|percent\b|million\b|billion\b|thousand\b|hundred\b|k\b|m\b|hours\b|days\b|weeks\b|months\b|years\b|minutes\b|seconds\b|tons\b|miles\b|km\b|gb\b|tb\b|mb\b)/i.test(
@@ -2760,19 +2849,35 @@ Rules:
           isAllCapsText &&
           !hasExplicitTechnicalPrefixBefore &&
           !hasStructuredIdBeforeDelim &&
-          !hasNetOpsRecordContextBefore &&
+          !hasNetOpsProviderHeader &&
           !hasCorpOrOperatorSuffixBefore &&
           !hasDirectPrepositionBefore
         ) {
-          const isAllCapsHeadlineCountClause =
-            /^\s*(?:(?:more|other|new|additional|at\s+least|over|nearly|about|around|major|minor|local|regional|national|global|foreign|critical|undersea|submarine|subsea|fiber|backbone|core|mobile|cellular|domestic|international|key|main|primary|internet|telecom|red\s+sea|transatlantic|pacific|european|asian|african|middle\s+east|baltic|mediterranean)\s+){0,2}(?:people|users|customers|citizens|subscribers|residents|victims|provinces?|regions?|districts?|countries|nations?|states|cities|homes|sites|companies|firms|banks|workers|troops|soldiers|ships|planes|vessels|protesters|officials|stations?|plants?|ports?|airports?|hospitals?|schools?|bridges?|roads?|buildings?|bases?|drones?|missiles?|rockets?|tanks?|boats?|satellites?|points|shares|cables|operators|links|fibers|lines|towers|servers|nodes|routers|networks|carriers|providers|isps)\s+(?!$|[,;:|)\]]|(?:overview|summary|report|reports|data|stats|statistics|info|status|health|lookup|list|lists|table|map|graph|chart|telemetry|analysis|details|metrics|count|counts|history|log|logs|feed|records|alert|alerts|monitor|monitoring|ris|bgp|rpki|whois|rdap|announced|withdrawn|unannounced|advertised|originated|originating|hijacked|leaked|routed|rerouted|filtered|blocked|in\s+ripe|by\s+country|by\s+region)\b)[a-z]{2,}\b/i.test(
+          const localTrim = localClauseBefore.trim();
+          const isSingleNonEventBareWordBefore =
+            /^[a-z0-9][a-z0-9.&-]*$/i.test(localTrim) &&
+            !/^(?:outage|outages|blackout|blackouts|panic|chaos|crisis|disruption|shutdown|unrest|alarm|alert|warning|quake|earthquake|storm|flood|floods|fire|fires|blast|war|riot|riots|protest|protests|strike|strikes|clash|clashes|down|offline)$/i.test(
+              localTrim,
+            );
+          const isAllCapsGeneralCountClause =
+            /^\s*(?:(?:(?!(?:google|cloudflare|amazon|microsoft|meta|akamai|fastly|oracle|tata|cogent|verizon|comcast|telia|ntt|vodafone|telefonica|orange|singtel|telstra|rogers|bell|lumen|zayo|gtt|telekom)\b)[a-z-]+)\s+){0,2}(?:people|citizens|residents|victims|provinces?|regions?|districts?|countries|nations?|states|cities|homes|companies|firms|banks|workers|troops|soldiers|ships|planes|vessels|protesters|officials|stations?|plants?|airports?|hospitals?|schools?|bridges?|roads?|buildings?|bases?|drones?|missiles?|rockets?|tanks?|boats?|satellites?|points|shares)\s+(?!$|[,;:|)\]]|(?:overview|summary|data|stats|statistics|info|status|health|lookup|list|lists|table|map|graph|chart|telemetry|analysis|details|metrics|count|counts|history|log|logs|feed|records|alert|alerts|monitor|monitoring|ris|bgp|rpki|whois|rdap|in\s+ripe|by\s+country|by\s+region)\b|(?:reports?)(?=$|\s*[,;:|)\]]))[a-z]{2,}\b/i.test(
+              after,
+            );
+          const isAllCapsNetOpsNounClause =
+            !isSingleNonEventBareWordBefore &&
+            /^\s*(?:(?:(?!(?:google|cloudflare|amazon|microsoft|meta|akamai|fastly|oracle|tata|cogent|verizon|comcast|telia|ntt|vodafone|telefonica|orange|singtel|telstra|rogers|bell|lumen|zayo|gtt|telekom)\b)[a-z-]+)\s+){0,2}(?:users|customers|subscribers|sites|ports|cables|operators|links|fibers|lines|towers|servers|nodes|routers|networks|carriers|providers|isps)\s+(?!$|[,;:|)\]]|(?:overview|summary|data|stats|statistics|info|status|health|lookup|list|lists|table|map|graph|chart|telemetry|analysis|details|metrics|count|counts|history|log|logs|feed|records|alert|alerts|monitor|monitoring|ris|bgp|rpki|whois|rdap|announced|withdrawn|unannounced|advertised|originated|originating|hijacked|leaked|routed|rerouted|filtered|blocked|in\s+ripe|by\s+country|by\s+region)\b|(?:reports?)(?=$|\s*[,;:|)\]]))[a-z]{2,}\b/i.test(
               after,
             );
           const isAllCapsHeadlineBareVerb =
-            /^\s*(?:flee|fled|evacuate|evacuated|protest|protested|march|marched|rally|rallied|gather|gathered|strike|struck|vote|voted|die|died|dead|killed|injured|wounded|arrested|detained|missing(?!\s+(?:from|in)\s+(?:bgp|ris|rpki|routing|ripe)\b)|trapped|stranded|displaced|hospitalized|perish|perished|surrender|surrendered|riot|clash|clashed|wait|queue)\b/i.test(
+            !isSingleNonEventBareWordBefore &&
+            /^\s*(?:flee|fled|evacuate|evacuated|protest|protested|march|marched|rally|rallied|gather|gathered|strike|struck|vote|voted|die|died|dead|killed|injured|wounded|arrested|detained|missing(?!\s+(?:(?:from|in)\s+(?:bgp|ris|rpki|routing|ripestat|ripe|ioda|rdap)\b|(?:bgp|ris|rpki|routing|routes?|prefixes?|peering|asn?s?)\b))|trapped|stranded|displaced|hospitalized|perish|perished|surrender|surrendered|riot|clash|clashed|wait|queue)\b/i.test(
               after,
             );
-          if (isAllCapsHeadlineCountClause || isAllCapsHeadlineBareVerb) {
+          if (
+            isAllCapsGeneralCountClause ||
+            isAllCapsNetOpsNounClause ||
+            isAllCapsHeadlineBareVerb
+          ) {
             continue;
           }
         }
@@ -2784,6 +2889,8 @@ Rules:
           !isUpperAs &&
           !hasExplicitTechnicalPrefixBefore &&
           !hasDirectPrepositionBefore &&
+          !hasNetOpsSemiOrPipeBefore &&
+          !hasCorpOrOperatorSuffixBefore &&
           (hasStructuredIdBeforeDelim
             ? lowercaseCountClauseRe.test(after)
             : lowercaseCountNounRe.test(after))
@@ -2803,7 +2910,8 @@ Rules:
           !hasExplicitTechnicalPrefixBefore &&
           !hasDirectPrepositionBefore &&
           !hasNetOpsPrepositionBefore &&
-          !hasNetOpsRecordContextBefore &&
+          !hasNetOpsSemiOrPipeBefore &&
+          !hasCorpOrOperatorSuffixBefore &&
           !(
             hasStructuredIdBeforeDelim &&
             (isUpperAs ||

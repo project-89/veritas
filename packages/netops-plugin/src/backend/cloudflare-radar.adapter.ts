@@ -359,30 +359,42 @@ export function mapCloudflareAnomalies(
 
     const asn = normalizeAsn(item.asnDetails?.asn);
     const asnLoc = resolveAsnLocation(item.asnDetails);
-    const centroid =
+    const targetCentroid =
       resolveCountryCentroid(item.locationDetails?.code) ??
-      resolveCountryCentroid(asnLoc.code) ??
-      resolveCountryCentroid(item.locationDetails?.name) ??
-      resolveCountryCentroid(asnLoc.name) ??
+      resolveCountryCentroid(item.locationDetails?.name);
+    const asnExplicitCentroid =
+      resolveCountryCentroid(asnLoc.code) ?? resolveCountryCentroid(asnLoc.name);
+    const centroid =
+      targetCentroid ??
+      asnExplicitCentroid ??
       (asn ? resolveCountryCentroid(WELL_KNOWN_ASN_COUNTRIES[asn]) : null);
     if (!centroid) continue;
 
-    const rawUuid =
-      typeof item.uuid === 'string' || typeof item.uuid === 'number' ? String(item.uuid).trim() : '';
-    const id = `cf-anomaly-${rawUuid || `${centroid.code}-${asn ?? 'loc'}-${observedAt}`}`;
-    const anomalyType =
-      typeof item.type === 'string' && item.type.trim() ? item.type.trim() : 'traffic_anomaly';
     const asnName =
       typeof item.asnDetails?.name === 'string' && item.asnDetails.name.trim()
         ? item.asnDetails.name.trim()
         : undefined;
+    const isExplicitlyForeignAsn = Boolean(
+      targetCentroid && asnExplicitCentroid && asnExplicitCentroid.code !== targetCentroid.code,
+    );
+    const effectiveAsn = isExplicitlyForeignAsn ? undefined : asn;
+    const effectiveAsnName = isExplicitlyForeignAsn ? undefined : asnName;
+
+    const rawUuid =
+      typeof item.uuid === 'string' || typeof item.uuid === 'number' ? String(item.uuid).trim() : '';
+    const id = `cf-anomaly-${rawUuid || `${centroid.code}-${effectiveAsn ?? 'loc'}-${observedAt}`}`;
+    const anomalyType =
+      typeof item.type === 'string' && item.type.trim() ? item.type.trim() : 'traffic_anomaly';
     const locName =
       typeof item.locationDetails?.name === 'string' && item.locationDetails.name.trim()
         ? item.locationDetails.name.trim()
         : undefined;
     const statusStr =
       typeof item.status === 'string' && item.status.trim() ? item.status.trim() : undefined;
-    const place = asn && asnName ? `${asnName} (AS${asn}, ${centroid.name})` : locName || centroid.name;
+    const place =
+      effectiveAsn && effectiveAsnName
+        ? `${effectiveAsnName} (AS${effectiveAsn}, ${centroid.name})`
+        : locName || centroid.name;
 
     const provenance: TelemetryProvenance = {
       sourceTier: 'tier-1',
@@ -407,7 +419,7 @@ export function mapCloudflareAnomalies(
         coordinates: { latitude: centroid.lat, longitude: centroid.lng },
         place,
         countryCode: centroid.code,
-        ...(asn ? { asn } : {}),
+        ...(effectiveAsn ? { asn: effectiveAsn } : {}),
         anomalyType,
         ...(statusStr ? { anomalyStatus: statusStr } : {}),
         provenance,

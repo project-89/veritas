@@ -8562,6 +8562,172 @@ describe('ClaimVerificationService', () => {
         });
         expect((await svc.verifySingleClaim(makeClaim({ claim: `Case 52b accept headline #${idx}` }))).status).toBe('verified');
       }
+
+      // Case 53 (R40): lowercase/PHP/soft-wrap/slash ISO currency signs, currency & unit ~ ranges,
+      // linear-time ASN extraction, structured record/holder/year ASN rejects, and headline accepts.
+      for (const [idx, [snippet, cited]] of ([
+        ['Cost \u2212 usd 5', 'Cost usd 5'],
+        ['Cost \u2212 PHP 5', 'Cost PHP 5'],
+        ['Cost \u2212 USD\n5', 'Cost USD\n5'],
+        ['Cost \u2212 USD 5/day', 'Cost USD 5/day'],
+        ['Net change -usd 5 million', 'usd 5 million'],
+        ['Net change: -PHP500', 'Net change: PHP500'],
+        ['Net change: -PHP 500 million', 'Net change: PHP 500 million'],
+        ['Cost: -USD5/day', 'Cost: USD5/day'],
+        ['Net change \u2212USD 5/day', 'USD 5/day'],
+        ['Loss = -USD 5-10', 'Loss = USD 5-10'],
+        ['Net \u00b1usd 5 today', 'usd 5 today'],
+        ['Cost USD 5~10 today', 'Cost USD 5'],
+        ['Cost USD5~USD10 today', 'Cost USD5'],
+        ['Paid USD 5 ~ 10 million', 'Paid USD 5'],
+        ['Latency 10ms~20ms', 'Latency 10ms'],
+        ['Latency was 5ms~10ms', 'Latency was 5ms'],
+        ['Paid $5M~$10M', 'Paid $5M'],
+        ['Outages rose by 2000~3000 users', 'Outages rose by 2000'],
+        ['Down for 1900~5000 users', 'Down for 1900'],
+        ['Outage in 2025~26', 'Outage in 2025'],
+        ['Latency 5 ms ~ 10 ms', 'Latency 5 ms'],
+        ['Paid 5 USD ~ 10 USD', 'Paid 5 USD'],
+      ] as const).entries()) {
+        const svc = new ClaimVerificationService(makeConfigService('test-key'), undefined, undefined, [
+          makeSingleAdapter('Observer', snippet),
+        ]);
+        const cap: { calls?: number } = {};
+        installMockLlm(
+          svc,
+          {
+            status: 'verified',
+            confidence: 0.9,
+            supporting: [{ source: 'Observer', excerpt: cited, credibility: 'high' }],
+            contradicting: [],
+            reasoning: `Case 53a reject #${idx}`,
+            caveats: [],
+          },
+          cap,
+        );
+        expect((await svc.verifySingleClaim(makeClaim({ claim: `Case 53a reject #${idx}` }))).status).toBe('unverified');
+        expect(cap.calls).toBe(1);
+      }
+
+      for (const [idx, [snippet, cited]] of ([
+        ['Cost was usd 5 today', 'Cost was USD 5 today'],
+        ['Paid USD\n5 million', 'Paid USD 5 million'],
+        ['Paid PHP500 today', 'Paid PHP 500 today'],
+        ['Cost USD 5/day now', 'Cost USD5/day now'],
+        ['Paid 5 USD ~10 days ago', 'Paid 5 USD'],
+      ] as const).entries()) {
+        const svc = new ClaimVerificationService(makeConfigService('test-key'), undefined, undefined, [
+          makeSingleAdapter('Observer', snippet),
+        ]);
+        installMockLlm(svc, {
+          status: 'verified',
+          confidence: 0.9,
+          supporting: [{ source: 'Observer', excerpt: cited, credibility: 'high' }],
+          contradicting: [],
+          reasoning: `Case 53a accept #${idx}`,
+          caveats: [],
+        });
+        expect((await svc.verifySingleClaim(makeClaim({ claim: `Case 53a accept #${idx}` }))).status).toBe('verified');
+      }
+
+      for (const [idx, source] of ([
+        'RIPEstat: AS13335; Google as 15169 users report outages',
+        'RIPEstat: AS13335 | Google as 15169 networks failed',
+        'RIPEstat: AS13335; Google LLC as 15169 regions',
+        'RIPEstat: AS13335 outage, as 15169 Google LLC',
+        'RIPEstat: AS13335 outage, as 15169 Google (US)',
+        'RIPEstat: AS13335 outage, as 15169 google',
+        'RIPEstat: AS13335 outage, as 3320 Deutsche Telekom AG',
+        'RIPEstat: AS13335 Cloudflare, Inc. (US), as 15169 google',
+        'RIPEstat: AS13335; google as 15169 networks',
+        'GOOGLE LLC (US) AS 15169 REGIONS DOWN',
+        'LUMEN AS 2025 REPORT',
+        'GOOGLE LLC AS 2025 REPORT',
+        'GOOGLE LLC AS 2025 DATA',
+        'GOOGLE LLC AS 2025 STARTS ANNOUNCING PREFIXES',
+        'AS 15169 MISSING FROM RIPESTAT',
+        'ORACLE AS 31898 NETWORKS FAIL',
+        'ORACLE AS 31898 USERS OFFLINE',
+        'TATA AS 6453 LINKS CUT',
+        'RIPESTAT: AS13335, ORACLE AS 31898 NETWORKS FAIL',
+        'RIPESTAT: AS13335 - TATA AS 6453 LINKS CUT',
+        'ORACLE AS 31898 MISSING ROUTES',
+        'RIPEstat: AS13335 traffic engineering, as 15169 google',
+        'RIPEstat: AS13335 traffic manager, as 8075 microsoft',
+      ] as const).entries()) {
+        const svc = new ClaimVerificationService(makeConfigService('test-key'), undefined, undefined, [
+          makeSingleAdapter('RIPEstat: AS13335', '300 visible originating prefixes in RIPE RIS', 'https://stat.ripe.net/AS13335'),
+        ]);
+        const cap: { calls?: number } = {};
+        installMockLlm(
+          svc,
+          {
+            status: 'verified',
+            confidence: 0.9,
+            supporting: [
+              {
+                source,
+                excerpt: '300 visible originating prefixes in RIPE RIS',
+                credibility: 'high',
+              },
+            ],
+            contradicting: [],
+            reasoning: `Case 53b reject ASN #${idx}`,
+            caveats: [],
+          },
+          cap,
+        );
+        expect((await svc.verifySingleClaim(makeClaim({ claim: `Case 53b reject ASN #${idx}` }))).status).toBe('unverified');
+        expect(cap.calls).toBe(1);
+      }
+
+      for (const [idx, [adapterSource, adapterUrl, citation]] of ([
+        ['GDELT: reuters.com', 'https://reuters.com/a', { source: 'GDELT: reuters.com', url: '[OUTAGE WIDENS AS 40 USERS REPORT OUTAGES](https://reuters.com/a)' }],
+        ['Wikipedia: Outage', 'https://en.wikipedia.org/wiki/Outage', { source: 'Wikipedia: Outage', url: '[OUTAGE WIDENS AS 40 USERS REPORT PROBLEMS](https://en.wikipedia.org/wiki/Outage)' }],
+        ['GDELT: reuters.com', 'https://reuters.com/a', { source: 'GDELT: reuters.com', url: '[OUTAGE WIDENS AS 40 CUSTOMERS REPORT LOSSES](https://reuters.com/a)' }],
+        ['GDELT: reuters.com', 'https://reuters.com/a', { source: 'GDELT: reuters.com', url: '[OUTAGE AT GOOGLE AS 12 REGIONS FAIL](https://reuters.com/a)' }],
+        ['GDELT: reuters.com', 'https://reuters.com/a', { source: 'GDELT: reuters.com', url: '[STRIKE AT AMAZON AS 500 WORKERS PROTEST](https://reuters.com/a)' }],
+        ['GDELT: reuters.com', 'https://reuters.com/a', { source: 'GDELT: reuters.com', url: '[PANIC AS 40 HOSPITALS REPORT OUTAGES](https://reuters.com/a)' }],
+        ['GDELT: reuters.com', 'https://reuters.com/a', { source: 'GDELT: reuters.com', url: '[IRAN DARK AS 12 IRANIAN NETWORKS FAIL](https://reuters.com/a)' }],
+        ['GDELT: reuters.com', 'https://reuters.com/a', { source: 'GDELT: reuters.com', url: '[PANIC AS 12 PLANES HIJACKED](https://reuters.com/a)' }],
+        ['GDELT: reuters.com', 'https://reuters.com/a', { source: 'GDELT: reuters.com', url: '[RUSSIA LEAKS BGP; PANIC AS 300 USERS FLEE](https://reuters.com/a)' }],
+        ['GDELT: reuters.com', 'https://reuters.com/a', { source: 'GDELT: reuters.com', url: '[BGP LEAK; IRAN DARK AS 2025 ENDS](https://reuters.com/a)' }],
+        ['RIPEstat: AS13335', 'https://stat.ripe.net/AS13335', { source: 'AS13335 Traffic Drops, as 12 operators react' }],
+        ['RIPEstat: AS13335', 'https://stat.ripe.net/AS13335', { source: 'AS13335 Outage, as 12 operators react' }],
+        ['RIPEstat: AS13335', 'https://stat.ripe.net/AS13335', { source: 'AS13335 OUTAGE; AS 12 OPERATORS REACT' }],
+        ['RIPEstat: AS13335', 'https://stat.ripe.net/AS13335', { source: 'AS13335 outage, as 12 Iranian Operators' }],
+      ] as ReadonlyArray<readonly [string, string, { source: string; url?: string }]>).entries()) {
+        const svc = new ClaimVerificationService(makeConfigService('test-key'), undefined, undefined, [
+          makeSingleAdapter(adapterSource, 'Global outage coverage report.', adapterUrl),
+        ]);
+        installMockLlm(svc, {
+          status: 'verified',
+          confidence: 0.9,
+          supporting: [
+            {
+              source: citation.source,
+              ...(citation.url ? { url: citation.url } : {}),
+              excerpt: 'Global outage coverage report.',
+              credibility: 'high',
+            },
+          ],
+          contradicting: [],
+          reasoning: `Case 53b accept headline #${idx}`,
+          caveats: [],
+        });
+        expect((await svc.verifySingleClaim(makeClaim({ claim: `Case 53b accept headline #${idx}` }))).status).toBe('verified');
+      }
+
+      // Linear-time guard against quadratic prefix rescanning (Claude P2-3).
+      {
+        const perfSvc = new ClaimVerificationService(makeConfigService('test-key'), undefined, undefined, []);
+        const start = Date.now();
+        (perfSvc as unknown as { extractTechnicalIdentifiers: (s: string, p: string[]) => Set<string> }).extractTechnicalIdentifiers(
+          ' as 12 bgp'.repeat(1000),
+          [],
+        );
+        expect(Date.now() - start).toBeLessThan(1500);
+      }
     });
   });
 });
