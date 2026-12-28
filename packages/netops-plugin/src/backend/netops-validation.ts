@@ -16,6 +16,7 @@ const IPV4_TOKEN_RE = /\b(?:\d{1,3}\.){3}\d{1,3}\b/g;
 const FREE_TEXT_TOKEN_RE = /[^\s"'`<>(),;{}|\u2018\u2019\u201C\u201D\u2013\u2014\u2026]+/g;
 const TOKEN_RUN_RE = /[a-zA-Z0-9._-]+/g;
 const URL_SCHEME_RE = /https?:\/\//gi;
+const AUTHORITY_STOP_RE = /[\s/?#,;"'`<>(){}\[\]|*~\u2013\u2014\u2026\u2018\u2019\u201C\u201D!]/;
 const UTF8_LOSSY_DECODER = new TextDecoder('utf-8', { fatal: false });
 
 function sliceOnWhitespaceBoundary(text: string, maxLen: number): string {
@@ -107,12 +108,20 @@ function safeDecodeUrlComponent(raw: string): string {
   });
 }
 
-function containsBoundedSubstring(haystackLower: string, needleLower: string): boolean {
+function containsBoundedSubstring(
+  haystackLower: string,
+  needleLower: string,
+  budget?: { remaining: number },
+): boolean {
   if (!needleLower) return false;
   const isAlphaNum = (ch: string | undefined): boolean =>
     ch !== undefined && ((ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9'));
   let from = 0;
   while (from <= haystackLower.length - needleLower.length) {
+    if (budget) {
+      if (budget.remaining <= 0) return false;
+      budget.remaining--;
+    }
     const idx = haystackLower.indexOf(needleLower, from);
     if (idx === -1) return false;
     const before = idx > 0 ? haystackLower[idx - 1] : undefined;
@@ -475,7 +484,7 @@ function parseIpv6Token(
           invalidBracketSuffix = true;
         }
       } else {
-        return null;
+        invalidBracketSuffix = true;
       }
       candidate = tok.slice(1, closeIdx);
     } else {
@@ -521,12 +530,12 @@ function parseIpv6Token(
       labelPrefix,
     };
   }
-  // Mask unbracketed IPv4-embedded IPv6 with trailing :port (e.g. ::ffff:8.8.8.8:443 or :123456).
+  // Mask unbracketed IPv4-embedded IPv6 with trailing :port or :suffix (e.g. ::ffff:8.8.8.8:443, :123456, :https).
   const lastColon = candidate.lastIndexOf(':');
   if (lastColon > 0) {
     const port = candidate.slice(lastColon + 1);
     const base = candidate.slice(0, lastColon);
-    if (/^\d+$/.test(port) && base.includes('.')) {
+    if (/^[a-z0-9_-]+$/i.test(port) && base.includes('.')) {
       const baseGroups = expandIpv6(base);
       if (baseGroups) {
         return {
@@ -548,28 +557,27 @@ function maskAndExtractIpv6(text: string, ips: Set<string>): string {
       if (parsed.isPublic) ips.add(parsed.ip);
       return `${parsed.labelPrefix} `;
     }
-    if (tok.includes('/') || tok.includes('-') || tok.includes('#')) {
-      const parts = tok.split(/([/\-#])/);
+    const parts = tok.split(/([^0-9a-zA-Z:.\[\]%_]+|[/-])/);
+    if (parts.length > 1) {
       let anyMatched = false;
       const out: string[] = [];
       for (let i = 0; i < parts.length; i++) {
         let seg = parts[i]!;
-        if (seg === '/' || seg === '-' || seg === '#') {
-          out.push(seg);
-          continue;
-        }
-        if (
-          seg.includes(':') &&
-          i + 2 < parts.length &&
-          parts[i + 1] === '/' &&
-          /^\d+[.,;!?*_~]*$/.test(parts[i + 2]!)
-        ) {
-          seg = `${seg}/${parts[i + 2]!}`;
-          i += 2;
-        }
+        if (!seg) continue;
         if (!seg.includes(':')) {
           out.push(seg);
           continue;
+        }
+        const isCidrFollowedByAnotherSlash =
+          i + 3 < parts.length && parts[i + 3] === '/';
+        if (
+          i + 2 < parts.length &&
+          parts[i + 1] === '/' &&
+          /^\d+[.,;!?*_~]*$/.test(parts[i + 2]!) &&
+          !isCidrFollowedByAnotherSlash
+        ) {
+          seg = `${seg}/${parts[i + 2]!}`;
+          i += 2;
         }
         const segParsed = parseIpv6Token(seg);
         if (!segParsed) {
@@ -665,7 +673,7 @@ function extractAndMaskUrls(
         }
       }
     } else {
-      while (i < haystack.length && /[A-Za-z0-9.\-:@]/.test(haystack[i]!)) i++;
+      while (i < haystack.length && !AUTHORITY_STOP_RE.test(haystack[i]!)) i++;
     }
 
     if (haystack[i] === '/' || haystack[i] === '?' || haystack[i] === '#') {
@@ -743,6 +751,7 @@ export function extractNetOpsTargets(
     .slice(0, MAX_ENTITIES)
     .filter((s): s is string => typeof s === 'string' && s.length > 0);
 
+  const substringBudget = { remaining: 2_048 };
   const seenEntities = new Set<string>();
   const entityPhrases: string[] = [];
   for (const entity of boundedEntities) {
@@ -769,7 +778,7 @@ export function extractNetOpsTargets(
         continue;
       }
       if (/^[A-Za-z]{2}$/.test(trimmed)) {
-        if (!containsBoundedSubstring(boundedClaimLower, `$${lower}`)) {
+        if (!containsBoundedSubstring(boundedClaimLower, `$${lower}`, substringBudget)) {
           const resolved = resolveCountryCentroid(trimmed);
           if (resolved) countryCodes.add(resolved.code);
         }
@@ -788,7 +797,7 @@ export function extractNetOpsTargets(
     }
     // Skip entity phrases already contained in the claim (token-bounded) so org/repo fragments from
     // masked URLs, CIDRs, or country phrases are never re-scanned out of context.
-    if (!containsBoundedSubstring(boundedClaimLower, lower)) {
+    if (!containsBoundedSubstring(boundedClaimLower, lower, substringBudget)) {
       entityPhrases.push(trimmed);
     }
   }
@@ -838,7 +847,9 @@ export function extractNetOpsTargets(
     return rawRun;
   });
 
-  for (const code of extractMentionedCountryCodes(withoutDomains)) {
+  // Mask $TICKER spans before country scanning so tickers like $UK, $USA, $UAE, $PERU, or $CUBA never map to countries.
+  const withoutTickers = withoutDomains.replace(/(?<![A-Za-z0-9$])\$[A-Z]{2,10}\b/g, ' ');
+  for (const code of extractMentionedCountryCodes(withoutTickers)) {
     countryCodes.add(code);
   }
 

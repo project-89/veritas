@@ -513,6 +513,92 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
       // Independently supplied country-code entity is retained when not a URL/ticker fragment.
       expect(extractNetOpsTargets('Network outage', ['IT']).countryCodes).toEqual(['IT']);
 
+      // IDN, percent-encoded, and underscore URL authorities (Codex P2-6, Claude P1-1).
+      const idnBucher = extractNetOpsTargets('https://b\u00fccher.de/Iran', []);
+      expect(idnBucher.domains).toEqual(['xn--bcher-kva.de']);
+      expect(idnBucher.countryCodes).toEqual([]);
+      const pctHost = extractNetOpsTargets('https://%65xample.org/Iran', []);
+      expect(pctHost.domains).toEqual(['example.org']);
+      expect(pctHost.countryCodes).toEqual([]);
+      expect(extractNetOpsTargets('https://m\u00fcnchen.de is down', []).domains).toEqual([
+        'xn--mnchen-3ya.de',
+      ]);
+      expect(extractNetOpsTargets('https://caf\u00e9bbc.co.uk outage', []).domains).toEqual([
+        'xn--cafbbc-dva.co.uk',
+      ]);
+      expect(extractNetOpsTargets('https://ex%61mple.com/ down', []).domains).toEqual([
+        'example.com',
+      ]);
+      expect(extractNetOpsTargets('https://\u043f\u0440\u0438\u043c\u0435\u0440.\u0440\u0444/ is down', []).domains).toEqual([
+        'xn--e1afmkfd.xn--p1ai',
+      ]);
+      expect(extractNetOpsTargets('https://my_host.example.com/config.io/evil.com', []).domains).toEqual([]);
+
+      // $TICKER spans masked before free-text country scanning & 2-char entity guard (Codex P2-7, Claude P2-4).
+      for (const tickerClaim of [
+        'Network outage $UK',
+        'Network outage $USA',
+        'Network outage $UAE',
+        '$PERU routing outage',
+        '$CUBA network outage',
+      ]) {
+        expect(extractNetOpsTargets(tickerClaim, []).countryCodes).toEqual([]);
+      }
+      expect(extractNetOpsTargets('$IT network outage', ['IT']).countryCodes).toEqual([]);
+      expect(ripeStatEvidenceAdapter.canVerify('$PERU routing outage', [])).toBe(false);
+
+      // Malformed IPv6 bracket/port/delimiter masking & URL path /443/x preservation (Codex P2-8, Claude P2-3, P2-5).
+      for (const badV6 of [
+        '[::ffff:8.8.8.8]:https',
+        '[::ffff:8.8.8.8]:443:',
+        'https://example.org/a/%5B::ffff:8.8.8.8%5D%3Aabc',
+        '::ffff:8.8.8.8=x',
+        '::ffff:8.8.8.8@x',
+        '::ffff:8.8.8.8?x',
+        '::ffff:8.8.8.8&x',
+        '::ffff:8.8.8.8\\x',
+        '::ffff:8.8.8.8:https',
+        '[2606:4700:4700::1111]:70000',
+      ]) {
+        expect(extractNetOpsTargets(badV6, []).ips).toEqual([]);
+      }
+      expect(extractNetOpsTargets('[2606:4700:4700::1111]:65535', []).ips).toEqual([
+        '2606:4700:4700::1111',
+      ]);
+      expect(
+        extractNetOpsTargets('https://bgp.he.net/ip/2606:4700:4700::1111/443/x', []).ips,
+      ).toEqual(['2606:4700:4700::1111']);
+
+      // NetOps mutant killers: deterministic entity dedupe, comma-in-path, unbalanced }/), userinfo @, bracketed port, $a timing.
+      const dedupeTargets = extractNetOpsTargets(
+        'x'.repeat(20_000),
+        [...Array.from({ length: 99 }, () => 'q'.repeat(500)), 'Iran'],
+      );
+      expect(dedupeTargets.countryCodes).toEqual(['IR']);
+      expect(
+        extractNetOpsTargets('https://example.com/path,https://cloudflare.com', []).domains,
+      ).toEqual(['example.com', 'cloudflare.com']);
+      const braceTargets = extractNetOpsTargets('{https://example.com/path}AS13335', []);
+      expect(braceTargets.domains).toEqual(['example.com']);
+      expect(braceTargets.asns).toEqual(['13335']);
+      const parenTargets = extractNetOpsTargets('(https://example.com/path)AS13335', []);
+      expect(parenTargets.domains).toEqual(['example.com']);
+      expect(parenTargets.asns).toEqual(['13335']);
+      expect(extractNetOpsTargets('https://user@example.com/path', []).domains).toEqual([
+        'example.com',
+      ]);
+      expect(
+        extractNetOpsTargets('https://[2606:4700:4700::1111]:443/status', []).ips,
+      ).toEqual(['2606:4700:4700::1111']);
+      const dollarStart = Date.now();
+      expect(
+        extractNetOpsTargets(
+          '$a'.repeat(32_768),
+          Array.from({ length: 100 }, (_, i) => `a${i}${'a'.repeat(200)}`),
+        ).countryCodes,
+      ).toEqual([]);
+      expect(Date.now() - dollarStart).toBeLessThan(100);
+
       expect(() => assertSafeHttpsUrl('http://rdap.org/ip/1.1.1.1')).toThrow(/HTTPS/);
       expect(() => assertSafeHttpsUrl('https://127.0.0.1/secret')).toThrow(/IPv4/);
       expect(() => assertSafeHttpsUrl('https://[::1]/secret')).toThrow(/IPv6/);
