@@ -1,4 +1,5 @@
 import { Controller, Get, Optional } from '@nestjs/common';
+import { SkipThrottle } from '@nestjs/throttler';
 import { DatabaseService } from '@veritas/database';
 
 interface HealthReport {
@@ -13,6 +14,7 @@ interface HealthReport {
  * ApiKeyGuard) and dependency-tolerant so orchestrators get an answer even
  * when backing services are down.
  */
+@SkipThrottle()
 @Controller('health')
 export class HealthController {
   constructor(@Optional() private readonly databaseService?: DatabaseService) {}

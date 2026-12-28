@@ -1,0 +1,845 @@
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import fs from 'node:fs';
+import path from 'node:path';
+import PerspectivesPage from '../app/perspectives/page';
+import { EventDetailFlyout } from '../components/nerv/event-detail-flyout';
+import { NervNav } from '../components/nerv/nerv-nav';
+import { useEventStream, prefetchRecentEvents } from '../lib/use-event-stream';
+
+jest.mock('next/navigation', () => ({
+  usePathname: () => '/',
+}));
+
+jest.mock('../lib/plugins', () => ({
+  getTopNavItemsFromPlugins: () => [],
+  usePluginManifest: () => ({ plugins: [] }),
+}));
+
+jest.mock('../components/nerv/notification-bell', () => ({
+  NotificationBell: () => null,
+}));
+
+class FakeEventSource {
+  static CONNECTING = 0;
+  static OPEN = 1;
+  static CLOSED = 2;
+  static instances: FakeEventSource[] = [];
+
+  url: string;
+  readyState = FakeEventSource.CONNECTING;
+  onopen: (() => void) | null = null;
+  onerror: (() => void) | null = null;
+  private listeners = new Map<string, Array<(e: MessageEvent) => void>>();
+
+  constructor(url: string) {
+    this.url = url;
+    FakeEventSource.instances.push(this);
+  }
+
+  addEventListener(type: string, cb: (e: MessageEvent) => void) {
+    const existing = this.listeners.get(type) ?? [];
+    existing.push(cb);
+    this.listeners.set(type, existing);
+  }
+
+  emit(type: string, data: unknown) {
+    for (const cb of this.listeners.get(type) ?? []) {
+      cb({ data: JSON.stringify(data) } as MessageEvent);
+    }
+  }
+
+  close() {
+    this.readyState = FakeEventSource.CLOSED;
+  }
+}
+
+function StreamProbe({ categories, regions }: { categories?: string[]; regions?: string[] }) {
+  const { events, connected, error } = useEventStream({ categories, regions });
+  return (
+    <div>
+      <span data-testid="count">{events.length}</span>
+      <span data-testid="connected">{String(connected)}</span>
+      <span data-testid="error">{error ?? 'none'}</span>
+    </div>
+  );
+}
+
+describe('VF-01 launch hygiene', () => {
+  const originalFetch = global.fetch;
+  const originalEventSource = global.EventSource;
+  const originalApiKey = process.env['NEXT_PUBLIC_VERITAS_API_KEY'];
+  const originalPublicApiUrl = process.env['NEXT_PUBLIC_API_URL'];
+
+  beforeEach(() => {
+    FakeEventSource.instances = [];
+    window.sessionStorage.clear();
+    global.EventSource = FakeEventSource as unknown as typeof EventSource;
+  });
+
+  afterEach(() => {
+    global.fetch = originalFetch;
+    global.EventSource = originalEventSource;
+    if (originalApiKey === undefined) {
+      delete process.env['NEXT_PUBLIC_VERITAS_API_KEY'];
+    } else {
+      process.env['NEXT_PUBLIC_VERITAS_API_KEY'] = originalApiKey;
+    }
+    if (originalPublicApiUrl === undefined) {
+      delete process.env['NEXT_PUBLIC_API_URL'];
+    } else {
+      process.env['NEXT_PUBLIC_API_URL'] = originalPublicApiUrl;
+    }
+    jest.restoreAllMocks();
+  });
+
+  it('builds same-origin /api/events/stream URL by default and honors explicit NEXT_PUBLIC_API_URL', () => {
+    delete process.env['NEXT_PUBLIC_API_URL'];
+    process.env['NEXT_PUBLIC_VERITAS_API_KEY'] = 'secret-sse-key';
+
+    jest.isolateModules(() => {
+      // eslint-disable-next-line @typescript-eslint/no-require-imports
+      const api = require('../lib/api') as typeof import('../lib/api');
+
+      const defaultUrl = api.buildEventStreamUrl({
+        categories: ['environmental', 'maritime'],
+        regions: ['eu'],
+      });
+      expect(defaultUrl).toBe(
+        '/api/events/stream?categories=environmental%2Cmaritime&regions=eu&apiKey=secret-sse-key',
+      );
+
+      process.env['NEXT_PUBLIC_API_URL'] = 'https://api.example.com/';
+      const explicitUrl = api.buildEventStreamUrl();
+      expect(explicitUrl).toBe('https://api.example.com/events/stream?apiKey=secret-sse-key');
+
+      delete process.env['NEXT_PUBLIC_VERITAS_API_KEY'];
+      expect(api.buildEventStreamUrl()).toBe('https://api.example.com/events/stream');
+    });
+  });
+
+  it('builds same-origin /api/scan/:id/stream URL by default and honors explicit NEXT_PUBLIC_API_URL', () => {
+    delete process.env['NEXT_PUBLIC_API_URL'];
+    process.env['NEXT_PUBLIC_VERITAS_API_KEY'] = 'scan-sse-key';
+
+    jest.isolateModules(() => {
+      // eslint-disable-next-line @typescript-eslint/no-require-imports
+      const api = require('../lib/api') as typeof import('../lib/api');
+
+      expect(api.buildScanStreamUrl('scan/123')).toBe(
+        '/api/scan/scan%2F123/stream?apiKey=scan-sse-key',
+      );
+
+      process.env['NEXT_PUBLIC_API_URL'] = 'https://api.example.com/';
+      expect(api.buildScanStreamUrl('scan/123')).toBe(
+        'https://api.example.com/scan/scan%2F123/stream?apiKey=scan-sse-key',
+      );
+
+      delete process.env['NEXT_PUBLIC_VERITAS_API_KEY'];
+      expect(api.buildScanStreamUrl('scan/123')).toBe(
+        'https://api.example.com/scan/scan%2F123/stream',
+      );
+    });
+  });
+
+  it('times out stalled response bodies after headers arrive and cancels the stream', async () => {
+    const cancelMock = jest.fn().mockResolvedValue(undefined);
+    global.fetch = jest.fn().mockResolvedValue({
+      ok: true,
+      status: 200,
+      statusText: 'OK',
+      body: { cancel: cancelMock },
+      text: () => new Promise<string>(() => undefined),
+    }) as unknown as typeof fetch;
+
+    jest.useFakeTimers();
+    try {
+      let api!: typeof import('../lib/api');
+      jest.isolateModules(() => {
+        // eslint-disable-next-line @typescript-eslint/no-require-imports
+        api = require('../lib/api') as typeof import('../lib/api');
+      });
+
+      const pending = api.fetchHealth();
+      const expectation = expect(pending).rejects.toMatchObject({
+        name: 'ApiError',
+        status: 408,
+      });
+      await jest.advanceTimersByTimeAsync(8_050);
+      await expectation;
+      expect(cancelMock).toHaveBeenCalledTimes(1);
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  it('rejects already-aborted requests before calling fetch and avoids unhandled rejections', async () => {
+    const fetchMock = jest.fn();
+    global.fetch = fetchMock as unknown as typeof fetch;
+
+    const controller = new AbortController();
+    controller.abort(new DOMException('Caller aborted', 'AbortError'));
+
+    let api!: typeof import('../lib/api');
+    jest.isolateModules(() => {
+      // eslint-disable-next-line @typescript-eslint/no-require-imports
+      api = require('../lib/api') as typeof import('../lib/api');
+    });
+
+    await expect(api.fetchHealth(controller.signal)).rejects.toMatchObject({ name: 'AbortError' });
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it('routes JSON endpoints through /api with x-api-key and enforces strict JSON vs void vs nullable contracts', async () => {
+    process.env['NEXT_PUBLIC_VERITAS_API_KEY'] = 'client-test-key';
+    const fetchMock = jest.fn().mockImplementation(async (url: string) => {
+      if (url.includes('/archive')) {
+        return { ok: true, status: 204, statusText: 'No Content', text: async () => '' };
+      }
+      if (url.includes('/analysis-cache')) {
+        return { ok: true, status: 200, statusText: 'OK', text: async () => '' };
+      }
+      if (url.includes('/health')) {
+        return { ok: true, status: 204, statusText: 'No Content', text: async () => '' };
+      }
+      if (url.includes('/divergence')) {
+        return { ok: true, status: 200, statusText: 'OK', text: async () => '{"not":"array"}' };
+      }
+      return { ok: true, status: 200, statusText: 'OK', text: async () => '[]' };
+    });
+    global.fetch = fetchMock as unknown as typeof fetch;
+
+    let api!: typeof import('../lib/api');
+    jest.isolateModules(() => {
+      // eslint-disable-next-line @typescript-eslint/no-require-imports
+      api = require('../lib/api') as typeof import('../lib/api');
+    });
+
+    await expect(api.fetchRecentEventsApi(250)).resolves.toEqual([]);
+    expect(fetchMock.mock.calls[0]?.[0]).toBe('/api/events/recent?limit=250');
+    expect(fetchMock.mock.calls[0]?.[1].headers['x-api-key']).toBe('client-test-key');
+
+    await expect(api.archiveInvestigation('inv-1')).resolves.toBeUndefined();
+    await expect(api.getAnalysisCache('scan-1')).resolves.toBeNull();
+    await expect(api.fetchHealth()).rejects.toThrow(/Unexpected empty response \(204\)/);
+    await expect(api.fetchNarrativeDivergence(24, 30)).rejects.toThrow(/non-array/);
+  });
+
+  it('renders NervNav health states accurately for ok, degraded, 429, 500, 502, and network error', async () => {
+    const cases: Array<{ response: () => Promise<unknown>; expected: string }> = [
+      {
+        response: async () => ({
+          ok: true,
+          status: 200,
+          text: async () =>
+            JSON.stringify({
+              status: 'ok',
+              timestamp: '2026-12-27T12:00:00Z',
+              uptimeSeconds: 100,
+              mongo: 'connected',
+            }),
+        }),
+        expected: 'SYS:ONLINE',
+      },
+      {
+        response: async () => ({
+          ok: true,
+          status: 200,
+          text: async () =>
+            JSON.stringify({
+              status: 'degraded',
+              timestamp: '2026-12-27T12:00:00Z',
+              uptimeSeconds: 100,
+              mongo: 'disconnected',
+            }),
+        }),
+        expected: 'SYS:DEGRADED',
+      },
+      {
+        response: async () => ({
+          ok: false,
+          status: 429,
+          statusText: 'Too Many Requests',
+          json: async () => ({ message: 'throttled' }),
+        }),
+        expected: 'SYS:DEGRADED',
+      },
+      {
+        response: async () => ({
+          ok: false,
+          status: 500,
+          statusText: 'Internal Server Error',
+          json: async () => ({ message: 'boom' }),
+        }),
+        expected: 'SYS:DEGRADED',
+      },
+      {
+        response: async () => ({
+          ok: false,
+          status: 502,
+          statusText: 'Bad Gateway',
+          json: async () => ({ error: 'ECONNREFUSED' }),
+        }),
+        expected: 'SYS:OFFLINE',
+      },
+      {
+        response: async () => {
+          throw new Error('network down');
+        },
+        expected: 'SYS:OFFLINE',
+      },
+    ];
+
+    for (const c of cases) {
+      global.fetch = jest.fn().mockImplementation(c.response) as unknown as typeof fetch;
+      const view = render(<NervNav />);
+      await waitFor(() => expect(screen.getByText(c.expected)).toBeTruthy());
+      view.unmount();
+    }
+  });
+
+  it('surfaces /events/recent failures and CLOSED SSE state in useEventStream', async () => {
+    global.fetch = jest.fn().mockImplementation(async (url: string) => {
+      if (url.includes('/events/recent')) {
+        return {
+          ok: false,
+          status: 500,
+          statusText: 'Server Error',
+          json: async () => ({ message: 'db down' }),
+        };
+      }
+      return { ok: true, status: 200, text: async () => '[]' };
+    }) as unknown as typeof fetch;
+
+    render(<StreamProbe categories={['environmental']} />);
+    await waitFor(() =>
+      expect(screen.getByTestId('error').textContent).toMatch(/Recent events unavailable/),
+    );
+    expect(FakeEventSource.instances).toHaveLength(1);
+    const es = FakeEventSource.instances[0]!;
+    expect(es.url).toContain('/api/events/stream?categories=environmental');
+
+    act(() => {
+      es.readyState = FakeEventSource.CLOSED;
+      es.onerror?.();
+    });
+    await waitFor(() =>
+      expect(screen.getByTestId('error').textContent).toBe('Stream closed — live updates unavailable'),
+    );
+  });
+
+  it('merges live SSE events received during pending prefetch into scoped cache and drops malformed events', async () => {
+    let resolveRecent: ((value: unknown) => void) | undefined;
+    const fetchMock = jest.fn().mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          resolveRecent = resolve;
+        }),
+    );
+    global.fetch = fetchMock as unknown as typeof fetch;
+
+    const nowMs = Date.now();
+    const geoEvent = {
+      id: 'evt-geo-1',
+      source: 'GDELT',
+      category: 'geopolitical',
+      severity: 'medium',
+      title: 'Diplomatic summit',
+      description: 'desc',
+      timestamp: new Date(nowMs).toISOString(),
+      location: { lat: 48.8, lng: 2.3, label: 'Paris' },
+      magnitude: 0.6,
+      metadata: {},
+      expiresAt: new Date(nowMs + 86_400_000).toISOString(),
+    };
+    const envEvent = {
+      ...geoEvent,
+      id: 'evt-env-1',
+      category: 'environmental',
+      title: 'Storm alert',
+    };
+
+    const prefetchPromise = prefetchRecentEvents(true);
+    render(<StreamProbe categories={['geopolitical']} />);
+
+    // Emit a live SSE event BEFORE the pending HTTP snapshot resolves, plus malformed events.
+    const es = FakeEventSource.instances[0]!;
+    act(() => {
+      es.emit('event', {
+        id: 'evt-bad-no-meta',
+        source: 'GDELT',
+        category: 'geopolitical',
+        severity: 'medium',
+        title: 'Broken event',
+        description: 'desc',
+        timestamp: new Date(nowMs).toISOString(),
+        location: { lat: 40, lng: -74, label: 'NYC' },
+      });
+      es.emit('event', {
+        ...geoEvent,
+        id: 'evt-bad-num-label',
+        location: { lat: 40, lng: -74, label: 12345 },
+      });
+      es.emit('event', {
+        ...geoEvent,
+        id: 'evt-bad-obj-desc',
+        description: { nested: true },
+      });
+      es.emit('event', {
+        ...geoEvent,
+        id: 'evt-bad-ts',
+        timestamp: 'not-a-date',
+      });
+      es.emit('event', {
+        ...geoEvent,
+        id: 'evt-geo-live-first',
+        title: 'Live update during prefetch',
+        timestamp: new Date(nowMs + 2_000).toISOString(),
+      });
+    });
+
+    await waitFor(() => expect(screen.getByTestId('count').textContent).toBe('1'));
+
+    act(() => {
+      resolveRecent?.({
+        ok: true,
+        status: 200,
+        statusText: 'OK',
+        text: async () => JSON.stringify([geoEvent, envEvent]),
+      });
+    });
+
+    await act(async () => {
+      await prefetchPromise;
+    });
+
+    await waitFor(() => expect(screen.getByTestId('count').textContent).toBe('2'));
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+
+    const scopedRaw = window.sessionStorage.getItem('veritas:worldmap:recent-events:geopolitical|');
+    expect(scopedRaw).not.toBeNull();
+    const scopedParsed = JSON.parse(scopedRaw!) as { events: Array<{ id: string }> };
+    expect(scopedParsed.events.map((e) => e.id).sort()).toEqual([
+      'evt-geo-1',
+      'evt-geo-live-first',
+    ]);
+  });
+
+  it('filters out-of-scope and regionless SSE events when regions filter is active', async () => {
+    global.fetch = jest.fn().mockResolvedValue({
+      ok: true,
+      status: 200,
+      statusText: 'OK',
+      text: async () => '[]',
+    }) as unknown as typeof fetch;
+
+    render(<StreamProbe regions={['eu']} />);
+    const es = FakeEventSource.instances[0]!;
+    const base = {
+      source: 'GDELT',
+      category: 'political',
+      severity: 'high',
+      description: 'desc',
+      timestamp: new Date().toISOString(),
+      magnitude: 0.7,
+      metadata: {},
+      expiresAt: new Date(Date.now() + 86_400_000).toISOString(),
+    };
+
+    act(() => {
+      es.emit('event', {
+        ...base,
+        id: 'evt-no-region',
+        title: 'No region',
+        location: { lat: 50, lng: 10, label: 'Unknown' },
+      });
+      es.emit('event', {
+        ...base,
+        id: 'evt-us',
+        title: 'US event',
+        location: { lat: 38.9, lng: -77, label: 'DC', region: 'us' },
+      });
+      es.emit('event', {
+        ...base,
+        id: 'evt-eu',
+        title: 'EU event',
+        location: { lat: 50.8, lng: 4.3, label: 'Brussels', region: 'eu' },
+      });
+    });
+
+    await waitFor(() => expect(screen.getByTestId('count').textContent).toBe('1'));
+    const euRaw = window.sessionStorage.getItem('veritas:worldmap:recent-events:|eu');
+    expect(euRaw).not.toBeNull();
+    const euParsed = JSON.parse(euRaw!) as { events: Array<{ id: string }> };
+    expect(euParsed.events.map((e) => e.id)).toEqual(['evt-eu']);
+  });
+
+  it('discards stale fetchedAt=0 scoped events when a subsequent snapshot succeeds empty', async () => {
+    let fail = true;
+    global.fetch = jest.fn().mockImplementation(async () => {
+      if (fail) {
+        return {
+          ok: false,
+          status: 500,
+          statusText: 'Server Error',
+          json: async () => ({ message: 'down' }),
+        };
+      }
+      return {
+        ok: true,
+        status: 200,
+        statusText: 'OK',
+        text: async () => '[]',
+      };
+    }) as unknown as typeof fetch;
+
+    const first = render(<StreamProbe categories={['media']} />);
+    await waitFor(() =>
+      expect(screen.getByTestId('error').textContent).toMatch(/Recent events unavailable/),
+    );
+    const es = FakeEventSource.instances[0]!;
+    act(() => {
+      es.emit('event', {
+        id: 'evt-expired-media',
+        source: 'GDELT',
+        category: 'media',
+        severity: 'low',
+        title: 'Old media event',
+        description: 'desc',
+        timestamp: '2026-12-20T00:00:00Z',
+        location: { lat: 40, lng: -74, label: 'NYC' },
+        magnitude: 0.2,
+        metadata: {},
+        expiresAt: '2026-12-21T00:00:00Z',
+      });
+    });
+    await waitFor(() => expect(screen.getByTestId('count').textContent).toBe('1'));
+    first.unmount();
+
+    fail = false;
+    render(<StreamProbe categories={['media']} />);
+    await waitFor(() => {
+      const raw = window.sessionStorage.getItem('veritas:worldmap:recent-events:media|');
+      expect(raw).not.toBeNull();
+      const parsed = JSON.parse(raw!) as { events: unknown[]; fetchedAt: number };
+      expect(parsed.fetchedAt).toBeGreaterThan(0);
+      expect(parsed.events).toEqual([]);
+    });
+    expect(screen.getByTestId('count').textContent).toBe('0');
+  });
+
+  it('rejects malformed metadata.originalTitle in useEventStream and renders EventDetailFlyout safely', async () => {
+    const view = render(
+      <EventDetailFlyout
+        event={{
+          id: 'evt-meta-bad',
+          source: 'GDELT',
+          category: 'political',
+          severity: 'medium',
+          title: 'Translated item',
+          description: 'desc',
+          timestamp: '2026-12-27T12:00:00Z',
+          location: { lat: 52.5, lng: 13.4, label: 'Berlin' },
+          magnitude: 0.5,
+          metadata: {
+            translated: true,
+            originalLanguage: 'de',
+            originalTitle: { bad: true },
+          },
+          expiresAt: '2026-12-28T12:00:00Z',
+        }}
+        onClose={() => undefined}
+      />,
+    );
+    expect(screen.getByText('Translated item')).toBeTruthy();
+    expect(screen.getByText(/Machine-translated from de/)).toBeTruthy();
+    view.unmount();
+
+    global.fetch = jest.fn().mockResolvedValue({
+      ok: true,
+      status: 200,
+      statusText: 'OK',
+      text: async () => '[]',
+    }) as unknown as typeof fetch;
+
+    render(<StreamProbe categories={['economic']} />);
+    const es = FakeEventSource.instances[0]!;
+    act(() => {
+      es.emit('event', {
+        id: 'evt-econ-bad-meta',
+        source: 'GDELT',
+        category: 'economic',
+        severity: 'low',
+        title: 'Bad meta event',
+        description: 'desc',
+        timestamp: new Date().toISOString(),
+        location: { lat: 51.5, lng: -0.1, label: 'London' },
+        magnitude: 0.3,
+        metadata: {
+          translated: true,
+          originalLanguage: 'de',
+          originalTitle: { bad: true },
+        },
+        expiresAt: new Date(Date.now() + 86_400_000).toISOString(),
+      });
+    });
+    expect(screen.getByTestId('count').textContent).toBe('0');
+  });
+
+  it('preserves in-flight live events in scoped cache even when snapshot returns 500 newer other-category events', async () => {
+    let resolveRecent: ((value: unknown) => void) | undefined;
+    global.fetch = jest.fn().mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          resolveRecent = resolve;
+        }),
+    ) as unknown as typeof fetch;
+
+    const baseMs = Date.now();
+    const envSnapshot = Array.from({ length: 500 }, (_, i) => ({
+      id: `evt-env-full-${i}`,
+      source: 'EONET',
+      category: 'environmental',
+      severity: 'medium',
+      title: `Env event ${i}`,
+      description: 'desc',
+      timestamp: new Date(baseMs + 10_000 + i * 100).toISOString(),
+      location: { lat: 10 + (i % 40), lng: 10 + (i % 40), label: `Loc ${i}` },
+      magnitude: 0.4,
+      metadata: {},
+      expiresAt: new Date(baseMs + 86_400_000).toISOString(),
+    }));
+
+    const prefetchPromise = prefetchRecentEvents(true);
+    const first = render(<StreamProbe categories={['maritime']} />);
+    const es = FakeEventSource.instances[0]!;
+
+    act(() => {
+      es.emit('event', {
+        id: 'evt-maritime-live-500',
+        source: 'GFW',
+        category: 'maritime',
+        severity: 'high',
+        title: 'Vessel dark event',
+        description: 'desc',
+        timestamp: new Date(baseMs).toISOString(),
+        location: { lat: 36, lng: -5, label: 'Gibraltar' },
+        magnitude: 0.8,
+        metadata: {},
+        expiresAt: new Date(baseMs + 86_400_000).toISOString(),
+      });
+    });
+
+    await waitFor(() => expect(screen.getByTestId('count').textContent).toBe('1'));
+
+    act(() => {
+      resolveRecent?.({
+        ok: true,
+        status: 200,
+        statusText: 'OK',
+        text: async () => JSON.stringify(envSnapshot),
+      });
+    });
+
+    await act(async () => {
+      await prefetchPromise;
+    });
+
+    await waitFor(() => {
+      const raw = window.sessionStorage.getItem('veritas:worldmap:recent-events:maritime|');
+      expect(raw).not.toBeNull();
+      const parsed = JSON.parse(raw!) as { events: Array<{ id: string }>; fetchedAt: number };
+      expect(parsed.fetchedAt).toBeGreaterThan(0);
+      expect(parsed.events.map((e) => e.id)).toEqual(['evt-maritime-live-500']);
+    });
+
+    first.unmount();
+    render(<StreamProbe categories={['maritime']} />);
+    expect(screen.getByTestId('count').textContent).toBe('1');
+  });
+
+  it('aborts stale window requests and keeps existing stories visible on refresh failure in PerspectivesPage', async () => {
+    const cluster24 = [
+      {
+        id: 'story-24h',
+        title: 'Fresh 24h story',
+        category: 'political',
+        location: { lat: 50, lng: 30, label: 'Kyiv' },
+        earliest: '2026-12-27T10:00:00Z',
+        latest: '2026-12-27T11:00:00Z',
+        perspectives: ['independent'],
+        events: [
+          {
+            id: 'e1',
+            source: 'RSS:Test',
+            category: 'political',
+            severity: 'high',
+            title: 'Fresh 24h story',
+            description: 'desc',
+            timestamp: '2026-12-27T11:00:00Z',
+            location: { lat: 50, lng: 30, label: 'Kyiv' },
+            magnitude: 0.7,
+            metadata: {},
+            expiresAt: '2026-12-28T11:00:00Z',
+          },
+        ],
+      },
+    ];
+
+    let resolveFirst: ((value: unknown) => void) | undefined;
+    let firstSignal: AbortSignal | undefined;
+    const fetchMock = jest.fn().mockImplementation((url: string, init?: RequestInit) => {
+      if (url.includes('windowHours=48')) {
+        firstSignal = init?.signal as AbortSignal | undefined;
+        return new Promise((resolve) => {
+          resolveFirst = resolve;
+        });
+      }
+      return Promise.resolve({
+        ok: true,
+        status: 200,
+        text: async () => JSON.stringify(cluster24),
+      });
+    });
+    global.fetch = fetchMock as unknown as typeof fetch;
+
+    render(<PerspectivesPage />);
+    fireEvent.click(screen.getByRole('button', { name: '24h' }));
+
+    expect(firstSignal?.aborted).toBe(true);
+    await waitFor(() => expect(screen.getAllByText('Fresh 24h story').length).toBeGreaterThan(0));
+
+    // Resolving the aborted 48h request must not overwrite the 24h view.
+    act(() => {
+      resolveFirst?.({
+        ok: true,
+        status: 200,
+        text: async () =>
+          JSON.stringify([{ ...cluster24[0], id: 'story-48h', title: 'Stale 48h story' }]),
+      });
+    });
+    expect(screen.queryByText('Stale 48h story')).toBeNull();
+  });
+
+  it('clears previous window stories when switching to a failing window, and retains them on same-window refresh failure', async () => {
+    const cluster48 = [
+      {
+        id: 'story-48h',
+        title: 'Cached 48h story',
+        category: 'political',
+        location: { lat: 50, lng: 30, label: 'Kyiv' },
+        earliest: '2026-12-26T10:00:00Z',
+        latest: '2026-12-27T11:00:00Z',
+        perspectives: ['independent'],
+        events: [
+          {
+            id: 'e48',
+            source: 'RSS:Test',
+            category: 'political',
+            severity: 'high',
+            title: 'Cached 48h story',
+            description: 'desc',
+            timestamp: '2026-12-27T11:00:00Z',
+            location: { lat: 50, lng: 30, label: 'Kyiv' },
+            magnitude: 0.7,
+            metadata: {},
+            expiresAt: '2026-12-28T11:00:00Z',
+          },
+        ],
+      },
+    ];
+
+    global.fetch = jest.fn().mockImplementation(async (url: string) => {
+      if (url.includes('windowHours=48')) {
+        return {
+          ok: true,
+          status: 200,
+          statusText: 'OK',
+          text: async () => JSON.stringify(cluster48),
+        };
+      }
+      return {
+        ok: false,
+        status: 500,
+        statusText: 'Internal Server Error',
+        json: async () => ({ message: '24h failed' }),
+      };
+    }) as unknown as typeof fetch;
+
+    const view = render(<PerspectivesPage />);
+    await waitFor(() => expect(screen.getAllByText('Cached 48h story').length).toBeGreaterThan(0));
+
+    fireEvent.click(screen.getByRole('button', { name: '24h' }));
+    await waitFor(() =>
+      expect(screen.getByText(/failed to load divergence data/i)).toBeTruthy(),
+    );
+    expect(screen.queryByText('Cached 48h story')).toBeNull();
+    view.unmount();
+
+    // Same-window refresh failure retains loaded stories with a non-blocking banner.
+    jest.useFakeTimers();
+    try {
+      let calls = 0;
+      global.fetch = jest.fn().mockImplementation(async () => {
+        calls += 1;
+        if (calls === 1) {
+          return {
+            ok: true,
+            status: 200,
+            statusText: 'OK',
+            text: async () => JSON.stringify(cluster48),
+          };
+        }
+        return {
+          ok: false,
+          status: 500,
+          statusText: 'Internal Server Error',
+          json: async () => ({ message: 'transient refresh error' }),
+        };
+      }) as unknown as typeof fetch;
+
+      render(<PerspectivesPage />);
+      await waitFor(() => expect(screen.getAllByText('Cached 48h story').length).toBeGreaterThan(0));
+
+      await act(async () => {
+        await jest.advanceTimersByTimeAsync(5 * 60 * 1000);
+      });
+      await waitFor(() =>
+        expect(screen.getByText(/Refresh failed \(showing cached stories\)/)).toBeTruthy(),
+      );
+      expect(screen.getAllByText('Cached 48h story').length).toBeGreaterThan(0);
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  it('bundles valid Natural Earth 110m GeoJSON with NAME and ISO_A3 and zero raw.githubusercontent.com references', () => {
+    const clientRoot = path.resolve(__dirname, '..');
+    const geoPath = path.join(clientRoot, 'public/geo/ne_110m_admin_0_countries.geojson');
+    const parsed = JSON.parse(fs.readFileSync(geoPath, 'utf8')) as {
+      type: string;
+      features: Array<{ properties?: Record<string, unknown> }>;
+    };
+    expect(parsed.type).toBe('FeatureCollection');
+    expect(parsed.features.length).toBeGreaterThanOrEqual(150);
+    expect(typeof parsed.features[0]?.properties?.['NAME']).toBe('string');
+    expect(typeof parsed.features[0]?.properties?.['ISO_A3']).toBe('string');
+
+    const dirs = ['app', 'components', 'lib', 'hooks'];
+    const hits: string[] = [];
+    const walk = (dir: string) => {
+      if (!fs.existsSync(dir)) return;
+      for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+        const full = path.join(dir, entry.name);
+        if (entry.isDirectory()) {
+          walk(full);
+        } else if (/\.(ts|tsx|js|jsx)$/.test(entry.name)) {
+          if (fs.readFileSync(full, 'utf8').includes('raw.githubusercontent.com')) {
+            hits.push(path.relative(clientRoot, full));
+          }
+        }
+      }
+    };
+    for (const d of dirs) walk(path.join(clientRoot, d));
+    expect(hits).toEqual([]);
+  });
+});

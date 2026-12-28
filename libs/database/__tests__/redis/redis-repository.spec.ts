@@ -44,7 +44,7 @@ describe('RedisRepository', () => {
       set: jest.fn().mockResolvedValue('OK'),
       del: jest.fn().mockResolvedValue(1),
       keys: jest.fn().mockResolvedValue([]),
-      scan: jest.fn().mockResolvedValue({ cursor: 0, keys: [] }),
+      scan: jest.fn().mockResolvedValue({ cursor: '0', keys: [] }),
       multi: jest.fn().mockReturnValue(mockPipeline),
       sendCommand: jest.fn().mockRejectedValue(new Error('unknown command')),
     };
@@ -54,28 +54,47 @@ describe('RedisRepository', () => {
 
   describe('find', () => {
     it('should return empty array when no keys exist', async () => {
-      mockClient.scan.mockResolvedValue({ cursor: 0, keys: [] });
+      mockClient.scan.mockResolvedValue({ cursor: '0', keys: [] });
 
       const result = await repository.find();
 
-      expect(mockClient.scan).toHaveBeenCalledWith(0, { MATCH: 'testentity:*', COUNT: 250 });
+      expect(mockClient.scan).toHaveBeenCalledWith('0', { MATCH: 'testentity:*', COUNT: 250 });
       expect(result).toEqual([]);
     });
 
     it('should return all entities when no filter is provided', async () => {
       const keys = testEntities.map((e) => `testentity:${e.id}`);
-      mockClient.scan.mockResolvedValue({ cursor: 0, keys: keys });
+      mockClient.scan.mockResolvedValue({ cursor: '0', keys: keys });
       mockPipeline.exec.mockResolvedValue(testEntities.map((e) => JSON.stringify(e)));
 
       const result = await repository.find();
 
-      expect(mockClient.scan).toHaveBeenCalledWith(0, { MATCH: 'testentity:*', COUNT: 250 });
+      expect(mockClient.scan).toHaveBeenCalledWith('0', { MATCH: 'testentity:*', COUNT: 250 });
       expect(result).toEqual(testEntities);
+    });
+
+    it('should scan across multiple pages with large string cursors and empty intermediate pages', async () => {
+      mockClient.scan
+        .mockResolvedValueOnce({ cursor: '9007199254740993', keys: [] })
+        .mockResolvedValueOnce({ cursor: '0', keys: ['testentity:entity-1'] });
+      mockPipeline.exec.mockResolvedValue([JSON.stringify(testEntities[0])]);
+
+      const result = await repository.find();
+
+      expect(mockClient.scan).toHaveBeenNthCalledWith(1, '0', {
+        MATCH: 'testentity:*',
+        COUNT: 250,
+      });
+      expect(mockClient.scan).toHaveBeenNthCalledWith(2, '9007199254740993', {
+        MATCH: 'testentity:*',
+        COUNT: 250,
+      });
+      expect(result).toEqual([testEntities[0]]);
     });
 
     it('should filter entities client-side', async () => {
       const keys = testEntities.map((e) => `testentity:${e.id}`);
-      mockClient.scan.mockResolvedValue({ cursor: 0, keys: keys });
+      mockClient.scan.mockResolvedValue({ cursor: '0', keys: keys });
       mockPipeline.exec.mockResolvedValue(testEntities.map((e) => JSON.stringify(e)));
 
       const result = await repository.find({ name: 'Entity 1' } as any);
@@ -85,7 +104,7 @@ describe('RedisRepository', () => {
 
     it('should apply skip option', async () => {
       const keys = testEntities.map((e) => `testentity:${e.id}`);
-      mockClient.scan.mockResolvedValue({ cursor: 0, keys: keys });
+      mockClient.scan.mockResolvedValue({ cursor: '0', keys: keys });
       mockPipeline.exec.mockResolvedValue(testEntities.map((e) => JSON.stringify(e)));
 
       const result = await repository.find({}, { skip: 1 });
@@ -96,7 +115,7 @@ describe('RedisRepository', () => {
 
     it('should apply limit option', async () => {
       const keys = testEntities.map((e) => `testentity:${e.id}`);
-      mockClient.scan.mockResolvedValue({ cursor: 0, keys: keys });
+      mockClient.scan.mockResolvedValue({ cursor: '0', keys: keys });
       mockPipeline.exec.mockResolvedValue(testEntities.map((e) => JSON.stringify(e)));
 
       const result = await repository.find({}, { limit: 2 });
@@ -107,7 +126,7 @@ describe('RedisRepository', () => {
 
     it('should apply sort option ascending', async () => {
       const keys = testEntities.map((e) => `testentity:${e.id}`);
-      mockClient.scan.mockResolvedValue({ cursor: 0, keys: keys });
+      mockClient.scan.mockResolvedValue({ cursor: '0', keys: keys });
       // Return in reverse order to verify sorting works
       mockPipeline.exec.mockResolvedValue(
         [...testEntities].reverse().map((e) => JSON.stringify(e)),
@@ -120,7 +139,7 @@ describe('RedisRepository', () => {
 
     it('should apply sort option descending', async () => {
       const keys = testEntities.map((e) => `testentity:${e.id}`);
-      mockClient.scan.mockResolvedValue({ cursor: 0, keys: keys });
+      mockClient.scan.mockResolvedValue({ cursor: '0', keys: keys });
       mockPipeline.exec.mockResolvedValue(testEntities.map((e) => JSON.stringify(e)));
 
       const result = await repository.find({}, { sort: { value: -1 } });
@@ -130,7 +149,7 @@ describe('RedisRepository', () => {
 
     it('should skip null results from pipeline', async () => {
       const keys = ['testentity:entity-1', 'testentity:entity-2'];
-      mockClient.scan.mockResolvedValue({ cursor: 0, keys: keys });
+      mockClient.scan.mockResolvedValue({ cursor: '0', keys: keys });
       mockPipeline.exec.mockResolvedValue([JSON.stringify(testEntities[0]), null]);
 
       const result = await repository.find();
@@ -141,7 +160,7 @@ describe('RedisRepository', () => {
 
     it('should handle invalid JSON gracefully', async () => {
       const keys = ['testentity:entity-1'];
-      mockClient.scan.mockResolvedValue({ cursor: 0, keys: keys });
+      mockClient.scan.mockResolvedValue({ cursor: '0', keys: keys });
       mockPipeline.exec.mockResolvedValue(['invalid-json']);
 
       const result = await repository.find();
@@ -186,7 +205,7 @@ describe('RedisRepository', () => {
   describe('findOne', () => {
     it('should return the first matching entity', async () => {
       const keys = testEntities.map((e) => `testentity:${e.id}`);
-      mockClient.scan.mockResolvedValue({ cursor: 0, keys: keys });
+      mockClient.scan.mockResolvedValue({ cursor: '0', keys: keys });
       mockPipeline.exec.mockResolvedValue(testEntities.map((e) => JSON.stringify(e)));
 
       const result = await repository.findOne({ name: 'Entity 2' } as any);
@@ -195,7 +214,7 @@ describe('RedisRepository', () => {
     });
 
     it('should return null when no entity matches', async () => {
-      mockClient.scan.mockResolvedValue({ cursor: 0, keys: [] });
+      mockClient.scan.mockResolvedValue({ cursor: '0', keys: [] });
 
       const result = await repository.findOne({
         name: 'Nonexistent',
@@ -208,7 +227,7 @@ describe('RedisRepository', () => {
   describe('count', () => {
     it('should return count of all entities with no filter', async () => {
       const keys = testEntities.map((e) => `testentity:${e.id}`);
-      mockClient.scan.mockResolvedValue({ cursor: 0, keys: keys });
+      mockClient.scan.mockResolvedValue({ cursor: '0', keys: keys });
       mockPipeline.exec.mockResolvedValue(testEntities.map((e) => JSON.stringify(e)));
 
       const result = await repository.count();
@@ -218,7 +237,7 @@ describe('RedisRepository', () => {
 
     it('should return count of filtered entities', async () => {
       const keys = testEntities.map((e) => `testentity:${e.id}`);
-      mockClient.scan.mockResolvedValue({ cursor: 0, keys: keys });
+      mockClient.scan.mockResolvedValue({ cursor: '0', keys: keys });
       mockPipeline.exec.mockResolvedValue(testEntities.map((e) => JSON.stringify(e)));
 
       const result = await repository.count({ value: 1 } as any);
@@ -227,7 +246,7 @@ describe('RedisRepository', () => {
     });
 
     it('should return 0 when no entities exist', async () => {
-      mockClient.scan.mockResolvedValue({ cursor: 0, keys: [] });
+      mockClient.scan.mockResolvedValue({ cursor: '0', keys: [] });
 
       const result = await repository.count();
 
@@ -359,7 +378,7 @@ describe('RedisRepository', () => {
   describe('updateMany', () => {
     it('should update matching entities and return count', async () => {
       const keys = testEntities.map((e) => `testentity:${e.id}`);
-      mockClient.scan.mockResolvedValue({ cursor: 0, keys: keys });
+      mockClient.scan.mockResolvedValue({ cursor: '0', keys: keys });
       mockPipeline.exec.mockResolvedValue(testEntities.map((e) => JSON.stringify(e)));
 
       const result = await repository.updateMany({ value: 1 } as any, { name: 'Bulk Updated' });
@@ -369,7 +388,7 @@ describe('RedisRepository', () => {
     });
 
     it('should return 0 when no entities match', async () => {
-      mockClient.scan.mockResolvedValue({ cursor: 0, keys: [] });
+      mockClient.scan.mockResolvedValue({ cursor: '0', keys: [] });
 
       const result = await repository.updateMany({ value: 999 } as any, { name: 'None' });
 
@@ -378,7 +397,7 @@ describe('RedisRepository', () => {
 
     it('should use pipeline for batch updates', async () => {
       const keys = testEntities.map((e) => `testentity:${e.id}`);
-      mockClient.scan.mockResolvedValue({ cursor: 0, keys: keys });
+      mockClient.scan.mockResolvedValue({ cursor: '0', keys: keys });
       // First call for find, second call for the update pipeline
       mockPipeline.exec
         .mockResolvedValueOnce(testEntities.map((e) => JSON.stringify(e)))
@@ -431,7 +450,7 @@ describe('RedisRepository', () => {
   describe('deleteMany', () => {
     it('should delete matching entities and return count', async () => {
       const keys = testEntities.map((e) => `testentity:${e.id}`);
-      mockClient.scan.mockResolvedValue({ cursor: 0, keys: keys });
+      mockClient.scan.mockResolvedValue({ cursor: '0', keys: keys });
       mockPipeline.exec
         .mockResolvedValueOnce(testEntities.map((e) => JSON.stringify(e)))
         .mockResolvedValueOnce([]);
@@ -443,7 +462,7 @@ describe('RedisRepository', () => {
     });
 
     it('should return 0 when no entities match', async () => {
-      mockClient.scan.mockResolvedValue({ cursor: 0, keys: [] });
+      mockClient.scan.mockResolvedValue({ cursor: '0', keys: [] });
 
       const result = await repository.deleteMany({ value: 999 } as any);
 
@@ -452,7 +471,7 @@ describe('RedisRepository', () => {
 
     it('should use pipeline for batch deletes', async () => {
       const keys = testEntities.map((e) => `testentity:${e.id}`);
-      mockClient.scan.mockResolvedValue({ cursor: 0, keys: keys });
+      mockClient.scan.mockResolvedValue({ cursor: '0', keys: keys });
       mockPipeline.exec
         .mockResolvedValueOnce(testEntities.map((e) => JSON.stringify(e)))
         .mockResolvedValueOnce([]);
@@ -485,7 +504,7 @@ describe('RedisRepository', () => {
       ];
 
       const keys = entitiesWithVectors.map((e) => `testentity:${e.id}`);
-      mockClient.scan.mockResolvedValue({ cursor: 0, keys: keys });
+      mockClient.scan.mockResolvedValue({ cursor: '0', keys: keys });
       mockPipeline.exec.mockResolvedValue(entitiesWithVectors.map((e) => JSON.stringify(e)));
 
       const results = await repository.vectorSearch('embedding', queryVector, { minScore: 0.0 });
@@ -497,7 +516,7 @@ describe('RedisRepository', () => {
 
     it('should return empty array when no entities have vectors', async () => {
       mockClient.sendCommand.mockRejectedValue(new Error('unknown command'));
-      mockClient.scan.mockResolvedValue({ cursor: 0, keys: [] });
+      mockClient.scan.mockResolvedValue({ cursor: '0', keys: [] });
 
       const results = await repository.vectorSearch('embedding', queryVector);
 
@@ -513,7 +532,7 @@ describe('RedisRepository', () => {
       ];
 
       const keys = entitiesWithVectors.map((e) => `testentity:${e.id}`);
-      mockClient.scan.mockResolvedValue({ cursor: 0, keys: keys });
+      mockClient.scan.mockResolvedValue({ cursor: '0', keys: keys });
       mockPipeline.exec.mockResolvedValue(entitiesWithVectors.map((e) => JSON.stringify(e)));
 
       const results = await repository.vectorSearch('embedding', queryVector, { minScore: 0.9 });
@@ -532,7 +551,7 @@ describe('RedisRepository', () => {
       ];
 
       const keys = entitiesWithVectors.map((e) => `testentity:${e.id}`);
-      mockClient.scan.mockResolvedValue({ cursor: 0, keys: keys });
+      mockClient.scan.mockResolvedValue({ cursor: '0', keys: keys });
       mockPipeline.exec.mockResolvedValue(entitiesWithVectors.map((e) => JSON.stringify(e)));
 
       const results = await repository.vectorSearch('embedding', queryVector, {
@@ -552,7 +571,7 @@ describe('RedisRepository', () => {
       ];
 
       const keys = mixedEntities.map((e) => `testentity:${e.id}`);
-      mockClient.scan.mockResolvedValue({ cursor: 0, keys: keys });
+      mockClient.scan.mockResolvedValue({ cursor: '0', keys: keys });
       mockPipeline.exec.mockResolvedValue(mixedEntities.map((e) => JSON.stringify(e)));
 
       const results = await repository.vectorSearch('embedding', queryVector, { minScore: 0.0 });
@@ -564,7 +583,7 @@ describe('RedisRepository', () => {
     it('should return empty array when no entities have vectors', async () => {
       mockClient.sendCommand.mockImplementation(() => Promise.reject(new Error('unknown command')));
 
-      mockClient.scan.mockResolvedValue({ cursor: 0, keys: [] });
+      mockClient.scan.mockResolvedValue({ cursor: '0', keys: [] });
 
       const results = await repository.vectorSearch('embedding', queryVector, { minScore: 0.0 });
 

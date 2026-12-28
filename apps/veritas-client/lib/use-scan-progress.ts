@@ -1,9 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-
-const API_BASE = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:3000';
-// EventSource cannot send headers — the backend ApiKeyGuard accepts ?apiKey=
-// as a query parameter specifically for SSE streams.
-const API_KEY = process.env.NEXT_PUBLIC_VERITAS_API_KEY;
+import { buildScanStreamUrl } from './api';
 
 /** Per-connector scan status transition streamed from /scan/:id/stream. */
 export interface ScanStatusEvent {
@@ -68,10 +64,7 @@ export function useScanProgress(
 
     setStatus('connecting');
 
-    const params = new URLSearchParams();
-    if (API_KEY) params.set('apiKey', API_KEY);
-    const qs = params.toString();
-    const url = `${API_BASE}/scan/${encodeURIComponent(scanId)}/stream${qs ? `?${qs}` : ''}`;
+    const url = buildScanStreamUrl(scanId);
     const es = new EventSource(url);
 
     es.addEventListener('scan-status', (e) => {

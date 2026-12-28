@@ -39,12 +39,12 @@ export class RedisRepository<T extends { id: string }> implements Repository<T> 
    */
   private async scanKeys(pattern: string): Promise<string[]> {
     const keys: string[] = [];
-    let cursor = 0;
+    let cursor = '0';
     do {
       const reply = await this.client.scan(cursor, { MATCH: pattern, COUNT: 250 });
-      cursor = Number(reply.cursor);
+      cursor = String(reply.cursor);
       keys.push(...reply.keys);
-    } while (cursor !== 0);
+    } while (cursor !== '0');
     return keys;
   }
 

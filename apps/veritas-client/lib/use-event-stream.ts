@@ -1,9 +1,9 @@
 import { useEffect, useRef, useState } from 'react';
+import { buildEventStreamUrl, fetchRecentEventsApi } from './api';
 import type { GlobalEvent } from './global-event.types';
 
 const MAX_EVENTS = 500;
-const API_BASE = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:3000';
-const RECENT_EVENTS_CACHE_KEY = 'veritas:worldmap:recent-events';
+const RECENT_EVENTS_CACHE_PREFIX = 'veritas:worldmap:recent-events:';
 const RECENT_EVENTS_CACHE_TTL_MS = 5 * 60 * 1000;
 
 type RecentEventsCache = {
@@ -11,15 +11,82 @@ type RecentEventsCache = {
   fetchedAt: number;
 };
 
-let recentEventsMemoryCache: RecentEventsCache | null = null;
-let recentEventsInFlight: Promise<GlobalEvent[]> | null = null;
+type InFlightRecentResult = {
+  snapshot: GlobalEvent[];
+  liveEvents: GlobalEvent[];
+};
+const VALID_EVENT_SEVERITIES = new Set(['low', 'medium', 'high', 'critical']);
+const recentEventsMemoryCache = new Map<string, RecentEventsCache>();
+const activeFetchLiveBuffers = new Set<GlobalEvent[]>();
+let recentEventsInFlight: Promise<InFlightRecentResult> | null = null;
+
+function cacheKeyFor(categoriesKey: string, regionsKey: string): string {
+  return `${categoriesKey}|${regionsKey}`;
+}
+
+function isValidEvent(value: unknown): value is GlobalEvent {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  const ev = value as Record<string, unknown>;
+  if (typeof ev.id !== 'string' || ev.id.length === 0) return false;
+  if (typeof ev.source !== 'string') return false;
+  if (typeof ev.category !== 'string' || ev.category.length === 0) return false;
+  if (typeof ev.severity !== 'string' || !VALID_EVENT_SEVERITIES.has(ev.severity)) return false;
+  if (typeof ev.title !== 'string') return false;
+  if (typeof ev.description !== 'string') return false;
+  if (typeof ev.timestamp !== 'string' || !Number.isFinite(Date.parse(ev.timestamp))) return false;
+  if (ev.magnitude !== undefined && (typeof ev.magnitude !== 'number' || !Number.isFinite(ev.magnitude))) {
+    return false;
+  }
+  if (
+    ev.expiresAt !== undefined &&
+    (typeof ev.expiresAt !== 'string' || !Number.isFinite(Date.parse(ev.expiresAt)))
+  ) {
+    return false;
+  }
+  const loc = ev.location;
+  if (!loc || typeof loc !== 'object' || Array.isArray(loc)) return false;
+  const locRec = loc as Record<string, unknown>;
+  if (
+    typeof locRec.lat !== 'number' ||
+    !Number.isFinite(locRec.lat) ||
+    typeof locRec.lng !== 'number' ||
+    !Number.isFinite(locRec.lng) ||
+    typeof locRec.label !== 'string'
+  ) {
+    return false;
+  }
+  if (locRec.countryCode !== undefined && typeof locRec.countryCode !== 'string') return false;
+  if (locRec.region !== undefined && typeof locRec.region !== 'string') return false;
+  if (!ev.metadata || typeof ev.metadata !== 'object' || Array.isArray(ev.metadata)) return false;
+  const meta = ev.metadata as Record<string, unknown>;
+  for (const key of ['feedOwnership', 'feedAudience', 'originalTitle', 'originalLanguage']) {
+    const val = meta[key];
+    if (val !== undefined && val !== null && typeof val !== 'string') return false;
+  }
+  if (meta.translated !== undefined && meta.translated !== null && typeof meta.translated !== 'boolean') {
+    return false;
+  }
+  return true;
+}
+
+function matchesScope(event: GlobalEvent, categoriesKey: string, regionsKey: string): boolean {
+  if (categoriesKey) {
+    const allowedCats = categoriesKey.split(',');
+    if (!allowedCats.includes(event.category)) return false;
+  }
+  if (regionsKey) {
+    const allowedRegions = regionsKey.split(',');
+    if (!event.location.region || !allowedRegions.includes(event.location.region)) return false;
+  }
+  return true;
+}
 
 function normalizeTitle(title: string): string {
   return title.trim().toLowerCase().replace(/\s+/g, ' ');
 }
 
-function normalizeText(value: string | undefined): string {
-  return (value ?? '')
+function normalizeText(value: unknown): string {
+  return (typeof value === 'string' ? value : '')
     .trim()
     .toLowerCase()
     .replace(/[^a-z0-9,\s-]/g, ' ')
@@ -49,7 +116,7 @@ function eventSignature(event: GlobalEvent): string {
 }
 
 function hasExactCoordinates(event: GlobalEvent): boolean {
-  const coords = event.metadata.coordinates as
+  const coords = event.metadata?.coordinates as
     | { latitude?: number; longitude?: number }
     | undefined;
   return Number.isFinite(coords?.latitude) && Number.isFinite(coords?.longitude);
@@ -75,7 +142,7 @@ function sourcePriority(source: string): number {
 }
 
 function earthquakeMagnitude(event: GlobalEvent): number | null {
-  const raw = event.metadata.mag;
+  const raw = event.metadata?.mag;
   return typeof raw === 'number' && Number.isFinite(raw) ? raw : null;
 }
 
@@ -83,7 +150,7 @@ function isEarthquakeLike(event: GlobalEvent): boolean {
   if (event.category !== 'environmental') return false;
 
   const metadataType = normalizeText(
-    typeof event.metadata.type === 'string' ? event.metadata.type : '',
+    typeof event.metadata?.type === 'string' ? event.metadata.type : '',
   );
   const text = `${normalizeText(event.title)} ${normalizeText(event.description)} ${normalizeText(event.location.label)}`;
   return (
@@ -248,9 +315,10 @@ function canUseSessionStorage(): boolean {
   return typeof window !== 'undefined' && typeof window.sessionStorage !== 'undefined';
 }
 
-function readRecentEventsCache(): RecentEventsCache | null {
-  if (recentEventsMemoryCache) {
-    return recentEventsMemoryCache;
+function readRecentEventsCache(scopeKey: string): RecentEventsCache | null {
+  const inMemory = recentEventsMemoryCache.get(scopeKey);
+  if (inMemory) {
+    return inMemory;
   }
 
   if (!canUseSessionStorage()) {
@@ -258,33 +326,41 @@ function readRecentEventsCache(): RecentEventsCache | null {
   }
 
   try {
-    const raw = window.sessionStorage.getItem(RECENT_EVENTS_CACHE_KEY);
+    const raw = window.sessionStorage.getItem(`${RECENT_EVENTS_CACHE_PREFIX}${scopeKey}`);
     if (!raw) return null;
     const parsed = JSON.parse(raw) as Partial<RecentEventsCache>;
     if (!Array.isArray(parsed.events) || typeof parsed.fetchedAt !== 'number') {
       return null;
     }
-    recentEventsMemoryCache = {
-      events: parsed.events as GlobalEvent[],
+    const cache: RecentEventsCache = {
+      events: parsed.events.filter(isValidEvent),
       fetchedAt: parsed.fetchedAt,
     };
-    return recentEventsMemoryCache;
+    recentEventsMemoryCache.set(scopeKey, cache);
+    return cache;
   } catch {
     return null;
   }
 }
 
-function writeRecentEventsCache(events: GlobalEvent[]): GlobalEvent[] {
-  const normalized = mergeEvents([], events);
+function writeRecentEventsCache(
+  scopeKey: string,
+  events: GlobalEvent[],
+  fetchedAt: number,
+): GlobalEvent[] {
+  const normalized = mergeEvents([], events.filter(isValidEvent));
   const nextCache: RecentEventsCache = {
     events: normalized,
-    fetchedAt: Date.now(),
+    fetchedAt,
   };
-  recentEventsMemoryCache = nextCache;
+  recentEventsMemoryCache.set(scopeKey, nextCache);
 
   if (canUseSessionStorage()) {
     try {
-      window.sessionStorage.setItem(RECENT_EVENTS_CACHE_KEY, JSON.stringify(nextCache));
+      window.sessionStorage.setItem(
+        `${RECENT_EVENTS_CACHE_PREFIX}${scopeKey}`,
+        JSON.stringify(nextCache),
+      );
     } catch {
       // Ignore storage failures.
     }
@@ -294,37 +370,74 @@ function writeRecentEventsCache(events: GlobalEvent[]): GlobalEvent[] {
 }
 
 function isCacheFresh(cache: RecentEventsCache | null): boolean {
-  return !!cache && Date.now() - cache.fetchedAt < RECENT_EVENTS_CACHE_TTL_MS;
+  return (
+    !!cache &&
+    cache.fetchedAt > 0 &&
+    Date.now() - cache.fetchedAt < RECENT_EVENTS_CACHE_TTL_MS
+  );
 }
 
-async function fetchRecentEvents(force = false): Promise<GlobalEvent[]> {
-  const existingCache = readRecentEventsCache();
-  if (!force && existingCache && isCacheFresh(existingCache)) {
-    return existingCache.events;
+async function fetchRecentEvents(
+  force = false,
+  scopeKey = cacheKeyFor('', ''),
+  categoriesKey = '',
+  regionsKey = '',
+): Promise<GlobalEvent[]> {
+  const existingCache = readRecentEventsCache(scopeKey);
+  if (!force && isCacheFresh(existingCache)) {
+    return existingCache!.events;
   }
 
+  const mergeIntoScopedCache = (result: InFlightRecentResult): GlobalEvent[] => {
+    if (scopeKey === defaultScopeKey) {
+      return (
+        readRecentEventsCache(defaultScopeKey)?.events ??
+        mergeEvents(result.liveEvents, result.snapshot)
+      );
+    }
+    const scopedSnapshot = result.snapshot.filter((ev) =>
+      matchesScope(ev, categoriesKey, regionsKey),
+    );
+    const scopedLive = result.liveEvents.filter((ev) =>
+      matchesScope(ev, categoriesKey, regionsKey),
+    );
+    const fetchedAt = readRecentEventsCache(defaultScopeKey)?.fetchedAt ?? Date.now();
+    return writeRecentEventsCache(scopeKey, mergeEvents(scopedLive, scopedSnapshot), fetchedAt);
+  };
+
+  const defaultScopeKey = cacheKeyFor('', '');
   if (!force && recentEventsInFlight) {
-    return recentEventsInFlight;
+    const result = await recentEventsInFlight;
+    return mergeIntoScopedCache(result);
   }
 
   // 500, not 200: the environmental layer (EONET) is high-volume, and at 200
   // the newest-first cut starved whole categories — every non-crypto economic
   // event ranked below the cutoff and the world map showed ECON 0.
-  recentEventsInFlight = fetch(`${API_BASE}/events/recent?limit=500`)
-    .then((r) => r.json())
+  const liveBuffer: GlobalEvent[] = [];
+  activeFetchLiveBuffers.add(liveBuffer);
+  recentEventsInFlight = fetchRecentEventsApi(500)
     .then((data) => {
-      const normalized = Array.isArray(data) ? writeRecentEventsCache(data as GlobalEvent[]) : [];
-      return normalized;
+      const valid = data.filter(isValidEvent);
+      const liveEvents = [...liveBuffer];
+      writeRecentEventsCache(defaultScopeKey, mergeEvents(liveEvents, valid), Date.now());
+      return { snapshot: valid, liveEvents };
     })
     .finally(() => {
+      activeFetchLiveBuffers.delete(liveBuffer);
       recentEventsInFlight = null;
     });
 
-  return recentEventsInFlight;
+  const result = await recentEventsInFlight;
+  return mergeIntoScopedCache(result);
 }
 
 export function prefetchRecentEvents(force = false): Promise<GlobalEvent[]> {
-  return fetchRecentEvents(force).catch(() => readRecentEventsCache()?.events ?? []);
+  const defaultKey = cacheKeyFor('', '');
+  return fetchRecentEvents(force, defaultKey).catch(() => {
+    const cached = readRecentEventsCache(defaultKey);
+    return isCacheFresh(cached) ? cached!.events : [];
+  });
 }
 
 export function useEventStream(options?: { categories?: string[]; regions?: string[] }): {
@@ -332,41 +445,64 @@ export function useEventStream(options?: { categories?: string[]; regions?: stri
   connected: boolean;
   error: string | null;
 } {
-  const [events, setEvents] = useState<GlobalEvent[]>(() => readRecentEventsCache()?.events ?? []);
-  const [connected, setConnected] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const eventSourceRef = useRef<EventSource | null>(null);
   const categoriesKey = options?.categories?.join(',') ?? '';
   const regionsKey = options?.regions?.join(',') ?? '';
+  const scopeKey = cacheKeyFor(categoriesKey, regionsKey);
+
+  const [events, setEvents] = useState<GlobalEvent[]>(() => {
+    const cached = readRecentEventsCache(scopeKey);
+    return isCacheFresh(cached) ? cached!.events : [];
+  });
+  const [connected, setConnected] = useState(false);
+  const [recentError, setRecentError] = useState<string | null>(null);
+  const [streamError, setStreamError] = useState<string | null>(null);
+  const eventSourceRef = useRef<EventSource | null>(null);
 
   useEffect(() => {
-    // 1. Hydrate from warm cache immediately, then refresh recent events in background.
-    const cached = readRecentEventsCache();
-    if (cached?.events?.length) {
-      setEvents(cached.events);
+    let cancelled = false;
+
+    // 1. Hydrate from fresh scoped cache only; stale cache must not masquerade as live data.
+    const cached = readRecentEventsCache(scopeKey);
+    if (isCacheFresh(cached)) {
+      setEvents(cached!.events);
+    } else {
+      setEvents([]);
     }
 
-    void fetchRecentEvents()
+    void fetchRecentEvents(false, scopeKey, categoriesKey, regionsKey)
       .then((freshEvents) => {
+        if (cancelled) return;
+        setRecentError(null);
         setEvents((prev) => mergeEvents(prev, freshEvents));
       })
-      .catch(() => undefined);
+      .catch((err) => {
+        if (cancelled) return;
+        const msg = err instanceof Error ? err.message : 'Failed to load recent events';
+        setRecentError(`Recent events unavailable: ${msg}`);
+      });
 
     // 2. Open SSE connection
-    const params = new URLSearchParams();
-    if (categoriesKey) params.set('categories', categoriesKey);
-    if (regionsKey) params.set('regions', regionsKey);
-
-    const url = `${API_BASE}/events/stream${params.toString() ? `?${params}` : ''}`;
+    const url = buildEventStreamUrl({
+      categories: categoriesKey ? categoriesKey.split(',') : undefined,
+      regions: regionsKey ? regionsKey.split(',') : undefined,
+    });
     const es = new EventSource(url);
     eventSourceRef.current = es;
 
     es.addEventListener('event', (e) => {
       try {
-        const event = JSON.parse(e.data) as GlobalEvent;
+        const parsed = JSON.parse(e.data) as unknown;
+        if (!isValidEvent(parsed)) return;
+        for (const buf of activeFetchLiveBuffers) {
+          buf.push(parsed);
+        }
+        if (!matchesScope(parsed, categoriesKey, regionsKey)) return;
         setEvents((prev) => {
-          const merged = mergeEvents(prev, [event]);
-          writeRecentEventsCache(merged);
+          const merged = mergeEvents(prev, [parsed]);
+          // Preserve existing fetchedAt — a single streamed event does NOT prove
+          // the full recent-events cache is fresh.
+          const existingFetchedAt = readRecentEventsCache(scopeKey)?.fetchedAt ?? 0;
+          writeRecentEventsCache(scopeKey, merged, existingFetchedAt);
           return merged;
         });
       } catch {
@@ -376,17 +512,22 @@ export function useEventStream(options?: { categories?: string[]; regions?: stri
 
     es.onopen = () => {
       setConnected(true);
-      setError(null);
+      setStreamError(null);
     };
     es.onerror = () => {
       setConnected(false);
-      setError('Connection lost — reconnecting...');
+      setStreamError(
+        es.readyState === EventSource.CLOSED
+          ? 'Stream closed — live updates unavailable'
+          : 'Connection lost — reconnecting...',
+      );
     };
 
     return () => {
+      cancelled = true;
       es.close();
     };
-  }, [categoriesKey, regionsKey]);
+  }, [scopeKey, categoriesKey, regionsKey]);
 
-  return { events, connected, error };
+  return { events, connected, error: streamError ?? recentError };
 }

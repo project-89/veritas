@@ -1,28 +1,17 @@
 'use client';
 
 import { useCallback, useEffect, useMemo, useState } from 'react';
+import {
+  type DivergenceStoryCluster,
+  fetchNarrativeDivergence,
+  type PerspectiveClass,
+} from '../../lib/api';
 import type { GlobalEvent } from '../../lib/global-event.types';
 import { EVENT_COLORS } from '../../lib/global-event.types';
 
-const API_BASE = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:3000';
 const REFRESH_MS = 5 * 60 * 1000;
 
-type PerspectiveClass =
-  | 'state-domestic'
-  | 'state-international'
-  | 'public-broadcaster'
-  | 'independent';
-
-interface StoryCluster {
-  id: string;
-  title: string;
-  category: GlobalEvent['category'];
-  location: GlobalEvent['location'];
-  earliest: string;
-  latest: string;
-  events: GlobalEvent[];
-  perspectives: PerspectiveClass[];
-}
+type StoryCluster = DivergenceStoryCluster;
 
 const PERSPECTIVE_ORDER: PerspectiveClass[] = [
   'state-domestic',
@@ -255,44 +244,60 @@ function StoryDetail({ story }: { story: StoryCluster }) {
 
 export default function PerspectivesPage() {
   const [stories, setStories] = useState<StoryCluster[]>([]);
+  const [loadedWindowHours, setLoadedWindowHours] = useState<number | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [windowHours, setWindowHours] = useState<number>(48);
   const [selectedId, setSelectedId] = useState<string | null>(null);
 
-  const load = useCallback(async (hours: number) => {
+  const load = useCallback(async (hours: number, signal?: AbortSignal) => {
     try {
-      const res = await fetch(`${API_BASE}/events/divergence?limit=50&windowHours=${hours}`);
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      setStories((await res.json()) as StoryCluster[]);
+      const data = await fetchNarrativeDivergence(hours, 50, signal);
+      if (signal?.aborted) return;
+      setStories(data);
+      setLoadedWindowHours(hours);
       setError(null);
     } catch (err) {
+      if (signal?.aborted || (err instanceof Error && err.name === 'AbortError')) {
+        return;
+      }
       setError(err instanceof Error ? err.message : String(err));
     } finally {
-      setLoading(false);
+      if (!signal?.aborted) {
+        setLoading(false);
+      }
     }
   }, []);
 
   useEffect(() => {
+    const controller = new AbortController();
+    setStories([]);
+    setLoadedWindowHours(null);
     setLoading(true);
-    void load(windowHours);
-    const t = setInterval(() => void load(windowHours), REFRESH_MS);
-    return () => clearInterval(t);
+    setError(null);
+    void load(windowHours, controller.signal);
+    const t = setInterval(() => void load(windowHours, controller.signal), REFRESH_MS);
+    return () => {
+      controller.abort();
+      clearInterval(t);
+    };
   }, [load, windowHours]);
+
+  const visibleStories = loadedWindowHours === windowHours ? stories : [];
 
   // Keep a valid selection: honor a deep-link hash, else default to the first
   // (most-contested) story; fall back if the selected story ages out.
   const selected = useMemo(
-    () => stories.find((s) => s.id === selectedId) ?? stories[0] ?? null,
-    [stories, selectedId],
+    () => visibleStories.find((s) => s.id === selectedId) ?? visibleStories[0] ?? null,
+    [visibleStories, selectedId],
   );
   useEffect(() => {
-    if (stories.length === 0) return;
+    if (visibleStories.length === 0) return;
     const hash = window.location.hash.slice(1);
-    if (hash && stories.some((s) => s.id === decodeURIComponent(hash))) {
+    if (hash && visibleStories.some((s) => s.id === decodeURIComponent(hash))) {
       setSelectedId(decodeURIComponent(hash));
     }
-  }, [stories]);
+  }, [visibleStories]);
 
   return (
     <div className="flex h-[calc(100vh-49px)] flex-col bg-nerv-bg">
@@ -332,13 +337,13 @@ export default function PerspectivesPage() {
         </div>
       </div>
 
-      {loading && stories.length === 0 ? (
+      {loading && visibleStories.length === 0 ? (
         <p className="py-12 text-center text-[12px] font-mono text-nerv-text-muted">loading…</p>
-      ) : error ? (
+      ) : error && visibleStories.length === 0 ? (
         <p className="py-12 text-center text-[12px] font-mono text-nerv-red">
           failed to load divergence data: {error}
         </p>
-      ) : stories.length === 0 ? (
+      ) : visibleStories.length === 0 ? (
         <div className="flex flex-1 items-center justify-center px-6">
           <p className="max-w-md text-center text-[12px] font-mono text-nerv-text-muted leading-relaxed">
             No multi-perspective stories in the last {WINDOWS.find((w) => w.hours === windowHours)?.label}.
@@ -350,13 +355,18 @@ export default function PerspectivesPage() {
         <div className="grid min-h-0 flex-1 grid-cols-1 lg:grid-cols-[360px_1fr]">
           {/* Left rail: scannable index */}
           <div className="flex min-h-0 flex-col border-b border-nerv-border lg:border-b-0 lg:border-r">
+            {error && (
+              <div className="shrink-0 border-b border-nerv-red/30 bg-nerv-red/10 px-3 py-1.5 text-[11px] font-mono text-nerv-red">
+                Refresh failed (showing cached stories): {error}
+              </div>
+            )}
             <div className="shrink-0 border-b border-nerv-border px-3 py-1.5">
               <span className="text-[10px] font-mono uppercase tracking-wider text-nerv-text-muted">
-                {stories.length} contested {stories.length === 1 ? 'story' : 'stories'}
+                {visibleStories.length} contested {visibleStories.length === 1 ? 'story' : 'stories'}
               </span>
             </div>
             <div className="min-h-0 flex-1 overflow-y-auto max-lg:max-h-[38vh]">
-              {stories.map((story) => (
+              {visibleStories.map((story) => (
                 <StoryRow
                   key={story.id}
                   story={story}

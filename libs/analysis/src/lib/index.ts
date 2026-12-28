@@ -1,4 +1,7 @@
 export * from './statistics';
+// Disambiguate CampaignSignal (also exported by intelligence-engine.service)
+export type { CampaignSignal } from './statistics/campaign-signals';
+export type { CampaignSignal as IntelligenceCampaignSignal } from './services/intelligence-engine.service';
 export {
   DETERMINISTIC_JSON_CONFIG,
   extractFirstJsonObject,

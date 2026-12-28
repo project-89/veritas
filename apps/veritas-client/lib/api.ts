@@ -1,3 +1,4 @@
+import type { GlobalEvent } from './global-event.types';
 // API service for the Veritas veritas-client app.
 // Provides a fetch-based client for narrative search, insights, and trends.
 
@@ -284,7 +285,7 @@ export interface InvestigationResult {
 // Helpers
 // ---------------------------------------------------------------------------
 
-class ApiError extends Error {
+export class ApiError extends Error {
   constructor(
     message: string,
     public status: number,
@@ -295,67 +296,253 @@ class ApiError extends Error {
   }
 }
 
+export const API_BASE_URL = process.env['NEXT_PUBLIC_API_URL'] || '';
+
 // Sent as x-api-key when the backend enforces VERITAS_API_KEY. NEXT_PUBLIC_
 // values are baked into the browser bundle — this gates casual access for
 // self-hosted deployments, it is not a substitute for real user auth.
 const API_KEY = process.env['NEXT_PUBLIC_VERITAS_API_KEY'];
 
+/**
+ * Build the SSE stream URL for live global events. Defaults to same-origin
+ * `/api/events/stream` so browser traffic flows through the Next.js proxy in
+ * both local dev and K8s production unless `NEXT_PUBLIC_API_URL` is explicit.
+ * EventSource cannot send custom headers, so ApiKeyGuard accepts ?apiKey= for
+ * SSE connections.
+ */
+export function buildEventStreamUrl(options?: {
+  categories?: string[];
+  regions?: string[];
+}): string {
+  const params = new URLSearchParams();
+  if (options?.categories?.length) params.set('categories', options.categories.join(','));
+  if (options?.regions?.length) params.set('regions', options.regions.join(','));
+  const apiKey = process.env['NEXT_PUBLIC_VERITAS_API_KEY'];
+  if (apiKey) params.set('apiKey', apiKey);
+  const qs = params.toString();
+  const explicitBase = process.env['NEXT_PUBLIC_API_URL']?.replace(/\/+$/, '');
+  const streamPath = explicitBase ? `${explicitBase}/events/stream` : '/api/events/stream';
+  return `${streamPath}${qs ? `?${qs}` : ''}`;
+}
+
+/**
+ * Build the SSE stream URL for live scan progress. Mirrors buildEventStreamUrl:
+ * defaults to same-origin `/api/scan/:id/stream` unless `NEXT_PUBLIC_API_URL`
+ * is explicitly configured.
+ */
+export function buildScanStreamUrl(scanId: string): string {
+  const params = new URLSearchParams();
+  const apiKey = process.env['NEXT_PUBLIC_VERITAS_API_KEY'];
+  if (apiKey) params.set('apiKey', apiKey);
+  const qs = params.toString();
+  const explicitBase = process.env['NEXT_PUBLIC_API_URL']?.replace(/\/+$/, '');
+  const encodedId = encodeURIComponent(scanId);
+  const streamPath = explicitBase
+    ? `${explicitBase}/scan/${encodedId}/stream`
+    : `/api/scan/${encodedId}/stream`;
+  return `${streamPath}${qs ? `?${qs}` : ''}`;
+}
+
 // Default per-request timeout. A hung backend/connector must not leave the UI
 // waiting forever; callers can override via options.signal or the timeoutMs arg.
 const DEFAULT_TIMEOUT_MS = 60_000;
 
-async function request<T>(url: string, options?: RequestInit & { timeoutMs?: number }): Promise<T> {
+function makeTimeoutError(timeoutMs: number): ApiError {
+  return new ApiError(`API request timed out after ${timeoutMs}ms`, 408);
+}
+
+function raceWithAbort<T>(
+  promise: Promise<T>,
+  signal: AbortSignal,
+  isTimeout: () => boolean,
+  timeoutMs: number,
+  onAbort?: () => void,
+): Promise<T> {
+  if (signal.aborted) {
+    promise.catch(() => undefined);
+    onAbort?.();
+    return Promise.reject(
+      isTimeout()
+        ? makeTimeoutError(timeoutMs)
+        : (signal.reason instanceof Error
+            ? signal.reason
+            : new DOMException('The operation was aborted.', 'AbortError')),
+    );
+  }
+  return new Promise<T>((resolve, reject) => {
+    const handleAbort = () => {
+      onAbort?.();
+      reject(
+        isTimeout()
+          ? makeTimeoutError(timeoutMs)
+          : (signal.reason instanceof Error
+              ? signal.reason
+              : new DOMException('The operation was aborted.', 'AbortError')),
+      );
+    };
+    signal.addEventListener('abort', handleAbort, { once: true });
+    promise.then(
+      (value) => {
+        signal.removeEventListener('abort', handleAbort);
+        resolve(value);
+      },
+      (err) => {
+        signal.removeEventListener('abort', handleAbort);
+        reject(err);
+      },
+    );
+  });
+}
+
+async function withAuthResponse<T>(
+  url: string,
+  options: (RequestInit & { timeoutMs?: number }) | undefined,
+  consume: (res: Response) => Promise<T>,
+): Promise<T> {
   const { timeoutMs = DEFAULT_TIMEOUT_MS, signal: callerSignal, ...init } = options ?? {};
 
+  if (callerSignal?.aborted) {
+    throw callerSignal.reason instanceof Error
+      ? callerSignal.reason
+      : new DOMException('The operation was aborted.', 'AbortError');
+  }
+
   // Abort on timeout, but still honor a caller-supplied signal if present.
+  // Keep timeoutController and timer active until consume(res) completes so
+  // stalled response bodies cannot hang forever after headers arrive.
   const timeoutController = new AbortController();
   const timer = setTimeout(() => timeoutController.abort(), timeoutMs);
-  const signal = callerSignal
-    ? anySignal([callerSignal, timeoutController.signal])
-    : timeoutController.signal;
+  const combined = callerSignal ? anySignal([callerSignal, timeoutController.signal]) : null;
+  const signal = combined ? combined.signal : timeoutController.signal;
+  const isTimeout = () => timeoutController.signal.aborted;
 
+  let res: Response | undefined;
   try {
-    const res = await fetch(url, {
-      ...init,
+    res = await raceWithAbort(
+      fetch(url, {
+        ...init,
+        signal,
+        headers: {
+          'Content-Type': 'application/json',
+          ...(API_KEY ? { 'x-api-key': API_KEY } : {}),
+          ...options?.headers,
+        },
+      }),
       signal,
-      headers: {
-        'Content-Type': 'application/json',
-        ...(API_KEY ? { 'x-api-key': API_KEY } : {}),
-        ...options?.headers,
-      },
-    });
+      isTimeout,
+      timeoutMs,
+    );
+
+    const cancelBody = () => {
+      res?.body?.cancel?.().catch(() => undefined);
+    };
 
     if (!res.ok) {
-      const body = await res.json().catch(() => undefined);
+      const body = await raceWithAbort(
+        res.json().catch(() => undefined),
+        signal,
+        isTimeout,
+        timeoutMs,
+        cancelBody,
+      );
       throw new ApiError(`API request failed: ${res.status} ${res.statusText}`, res.status, body);
     }
 
-    return res.json() as Promise<T>;
+    if (signal.aborted) {
+      cancelBody();
+      throw isTimeout()
+        ? makeTimeoutError(timeoutMs)
+        : (signal.reason instanceof Error
+            ? signal.reason
+            : new DOMException('The operation was aborted.', 'AbortError'));
+    }
+
+    return await raceWithAbort(consume(res), signal, isTimeout, timeoutMs, cancelBody);
   } catch (err) {
     if (
-      err instanceof DOMException &&
+      err instanceof Error &&
       err.name === 'AbortError' &&
       timeoutController.signal.aborted
     ) {
-      throw new ApiError(`API request timed out after ${timeoutMs}ms`, 408);
+      res?.body?.cancel?.().catch(() => undefined);
+      throw makeTimeoutError(timeoutMs);
     }
     throw err;
   } finally {
     clearTimeout(timer);
+    combined?.cleanup();
   }
 }
 
+async function request<T>(url: string, options?: RequestInit & { timeoutMs?: number }): Promise<T> {
+  return withAuthResponse(url, options, async (res) => {
+    if (res.status === 204 || res.status === 205) {
+      throw new ApiError(`Unexpected empty response (${res.status})`, res.status);
+    }
+    const text = await res.text();
+    if (!text) {
+      throw new ApiError('Unexpected empty JSON response', res.status);
+    }
+    try {
+      return JSON.parse(text) as T;
+    } catch {
+      throw new ApiError('Invalid JSON response from API', res.status);
+    }
+  });
+}
+
+async function requestVoid(
+  url: string,
+  options?: RequestInit & { timeoutMs?: number },
+): Promise<void> {
+  return withAuthResponse(url, options, async (res) => {
+    if (res.status !== 204 && res.status !== 205) {
+      await res.text().catch(() => '');
+    }
+  });
+}
+
+async function requestNullable<T>(
+  url: string,
+  options?: RequestInit & { timeoutMs?: number },
+): Promise<T | null> {
+  return withAuthResponse(url, options, async (res) => {
+    if (res.status === 204 || res.status === 205) {
+      return null;
+    }
+    const text = await res.text();
+    if (!text) {
+      return null;
+    }
+    try {
+      return JSON.parse(text) as T;
+    } catch {
+      throw new ApiError('Invalid JSON response from API', res.status);
+    }
+  });
+}
+
 /** Combine multiple AbortSignals — aborts as soon as any of them aborts. */
-function anySignal(signals: AbortSignal[]): AbortSignal {
+function anySignal(signals: AbortSignal[]): { signal: AbortSignal; cleanup: () => void } {
   const controller = new AbortController();
+  const listeners: Array<{ signal: AbortSignal; handler: () => void }> = [];
   for (const s of signals) {
     if (s.aborted) {
-      controller.abort();
+      controller.abort(s.reason);
       break;
     }
-    s.addEventListener('abort', () => controller.abort(), { once: true });
+    const handler = () => controller.abort(s.reason);
+    s.addEventListener('abort', handler, { once: true });
+    listeners.push({ signal: s, handler });
   }
-  return controller.signal;
+  return {
+    signal: controller.signal,
+    cleanup: () => {
+      for (const { signal, handler } of listeners) {
+        signal.removeEventListener('abort', handler);
+      }
+    },
+  };
 }
 
 function normalizeIdValue(value: unknown): string | undefined {
@@ -801,7 +988,7 @@ export async function fetchInvestigation(id: string): Promise<{
  * Archive an investigation (soft-delete).
  */
 export async function archiveInvestigation(id: string): Promise<void> {
-  await request<void>(`/api/investigations/${encodeURIComponent(id)}/archive`, {
+  await requestVoid(`/api/investigations/${encodeURIComponent(id)}/archive`, {
     method: 'PATCH',
   });
 }
@@ -810,7 +997,7 @@ export async function archiveInvestigation(id: string): Promise<void> {
  * Permanently delete an investigation and its related records.
  */
 export async function deleteInvestigation(id: string): Promise<void> {
-  await request<void>(`/api/investigations/${encodeURIComponent(id)}/permanent`, {
+  await requestVoid(`/api/investigations/${encodeURIComponent(id)}/permanent`, {
     method: 'DELETE',
   });
 }
@@ -819,7 +1006,7 @@ export async function deleteInvestigation(id: string): Promise<void> {
  * Rename an investigation.
  */
 export async function renameInvestigation(id: string, name: string): Promise<void> {
-  await request<void>(`/api/investigations/${encodeURIComponent(id)}/rename`, {
+  await requestVoid(`/api/investigations/${encodeURIComponent(id)}/rename`, {
     method: 'PATCH',
     body: JSON.stringify({ name }),
   });
@@ -832,7 +1019,7 @@ export async function saveSessionState(
   id: string,
   sessionState: Record<string, unknown>,
 ): Promise<void> {
-  await request<void>(`/api/investigations/${encodeURIComponent(id)}/session`, {
+  await requestVoid(`/api/investigations/${encodeURIComponent(id)}/session`, {
     method: 'PATCH',
     body: JSON.stringify({ sessionState }),
   });
@@ -1017,6 +1204,57 @@ export interface SurgeZone {
  *  store has enough history to make "anomalous" an honest claim). */
 export async function fetchSurgeZones(): Promise<SurgeZone[]> {
   return request<SurgeZone[]>('/api/events/surge');
+}
+
+export async function fetchRecentEventsApi(limit = 500): Promise<GlobalEvent[]> {
+  const data = await request<unknown>(`/api/events/recent?limit=${limit}`);
+  if (!Array.isArray(data)) {
+    throw new ApiError('Unexpected non-array response from /api/events/recent', 502);
+  }
+  return data as GlobalEvent[];
+}
+
+export type PerspectiveClass =
+  | 'state-domestic'
+  | 'state-international'
+  | 'public-broadcaster'
+  | 'independent';
+
+export interface DivergenceStoryCluster {
+  id: string;
+  title: string;
+  category: GlobalEvent['category'];
+  location: GlobalEvent['location'];
+  earliest: string;
+  latest: string;
+  events: GlobalEvent[];
+  perspectives: PerspectiveClass[];
+}
+
+export async function fetchNarrativeDivergence(
+  windowHours = 48,
+  limit = 50,
+  signal?: AbortSignal,
+): Promise<DivergenceStoryCluster[]> {
+  const data = await request<unknown>(
+    `/api/events/divergence?limit=${limit}&windowHours=${windowHours}`,
+    { signal },
+  );
+  if (!Array.isArray(data)) {
+    throw new ApiError('Unexpected non-array response from /api/events/divergence', 502);
+  }
+  return data as DivergenceStoryCluster[];
+}
+
+export interface SystemHealthReport {
+  status: 'ok' | 'degraded';
+  timestamp: string;
+  uptimeSeconds: number;
+  mongo: 'connected' | 'disconnected' | 'unknown';
+}
+
+export async function fetchHealth(signal?: AbortSignal): Promise<SystemHealthReport> {
+  return request<SystemHealthReport>('/api/health', { timeoutMs: 8000, signal });
 }
 
 // ---------------------------------------------------------------------------
@@ -1781,7 +2019,7 @@ export async function saveAnalysisCache(
  * Get cached analysis results from a scan job.
  */
 export async function getAnalysisCache(scanId: string): Promise<Record<string, unknown> | null> {
-  return request<Record<string, unknown> | null>(
+  return requestNullable<Record<string, unknown>>(
     `/api/scan/${encodeURIComponent(scanId)}/analysis-cache`,
   );
 }

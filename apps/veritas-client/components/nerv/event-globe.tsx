@@ -1,6 +1,6 @@
 'use client';
 
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { GlobalEvent } from '../../lib/global-event.types';
 import { EVENT_COLORS } from '../../lib/global-event.types';
 
@@ -13,8 +13,7 @@ export interface EventGlobeProps {
 
 const SEVERITY_SIZE: Record<string, number> = { critical: 1.5, high: 1.0, medium: 0.7, low: 0.4 };
 const NERV_COLORS = { bgDeep: 0x0a0a0f, orange: 0xff6b2b };
-const COUNTRIES_URL =
-  'https://raw.githubusercontent.com/nvkelso/natural-earth-vector/master/geojson/ne_110m_admin_0_countries.geojson';
+const COUNTRIES_URL = '/geo/ne_110m_admin_0_countries.geojson';
 const LABEL_HEIGHT = 34;
 const LABEL_SPACING = 8;
 const SIDE_WIDTH = 340;
@@ -72,13 +71,12 @@ export function EventGlobe({ events, onEventClick, focusLocation }: EventGlobePr
   const svgRef = useRef<SVGSVGElement>(null);
   const labelsRef = useRef<HTMLDivElement>(null);
   const globeRef = useRef<unknown>(null);
-  const frameRef = useRef<number>(0);
   const mouseDown = useRef(false);
   const lastInteractionAtRef = useRef(0);
   const autoRotate = useRef(true);
   const targetRotationX = useRef<number | null>(null);
   const targetRotationY = useRef<number | null>(null);
-  const resumeAutoRotateTimeoutRef = useRef<number | null>(null);
+  const resumeSchedulerRef = useRef<((delayMs: number) => void) | null>(null);
   const [loaded, setLoaded] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -99,82 +97,116 @@ export function EventGlobe({ events, onEventClick, focusLocation }: EventGlobePr
   const badgeNodesRef = useRef<
     Array<{ g: SVGGElement; circle: SVGCircleElement; text: SVGTextElement }>
   >([]);
-  const pointsRef = useRef<GlobePointData[]>([]);
-  pointsRef.current = events.flatMap((ev) => {
-    if (!Number.isFinite(ev.location?.lat) || !Number.isFinite(ev.location?.lng)) {
-      return [];
-    }
-    // The globe only plots events whose location actually means something. Skip
-    // global-scope events (e.g. crypto markets) that carry a placeholder
-    // "Global" location at (20, 0) — they'd just pile up in one meaningless spot.
-    if (ev.location.region === 'global' || ev.location.label === 'Global') {
-      return [];
-    }
+  const points = useMemo<GlobePointData[]>(
+    () =>
+      events.flatMap((ev) => {
+        if (!Number.isFinite(ev.location?.lat) || !Number.isFinite(ev.location?.lng)) {
+          return [];
+        }
+        // The globe only plots events whose location actually means something. Skip
+        // global-scope events (e.g. crypto markets) that carry a placeholder
+        // "Global" location at (20, 0) — they'd just pile up in one meaningless spot.
+        if (ev.location.region === 'global' || ev.location.label === 'Global') {
+          return [];
+        }
 
-    return [
-      {
-        lat: Math.max(-90, Math.min(90, ev.location.lat)),
-        lng: ((((ev.location.lng + 180) % 360) + 360) % 360) - 180,
-        color: EVENT_COLORS[ev.category] ?? '#ffffff',
-        size: SEVERITY_SIZE[ev.severity] ?? 0.4,
-        eventId: ev.id,
-        title: ev.title,
-      },
-    ];
-  });
+        return [
+          {
+            lat: Math.max(-90, Math.min(90, ev.location.lat)),
+            lng: ((((ev.location.lng + 180) % 360) + 360) % 360) - 180,
+            color: EVENT_COLORS[ev.category] ?? '#ffffff',
+            size: SEVERITY_SIZE[ev.severity] ?? 0.4,
+            eventId: ev.id,
+            title: ev.title,
+          },
+        ];
+      }),
+    [events],
+  );
+  const pointsRef = useRef<GlobePointData[]>(points);
+  pointsRef.current = points;
 
   // Store Three.js objects for render loop
   const threeRef = useRef<{ camera: unknown; globe: unknown; Vector3: unknown } | null>(null);
 
-  const initGlobe = useCallback(async (): Promise<(() => void) | undefined> => {
-    if (!containerRef.current) return undefined;
-    try {
-      const THREE = await import('three');
-      const { default: ThreeGlobe } = await import('three-globe');
-      const { OrbitControls } = await import('three/examples/jsm/controls/OrbitControls.js');
-
-      const container = containerRef.current;
-      const w = container.clientWidth;
-      const h = container.clientHeight;
-
-      const scene = new THREE.Scene();
-      scene.background = null;
-      const camera = new THREE.PerspectiveCamera(50, w / h, 0.1, 2000);
-      camera.position.set(0, 0, 340);
-
-      const renderer = new THREE.WebGLRenderer({
-        antialias: true,
-        alpha: true,
-        powerPreference: 'high-performance',
-      });
-      renderer.setSize(w, h);
-      renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
-      container.querySelector('canvas')?.remove();
-      container.insertBefore(renderer.domElement, container.firstChild);
-
-      // Globe
-      const globe = new ThreeGlobe({ animateIn: true })
-        .showGlobe(true)
-        .showAtmosphere(true)
-        .atmosphereColor('#FF6B2B')
-        .atmosphereAltitude(0.18);
-      const gMat = globe.globeMaterial() as InstanceType<typeof THREE.MeshPhongMaterial>;
-      gMat.color.setHex(NERV_COLORS.bgDeep);
-      gMat.transparent = true;
-      gMat.opacity = 0.85;
-      gMat.shininess = 0.4;
-
+  const initGlobe = useCallback(
+    async (signal: AbortSignal): Promise<(() => void) | undefined> => {
+      if (!containerRef.current || signal.aborted) return undefined;
       try {
-        const geoJson = await (await fetch(COUNTRIES_URL)).json();
-        globe
-          .polygonsData(geoJson.features || [])
-          .polygonCapColor(() => '#12122a')
-          .polygonSideColor(() => '#1a1a3a')
-          .polygonStrokeColor(() => '#2a2a55')
-          .polygonAltitude(0.006);
-      } catch {
-        /* cosmetic */
-      }
+        const THREE = await import('three');
+        const { default: ThreeGlobe } = await import('three-globe');
+        const { OrbitControls } = await import('three/examples/jsm/controls/OrbitControls.js');
+        if (signal.aborted || !containerRef.current) return undefined;
+
+        let geoJsonFeatures: unknown[] = [];
+        try {
+          const geoRes = await fetch(COUNTRIES_URL, { signal });
+          if (signal.aborted) return undefined;
+          const geoJson = (await geoRes.json()) as { features?: unknown[] };
+          if (Array.isArray(geoJson.features)) {
+            geoJsonFeatures = geoJson.features;
+          }
+        } catch {
+          if (signal.aborted) return undefined;
+          /* cosmetic */
+        }
+
+        const container = containerRef.current;
+        if (!container || signal.aborted) return undefined;
+
+        let localFrameId = 0;
+        let localDisposed = false;
+        let localResumeTimeout: number | null = null;
+        const scheduleAutoRotateResume = (delayMs: number) => {
+          if (localDisposed || signal.aborted) return;
+          if (localResumeTimeout !== null) {
+            window.clearTimeout(localResumeTimeout);
+          }
+          localResumeTimeout = window.setTimeout(() => {
+            localResumeTimeout = null;
+            if (!localDisposed && !signal.aborted) {
+              autoRotate.current = true;
+            }
+          }, delayMs);
+        };
+
+        const w = container.clientWidth;
+        const h = container.clientHeight;
+
+        const scene = new THREE.Scene();
+        scene.background = null;
+        const camera = new THREE.PerspectiveCamera(50, w / h, 0.1, 2000);
+        camera.position.set(0, 0, 340);
+
+        const renderer = new THREE.WebGLRenderer({
+          antialias: true,
+          alpha: true,
+          powerPreference: 'high-performance',
+        });
+        renderer.setSize(w, h);
+        renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+        container.insertBefore(renderer.domElement, container.firstChild);
+
+        // Globe
+        const globe = new ThreeGlobe({ animateIn: true })
+          .showGlobe(true)
+          .showAtmosphere(true)
+          .atmosphereColor('#FF6B2B')
+          .atmosphereAltitude(0.18);
+        const gMat = globe.globeMaterial() as InstanceType<typeof THREE.MeshPhongMaterial>;
+        gMat.color.setHex(NERV_COLORS.bgDeep);
+        gMat.transparent = true;
+        gMat.opacity = 0.85;
+        gMat.shininess = 0.4;
+
+        if (geoJsonFeatures.length > 0) {
+          globe
+            .polygonsData(geoJsonFeatures as object[])
+            .polygonCapColor(() => '#12122a')
+            .polygonSideColor(() => '#1a1a3a')
+            .polygonStrokeColor(() => '#2a2a55')
+            .polygonAltitude(0.006);
+        }
 
       globe
         .pointsData(pointsRef.current)
@@ -183,11 +215,13 @@ export function EventGlobe({ events, onEventClick, focusLocation }: EventGlobePr
         .pointAltitude(0.007)
         .pointRadius((d: unknown) => 0.4 + (d as GlobePointData).size * 0.6)
         .pointColor((d: unknown) => (d as GlobePointData).color)
-        .pointResolution(8);
+        .pointResolution(8)
+        .pointsTransitionDuration(0);
 
       scene.add(globe);
       globeRef.current = globe;
       threeRef.current = { camera, globe, Vector3: THREE.Vector3 };
+      resumeSchedulerRef.current = scheduleAutoRotateResume;
 
       // Lights
       scene.add(new THREE.AmbientLight(0x444466, 1.2));
@@ -300,13 +334,7 @@ export function EventGlobe({ events, onEventClick, focusLocation }: EventGlobePr
           autoRotate.current = false;
           targetRotationX.current = ev.location.lat * (Math.PI / 180);
           targetRotationY.current = -ev.location.lng * (Math.PI / 180);
-          if (resumeAutoRotateTimeoutRef.current !== null) {
-            window.clearTimeout(resumeAutoRotateTimeoutRef.current);
-          }
-          resumeAutoRotateTimeoutRef.current = window.setTimeout(() => {
-            autoRotate.current = true;
-            resumeAutoRotateTimeoutRef.current = null;
-          }, 10000);
+          scheduleAutoRotateResume(10000);
           onClickRef.current?.(ev);
         });
 
@@ -390,13 +418,7 @@ export function EventGlobe({ events, onEventClick, focusLocation }: EventGlobePr
           autoRotate.current = false;
           targetRotationX.current = ev.location.lat * (Math.PI / 180);
           targetRotationY.current = -ev.location.lng * (Math.PI / 180);
-          if (resumeAutoRotateTimeoutRef.current !== null) {
-            window.clearTimeout(resumeAutoRotateTimeoutRef.current);
-          }
-          resumeAutoRotateTimeoutRef.current = window.setTimeout(() => {
-            autoRotate.current = true;
-            resumeAutoRotateTimeoutRef.current = null;
-          }, 10000);
+          scheduleAutoRotateResume(10000);
         });
         svgRef.current.appendChild(g);
         const created = { g, circle, text };
@@ -405,7 +427,8 @@ export function EventGlobe({ events, onEventClick, focusLocation }: EventGlobePr
       };
 
       const animate = () => {
-        frameRef.current = requestAnimationFrame(animate);
+        if (localDisposed || signal.aborted) return;
+        localFrameId = requestAnimationFrame(animate);
 
         // Globe rotation
         if (targetRotationX.current !== null || targetRotationY.current !== null) {
@@ -699,11 +722,12 @@ export function EventGlobe({ events, onEventClick, focusLocation }: EventGlobePr
       setLoaded(true);
 
       return () => {
+        localDisposed = true;
         ro.disconnect();
-        cancelAnimationFrame(frameRef.current);
-        if (resumeAutoRotateTimeoutRef.current !== null) {
-          window.clearTimeout(resumeAutoRotateTimeoutRef.current);
-          resumeAutoRotateTimeoutRef.current = null;
+        cancelAnimationFrame(localFrameId);
+        if (localResumeTimeout !== null) {
+          window.clearTimeout(localResumeTimeout);
+          localResumeTimeout = null;
         }
         controls.removeEventListener('start', markInteraction);
         controls.removeEventListener('change', markInteraction);
@@ -711,29 +735,51 @@ export function EventGlobe({ events, onEventClick, focusLocation }: EventGlobePr
         renderer.domElement.removeEventListener('mousedown', handleMouseDown);
         renderer.domElement.removeEventListener('mouseup', handleMouseUp);
         renderer.dispose();
+        renderer.domElement.remove();
         controls.dispose();
         sg.dispose();
-        for (const eventId of Object.keys(overlayNodesRef.current)) {
-          removeOverlayNode(eventId);
+        const globeInstance = globe as unknown as {
+          pauseAnimation?: () => void;
+          _destructor?: () => void;
+        };
+        globeInstance.pauseAnimation?.();
+        globeInstance._destructor?.();
+        if (threeRef.current?.globe === globe) {
+          threeRef.current = null;
         }
-        for (const badge of badgeNodesRef.current) {
-          badge.g.remove();
+        if (resumeSchedulerRef.current === scheduleAutoRotateResume) {
+          resumeSchedulerRef.current = null;
         }
-        badgeNodesRef.current = [];
+        if (globeRef.current === globe) {
+          globeRef.current = null;
+          for (const eventId of Object.keys(overlayNodesRef.current)) {
+            removeOverlayNode(eventId);
+          }
+          for (const badge of badgeNodesRef.current) {
+            badge.g.remove();
+          }
+          badgeNodesRef.current = [];
+        }
       };
     } catch (err) {
+      if (signal.aborted) return undefined;
       setError(err instanceof Error ? err.message : 'Failed to initialize globe');
       return undefined;
     }
   }, []);
 
   useEffect(() => {
+    const controller = new AbortController();
     let cleanup: (() => void) | undefined;
-    initGlobe().then((fn) => {
-      cleanup = fn as (() => void) | undefined;
+    initGlobe(controller.signal).then((fn) => {
+      if (controller.signal.aborted) {
+        fn?.();
+        return;
+      }
+      cleanup = fn;
     });
     return () => {
-      cancelAnimationFrame(frameRef.current);
+      controller.abort();
       cleanup?.();
     };
   }, [initGlobe]);
@@ -742,8 +788,8 @@ export function EventGlobe({ events, onEventClick, focusLocation }: EventGlobePr
   useEffect(() => {
     const globe = globeRef.current as { pointsData: (d: GlobePointData[]) => void } | null;
     if (!globe || !loaded) return;
-    globe.pointsData(pointsRef.current);
-  }, [loaded]);
+    globe.pointsData(points);
+  }, [points, loaded]);
 
   // Fly-to: rotate the globe to bring a searched location to the front, then
   // hand control back to auto-rotate after a pause.
@@ -752,13 +798,7 @@ export function EventGlobe({ events, onEventClick, focusLocation }: EventGlobePr
     autoRotate.current = false;
     targetRotationX.current = focusLocation.lat * (Math.PI / 180);
     targetRotationY.current = -focusLocation.lng * (Math.PI / 180);
-    if (resumeAutoRotateTimeoutRef.current !== null) {
-      window.clearTimeout(resumeAutoRotateTimeoutRef.current);
-    }
-    resumeAutoRotateTimeoutRef.current = window.setTimeout(() => {
-      autoRotate.current = true;
-      resumeAutoRotateTimeoutRef.current = null;
-    }, 12000);
+    resumeSchedulerRef.current?.(12000);
   }, [focusLocation, loaded]);
 
   return (
