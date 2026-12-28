@@ -3811,20 +3811,32 @@ describe('ClaimVerificationService', () => {
       await svcDotPerf.verifySingleClaim(makeClaim({ claim: 'Case 26c dotted source timing' }));
       expect(Date.now() - dottedStart).toBeLessThan(100);
 
-      // Oversized citation source rejected upfront (Codex P2-5, P2-10).
+      // Oversized citation source boundary: 2,048 chars accepted, 2,049 chars rejected with identical content (Codex P2-13, Claude P2-7).
       const svcOversize = new ClaimVerificationService(makeConfigService('test-key'), undefined, undefined, [neutralUrlAdapter]);
       installMockLlm(svcOversize, {
         status: 'verified',
         confidence: 0.9,
-        supporting: [{ source: `${'RIPEstat: AS133'.padEnd(2048)} AS999`, excerpt: 'Neutral BGP snapshot for AS133.', credibility: 'high' }],
+        supporting: [{ source: 'RIPEstat: AS133'.padEnd(2048), excerpt: 'Neutral BGP snapshot for AS133.', credibility: 'high' }],
         contradicting: [],
-        reasoning: 'Case 26c oversize rejected.',
+        reasoning: 'Case 26c 2048 accepted.',
         caveats: [],
       });
-      const rOversize = await svcOversize.verifySingleClaim(makeClaim({ claim: 'Case 26c oversize source' }));
-      expect(rOversize.status).toBe('unverified');
-      expect(rOversize.droppedUngroundedCitations).toBe(1);
-      expect(rOversize.evidence.supporting).toHaveLength(0);
+      const r2048 = await svcOversize.verifySingleClaim(makeClaim({ claim: 'Case 26c 2048 source' }));
+      expect(r2048.status).toBe('verified');
+      expect(r2048.droppedUngroundedCitations).toBe(0);
+
+      installMockLlm(svcOversize, {
+        status: 'verified',
+        confidence: 0.9,
+        supporting: [{ source: 'RIPEstat: AS133'.padEnd(2049), excerpt: 'Neutral BGP snapshot for AS133.', credibility: 'high' }],
+        contradicting: [],
+        reasoning: 'Case 26c 2049 rejected.',
+        caveats: [],
+      });
+      const r2049 = await svcOversize.verifySingleClaim(makeClaim({ claim: 'Case 26c 2049 source' }));
+      expect(r2049.status).toBe('unverified');
+      expect(r2049.droppedUngroundedCitations).toBe(1);
+      expect(r2049.evidence.supporting).toHaveLength(0);
 
       // Fallback pool mutant killers (other-verbatim, stronger-match, overlap-stance).
       const fbPoolAdapter = {
@@ -4370,6 +4382,315 @@ describe('ClaimVerificationService', () => {
         caveats: [],
       });
       expect((await svcHostOk.verifySingleClaim(makeClaim({ claim: 'Case 27h host ok' }))).status).toBe('verified');
+
+      // Case 28 (R15 — Codex P1-1..P1-5, P2-6, P2-8, P2-10; Claude P1-1, P2-1..P2-3, P2-6, P2-7).
+      // Codex P1-1: fuzzy grounding rejects reversed booleans and changed numeric values in neutral telemetry.
+      const ripeFactsAdapter = {
+        name: 'RIPE Facts Adapter',
+        sourceType: 'network' as const,
+        claimDomains: ['asn'],
+        canVerify: () => true,
+        fetchEvidence: async () => [
+          {
+            source: 'RIPEstat: AS133',
+            sourceType: 'network' as const,
+            credibilityScore: 0.92,
+            url: 'https://stat.ripe.net/AS133',
+            data: {},
+            excerpt: 'AS133 (Example) — announced=true, 300 visible originating prefixes in RIPE RIS (v4=280, v6=20).',
+            relevance: 0.9,
+            freshness: 0.95,
+            stance: 'neutral' as const,
+            retrievedAt: '2026-12-28T05:00:00.000Z',
+          },
+        ],
+      };
+      for (const alteredExcerpt of [
+        'AS133 (Example) — announced=false, 300 visible originating prefixes in RIPE RIS (v4=280, v6=20).',
+        'AS133 (Example) — announced=true, 900 visible originating prefixes in RIPE RIS (v4=280, v6=20).',
+      ]) {
+        const svcFact = new ClaimVerificationService(makeConfigService('test-key'), undefined, undefined, [ripeFactsAdapter]);
+        installMockLlm(svcFact, {
+          status: 'verified',
+          confidence: 0.9,
+          supporting: [{ source: 'RIPEstat: AS133', excerpt: alteredExcerpt, credibility: 'high' }],
+          contradicting: [],
+          reasoning: 'Case 28a altered telemetry rejected',
+          caveats: [],
+        });
+        expect((await svcFact.verifySingleClaim(makeClaim({ claim: 'Case 28a altered telemetry' }))).status).toBe('unverified');
+      }
+
+      // Codex P1-2: Markdown link titles and trailing access notes preserve provider attribution and block cross-provider borrowing.
+      for (const mdCross of [
+        '[GDELT](https://stat.ripe.net/AS133 "title")',
+        '[GDELT](https://stat.ripe.net/AS133) (accessed today)',
+      ]) {
+        const svcMdT = new ClaimVerificationService(makeConfigService('test-key'), undefined, undefined, [r14CrossProviderAdapter]);
+        installMockLlm(svcMdT, {
+          status: 'verified',
+          confidence: 0.9,
+          supporting: [{ source: mdCross, excerpt: 'AS133 prefix count observed.', credibility: 'high' }],
+          contradicting: [],
+          reasoning: `Case 28b ${mdCross}`,
+          caveats: [],
+        });
+        expect((await svcMdT.verifySingleClaim(makeClaim({ claim: `Case 28b ${mdCross}` }))).status).toBe('unverified');
+      }
+
+      // Codex P1-3, Claude P2-2 & P2-6: mixed URLs, wrapped/unparseable item.url, //, :port, ?query, ftp, https:/, genuine www.
+      for (const badCite of [
+        { source: 'GDELT: reuters.com https://www.reuters.com/world/a reuters.com/world/FAKE' },
+        { source: 'GDELT', url: '<https://www.reuters.com/world/FAKE>' },
+        { source: 'GDELT', url: '(https://www.reuters.com/world/FAKE)' },
+        { source: 'GDELT', url: '[x](https://www.reuters.com/world/FAKE)' },
+        { source: 'GDELT', url: '**https://www.reuters.com/world/FAKE**' },
+        { source: 'GDELT', url: 'See https://www.reuters.com/world/FAKE' },
+        { source: 'GDELT', url: '/world/FAKE' },
+        { source: '//reuters.com/world/FAKE' },
+        { source: 'reuters.com:443/world/FAKE' },
+        { source: 'reuters.com?id=FAKE' },
+        { source: 'ftp://reuters.com/world/FAKE' },
+        { source: 'https:/www.reuters.com/world/FAKE' },
+        { source: 'GDELT/reuters.com/world/FAKE' },
+        { source: 'GDELT https://[bad' },
+      ]) {
+        const svcBadM = new ClaimVerificationService(makeConfigService('test-key'), undefined, undefined, [r14CrossProviderAdapter]);
+        installMockLlm(svcBadM, {
+          status: 'verified',
+          confidence: 0.9,
+          supporting: [{ ...badCite, excerpt: 'Reuters cable report text.', credibility: 'high' }],
+          contradicting: [],
+          reasoning: `Case 28c rejected ${badCite.source} ${badCite.url ?? ''}`,
+          caveats: [],
+        });
+        expect((await svcBadM.verifySingleClaim(makeClaim({ claim: 'Case 28c bad mixed url' }))).status).toBe('unverified');
+      }
+      const svcWwwOk = new ClaimVerificationService(makeConfigService('test-key'), undefined, undefined, [r14CrossProviderAdapter]);
+      installMockLlm(svcWwwOk, {
+        status: 'verified',
+        confidence: 0.9,
+        supporting: [{ source: 'GDELT: reuters.com/world/a', excerpt: 'Reuters cable report text.', credibility: 'high' }],
+        contradicting: [],
+        reasoning: 'Case 28c www equivalence',
+        caveats: [],
+      });
+      expect((await svcWwwOk.verifySingleClaim(makeClaim({ claim: 'Case 28c www ok' }))).status).toBe('verified');
+
+      // Codex P1-4 & Claude P2-3: country annotations, alpha-3, Korea/Congo, demonyms, SAR aliases, fallback codes.
+      for (const badCountryR15 of [
+        'RIPEstat Country Routing: IR (country: IQ)',
+        'RIPEstat Country Routing: IR (IQ, 2024)',
+        'RIPEstat Country Routing: IR (IRQ)',
+        'RIPEstat Country Routing: IR (Korea)',
+        'RIPEstat Country Routing: IR (Congo)',
+        'RIPEstat Country Routing: IR (Iraqi routing)',
+        'RIPEstat Country Routing: IR (Iran vs IQ)',
+        'Outage report for IQ',
+        'IQ',
+        'Outage report: IQ',
+        'Outage report for IRQ',
+      ]) {
+        const svcBc = new ClaimVerificationService(makeConfigService('test-key'), undefined, undefined, [irCountryAdapter]);
+        installMockLlm(svcBc, {
+          status: 'verified',
+          confidence: 0.9,
+          supporting: [{ source: badCountryR15, excerpt: 'Iran routing telemetry observed.', credibility: 'high' }],
+          contradicting: [],
+          reasoning: `Case 28d bad ${badCountryR15}`,
+          caveats: [],
+        });
+        expect((await svcBc.verifySingleClaim(makeClaim({ claim: `Case 28d ${badCountryR15}` }))).status).toBe('unverified');
+      }
+      for (const sarCase of [
+        { code: 'HK', cited: 'RIPEstat Country Routing: HK (Hong Kong SAR China)' },
+        { code: 'MO', cited: 'RIPEstat Country Routing: MO (Macao SAR China)' },
+      ]) {
+        const sarAdapter = {
+          name: `SAR ${sarCase.code}`,
+          sourceType: 'network' as const,
+          claimDomains: ['routing'],
+          canVerify: () => true,
+          fetchEvidence: async () => [
+            {
+              source: `RIPEstat Country Routing: ${sarCase.code}`,
+              sourceType: 'network' as const,
+              credibilityScore: 0.9,
+              data: {},
+              excerpt: `SAR routing telemetry ${sarCase.code}.`,
+              relevance: 0.9,
+              freshness: 0.95,
+              stance: 'neutral' as const,
+              retrievedAt: '2026-12-28T05:00:00.000Z',
+            },
+          ],
+        };
+        const svcSar = new ClaimVerificationService(makeConfigService('test-key'), undefined, undefined, [sarAdapter]);
+        installMockLlm(svcSar, {
+          status: 'verified',
+          confidence: 0.9,
+          supporting: [{ source: sarCase.cited, excerpt: `SAR routing telemetry ${sarCase.code}.`, credibility: 'high' }],
+          contradicting: [],
+          reasoning: `Case 28d sar ${sarCase.code}`,
+          caveats: [],
+        });
+        expect((await svcSar.verifySingleClaim(makeClaim({ claim: `Case 28d sar ${sarCase.code}` }))).status).toBe('verified');
+      }
+
+      // Codex P1-5: IPv6 ranges (hyphen & en-dash) and addr=/ip: prefixes bind ownership.
+      for (const badRange of [
+        'RIPEstat: AS133 (2606:4700::1-2606:4700::2)',
+        'RIPEstat: AS133 (2606:4700::1\u20132606:4700::2)',
+        'RIPEstat: AS133 (addr=2606:4700::1)',
+        'RIPEstat: AS133 (ip:2606:4700::1)',
+      ]) {
+        const svcRng = new ClaimVerificationService(makeConfigService('test-key'), undefined, undefined, [ipv4AndAsnAdapter]);
+        installMockLlm(svcRng, {
+          status: 'verified',
+          confidence: 0.9,
+          supporting: [{ source: badRange, excerpt: 'AS133 observation.', credibility: 'high' }],
+          contradicting: [],
+          reasoning: `Case 28e ${badRange}`,
+          caveats: [],
+        });
+        expect((await svcRng.verifySingleClaim(makeClaim({ claim: `Case 28e ${badRange}` }))).status).toBe('unverified');
+      }
+
+      // Codex P2-6: explicit provider-to-domain allowlist rejects fragment lookalikes on URL-less snippets.
+      for (const lookalike of [
+        '[RIPEstat: AS13335](https://stat.example/AS13335)',
+        '[RIPEstat: AS13335](https://ripe.unrelated.example/AS13335)',
+      ]) {
+        const svcDom = new ClaimVerificationService(makeConfigService('test-key'), undefined, undefined, [urlLessRipeAdapter]);
+        installMockLlm(svcDom, {
+          status: 'verified',
+          confidence: 0.9,
+          supporting: [{ source: lookalike, excerpt: 'AS13335 routing report.', credibility: 'high' }],
+          contradicting: [],
+          reasoning: `Case 28f ${lookalike}`,
+          caveats: [],
+        });
+        expect((await svcDom.verifySingleClaim(makeClaim({ claim: `Case 28f ${lookalike}` }))).status).toBe('unverified');
+      }
+
+      // Codex P2-8 & P2-10: IPv6 CIDRs never emit repo entities; URL userinfo never emits @handle entities.
+      expect(
+        extractEntitiesFn('2606:4700::dead:beef/64 IP:2606:4700::abcd/64').filter((e) => e.type === 'repo'),
+      ).toEqual([]);
+      expect(
+        extractEntitiesFn('See https://user@example.com/path').filter((e) => e.type === 'handle'),
+      ).toEqual([]);
+
+      // Claude P1-1: exact retrieved labels containing URLs or slashes (Wayback, Wikipedia, SEC EDGAR) remain accepted.
+      for (const exactLabelCase of [
+        {
+          source: 'Wayback Machine: https://example.com/page',
+          url: 'https://web.archive.org/web/20190601000000/https://example.com/page',
+          excerpt: 'Archived once, on 2019-06-01.',
+        },
+        {
+          source: 'Wikipedia: Comparison of Node.js/Deno runtimes',
+          url: 'https://en.wikipedia.org/wiki/Comparison_of_Node.js/Deno_runtimes',
+          excerpt: 'JavaScript server runtime comparison.',
+        },
+        {
+          source: 'Wikipedia: Amazon.com/Whole Foods merger',
+          url: 'https://en.wikipedia.org/wiki/Amazon_Whole_Foods',
+          excerpt: 'Acquisition completed in 2017.',
+        },
+        {
+          source: 'SEC EDGAR: Booking.com/US (10-K)',
+          url: 'https://www.sec.gov/Archives/edgar/data/1075531/10-k.htm',
+          excerpt: 'Annual report filing excerpt.',
+        },
+      ]) {
+        const elAdapter = {
+          name: `ExactLabel ${exactLabelCase.source}`,
+          sourceType: 'network' as const,
+          claimDomains: ['provenance'],
+          canVerify: () => true,
+          fetchEvidence: async () => [
+            {
+              source: exactLabelCase.source,
+              sourceType: 'network' as const,
+              credibilityScore: 0.9,
+              url: exactLabelCase.url,
+              data: {},
+              excerpt: exactLabelCase.excerpt,
+              relevance: 0.9,
+              freshness: 0.95,
+              stance: 'neutral' as const,
+              retrievedAt: '2026-12-28T05:00:00.000Z',
+            },
+          ],
+        };
+        const svcEl = new ClaimVerificationService(makeConfigService('test-key'), undefined, undefined, [elAdapter]);
+        installMockLlm(svcEl, {
+          status: 'verified',
+          confidence: 0.9,
+          supporting: [{ source: exactLabelCase.source, url: exactLabelCase.url, excerpt: exactLabelCase.excerpt, credibility: 'high' }],
+          contradicting: [],
+          reasoning: `Case 28g ${exactLabelCase.source}`,
+          caveats: [],
+        });
+        expect((await svcEl.verifySingleClaim(makeClaim({ claim: `Case 28g ${exactLabelCase.source}` }))).status).toBe('verified');
+      }
+
+      // Claude P2-1: natural provider shorthand and descriptive remainders accepted.
+      const pivotShortAdapter = {
+        name: 'Pivot Short Adapter',
+        sourceType: 'network' as const,
+        claimDomains: ['domain'],
+        canVerify: () => true,
+        fetchEvidence: async () => [
+          {
+            source: 'Infra Pivot (Domain): example.com',
+            sourceType: 'network' as const,
+            credibilityScore: 0.88,
+            data: {},
+            excerpt: 'Domain registry snapshot.',
+            relevance: 0.85,
+            freshness: 0.9,
+            stance: 'neutral' as const,
+            retrievedAt: '2026-12-28T05:00:00.000Z',
+          },
+        ],
+      };
+      const svcPvS = new ClaimVerificationService(makeConfigService('test-key'), undefined, undefined, [pivotShortAdapter]);
+      installMockLlm(svcPvS, {
+        status: 'verified',
+        confidence: 0.9,
+        supporting: [{ source: 'Infra Pivot', excerpt: 'Domain registry snapshot.', credibility: 'high' }],
+        contradicting: [],
+        reasoning: 'Case 28h Infra Pivot shorthand',
+        caveats: [],
+      });
+      expect((await svcPvS.verifySingleClaim(makeClaim({ claim: 'Case 28h Infra Pivot' }))).status).toBe('verified');
+
+      for (const irShorthand of ['RIPEstat Country', 'RIPEstat routing for Iran', 'RIPEstat via RIPE NCC']) {
+        const svcSh = new ClaimVerificationService(makeConfigService('test-key'), undefined, undefined, [irCountryAdapter]);
+        installMockLlm(svcSh, {
+          status: 'verified',
+          confidence: 0.9,
+          supporting: [{ source: irShorthand, excerpt: 'Iran routing telemetry observed.', credibility: 'high' }],
+          contradicting: [],
+          reasoning: `Case 28h ${irShorthand}`,
+          caveats: [],
+        });
+        expect((await svcSh.verifySingleClaim(makeClaim({ claim: `Case 28h ${irShorthand}` }))).status).toBe('verified');
+      }
+
+      // Claude P2-7: provider-scoped repo extraction does not drop RIPEstat: AS133 (foo/bar) when GitHub snippet is present.
+      const svcRepoScope = new ClaimVerificationService(makeConfigService('test-key'), undefined, undefined, [repoCoexistAdapter]);
+      installMockLlm(svcRepoScope, {
+        status: 'verified',
+        confidence: 0.9,
+        supporting: [{ source: 'RIPEstat: AS133 (foo/bar)', excerpt: 'AS133 routing telemetry.', credibility: 'high' }],
+        contradicting: [],
+        reasoning: 'Case 28i repo scoping',
+        caveats: [],
+      });
+      expect((await svcRepoScope.verifySingleClaim(makeClaim({ claim: 'Case 28i repo scope' }))).status).toBe('verified');
     });
   });
 });

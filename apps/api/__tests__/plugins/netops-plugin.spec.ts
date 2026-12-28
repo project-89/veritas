@@ -688,17 +688,48 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         extractNetOpsTargets('https://example.com/a\uFF1Bhttps://site.net/path', []).domains,
       ).toEqual(['example.com', 'site.net']);
 
-      // All-caps headlines must not synthesize false ASNs (Claude P2-5).
+      // All-caps headlines: per-match local context avoids both false ASNs and dropped real ASNs (Codex P2-10, Claude P2-5).
       for (const headline of [
         'OUTAGES RISE AS 2024 ENDS',
+        'OUTAGES RISE AS 2024 ENDS @netblocks',
+        'OUTAGES RISE AS 2024 ENDS - Reuters',
+        'IRAN BGP OUTAGE AS 90 MILLION LOSE ACCESS',
         'INTERNET DOWN AS 100 MILLION LOSE ACCESS',
         'AS 9 PEOPLE DIED',
       ]) {
         expect(extractNetOpsTargets(headline, []).asns).toEqual([]);
       }
+      expect(extractNetOpsTargets('OUTAGES RISE AS 2024 ENDS', ['Reuters']).asns).toEqual([]);
       expect(extractNetOpsTargets('BGP HIJACK ON AS 13335', []).asns).toEqual(['13335']);
       expect(extractNetOpsTargets('AS 13335', []).asns).toEqual(['13335']);
       expect(extractNetOpsTargets('OUTAGES ON AS13335', []).asns).toEqual(['13335']);
+      expect(extractNetOpsTargets('OUTAGE ON AS 13335 IN IRAN', []).asns).toEqual(['13335']);
+      expect(extractNetOpsTargets('AS 13335 (US)', []).asns).toEqual(['13335']);
+      expect(extractNetOpsTargets('AS 13335 HIJACKED', []).asns).toEqual(['13335']);
+      expect(extractNetOpsTargets('ROUTES WITHDRAWN BY AS 13335', []).asns).toEqual(['13335']);
+      expect(extractNetOpsTargets('PEERS OF AS 13335 AND AS 15169 LOST ROUTES', []).asns).toEqual([
+        '13335',
+        '15169',
+      ]);
+      expect(extractNetOpsTargets('AS 13335 OUTAGE', []).asns).toEqual(['13335']);
+
+      // Trailing emojis/symbols stop bare-host URLs (Claude P2-4); internal apostrophes stay inside paths (Codex P2-9).
+      expect(extractNetOpsTargets('https://example.com\u{1F6A8}', []).domains).toEqual(['example.com']);
+      expect(extractNetOpsTargets('https://1.1.1.1\u{1F6A8}', []).ips).toEqual(['1.1.1.1']);
+      const emojiCheck = extractNetOpsTargets('https://example.com\u2705Iran outage', []);
+      expect(emojiCheck.domains).toEqual(['example.com']);
+      expect(emojiCheck.countryCodes).toEqual(['IR']);
+      expect(
+        extractNetOpsTargets('https://reuters.com\u{1F449}https://site.net', []).domains,
+      ).toEqual(['reuters.com', 'site.net']);
+      for (const apostropheUrl of [
+        "https://example.org/O'Reilly/Iran/$IT",
+        'https://example.org/O%27Reilly/Iran/$IT',
+      ]) {
+        const res = extractNetOpsTargets(apostropheUrl, []);
+        expect(res.domains).toEqual(['example.org']);
+        expect(res.countryCodes).toEqual([]);
+      }
 
       expect(() => assertSafeHttpsUrl('http://rdap.org/ip/1.1.1.1')).toThrow(/HTTPS/);
       expect(() => assertSafeHttpsUrl('https://127.0.0.1/secret')).toThrow(/IPv4/);
@@ -2208,6 +2239,49 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
       expect(stableHealth.isAnomaly).toBe(false);
       expect(mapRipeStatCountryAnomaly(stableHealth)).toBeNull();
 
+      // Reversed input order and duplicate timestamps yield deterministic chronological results (Codex P2-11).
+      const chronoStats = [
+        { timeline: [{ starttime: '2026-12-27T00:00:00Z' }], v4_prefixes_ris: 100, asns_ris: 10 },
+        { timeline: [{ starttime: '2026-12-27T01:00:00Z' }], v4_prefixes_ris: 100, asns_ris: 10 },
+        { timeline: [{ starttime: '2026-12-27T02:00:00Z' }], v4_prefixes_ris: 100, asns_ris: 10 },
+        { timeline: [{ starttime: '2026-12-27T03:00:00Z' }], v4_prefixes_ris: 30, asns_ris: 10 },
+      ];
+      const forwardHealth = analyzeCountryRoutingHealth('IR', chronoStats)!;
+      const reversedHealth = analyzeCountryRoutingHealth('IR', [...chronoStats].reverse())!;
+      expect(forwardHealth.prefixDropPct).toBe(70);
+      expect(reversedHealth.prefixDropPct).toBe(70);
+      expect(reversedHealth.isAnomaly).toBe(true);
+      expect(reversedHealth.latestObservedAt).toBe(forwardHealth.latestObservedAt);
+      const dupHealth = analyzeCountryRoutingHealth('IR', [
+        ...chronoStats.slice(0, 3),
+        { timeline: [{ starttime: '2026-12-27T03:00:00Z' }], v4_prefixes_ris: 95, asns_ris: 10 },
+        { timeline: [{ starttime: '2026-12-27T03:00:00Z' }], v4_prefixes_ris: 30, asns_ris: 10 },
+      ])!;
+      expect(dupHealth.sampleCount).toBe(4);
+      expect(dupHealth.latestV4Prefixes).toBe(30);
+
+      // Out-of-range IODA timestamp is discarded individually without aborting valid alerts (Codex P2-12).
+      const mixedIoda = mapIodaAlerts([
+        {
+          datasource: 'bgp',
+          entity: { type: 'country', code: 'IR', name: 'Iran' },
+          level: 'critical',
+          time: 1e14,
+          value: 10,
+          historyValue: 100,
+        },
+        {
+          datasource: 'bgp',
+          entity: { type: 'country', code: 'IR', name: 'Iran' },
+          level: 'critical',
+          time: 1_766_800_000,
+          value: 10,
+          historyValue: 100,
+        },
+      ]);
+      expect(mixedIoda).toHaveLength(1);
+      expect(mixedIoda[0]?.id).toContain('1766800000');
+
       // Evidence adapter always emits stance: 'neutral' with explicit anomaly status in excerpt,
       // regardless of affirmative, denial, reported, or multi-country claim phrasing.
       const telemetryAdapter = new RipeStatEvidenceAdapter({
@@ -2495,15 +2569,17 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
       });
       expect(requestedUrls.some((u) => u.includes('rdap.org/domain/example.com'))).toBe(true);
 
-      const domEv = evidence.find((e) => e.source === 'Infra Pivot (Domain): www.example.com')!;
+      const domEv = evidence.find((e) => e.source === 'Infra Pivot (crt.sh): www.example.com')!;
       expect((domEv.data['provenance'] as { observedAt: string }).observedAt).toBe(fixedNow);
       expect((domEv.data['provenance'] as { degradedMode: boolean }).degradedMode).toBe(false);
       expect(domEv.data['rdapNotFound']).toBe(true);
+      expect(domEv.url).toBe('https://crt.sh/?q=www.example.com');
 
-      const ipEv = evidence.find((e) => e.source === 'Infra Pivot (IP): 1.1.1.1')!;
-      expect(ipEv.data['ripestat']).toBeNull();
+      const ipEv = evidence.find((e) => e.source === 'Infra Pivot (RDAP IP): 1.1.1.1')!;
+      expect(ipEv.data['provider']).toBe('rdap');
       expect((ipEv.data['provenance'] as { degradedMode: boolean }).degradedMode).toBe(true);
-      expect(ipEv.url).toBe('https://stat.ripe.net/1.1.1.1');
+      expect(ipEv.url).toBe('https://rdap.org/ip/1.1.1.1');
+      expect(evidence.find((e) => e.source === 'Infra Pivot (RIPEstat IP): 1.1.1.1')).toBeUndefined();
 
       // Malformed RDAP entities: [null] must not throw, and RDAP 404 on IP/ASN must not degrade when RIPEstat succeeds.
       expect(
@@ -2544,6 +2620,45 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
       }
       expect(okRipe404Rdap.getHealth().degraded).toBe(false);
 
+      // Separate per-provider records prevent cross-provider URL attribution (Codex P2-7).
+      const noSelfRdapDomainPivot = new InfraPivotEvidenceAdapter({
+        nowFn: () => Date.parse(fixedNow),
+        http: new NetOpsHttpClient({
+          rateLimiter: fastLimiter(),
+          fetchFn: jest.fn(async (url: string | URL | Request) => {
+            const s = String(url);
+            if (s.includes('crt.sh')) return jsonResponse({}, 500);
+            return jsonResponse({ objectClassName: 'domain', ldhName: 'EXAMPLE.COM', handle: 'DOM-1' });
+          }) as unknown as typeof fetch,
+        }),
+      });
+      const noSelfOut = await noSelfRdapDomainPivot.fetchEvidence({ claim: 'Check example.com', entities: [] });
+      expect(noSelfOut).toHaveLength(1);
+      expect(noSelfOut[0]?.source).toBe('Infra Pivot (RDAP Domain): example.com');
+      expect(noSelfOut[0]?.url).toBe('https://rdap.org/domain/example.com');
+      expect(noSelfOut[0]?.url).not.toContain('crt.sh');
+
+      const bothDomainPivot = new InfraPivotEvidenceAdapter({
+        nowFn: () => Date.parse(fixedNow),
+        http: new NetOpsHttpClient({
+          rateLimiter: fastLimiter(),
+          fetchFn: jest.fn(async (url: string | URL | Request) => {
+            const s = String(url);
+            if (s.includes('crt.sh')) {
+              return jsonResponse([{ issuer_name: 'CA', common_name: 'example.com', not_before: '2026-01-01T00:00:00', not_after: '2035-01-01T00:00:00' }]);
+            }
+            return jsonResponse({ objectClassName: 'domain', ldhName: 'EXAMPLE.COM', handle: 'DOM-1' });
+          }) as unknown as typeof fetch,
+        }),
+      });
+      const bothOut = await bothDomainPivot.fetchEvidence({ claim: 'Check example.com', entities: [] });
+      expect(bothOut.map((e) => e.source)).toEqual([
+        'Infra Pivot (RDAP Domain): example.com',
+        'Infra Pivot (crt.sh): example.com',
+      ]);
+      expect(bothOut[0]?.url).toBe('https://rdap.org/domain/example.com');
+      expect(bothOut[1]?.url).toBe('https://crt.sh/?q=example.com');
+
       // Total upstream failure (HTTP 500 on both RIPEstat and RDAP) reports degraded=true and non-null lastError.
       const allDownPivot = new InfraPivotEvidenceAdapter({
         nowFn: () => Date.parse(fixedNow),
@@ -2569,7 +2684,7 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
       });
       const badRdapRes = await badRdapPivot.fetchEvidence({ claim: 'Check example.com', entities: [] });
       expect(badRdapRes).toHaveLength(1);
-      expect(badRdapRes[0]?.data['rdap']).toBeNull();
+      expect(badRdapRes[0]?.data['provider']).toBe('crtsh');
       expect((badRdapRes[0]?.data['provenance'] as { degradedMode: boolean }).degradedMode).toBe(true);
       expect(badRdapPivot.getHealth().degraded).toBe(true);
 
@@ -2604,7 +2719,8 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         }),
       });
       const emptyObjRes = await emptyObjRdap.fetchEvidence({ claim: 'Check AS12345', entities: [] });
-      expect(emptyObjRes[0]?.data['rdap']).toBeNull();
+      expect(emptyObjRes).toHaveLength(1);
+      expect(emptyObjRes[0]?.data['provider']).toBe('ripestat');
       expect(emptyObjRdap.getHealth().degraded).toBe(true);
 
       const err404Rdap = new InfraPivotEvidenceAdapter({
@@ -2618,7 +2734,8 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         }),
       });
       const err404Res = await err404Rdap.fetchEvidence({ claim: 'Check AS12345', entities: [] });
-      expect(err404Res[0]?.data['rdap']).toBeNull();
+      expect(err404Res).toHaveLength(1);
+      expect(err404Res[0]?.data['provider']).toBe('ripestat');
       expect(err404Res[0]?.data['rdapNotFound']).toBe(true);
       expect(err404Rdap.getHealth().degraded).toBe(false);
 
@@ -2674,9 +2791,9 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         claim: 'Check 1.1.1.1 and AS13335',
         entities: [],
       });
-      expect(malformedPivotOut).toHaveLength(2);
-      expect(malformedPivotOut.find((e) => e.source === 'Infra Pivot (IP): 1.1.1.1')?.excerpt).toContain('RDAP: APNIC-LABS');
-      expect(malformedPivotOut.find((e) => e.source === 'Infra Pivot (ASN): AS13335')?.excerpt).toContain('RDAP: CLOUDFLARENET');
+      expect(malformedPivotOut).toHaveLength(4);
+      expect(malformedPivotOut.find((e) => e.source === 'Infra Pivot (RDAP IP): 1.1.1.1')?.excerpt).toContain('RDAP: APNIC-LABS');
+      expect(malformedPivotOut.find((e) => e.source === 'Infra Pivot (RDAP ASN): AS13335')?.excerpt).toContain('RDAP: CLOUDFLARENET');
       expect(malformedRipePivot.getHealth().degraded).toBe(false);
 
       const malformedRipeEv = new RipeStatEvidenceAdapter({
@@ -2731,10 +2848,10 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
       expect(badAnnRipeIp.excerpt).toContain('prefix unknown');
 
       const badAnnPivotOut = await badAnnPivot.fetchEvidence({ claim: 'Check 1.1.1.1 and AS13335', entities: [] });
-      const badAnnPivotAsn = badAnnPivotOut.find((e) => e.source === 'Infra Pivot (ASN): AS13335')!;
+      const badAnnPivotAsn = badAnnPivotOut.find((e) => e.source === 'Infra Pivot (RIPEstat ASN): AS13335')!;
       expect((badAnnPivotAsn.data['ripestat'] as { announced?: unknown }).announced).toBeUndefined();
       expect(badAnnPivotAsn.excerpt).toContain('announced=unknown');
-      const badAnnPivotIp = badAnnPivotOut.find((e) => e.source === 'Infra Pivot (IP): 1.1.1.1')!;
+      const badAnnPivotIp = badAnnPivotOut.find((e) => e.source === 'Infra Pivot (RIPEstat IP): 1.1.1.1')!;
       expect((badAnnPivotIp.data['ripestat'] as { prefix?: unknown }).prefix).toBeUndefined();
       expect(badAnnPivotIp.excerpt).toContain('prefix unknown');
 
@@ -2776,7 +2893,7 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         frequency: 1,
       });
       expect(urlAsnRes.evidenceSources?.map((e) => e.source)).toEqual(
-        expect.arrayContaining(['RIPEstat: AS13335', 'Infra Pivot (ASN): AS13335']),
+        expect.arrayContaining(['RIPEstat: AS13335', 'Infra Pivot (RIPEstat ASN): AS13335']),
       );
 
       // End-to-end masking through ClaimVerificationService (claim-substring org/repo fragments must not leak).
@@ -2900,7 +3017,8 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
       expect(ipv6Res.evidenceSources?.map((e) => e.source)).toEqual(
         expect.arrayContaining([
           'RIPEstat: 2606:4700:4700::1111',
-          'Infra Pivot (IP): 2606:4700:4700::1111',
+          'Infra Pivot (RIPEstat IP): 2606:4700:4700::1111',
+          'Infra Pivot (RDAP IP): 2606:4700:4700::1111',
         ]),
       );
       expect(ipv6Urls).toContain('https://rdap.org/ip/2606:4700:4700::1111');

@@ -1,9 +1,11 @@
 const URL_SCHEME_RE = /https?:\/\//gi;
 const USERINFO_STOP_RE =
   /[\s/?#\[\]<>()"'{}\|,;\u2013\u2014\u2026\u2018\u2019\u201C\u201D\u3001\u3002\uFF0C\uFF09\u300D\uFF1A\uFF1B\uFF01\uFF1F\u3011\u300B\u300F\u00BB\u2192\u2022]/;
-const HOST_RUN_RE = /[\p{L}\p{N}\p{M}\p{So}._-]+/uy;
+const HOST_RUN_RE = /[\p{L}\p{N}\p{M}._-]+/uy;
+const HOST_SYMBOL_PEEK_RE = /[\p{L}\p{N}\p{M}\p{So}._-]+/uy;
+const HOST_VALID_TLD_RE = /\.(?:xn--[a-z0-9-]{2,59}|[a-z]{2,24})$/i;
 const PATH_BREAK_CHARS =
-  '"\'`<>\u2018\u2019\u201C\u201D\u2013\u2014\u2026|\u3001\u3002\uFF0C\uFF09\u300D\uFF1A\uFF1B\uFF01\uFF1F\u3011\u300B\u300F\u00BB\u2192\u2022';
+  '"`<>\u2018\u2019\u201C\u201D\u2013\u2014\u2026|\u3001\u3002\uFF0C\uFF09\u300D\uFF1A\uFF1B\uFF01\uFF1F\u3011\u300B\u300F\u00BB\u2192\u2022';
 const UTF8_LOSSY_DECODER = new TextDecoder('utf-8', { fatal: false });
 
 export interface UrlSpan {
@@ -91,6 +93,32 @@ export function scanUrlSpans(text: string): UrlSpan[] {
           i = HOST_RUN_RE.lastIndex;
           continue;
         }
+        const cp = text.codePointAt(i);
+        const ch = cp !== undefined ? String.fromCodePoint(cp) : '';
+        if (ch && /\p{So}/u.test(ch)) {
+          const alreadyHasValidTld =
+            i > hostStart && HOST_VALID_TLD_RE.test(text.slice(hostStart, i));
+          if (!alreadyHasValidTld) {
+            HOST_SYMBOL_PEEK_RE.lastIndex = i;
+            const symRun = HOST_SYMBOL_PEEK_RE.exec(text);
+            if (symRun) {
+              let candidate = symRun[0];
+              while (candidate.length > 0) {
+                const chars = Array.from(candidate);
+                const last = chars[chars.length - 1]!;
+                if (/\p{So}/u.test(last)) {
+                  candidate = candidate.slice(0, candidate.length - last.length);
+                } else {
+                  break;
+                }
+              }
+              if (candidate.length > 0 && HOST_VALID_TLD_RE.test(candidate)) {
+                i += candidate.length;
+                continue;
+              }
+            }
+          }
+        }
         if (
           text[i] === '%' &&
           i + 2 < text.length &&
@@ -128,6 +156,9 @@ export function scanUrlSpans(text: string): UrlSpan[] {
       while (i < text.length) {
         const ch = text[i]!;
         if (/\s/.test(ch) || PATH_BREAK_CHARS.includes(ch)) break;
+        if (ch === "'" && !(i + 1 < text.length && /[a-zA-Z0-9_\-./~%]/.test(text[i + 1]!))) {
+          break;
+        }
         if ((ch === ',' || ch === ';') && /^https?:\/\//i.test(text.slice(i + 1, i + 9))) {
           break;
         }

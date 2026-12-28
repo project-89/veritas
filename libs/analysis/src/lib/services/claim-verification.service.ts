@@ -13,6 +13,7 @@ import { PLUGIN_EVIDENCE_ADAPTERS } from '@veritas/shared/types';
 import {
   extractMentionedCountryIso2,
   resolveCountryIso2,
+  resolveCountryIso2Candidates,
   safeDecodePercent,
   scanUrlSpans,
   stripUrlSpans,
@@ -169,6 +170,8 @@ const GENERIC_PROVIDER_SUFFIXES = new Set([
   'bgp',
   'bgp health',
   'bgp routing',
+  'country',
+  'country code',
   'data',
   'database',
   'en',
@@ -179,16 +182,25 @@ const GENERIC_PROVIDER_SUFFIXES = new Set([
   'filings',
   'free encyclopedia',
   'global news',
+  'iso code',
+  'iso-2',
+  'iso2',
+  'national',
   'news',
+  'outage data',
   'page',
   'pages',
   'project',
   'records',
+  'region',
   'registry',
   'report',
   'reports',
   'ripe ncc',
+  'ripe ris',
+  'ris',
   'routing',
+  'routing data',
   'search',
   'service',
   'telemetry',
@@ -198,6 +210,54 @@ const GENERIC_PROVIDER_SUFFIXES = new Set([
 ]);
 
 const MAX_CITATION_SOURCE_CHARS = 2_048;
+
+const ITEM_URL_PLACEHOLDERS = new Set([
+  'n/a',
+  'na',
+  'null',
+  'none',
+  'nil',
+  'unknown',
+  'not available',
+  'unavailable',
+  'not provided',
+  'no url',
+  'none available',
+  '-',
+  '--',
+  '\u2014',
+  'tbd',
+  'unspecified',
+]);
+
+const KNOWN_PROVIDER_DOMAINS: ReadonlyArray<{ match: RegExp; domains: ReadonlyArray<string> }> = [
+  { match: /\bripestat\b/i, domains: ['stat.ripe.net', 'ripe.net'] },
+  { match: /\bioda\b/i, domains: ['ioda.inetintel.cc.gatech.edu', 'api.ioda.inetintel.cc.gatech.edu'] },
+  { match: /\bcloudflare\s+radar\b/i, domains: ['radar.cloudflare.com', 'api.cloudflare.com'] },
+  { match: /\bwikipedia\b/i, domains: ['wikipedia.org'] },
+  { match: /\bgithub\b/i, domains: ['github.com'] },
+  { match: /\bsec\s+edgar\b/i, domains: ['sec.gov'] },
+  { match: /\betherscan\b/i, domains: ['etherscan.io'] },
+  { match: /\bdexscreener\b/i, domains: ['dexscreener.com'] },
+  { match: /\bwayback\s+machine\b/i, domains: ['web.archive.org'] },
+  { match: /\bcrt\.sh\b/i, domains: ['crt.sh'] },
+  { match: /\brdap\b/i, domains: ['rdap.org'] },
+];
+
+const FUZZY_POLARITY_WORDS_RE =
+  /\b(?:true|false|yes|no|not|never|none|zero|unannounced|announced|active|inactive|offline|online|degraded|healthy|valid|invalid|expired|revoked|dropped|increased|decreased|denied|confirmed|disputed|unverified|verified)\b/gi;
+
+const BENIGN_MD_TRAILING_NOTE_RE =
+  /^(?:[.,;]+|\[\s*\d{1,2}(?:\s*[,;\-–]\s*\d{1,2})*\s*\]|\(\s*(?:accessed|retrieved|archived|viewed|checked|updated|seen)\b[^()]*\)\s*)+$/i;
+
+const ENGLISH_UPPER_STOP_WORDS = new Set([
+  'AS', 'AT', 'AN', 'AM', 'BE', 'BY', 'DO', 'GO', 'HE', 'IF', 'IN', 'IS', 'IT', 'ME', 'MY', 'NO',
+  'OF', 'ON', 'OR', 'SO', 'TO', 'UP', 'WE',
+  'ALL', 'AND', 'ANY', 'ARE', 'BUT', 'CAN', 'FOR', 'HAD', 'HAS', 'HER', 'HIS', 'HOW', 'ITS', 'MAY',
+  'NEW', 'NOT', 'NOW', 'OFF', 'OLD', 'ONE', 'OUR', 'OUT', 'OWN', 'PER', 'RUN', 'SAW', 'SAY', 'SEE',
+  'SET', 'SHE', 'THE', 'TWO', 'USE', 'VIA', 'WAS', 'WAY', 'WHO', 'WHY', 'YET', 'YOU',
+  'BGP', 'RIS', 'ASN', 'DNS', 'API', 'URL', 'SSL', 'TLS', 'TCP', 'UDP', 'N/A', 'PDF', 'CSV', 'XML',
+]);
 
 const NON_REPO_SLASH_PAIRS = new Set([
   'news/media',
@@ -239,10 +299,16 @@ const GENERIC_PROVIDER_PREFIX_STOPWORDS = new Set([
 ]);
 
 const SCHEMELESS_URL_TOKEN_RE =
-  /(?<![a-z0-9_.\-/@])((?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+(?:xn--[a-z0-9-]{2,}|[a-z]{2,24})\/[^\s<>()\[\]"']+)/gi;
+  /(?<![a-z0-9_.\-@])((?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+(?:xn--[a-z0-9-]{2,}|[a-z]{2,24})\.?(?::\d{1,5})?(?:[/?#][^\s<>()\[\]"']+))/gi;
+
+const PROTOCOL_RELATIVE_URL_RE =
+  /(?<![a-z0-9:])\/\/((?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+(?:xn--[a-z0-9-]{2,}|[a-z]{2,24})\.?(?::\d{1,5})?(?:[/?#][^\s<>()\[\]"']*)?)/gi;
 
 const SCHEMELESS_DOMAIN_URL_RE =
-  /^(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+(?:xn--[a-z0-9-]{2,}|[a-z]{2,24})(?:[:/?#]\S*)?$/i;
+  /^(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+(?:xn--[a-z0-9-]{2,}|[a-z]{2,24})\.?(?::\d{1,5})?(?:[/?#]\S*)?$/i;
+
+const MALFORMED_HTTP_SCHEME_RE = /(?<![a-z0-9])https?:\/(?!\/)/i;
+const NON_HTTP_SCHEME_RE = /(?<![a-z0-9])(?:ftp|ftps|file|javascript|data|mailto):/i;
 
 const STOP_WORDS = new Set([
   'the',
@@ -1119,7 +1185,11 @@ Rules:
       const parsed = new URL(raw.trim());
       if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
       parsed.protocol = 'https:';
-      parsed.hostname = parsed.hostname.toLowerCase();
+      let hostname = parsed.hostname.toLowerCase();
+      if (hostname.startsWith('www.') && hostname.split('.').length >= 3) {
+        hostname = hostname.slice(4);
+      }
+      parsed.hostname = hostname;
       let pathname = parsed.pathname;
       if (pathname.length > 1 && pathname.endsWith('/')) {
         pathname = pathname.slice(0, -1);
@@ -1186,7 +1256,9 @@ Rules:
     return s;
   }
 
-  private parseMarkdownCitationLink(raw: string): { label: string; dest: string } | null {
+  private parseMarkdownCitationLink(
+    raw: string,
+  ): { label: string; dest: string; trailing: string } | null {
     let s = raw.trim().replace(/\s+/g, ' ');
     for (let i = 0; i < 8; i++) {
       const prev = s;
@@ -1229,28 +1301,120 @@ Rules:
     const destStart = labelEnd + 2;
     let parenDepth = 1;
     let destEnd = -1;
+    let closeParenIdx = -1;
     for (let i = destStart; i < s.length; i++) {
       const ch = s[i]!;
+      if (/\s/.test(ch) && parenDepth === 1) {
+        destEnd = i;
+        let t = i;
+        while (t < s.length && /\s/.test(s[t]!)) t++;
+        const titleOpen = s[t];
+        if (titleOpen === '"' || titleOpen === "'" || titleOpen === '(') {
+          const titleClose = titleOpen === '(' ? ')' : titleOpen;
+          t++;
+          while (t < s.length) {
+            if (s[t] === '\\' && t + 1 < s.length) {
+              t += 2;
+              continue;
+            }
+            if (s[t] === titleClose) {
+              t++;
+              break;
+            }
+            t++;
+          }
+          while (t < s.length && /\s/.test(s[t]!)) t++;
+        }
+        if (s[t] !== ')') return null;
+        closeParenIdx = t;
+        break;
+      }
       if (/\s/.test(ch)) return null;
       if (ch === '(') parenDepth++;
       else if (ch === ')') {
         parenDepth--;
         if (parenDepth === 0) {
           destEnd = i;
+          closeParenIdx = i;
           break;
         }
       }
     }
-    if (destEnd <= destStart) return null;
-    const trailing = s.slice(destEnd + 1).trim();
-    if (trailing && !/^(?:[.,;]+|\[\s*\d{1,2}(?:\s*[,;\-–]\s*\d{1,2})*\s*\])*$/.test(trailing)) {
-      return null;
-    }
+    if (destEnd <= destStart || closeParenIdx === -1) return null;
+    const rawTrailing = s.slice(closeParenIdx + 1).trim();
+    const trailing =
+      rawTrailing && BENIGN_MD_TRAILING_NOTE_RE.test(rawTrailing) ? '' : rawTrailing;
     const label = s.slice(1, labelEnd).trim();
     const dest = s.slice(destStart, destEnd).trim();
     if (!label || !dest) return null;
     if (!/^(?:[a-z][a-z0-9+.-]*:|\/\/)/i.test(dest)) return null;
-    return { label, dest };
+    return { label, dest, trailing };
+  }
+
+  private stripIpv6CidrSpans(text: string): string {
+    return text.replace(
+      /[^\s,;|(){}"'`*~\u201c\u201d\u2018\u2019<>#?&=]+/g,
+      (rawTok) => {
+        if (!rawTok.includes(':')) return rawTok;
+        const segments = rawTok.split(/[-\u2013\u2014]+|\.{2,}/);
+        const stripCidr = (seg: string): string => {
+          const slashIdx = seg.indexOf('/');
+          return slashIdx > 0 && /^\d{1,3}$/.test(seg.slice(slashIdx + 1))
+            ? seg.slice(0, slashIdx)
+            : seg;
+        };
+        if (this.extractCanonicalIpv6FromToken(stripCidr(rawTok)) !== null) {
+          return ' ';
+        }
+        if (segments.length > 1) {
+          let anyIpv6 = false;
+          for (const seg of segments) {
+            if (seg.includes(':') && this.extractCanonicalIpv6FromToken(stripCidr(seg)) !== null) {
+              anyIpv6 = true;
+              break;
+            }
+          }
+          if (anyIpv6) return ' ';
+        }
+        return rawTok;
+      },
+    );
+  }
+
+  private factualTokensMatch(citedExcerpt: string, snippetText: string): boolean {
+    const snippetLowerNorm = snippetText.toLowerCase().replace(/\s+/g, ' ');
+    const citedLowerNorm = citedExcerpt.toLowerCase().replace(/\s+/g, ' ');
+
+    // 1. Key=value telemetry assertions (e.g. announced=true, v4=280, v6=20) must match verbatim.
+    for (const m of citedLowerNorm.matchAll(/\b([a-z0-9_]+)\s*=\s*([a-z0-9_.-]+)\b/g)) {
+      const compact = `${m[1]}=${m[2]}`;
+      const escapedK = m[1]!.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      const escapedV = m[2]!.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      const kvRe = new RegExp(`\\b${escapedK}\\s*=\\s*${escapedV}(?![a-z0-9_.-])`);
+      if (!snippetLowerNorm.includes(compact) && !kvRe.test(snippetLowerNorm)) {
+        return false;
+      }
+    }
+
+    // 2. Numeric, percentage, and date literals must all appear in the snippet.
+    const snippetNums = new Set(snippetLowerNorm.match(/\b\d+(?:[.,:/-]\d+)*%?\b/g) ?? []);
+    for (const num of citedLowerNorm.match(/\b\d+(?:[.,:/-]\d+)*%?\b/g) ?? []) {
+      if (!snippetNums.has(num)) return false;
+    }
+
+    // 3. Polarity / status-flip words must appear in the snippet.
+    const snippetPolarity = new Set(snippetLowerNorm.match(FUZZY_POLARITY_WORDS_RE) ?? []);
+    for (const word of citedLowerNorm.match(FUZZY_POLARITY_WORDS_RE) ?? []) {
+      if (!snippetPolarity.has(word)) return false;
+    }
+
+    // 4. Technical identifiers in the cited excerpt must be owned by the snippet text.
+    const snippetTechIds = new Set(this.extractTechnicalIdentifiers(snippetText));
+    for (const id of this.extractTechnicalIdentifiers(citedExcerpt)) {
+      if (!snippetTechIds.has(id)) return false;
+    }
+
+    return true;
   }
 
   private extractCanonicalIpv6FromToken(tok: string): string | null {
@@ -1344,6 +1508,24 @@ Rules:
           ids.add(canonical);
           return ' ';
         }
+        // Handle hyphen/en-dash/em-dash/double-dot IPv6 ranges (e.g. 2606:4700::1-2606:4700::2).
+        const rangeParts = tok.split(/[-\u2013\u2014]+|\.{2,}/);
+        if (rangeParts.length > 1) {
+          let anyMatched = false;
+          const out: string[] = [];
+          for (const part of rangeParts) {
+            if (!part) continue;
+            const partCanonical = part.includes(':') ? this.extractCanonicalIpv6FromToken(part) : null;
+            if (partCanonical) {
+              anyMatched = true;
+              ids.add(partCanonical);
+              out.push(' ');
+            } else {
+              out.push(part);
+            }
+          }
+          if (anyMatched) return out.join(' ');
+        }
         return rawTok;
       },
     );
@@ -1375,9 +1557,9 @@ Rules:
     }
 
     if (includeRepos || /\bgithub\b/i.test(lower)) {
-      const withoutUrls = stripUrlSpans(lower);
+      const withoutUrlsAndIpv6 = this.stripIpv6CidrSpans(stripUrlSpans(lower));
       const knownProviderSet = new Set(knownProviders.map((kp) => kp.toLowerCase()));
-      for (const match of withoutUrls.matchAll(
+      for (const match of withoutUrlsAndIpv6.matchAll(
         /(?<![a-z0-9_.-])([a-z0-9_.-]+\/[a-z0-9_.-]+)(?![a-z0-9_.-])/gi,
       )) {
         const repo = match[1]!;
@@ -1533,38 +1715,54 @@ Rules:
       if (parenNoteMatch && parenNoteMatch[1]?.trim() && parenNoteMatch[2]?.trim()) {
         const base = this.unwrapIdentifierBrackets(parenNoteMatch[1].trim());
         const note = this.unwrapIdentifierBrackets(parenNoteMatch[2].trim());
-        const baseIso = resolveCountryIso2(base, { allowTwoLetterCode: true });
-        const noteIso = resolveCountryIso2(note, { allowTwoLetterCode: true });
-        if (baseIso && noteIso && baseIso !== noteIso) {
-          return { identifier: `${baseIso} (${noteIso})`, allTechIds: [] };
-        }
-        if (baseIso && noteIso && noteIso === baseIso) {
+        const baseIso = resolveCountryIso2(base, {
+          allowTwoLetterCode: true,
+          allowThreeLetterCode: true,
+        });
+        const noteCandidates = resolveCountryIso2Candidates(note, {
+          allowTwoLetterCode: true,
+          allowThreeLetterCode: true,
+          includeDemonyms: true,
+        });
+        if (baseIso && noteCandidates && noteCandidates.has(baseIso)) {
           return { identifier: baseIso, allTechIds: [] };
         }
-        if (
-          baseIso &&
-          !noteIso &&
-          /^[a-z]{2}$/i.test(note) &&
-          note.toLowerCase() !== baseIso &&
-          !GENERIC_PROVIDER_SUFFIXES.has(note)
-        ) {
+        if (baseIso && noteCandidates && !noteCandidates.has(baseIso)) {
           return { identifier: `${baseIso} (${note})`, allTechIds: [] };
         }
-        if (baseIso && !noteIso) {
+        if (baseIso && GENERIC_PROVIDER_SUFFIXES.has(note)) {
           return { identifier: baseIso, allTechIds: [] };
         }
+        if (baseIso) {
+          return { identifier: `${baseIso} (${note})`, allTechIds: [] };
+        }
       }
-      const iso = resolveCountryIso2(cand, { allowTwoLetterCode: true });
+      const iso = resolveCountryIso2(cand, {
+        allowTwoLetterCode: true,
+        allowThreeLetterCode: true,
+      });
       if (iso) return { identifier: iso, allTechIds: [] };
     }
-    if (allowGenericSuffix && GENERIC_PROVIDER_SUFFIXES.has(cand)) {
-      return { identifier: null, allTechIds: [] };
+    if (allowGenericSuffix) {
+      const strippedLeadPrep = cand.replace(/^(?:via|from|by|on|for|of)\s+/i, '').trim();
+      if (GENERIC_PROVIDER_SUFFIXES.has(cand) || GENERIC_PROVIDER_SUFFIXES.has(strippedLeadPrep)) {
+        return { identifier: null, allTechIds: [] };
+      }
     }
-    const targetPhrase = /^(?:article|page|entry|filing|report)\s+(?:on|about|for|of)\s+(.+)$/i.exec(
-      cand,
-    );
+    const targetPhrase =
+      /^(?:article|page|entry|filing|report|routing|outage|outages|telemetry|data|health|status|overview|alert|alerts|info|lookup|pivot)\s+(?:on|about|for|of|in)\s+(.+)$/i.exec(
+        cand,
+      );
     if (targetPhrase && targetPhrase[1]?.trim()) {
-      return { identifier: this.unwrapIdentifierBrackets(targetPhrase[1].trim()), allTechIds: [] };
+      const captured = this.unwrapIdentifierBrackets(targetPhrase[1].trim());
+      if (isCountryProvider) {
+        const capIso = resolveCountryIso2(captured, {
+          allowTwoLetterCode: true,
+          allowThreeLetterCode: true,
+        });
+        if (capIso) return { identifier: capIso, allTechIds: [] };
+      }
+      return { identifier: captured, allTechIds: [] };
     }
     return { identifier: normCand, allTechIds: [] };
   }
@@ -1645,7 +1843,7 @@ Rules:
         includeRepos,
       );
     }
-    if (knownProviders.includes(cleaned)) {
+    if (knownProviders.includes(cleaned) || prefixSet.has(cleaned)) {
       return { full: cleaned, provider: cleaned, identifier: null, allTechIds: [] };
     }
 
@@ -1912,9 +2110,7 @@ Rules:
           .map((ps) => ps.provider),
       ),
     ].sort((a, b) => b.length - a.length);
-    const sentIdentifierSet = new Set(
-      parsedSnippets.map((ps) => ps.identifier).filter((id): id is string => id !== null),
-    );
+    const sentFullSet = new Set(parsedSnippets.map((ps) => ps.full));
     const repoProviders = new Set<string>();
     for (const ps of parsedSnippets) {
       if (this.isRepoProvider(ps.provider)) {
@@ -1944,36 +2140,64 @@ Rules:
     );
     const anySnippetHasUrl = normalizedSnippetUrlSet.size > 0;
 
-    // Reconcile explicit item.url, formatting-wrapped/balanced Markdown link destination, direct URLs,
-    // embedded URLs, and scheme-less host/path labels while treating non-URL placeholders as absent.
+    // Reconcile explicit item.url using an explicit placeholder allowlist; unwrap/scan everything else.
     const citationUrlSet = new Set<string>();
     let explicitItemUrl: string | null = null;
     if (typeof item.url === 'string' && item.url.trim().length > 0) {
-      const trimmedUrl = item.url.trim();
-      if (/^[a-z][a-z0-9+.-]*:/i.test(trimmedUrl) || trimmedUrl.startsWith('//')) {
-        explicitItemUrl = this.normalizeUrlPreferringRetrieved(trimmedUrl, normalizedSnippetUrlSet);
-        if (!explicitItemUrl) {
-          this.logger.debug(`Dropping ${side} citation with invalid url "${item.url}"`);
-          return null;
+      const rawItemUrl = item.url.trim();
+      const placeholderKey = this.unwrapOuterFormatting(rawItemUrl)
+        .replace(/^\[(.*)\]$/, '$1')
+        .replace(/^\((.*)\)$/, '$1')
+        .trim()
+        .toLowerCase();
+      if (!ITEM_URL_PLACEHOLDERS.has(placeholderKey)) {
+        const itemMd = this.parseMarkdownCitationLink(rawItemUrl);
+        const itemCandidate = itemMd ? itemMd.dest : rawItemUrl;
+        const unwrappedItemUrl = this.stripUrlCitationWrappers(itemCandidate);
+        if (/^[a-z][a-z0-9+.-]*:/i.test(unwrappedItemUrl) || unwrappedItemUrl.startsWith('//')) {
+          explicitItemUrl = this.normalizeUrlPreferringRetrieved(
+            unwrappedItemUrl,
+            normalizedSnippetUrlSet,
+          );
+          if (!explicitItemUrl) {
+            this.logger.debug(`Dropping ${side} citation with invalid url "${item.url}"`);
+            return null;
+          }
+          citationUrlSet.add(explicitItemUrl);
+        } else if (SCHEMELESS_DOMAIN_URL_RE.test(unwrappedItemUrl)) {
+          explicitItemUrl = this.normalizeUrlPreferringRetrieved(
+            `https://${unwrappedItemUrl}`,
+            normalizedSnippetUrlSet,
+          );
+          if (!explicitItemUrl) {
+            this.logger.debug(`Dropping ${side} citation with invalid url "${item.url}"`);
+            return null;
+          }
+          citationUrlSet.add(explicitItemUrl);
+        } else {
+          const itemSpans = scanUrlSpans(itemCandidate);
+          if (itemSpans.length === 1) {
+            explicitItemUrl = this.normalizeUrlPreferringRetrieved(
+              itemCandidate.slice(itemSpans[0]!.start, itemSpans[0]!.end),
+              normalizedSnippetUrlSet,
+            );
+            if (!explicitItemUrl) {
+              this.logger.debug(`Dropping ${side} citation with invalid url "${item.url}"`);
+              return null;
+            }
+            citationUrlSet.add(explicitItemUrl);
+          } else {
+            this.logger.debug(`Dropping ${side} citation with unparseable url "${item.url}"`);
+            return null;
+          }
         }
-        citationUrlSet.add(explicitItemUrl);
-      } else if (SCHEMELESS_DOMAIN_URL_RE.test(trimmedUrl)) {
-        explicitItemUrl = this.normalizeUrlPreferringRetrieved(
-          `https://${trimmedUrl}`,
-          normalizedSnippetUrlSet,
-        );
-        if (!explicitItemUrl) {
-          this.logger.debug(`Dropping ${side} citation with invalid url "${item.url}"`);
-          return null;
-        }
-        citationUrlSet.add(explicitItemUrl);
       }
     }
 
     let effectiveSource = item.source;
     const mdLink = this.parseMarkdownCitationLink(effectiveSource);
     if (mdLink) {
-      effectiveSource = mdLink.label;
+      effectiveSource = mdLink.trailing ? `${mdLink.label} ${mdLink.trailing}` : mdLink.label;
       const mdDestUrl = this.normalizeUrlPreferringRetrieved(mdLink.dest, normalizedSnippetUrlSet);
       if (!mdDestUrl) {
         this.logger.debug(`Dropping ${side} citation with invalid markdown URL "${item.source}"`);
@@ -1982,60 +2206,118 @@ Rules:
       citationUrlSet.add(mdDestUrl);
     }
 
+    // Preserve exact retrieved labels that legitimately contain URLs or slashes (e.g. Wayback Machine,
+    // Wikipedia titles with "Node.js/Deno"), while still enforcing item.url and Markdown destinations above.
+    const isExactSentLabel = sentFullSet.has(this.cleanSourceLabel(effectiveSource));
     let directLabelUrl: string | null = null;
-    const unwrappedForUrl = this.stripUrlCitationWrappers(effectiveSource);
-    if (/^https?:\/\/\S+$/i.test(unwrappedForUrl)) {
-      directLabelUrl = this.normalizeUrlPreferringRetrieved(
-        unwrappedForUrl,
-        normalizedSnippetUrlSet,
-      );
-      if (!directLabelUrl) {
-        this.logger.debug(`Dropping ${side} citation with invalid direct URL "${item.source}"`);
-        return null;
-      }
-      citationUrlSet.add(directLabelUrl);
-    } else {
-      const spans = scanUrlSpans(effectiveSource);
-      if (spans.length > 0) {
-        const chunks: string[] = [];
-        let cursor = 0;
-        const embeddedUrls: string[] = [];
-        for (const span of spans) {
-          chunks.push(effectiveSource.slice(cursor, span.start));
-          const rawSpanUrl = effectiveSource.slice(span.start, span.end);
-          const normSpanUrl = this.normalizeUrlPreferringRetrieved(
-            rawSpanUrl,
+    if (!isExactSentLabel) {
+      let remainingSource = effectiveSource;
+      const unwrappedForUrl = this.stripUrlCitationWrappers(remainingSource);
+      if (/^https?:\/\/\S+$/i.test(unwrappedForUrl)) {
+        directLabelUrl = this.normalizeUrlPreferringRetrieved(
+          unwrappedForUrl,
+          normalizedSnippetUrlSet,
+        );
+        if (!directLabelUrl) {
+          this.logger.debug(`Dropping ${side} citation with invalid direct URL "${item.source}"`);
+          return null;
+        }
+        citationUrlSet.add(directLabelUrl);
+      } else {
+        // Run URL extraction passes sequentially (never mutually exclusively) so mixed explicit +
+        // protocol-relative + scheme-less destinations cannot mask a conflicting URL.
+        const spans = scanUrlSpans(remainingSource);
+        if (spans.length > 0) {
+          const chunks: string[] = [];
+          let cursor = 0;
+          const embeddedUrls: string[] = [];
+          for (const span of spans) {
+            chunks.push(remainingSource.slice(cursor, span.start));
+            const rawSpanUrl = remainingSource.slice(span.start, span.end);
+            const normSpanUrl = this.normalizeUrlPreferringRetrieved(
+              rawSpanUrl,
+              normalizedSnippetUrlSet,
+            );
+            if (!normSpanUrl) {
+              this.logger.debug(
+                `Dropping ${side} citation with invalid embedded URL "${rawSpanUrl}" in "${item.source}"`,
+              );
+              return null;
+            }
+            citationUrlSet.add(normSpanUrl);
+            embeddedUrls.push(normSpanUrl);
+            chunks.push(' ');
+            cursor = span.end;
+          }
+          chunks.push(remainingSource.slice(cursor));
+          remainingSource = chunks.join('').replace(/\(\s*\)/g, ' ').replace(/\[\s*\]/g, ' ').trim();
+          if (!this.cleanSourceLabel(remainingSource) && embeddedUrls.length === 1) {
+            directLabelUrl = embeddedUrls[0]!;
+          }
+        }
+        if (MALFORMED_HTTP_SCHEME_RE.test(remainingSource) || /https?:\/\//i.test(remainingSource)) {
+          this.logger.debug(`Dropping ${side} citation with malformed URL "${item.source}"`);
+          return null;
+        }
+        if (NON_HTTP_SCHEME_RE.test(remainingSource)) {
+          this.logger.debug(`Dropping ${side} citation with non-HTTP URL scheme "${item.source}"`);
+          return null;
+        }
+
+        const prMatches: Array<{ start: number; end: number; raw: string; norm: string }> = [];
+        PROTOCOL_RELATIVE_URL_RE.lastIndex = 0;
+        let prMatch: RegExpExecArray | null;
+        while ((prMatch = PROTOCOL_RELATIVE_URL_RE.exec(remainingSource)) !== null) {
+          const rawPr = prMatch[1]!;
+          const normPr = this.normalizeUrlPreferringRetrieved(
+            `https://${rawPr}`,
             normalizedSnippetUrlSet,
           );
-          if (!normSpanUrl) {
+          if (!normPr) {
             this.logger.debug(
-              `Dropping ${side} citation with invalid embedded URL "${rawSpanUrl}" in "${item.source}"`,
+              `Dropping ${side} citation with invalid protocol-relative URL "//${rawPr}" in "${item.source}"`,
             );
             return null;
           }
-          citationUrlSet.add(normSpanUrl);
-          embeddedUrls.push(normSpanUrl);
-          chunks.push(' ');
-          cursor = span.end;
+          prMatches.push({
+            start: prMatch.index,
+            end: prMatch.index + prMatch[0].length,
+            raw: rawPr,
+            norm: normPr,
+          });
+          citationUrlSet.add(normPr);
         }
-        chunks.push(effectiveSource.slice(cursor));
-        const stripped = this.cleanSourceLabel(chunks.join(''));
-        if (!stripped && embeddedUrls.length === 1) {
-          directLabelUrl = embeddedUrls[0]!;
-        } else {
-          effectiveSource = chunks.join('').replace(/\(\s*\)/g, ' ').replace(/\[\s*\]/g, ' ').trim();
+        if (prMatches.length > 0) {
+          const chunks: string[] = [];
+          let cursor = 0;
+          for (const m of prMatches) {
+            chunks.push(remainingSource.slice(cursor, m.start));
+            chunks.push(' ');
+            cursor = m.end;
+          }
+          chunks.push(remainingSource.slice(cursor));
+          remainingSource = chunks.join('').replace(/\(\s*\)/g, ' ').replace(/\[\s*\]/g, ' ').trim();
+          if (
+            prMatches.length === 1 &&
+            !this.cleanSourceLabel(remainingSource) &&
+            citationUrlSet.size === 1
+          ) {
+            directLabelUrl = prMatches[0]!.norm;
+          }
         }
-      } else if (/https?:\/\//i.test(effectiveSource)) {
-        this.logger.debug(`Dropping ${side} citation with malformed URL "${item.source}"`);
-        return null;
-      } else {
+
         const schemelessMatches: Array<{ start: number; end: number; raw: string; norm: string }> = [];
         SCHEMELESS_URL_TOKEN_RE.lastIndex = 0;
         let smMatch: RegExpExecArray | null;
-        while ((smMatch = SCHEMELESS_URL_TOKEN_RE.exec(effectiveSource)) !== null) {
+        while ((smMatch = SCHEMELESS_URL_TOKEN_RE.exec(remainingSource)) !== null) {
           const rawTok = smMatch[1]!;
-          if (sentIdentifierSet.has(rawTok.toLowerCase())) continue;
-          if (/^\d{1,3}(?:\.\d{1,3}){3}\//.test(rawTok)) continue;
+          const rawTokLower = rawTok.toLowerCase();
+          if (
+            parsedSnippets.some((ps) => ps.full.includes(rawTokLower)) ||
+            /^\d{1,3}(?:\.\d{1,3}){3}\//.test(rawTok)
+          ) {
+            continue;
+          }
           const normTok = this.normalizeUrlPreferringRetrieved(
             `https://${rawTok}`,
             normalizedSnippetUrlSet,
@@ -2064,14 +2346,15 @@ Rules:
             const chunks: string[] = [];
             let cursor = 0;
             for (const m of schemelessMatches) {
-              chunks.push(effectiveSource.slice(cursor, m.start));
+              chunks.push(remainingSource.slice(cursor, m.start));
               chunks.push(' ');
               cursor = m.end;
             }
-            chunks.push(effectiveSource.slice(cursor));
-            effectiveSource = chunks.join('').replace(/\(\s*\)/g, ' ').replace(/\[\s*\]/g, ' ').trim();
+            chunks.push(remainingSource.slice(cursor));
+            remainingSource = chunks.join('').replace(/\(\s*\)/g, ' ').replace(/\[\s*\]/g, ' ').trim();
           }
         }
+        effectiveSource = remainingSource;
       }
     }
 
@@ -2083,7 +2366,7 @@ Rules:
     }
     const citationUrl = citationUrlSet.size === 1 ? [...citationUrlSet][0]! : null;
 
-    // Build all candidate excerpt matches upfront so every attribution branch compares against competing evidence.
+    // Build all candidate excerpt matches upfront; non-verbatim matches must also preserve all factual tokens.
     const matches: Array<{
       index: number;
       snippet: RetrievedSnippet;
@@ -2102,7 +2385,12 @@ Rules:
         }
         overlap = shared / excerptTokens.size;
       }
-      if (verbatim || (excerptTokens.size > 0 && overlap >= GROUNDING_OVERLAP_THRESHOLD)) {
+      if (
+        verbatim ||
+        (excerptTokens.size > 0 &&
+          overlap >= GROUNDING_OVERLAP_THRESHOLD &&
+          this.factualTokensMatch(item.excerpt, snippet.text))
+      ) {
         matches.push({ index: i, snippet, verbatim, overlap });
       }
     }
@@ -2144,27 +2432,19 @@ Rules:
 
     // Direct URL citations match exact snippet URLs directly (checked against all competing matches).
     if (directLabelUrl) {
-      const citedHost = new URL(directLabelUrl).hostname.toLowerCase();
       const exactUrlIndices = new Set<number>();
-      let sameHostExists = false;
       for (let i = 0; i < normalizedSnippetUrls.length; i++) {
-        const normUrl = normalizedSnippetUrls[i];
-        if (!normUrl) continue;
-        if (normUrl === directLabelUrl) {
+        if (normalizedSnippetUrls[i] === directLabelUrl) {
           exactUrlIndices.add(i);
-        } else if (new URL(normUrl).hostname.toLowerCase() === citedHost) {
-          sameHostExists = true;
         }
       }
       if (exactUrlIndices.size > 0) {
         return this.evaluateAttributedPool(matches, exactUrlIndices, side, item.source, 'retrieved URL');
       }
-      if (sameHostExists) {
-        this.logger.debug(
-          `Dropping misattributed ${side} URL citation "${item.source}": URL not present among retrieved snippets for ${citedHost}`,
-        );
-        return null;
-      }
+      this.logger.debug(
+        `Dropping misattributed ${side} URL citation "${item.source}": URL not present among retrieved snippets`,
+      );
+      return null;
     }
 
     const decodedCitationUrlInfo = citationUrl
@@ -2221,11 +2501,12 @@ Rules:
       }
       const cHost = decodedCitationUrlInfo.host;
       if (ps.identifier !== null && /^[a-z0-9-]+(?:\.[a-z0-9-]+)+$/.test(ps.identifier)) {
-        return cHost === ps.identifier || cHost.endsWith(`.${ps.identifier}`);
+        const idHost = ps.identifier.replace(/^www\./, '');
+        return cHost === idHost || cHost.endsWith(`.${idHost}`);
       }
-      const provNorm = `${ps.provider}${ps.identifier ?? ''}`.toLowerCase().replace(/[^a-z0-9]+/g, '');
-      const hostLabels = cHost.split('.').filter((l) => l.length >= 4 && l !== 'www');
-      return hostLabels.some((lbl) => provNorm.includes(lbl));
+      const allowedEntry = KNOWN_PROVIDER_DOMAINS.find((entry) => entry.match.test(ps.provider));
+      if (!allowedEntry) return false;
+      return allowedEntry.domains.some((dom) => cHost === dom || cHost.endsWith(`.${dom}`));
     };
 
     const cited = this.parseCitedSource(
@@ -2246,26 +2527,100 @@ Rules:
         return true;
       }
       const expectedIso = ps.identifier.toLowerCase();
-      for (const groupMatch of cited.full.matchAll(/\(([^()]+)\)|\[([^\[\]]+)\]/g)) {
+      const sourceForGroups = effectiveSource;
+      const verifiedGroupMasked = sourceForGroups.replace(
+        /\(([^()]+)\)|\[([^\[\]]+)\]/g,
+        (fullGroup, g1: string | undefined, g2: string | undefined) => {
+          const inner = this.unwrapIdentifierBrackets((g1 ?? g2 ?? '').trim());
+          if (!inner) return ' ';
+          const innerLower = inner.toLowerCase();
+          const wholeCandidates = resolveCountryIso2Candidates(inner, {
+            allowTwoLetterCode: true,
+            allowThreeLetterCode: true,
+            includeDemonyms: true,
+          });
+          if (wholeCandidates) {
+            return wholeCandidates.has(expectedIso) ? ' ' : fullGroup;
+          }
+          if (GENERIC_PROVIDER_SUFFIXES.has(innerLower)) {
+            return ' ';
+          }
+          return fullGroup;
+        },
+      );
+
+      for (const groupMatch of verifiedGroupMasked.matchAll(/\(([^()]+)\)|\[([^\[\]]+)\]/g)) {
         const inner = this.unwrapIdentifierBrackets((groupMatch[1] ?? groupMatch[2] ?? '').trim());
         if (!inner) continue;
-        const innerIso = resolveCountryIso2(inner, { allowTwoLetterCode: true });
-        if (innerIso && innerIso !== expectedIso) return false;
-        if (
-          !innerIso &&
-          /^[a-z]{2}$/i.test(inner) &&
-          inner.toLowerCase() !== expectedIso &&
-          !GENERIC_PROVIDER_SUFFIXES.has(inner)
-        ) {
-          return false;
+        const innerLower = inner.toLowerCase();
+        const wholeCandidates = resolveCountryIso2Candidates(inner, {
+          allowTwoLetterCode: true,
+          allowThreeLetterCode: true,
+          includeDemonyms: true,
+        });
+        if (wholeCandidates) {
+          if (!wholeCandidates.has(expectedIso)) return false;
+          continue;
+        }
+        if (GENERIC_PROVIDER_SUFFIXES.has(innerLower)) continue;
+
+        for (const part of inner.split(/[,;:/|]|\bvs\.?\b|\band\b/i)) {
+          const partTrim = part.trim();
+          if (!partTrim) continue;
+          const partCandidates = resolveCountryIso2Candidates(partTrim, {
+            allowTwoLetterCode: true,
+            allowThreeLetterCode: true,
+            includeDemonyms: true,
+          });
+          if (partCandidates && !partCandidates.has(expectedIso)) return false;
+        }
+        for (const codeMatch of inner.matchAll(/\b([A-Z]{2,3})\b/g)) {
+          const code = codeMatch[1]!;
+          if (ENGLISH_UPPER_STOP_WORDS.has(code)) continue;
+          const codeCandidates = resolveCountryIso2Candidates(code, {
+            allowTwoLetterCode: true,
+            allowThreeLetterCode: true,
+          });
+          if (codeCandidates && !codeCandidates.has(expectedIso)) return false;
+        }
+        for (const word of innerLower.match(/[a-z]+/g) ?? []) {
+          if (resolveCountryIso2(word)) continue;
+          const wordCandidates = resolveCountryIso2Candidates(word, { includeDemonyms: true });
+          if (wordCandidates && !wordCandidates.has(expectedIso)) return false;
+        }
+        for (const iso of extractMentionedCountryIso2(inner)) {
+          if (iso !== expectedIso) return false;
         }
       }
-      let remainder = cited.full;
-      if (remainder.startsWith(ps.provider)) {
-        remainder = remainder.slice(ps.provider.length);
-      }
+
+      let remainder = verifiedGroupMasked;
+      const provPrefixRe = new RegExp(
+        `^\\s*${ps.provider.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}`,
+        'i',
+      );
+      remainder = remainder.replace(provPrefixRe, '');
+      // Strip matched full country names for expectedIso before single-word checks so e.g. "South Korea"
+      // for KR does not fail on standalone "Korea".
       for (const iso of extractMentionedCountryIso2(remainder)) {
         if (iso !== expectedIso) return false;
+      }
+      for (const codeMatch of remainder.matchAll(/\b([A-Z]{2,3})\b/g)) {
+        const code = codeMatch[1]!;
+        const before = remainder.slice(0, codeMatch.index ?? 0);
+        const isExplicitContext =
+          remainder.trim() === code || /(?:for|in|:|-|,|\()\s*$/i.test(before);
+        if (ENGLISH_UPPER_STOP_WORDS.has(code) && !isExplicitContext) continue;
+        if (code.length === 2 && !isExplicitContext && !/[a-z]/.test(remainder)) continue;
+        const codeCandidates = resolveCountryIso2Candidates(code, {
+          allowTwoLetterCode: true,
+          allowThreeLetterCode: true,
+        });
+        if (codeCandidates && !codeCandidates.has(expectedIso)) return false;
+      }
+      for (const word of remainder.toLowerCase().match(/[a-z]+/g) ?? []) {
+        if (resolveCountryIso2(word)) continue;
+        const wordCandidates = resolveCountryIso2Candidates(word, { includeDemonyms: true });
+        if (wordCandidates && !wordCandidates.has(expectedIso)) return false;
       }
       return true;
     };
@@ -2344,16 +2699,14 @@ Rules:
         ) {
           const note = cited.identifier.slice(ps.identifier.length + 2, -1);
           if (this.isCountryAwareProvider(ps.provider) && /^[a-z]{2}$/i.test(ps.identifier)) {
-            const noteIso = resolveCountryIso2(note, { allowTwoLetterCode: true });
-            if (noteIso && noteIso !== ps.identifier.toLowerCase()) {
-              return false;
-            }
-            if (
-              !noteIso &&
-              /^[a-z]{2}$/i.test(note) &&
-              note.toLowerCase() !== ps.identifier.toLowerCase() &&
-              !GENERIC_PROVIDER_SUFFIXES.has(note)
-            ) {
+            const noteCandidates = resolveCountryIso2Candidates(note, {
+              allowTwoLetterCode: true,
+              allowThreeLetterCode: true,
+              includeDemonyms: true,
+            });
+            if (noteCandidates) {
+              if (!noteCandidates.has(ps.identifier.toLowerCase())) return false;
+            } else if (!GENERIC_PROVIDER_SUFFIXES.has(note)) {
               return false;
             }
           }
@@ -2715,35 +3068,36 @@ Rules:
       }
     }
 
-    // Social handles (@username)
-    const handleMatches = claim.match(/@[\w]+/g);
+    // Social handles (@username) — exclude URL userinfo/authority fragments.
+    const handleMatches = claimWithoutUrls.match(/@[\w]+/g);
     if (handleMatches) {
       for (const handle of handleMatches) {
         entities.push({ type: 'handle', value: handle });
       }
     }
 
-    // GitHub-style repo references (org/repo) scanned in O(n) around '/' outside URLs.
+    // GitHub-style repo references (org/repo) scanned in O(n) around '/' outside URLs and IPv6 CIDRs.
+    const claimForRepos = this.stripIpv6CidrSpans(claimWithoutUrls);
     const isRepoChar = (ch: string | undefined): boolean =>
       ch !== undefined && /[a-zA-Z0-9_.-]/.test(ch);
     const isWordChar = (ch: string | undefined): boolean =>
       ch !== undefined && /[a-zA-Z0-9_]/.test(ch);
-    let slashIdx = claimWithoutUrls.indexOf('/');
+    let slashIdx = claimForRepos.indexOf('/');
     while (slashIdx !== -1) {
       let leftStart = slashIdx;
-      while (leftStart > 0 && isRepoChar(claimWithoutUrls[leftStart - 1])) leftStart--;
-      while (leftStart < slashIdx && !isWordChar(claimWithoutUrls[leftStart])) leftStart++;
+      while (leftStart > 0 && isRepoChar(claimForRepos[leftStart - 1])) leftStart--;
+      while (leftStart < slashIdx && !isWordChar(claimForRepos[leftStart])) leftStart++;
       let rightEnd = slashIdx + 1;
-      while (rightEnd < claimWithoutUrls.length && isRepoChar(claimWithoutUrls[rightEnd])) rightEnd++;
-      while (rightEnd > slashIdx + 1 && !isWordChar(claimWithoutUrls[rightEnd - 1])) rightEnd--;
+      while (rightEnd < claimForRepos.length && isRepoChar(claimForRepos[rightEnd])) rightEnd++;
+      while (rightEnd > slashIdx + 1 && !isWordChar(claimForRepos[rightEnd - 1])) rightEnd--;
       if (leftStart < slashIdx && rightEnd > slashIdx + 1) {
-        const left = claimWithoutUrls.slice(leftStart, slashIdx);
-        const right = claimWithoutUrls.slice(slashIdx + 1, rightEnd);
+        const left = claimForRepos.slice(leftStart, slashIdx);
+        const right = claimForRepos.slice(slashIdx + 1, rightEnd);
         if (this.isPlausibleRepoSlug(left, right)) {
           entities.push({ type: 'repo', value: `${left}/${right}` });
         }
       }
-      slashIdx = claimWithoutUrls.indexOf('/', slashIdx + 1);
+      slashIdx = claimForRepos.indexOf('/', slashIdx + 1);
     }
 
     return entities;

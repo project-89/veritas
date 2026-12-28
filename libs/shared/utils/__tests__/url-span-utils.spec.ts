@@ -1,7 +1,9 @@
 import {
   CANONICAL_ISO_COUNTRY_NAMES,
+  ISO3_TO_ISO2,
   extractMentionedCountryIso2,
   resolveCountryIso2,
+  resolveCountryIso2Candidates,
   safeDecodePercent,
   scanUrlSpans,
   stripUrlSpans,
@@ -51,6 +53,19 @@ describe('url-span-utils and country-codes', () => {
       expect(stripUrlSpans('https://example.com/api?filter[a]=1&q={id}')).toBe(' ');
       expect(stripUrlSpans('[https://example.com/a]')).toBe('[ ]');
       expect(stripUrlSpans('{https://example.com/a}')).toBe('{ }');
+      // Trailing emojis/symbols stop bare-host URLs cleanly while symbol IDNs keep working (Claude P2-4).
+      for (const [input, expected] of [
+        ['https://example.com\u{1F6A8}', ['https://example.com']],
+        ['https://1.1.1.1\u{1F6A8}', ['https://1.1.1.1']],
+        ['https://example.com\u2705Iran outage', ['https://example.com']],
+        ['https://reuters.com\u{1F449}https://site.net', ['https://reuters.com', 'https://site.net']],
+        ['https://\u2603.net/$IT', ['https://\u2603.net/$IT']],
+        ["https://example.org/O'Reilly/Iran/$IT", ["https://example.org/O'Reilly/Iran/$IT"]],
+        ["'https://example.org/path'", ['https://example.org/path']],
+        ["'https://example.org/path'$BTC", ['https://example.org/path']],
+      ] as const) {
+        expect(scanUrlSpans(input).map((s) => input.slice(s.start, s.end))).toEqual(expected);
+      }
     });
   });
 
@@ -114,6 +129,22 @@ describe('url-span-utils and country-codes', () => {
       expect(extractMentionedCountryIso2('Trinidad & Tobago')).toEqual(['tt']);
       expect(extractMentionedCountryIso2('State of Georgia')).toEqual([]);
       expect(extractMentionedCountryIso2('South America')).toEqual([]);
+      expect(extractMentionedCountryIso2('Korea')).toEqual([]);
+      expect(extractMentionedCountryIso2('America')).toEqual([]);
+      expect(extractMentionedCountryIso2('DPRK')).toEqual(['kp']);
+      expect(extractMentionedCountryIso2('Main St. Martin Luther King')).toEqual([]);
+      expect(extractMentionedCountryIso2('New Britain, Connecticut outage')).toEqual([]);
+
+      // Alpha-3 round-trip and candidate-set resolution (Codex P1-4, Claude P2-3).
+      for (const [iso3, iso2] of Object.entries(ISO3_TO_ISO2)) {
+        expect(resolveCountryIso2(iso3, { allowThreeLetterCode: true })).toBe(iso2.toLowerCase());
+      }
+      expect(resolveCountryIso2('IRQ', { allowThreeLetterCode: true })).toBe('iq');
+      expect([...(resolveCountryIso2Candidates('Korea') ?? [])].sort()).toEqual(['kp', 'kr']);
+      expect([...(resolveCountryIso2Candidates('Congo') ?? [])].sort()).toEqual(['cd', 'cg']);
+      expect([...(resolveCountryIso2Candidates('Iraqi', { includeDemonyms: true }) ?? [])]).toEqual(['iq']);
+      expect(resolveCountryIso2('Hong Kong SAR China')).toBe('hk');
+      expect(resolveCountryIso2('Macao SAR China')).toBe('mo');
     });
   });
 });

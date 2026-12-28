@@ -335,7 +335,7 @@ export interface InfraPivotAdapterOptions {
 }
 
 interface PivotOutcome {
-  evidence: EvidenceSource | null;
+  evidence: EvidenceSource[];
   degraded: boolean;
   error: string | null;
   isCooldown?: boolean;
@@ -408,8 +408,8 @@ export class InfraPivotEvidenceAdapter implements EvidenceAdapter {
             lastErrorIsCooldown = Boolean(res.isCooldown);
           }
         }
-        if (res.evidence) {
-          out.push(res.evidence);
+        if (res.evidence.length > 0) {
+          out.push(...res.evidence);
         }
       } catch (err) {
         if (!isAbortError(err)) {
@@ -518,57 +518,78 @@ export class InfraPivotEvidenceAdapter implements EvidenceAdapter {
     }
 
     if (!crtSummary && !rdapSummary) {
-      return { evidence: null, degraded: degradedMode, error, isCooldown };
+      return { evidence: [], degraded: degradedMode, error, isCooldown };
     }
 
-    const refUrl = rdapSummary?.selfUrl ?? `https://crt.sh/?q=${encodeURIComponent(domain)}`;
-    const excerptParts: string[] = [];
+    const evidence: EvidenceSource[] = [];
     if (rdapSummary) {
-      excerptParts.push(
-        `RDAP ${registrableDomain}: registrar/org=${rdapSummary.registrarOrOrg ?? 'unknown'}` +
-          (rdapSummary.registeredAt ? `, registered=${rdapSummary.registeredAt.slice(0, 10)}` : '') +
-          (rdapSummary.expiresAt ? `, expires=${rdapSummary.expiresAt.slice(0, 10)}` : ''),
-      );
-    }
-    if (crtSummary) {
-      excerptParts.push(
-        `crt.sh CT logs: ${crtSummary.certificateCount} active certs, ${crtSummary.uniqueHostnameCount} unique hostnames`,
-      );
-    }
-    if (excerptParts.length === 0) {
-      return { evidence: null, degraded: degradedMode, error, isCooldown };
-    }
-
-    const provenance: TelemetryProvenance = {
-      sourceTier: 'tier-1',
-      observationType: 'registry',
-      observedAt: resolveObservedAt(rdapSummary?.lastChangedAt, retrievedAt),
-      ingestedAt: retrievedAt,
-      rawRef: refUrl,
-      degradedMode,
-      privacyScope: 'shareable',
-    };
-
-    return {
-      evidence: {
-        source: `Infra Pivot (Domain): ${domain}`,
+      const rdapRefUrl = rdapSummary.selfUrl ?? rdapUrl;
+      const rdapProvenance: TelemetryProvenance = {
+        sourceTier: 'tier-1',
+        observationType: 'registry',
+        observedAt: resolveObservedAt(rdapSummary.lastChangedAt, retrievedAt),
+        ingestedAt: retrievedAt,
+        rawRef: rdapRefUrl,
+        degradedMode,
+        privacyScope: 'shareable',
+      };
+      evidence.push({
+        source: `Infra Pivot (RDAP Domain): ${domain}`,
         sourceType: 'network',
         credibilityScore: 0.88,
-        url: refUrl,
+        url: rdapRefUrl,
         data: {
           domain,
           registrableDomain,
-          crtsh: crtSummary,
+          provider: 'rdap',
           rdap: rdapSummary,
-          rdapNotFound,
-          provenance,
+          rdapNotFound: false,
+          provenance: rdapProvenance,
         },
-        excerpt: excerptParts.join('; '),
+        excerpt:
+          `RDAP ${registrableDomain}: registrar/org=${rdapSummary.registrarOrOrg ?? 'unknown'}` +
+          (rdapSummary.registeredAt ? `, registered=${rdapSummary.registeredAt.slice(0, 10)}` : '') +
+          (rdapSummary.expiresAt ? `, expires=${rdapSummary.expiresAt.slice(0, 10)}` : ''),
         relevance: 0.85,
         freshness: 0.9,
         stance: 'neutral',
         retrievedAt,
-      },
+      });
+    }
+    if (crtSummary) {
+      const crtRefUrl = `https://crt.sh/?q=${encodeURIComponent(domain)}`;
+      const crtProvenance: TelemetryProvenance = {
+        sourceTier: 'tier-1',
+        observationType: 'registry',
+        observedAt: retrievedAt,
+        ingestedAt: retrievedAt,
+        rawRef: crtRefUrl,
+        degradedMode,
+        privacyScope: 'shareable',
+      };
+      evidence.push({
+        source: `Infra Pivot (crt.sh): ${domain}`,
+        sourceType: 'network',
+        credibilityScore: 0.88,
+        url: crtRefUrl,
+        data: {
+          domain,
+          registrableDomain,
+          provider: 'crtsh',
+          crtsh: crtSummary,
+          rdapNotFound,
+          provenance: crtProvenance,
+        },
+        excerpt: `crt.sh CT logs: ${crtSummary.certificateCount} active certs, ${crtSummary.uniqueHostnameCount} unique hostnames`,
+        relevance: 0.85,
+        freshness: 0.9,
+        stance: 'neutral',
+        retrievedAt,
+      });
+    }
+
+    return {
+      evidence,
       degraded: degradedMode,
       error,
       isCooldown,
@@ -644,56 +665,76 @@ export class InfraPivotEvidenceAdapter implements EvidenceAdapter {
     }
 
     if (!ripeData && !rdapSummary) {
-      return { evidence: null, degraded: degradedMode, error, isCooldown };
+      return { evidence: [], degraded: degradedMode, error, isCooldown };
     }
 
-    const refUrl = rdapSummary?.selfUrl ?? `https://stat.ripe.net/${encodeURIComponent(ip)}`;
-    const excerptParts: string[] = [];
+    const evidence: EvidenceSource[] = [];
     if (ripeData) {
-      excerptParts.push(
-        `RIPEstat: prefix ${ripePrefix ?? 'unknown'}, ASNs ${ripeAsns.length > 0 ? ripeAsns.map((a) => `AS${a}`).join(', ') : 'none'}`,
-      );
-    }
-    if (rdapSummary) {
-      excerptParts.push(
-        `RDAP: ${rdapSummary.name ?? rdapSummary.handle ?? ip}` +
-          (rdapSummary.country ? ` (${rdapSummary.country})` : '') +
-          (rdapSummary.range ? ` [${rdapSummary.range}]` : ''),
-      );
-    }
-    if (excerptParts.length === 0) {
-      return { evidence: null, degraded: degradedMode, error, isCooldown };
-    }
-
-    const provenance: TelemetryProvenance = {
-      sourceTier: 'tier-1',
-      observationType: 'registry',
-      observedAt: resolveObservedAt(rdapSummary?.lastChangedAt, retrievedAt),
-      ingestedAt: retrievedAt,
-      rawRef: refUrl,
-      degradedMode,
-      privacyScope: 'shareable',
-    };
-
-    return {
-      evidence: {
-        source: `Infra Pivot (IP): ${ip}`,
+      const ripeRefUrl = `https://stat.ripe.net/${encodeURIComponent(ip)}`;
+      const ripeProvenance: TelemetryProvenance = {
+        sourceTier: 'tier-1',
+        observationType: 'registry',
+        observedAt: retrievedAt,
+        ingestedAt: retrievedAt,
+        rawRef: ripeRefUrl,
+        degradedMode,
+        privacyScope: 'shareable',
+      };
+      evidence.push({
+        source: `Infra Pivot (RIPEstat IP): ${ip}`,
         sourceType: 'network',
         credibilityScore: 0.9,
-        url: refUrl,
+        url: ripeRefUrl,
         data: {
           ip,
-          ripestat: ripeData ?? null,
-          rdap: rdapSummary,
+          provider: 'ripestat',
+          ripestat: ripeData,
           rdapNotFound,
-          provenance,
+          provenance: ripeProvenance,
         },
-        excerpt: excerptParts.join('; '),
+        excerpt: `RIPEstat: prefix ${ripePrefix ?? 'unknown'}, ASNs ${ripeAsns.length > 0 ? ripeAsns.map((a) => `AS${a}`).join(', ') : 'none'}`,
         relevance: 0.87,
         freshness: 0.92,
         stance: 'neutral',
         retrievedAt,
-      },
+      });
+    }
+    if (rdapSummary) {
+      const rdapRefUrl = rdapSummary.selfUrl ?? rdapUrl;
+      const rdapProvenance: TelemetryProvenance = {
+        sourceTier: 'tier-1',
+        observationType: 'registry',
+        observedAt: resolveObservedAt(rdapSummary.lastChangedAt, retrievedAt),
+        ingestedAt: retrievedAt,
+        rawRef: rdapRefUrl,
+        degradedMode,
+        privacyScope: 'shareable',
+      };
+      evidence.push({
+        source: `Infra Pivot (RDAP IP): ${ip}`,
+        sourceType: 'network',
+        credibilityScore: 0.9,
+        url: rdapRefUrl,
+        data: {
+          ip,
+          provider: 'rdap',
+          rdap: rdapSummary,
+          rdapNotFound: false,
+          provenance: rdapProvenance,
+        },
+        excerpt:
+          `RDAP: ${rdapSummary.name ?? rdapSummary.handle ?? ip}` +
+          (rdapSummary.country ? ` (${rdapSummary.country})` : '') +
+          (rdapSummary.range ? ` [${rdapSummary.range}]` : ''),
+        relevance: 0.87,
+        freshness: 0.92,
+        stance: 'neutral',
+        retrievedAt,
+      });
+    }
+
+    return {
+      evidence,
       degraded: degradedMode,
       error,
       isCooldown,
@@ -764,55 +805,75 @@ export class InfraPivotEvidenceAdapter implements EvidenceAdapter {
     }
 
     if (!ripeData && !rdapSummary) {
-      return { evidence: null, degraded: degradedMode, error, isCooldown };
+      return { evidence: [], degraded: degradedMode, error, isCooldown };
     }
 
-    const refUrl = rdapSummary?.selfUrl ?? `https://stat.ripe.net/AS${asn}`;
-    const excerptParts: string[] = [];
+    const evidence: EvidenceSource[] = [];
     if (ripeData) {
-      excerptParts.push(
-        `RIPEstat: AS${asn} ${ripeHolder ?? 'unassigned/unknown holder'} (announced=${ripeAnnounced ?? 'unknown'})`,
-      );
-    }
-    if (rdapSummary) {
-      excerptParts.push(
-        `RDAP: ${rdapSummary.name ?? rdapSummary.handle ?? `AS${asn}`}` +
-          (rdapSummary.registrarOrOrg ? ` — ${rdapSummary.registrarOrOrg}` : ''),
-      );
-    }
-    if (excerptParts.length === 0) {
-      return { evidence: null, degraded: degradedMode, error, isCooldown };
-    }
-
-    const provenance: TelemetryProvenance = {
-      sourceTier: 'tier-1',
-      observationType: 'registry',
-      observedAt: resolveObservedAt(rdapSummary?.lastChangedAt, retrievedAt),
-      ingestedAt: retrievedAt,
-      rawRef: refUrl,
-      degradedMode,
-      privacyScope: 'shareable',
-    };
-
-    return {
-      evidence: {
-        source: `Infra Pivot (ASN): AS${asn}`,
+      const ripeRefUrl = `https://stat.ripe.net/AS${asn}`;
+      const ripeProvenance: TelemetryProvenance = {
+        sourceTier: 'tier-1',
+        observationType: 'registry',
+        observedAt: retrievedAt,
+        ingestedAt: retrievedAt,
+        rawRef: ripeRefUrl,
+        degradedMode,
+        privacyScope: 'shareable',
+      };
+      evidence.push({
+        source: `Infra Pivot (RIPEstat ASN): AS${asn}`,
         sourceType: 'network',
         credibilityScore: 0.9,
-        url: refUrl,
+        url: ripeRefUrl,
         data: {
           asn: `AS${asn}`,
-          ripestat: ripeData ?? null,
-          rdap: rdapSummary,
+          provider: 'ripestat',
+          ripestat: ripeData,
           rdapNotFound,
-          provenance,
+          provenance: ripeProvenance,
         },
-        excerpt: excerptParts.join('; '),
+        excerpt: `RIPEstat: AS${asn} ${ripeHolder ?? 'unassigned/unknown holder'} (announced=${ripeAnnounced ?? 'unknown'})`,
         relevance: 0.88,
         freshness: 0.92,
         stance: 'neutral',
         retrievedAt,
-      },
+      });
+    }
+    if (rdapSummary) {
+      const rdapRefUrl = rdapSummary.selfUrl ?? rdapUrl;
+      const rdapProvenance: TelemetryProvenance = {
+        sourceTier: 'tier-1',
+        observationType: 'registry',
+        observedAt: resolveObservedAt(rdapSummary.lastChangedAt, retrievedAt),
+        ingestedAt: retrievedAt,
+        rawRef: rdapRefUrl,
+        degradedMode,
+        privacyScope: 'shareable',
+      };
+      evidence.push({
+        source: `Infra Pivot (RDAP ASN): AS${asn}`,
+        sourceType: 'network',
+        credibilityScore: 0.9,
+        url: rdapRefUrl,
+        data: {
+          asn: `AS${asn}`,
+          provider: 'rdap',
+          rdap: rdapSummary,
+          rdapNotFound: false,
+          provenance: rdapProvenance,
+        },
+        excerpt:
+          `RDAP: ${rdapSummary.name ?? rdapSummary.handle ?? `AS${asn}`}` +
+          (rdapSummary.registrarOrOrg ? ` — ${rdapSummary.registrarOrOrg}` : ''),
+        relevance: 0.88,
+        freshness: 0.92,
+        stance: 'neutral',
+        retrievedAt,
+      });
+    }
+
+    return {
+      evidence,
       degraded: degradedMode,
       error,
       isCooldown,

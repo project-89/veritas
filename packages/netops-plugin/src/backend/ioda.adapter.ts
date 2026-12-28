@@ -167,15 +167,24 @@ function computeMagnitude(level: 'warning' | 'critical', dropPct: number | null)
   return Math.min(0.98, Math.round((base + ((dropPct - 30) / 70) * 0.12) * 100) / 100);
 }
 
+const MAX_VALID_EPOCH_SECONDS = 8_640_000_000_000;
+
+function isValidEpochSeconds(raw: unknown): raw is number {
+  return (
+    typeof raw === 'number' &&
+    Number.isFinite(raw) &&
+    raw > 0 &&
+    raw <= MAX_VALID_EPOCH_SECONDS &&
+    !Number.isNaN(new Date(raw * 1000).getTime())
+  );
+}
+
 export function selectActiveIodaAlerts(alerts: ReadonlyArray<IodaAlert>): IodaAlert[] {
   const latestByKey = new Map<string, IodaAlert>();
   for (const alert of alerts) {
     if (!alert || typeof alert !== 'object' || !alert.entity) continue;
-    const timeSec =
-      typeof alert.time === 'number' && Number.isFinite(alert.time) && alert.time > 0
-        ? alert.time
-        : null;
-    if (timeSec === null) continue;
+    if (!isValidEpochSeconds(alert.time)) continue;
+    const timeSec = alert.time;
     const entityType = String(alert.entity.type ?? 'unknown').toLowerCase();
     const entityCode = String(alert.entity.code ?? '').trim();
     const datasource =
@@ -226,7 +235,8 @@ export function mapIodaAlertsWithStats(
       continue;
     }
 
-    const timeSec = alert.time!;
+    const timeSec = alert.time;
+    if (!isValidEpochSeconds(timeSec)) continue;
     const observedAt = new Date(timeSec * 1000).toISOString();
     const dropPct = computeDropPct(alert.value, alert.historyValue);
     const magnitude = computeMagnitude(level, dropPct);

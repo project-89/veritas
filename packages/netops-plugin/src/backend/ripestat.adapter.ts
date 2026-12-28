@@ -125,27 +125,37 @@ export function analyzeCountryRoutingHealth(
   const centroid = resolveCountryCentroid(countryCode);
   if (!centroid) return null;
 
-  const valid = stats.filter(
-    (s) =>
-      s &&
-      typeof s === 'object' &&
-      typeof s.v4_prefixes_ris === 'number' &&
-      Number.isFinite(s.v4_prefixes_ris) &&
-      s.v4_prefixes_ris >= 0 &&
-      typeof s.asns_ris === 'number' &&
-      Number.isFinite(s.asns_ris) &&
-      s.asns_ris >= 0 &&
-      resolveStatTimestamp(s) !== null,
-  );
-  if (valid.length < 2) return null;
+  const dedupedByMs = new Map<number, { entry: RipeStatCountryStatEntry; observedMs: number; observedAt: string }>();
+  for (const s of stats) {
+    if (
+      !s ||
+      typeof s !== 'object' ||
+      typeof s.v4_prefixes_ris !== 'number' ||
+      !Number.isFinite(s.v4_prefixes_ris) ||
+      s.v4_prefixes_ris < 0 ||
+      typeof s.asns_ris !== 'number' ||
+      !Number.isFinite(s.asns_ris) ||
+      s.asns_ris < 0
+    ) {
+      continue;
+    }
+    const observedAt = resolveStatTimestamp(s);
+    if (!observedAt) continue;
+    const observedMs = Date.parse(observedAt);
+    if (!Number.isFinite(observedMs)) continue;
+    // Deduplicate duplicate timestamps deterministically by keeping the last observation in input order.
+    dedupedByMs.set(observedMs, { entry: s, observedMs, observedAt });
+  }
+  const ordered = [...dedupedByMs.values()].sort((a, b) => a.observedMs - b.observedMs);
+  if (ordered.length < 2) return null;
 
-  const latest = valid[valid.length - 1]!;
-  const latestObservedAt = resolveStatTimestamp(latest);
-  if (!latestObservedAt) return null;
+  const latestItem = ordered[ordered.length - 1]!;
+  const latest = latestItem.entry;
+  const latestObservedAt = latestItem.observedAt;
 
-  const baselineSlice = valid.length >= 4 ? valid.slice(0, -1) : valid;
-  const baselineV4Prefixes = median(baselineSlice.map((s) => s.v4_prefixes_ris!));
-  const baselineAsns = median(baselineSlice.map((s) => s.asns_ris!));
+  const baselineSlice = ordered.length >= 4 ? ordered.slice(0, -1) : ordered;
+  const baselineV4Prefixes = median(baselineSlice.map((item) => item.entry.v4_prefixes_ris!));
+  const baselineAsns = median(baselineSlice.map((item) => item.entry.asns_ris!));
 
   const latestV4Prefixes = latest.v4_prefixes_ris!;
   const latestAsns = latest.asns_ris!;
@@ -155,7 +165,7 @@ export function analyzeCountryRoutingHealth(
   return {
     countryCode: centroid.code,
     countryName: centroid.name,
-    sampleCount: valid.length,
+    sampleCount: ordered.length,
     latestObservedAt,
     latestV4Prefixes,
     baselineV4Prefixes,

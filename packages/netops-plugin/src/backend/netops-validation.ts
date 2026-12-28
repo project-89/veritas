@@ -14,22 +14,57 @@ const DOMAIN_LABEL_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
 const IPV4_RE = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/;
 const ASN_EXPLICIT_RE = /(?<![A-Za-z0-9])(?:[Aa][Ss][Nn][\s:#-]*|[Aa][Ss](?=\d)|AS-)(\d{1,10})\b/g;
 const ASN_SPACED_RE = /(?<![A-Za-z0-9])AS\s+(\d{1,10})\b/g;
-const HAS_ROUTING_TERM_RE =
-  /\b(?:bgp|autonomous\s+system|rpki|peering|ripestat|rdap|route\s+leak|prefix(?:es)?|hijack)\b/i;
+const ASN_FALSE_AFTER_QUANTITY_RE =
+  /^\s*(?:%|percent\b|million\b|billion\b|thousand\b|hundred\b|k\b|m\b|people\b|users\b|customers\b|citizens\b|subscribers\b|residents\b|victims\b|dead\b|died\b|killed\b|injured\b|hurt\b|arrested\b|homes\b|flights\b|sites\b|countries\b|states\b|cities\b|companies\b|firms\b|banks\b|stocks\b|workers\b|troops\b|soldiers\b|ships\b|planes\b|vessels\b|protesters\b|voters\b|members\b|delegates\b|nations\b|officials\b|hours\b|days\b|weeks\b|months\b|years\b|minutes\b|seconds\b|points\b|shares\b|tons\b|miles\b|km\b|gb\b|tb\b|mb\b)/i;
+const ASN_FALSE_AFTER_YEAR_CLAUSE_RE =
+  /^\s*(?:ends?|begins?|starts?|approaches?|nears?|closes?|draws?|comes?|wraps?|opens?|looms?|rolls?|hits?|marks?|saw|sees?|brought|brings?|data\b|elections?\b|budget\b|season\b|report\b)/i;
+const ASN_TRUE_BEFORE_CUE_RE =
+  /(?:\b(?:ON|BY|OF|FROM|FOR|IN|TO|VIA|AT|WITH|AND|OR|PEER(?:S|ING)?|ROUTES?|PREFIX(?:ES)?|HIJACK(?:ED|ING|S)?|OUTAGE(?:S)?|NETWORK|ISP|ASN|AUTONOMOUS\s+SYSTEM|RIPESTAT|RDAP|BGP|RPKI|TRANSIT)|[:(\[,])\s*$/;
+const ASN_TRUE_AFTER_CUE_RE =
+  /^\s*(?:\([A-Z0-9\s-]{2,24}\)|[)\],;:]|(?:OUTAGE(?:S)?|DOWN|UP|OFFLINE|ONLINE|HIJACK(?:ED|ING|S)?|LEAK(?:ED|ING|S)?|ANNOUNCED|WITHDRAWN|WITHDREW|ROUTING|ROUTES?|PREFIX(?:ES)?|BGP|RPKI|PEERS?|PEERING|LOST|DROPPED|DISRUPTED|BLOCKED|FILTERED|IN\s+[A-Z]{2,}|AND\s+AS\b)\b)/;
 
 function extractAsnsFromText(text: string, asns: Set<string>): void {
   for (const match of text.matchAll(ASN_EXPLICIT_RE)) {
     const asn = normalizeAsn(match[1]);
     if (asn) asns.add(asn);
   }
-  const isAllCapsProse =
-    !/[a-z]/.test(text) && /[A-Z]{2,}/.test(text.replace(ASN_SPACED_RE, ' '));
-  if (isAllCapsProse && !HAS_ROUTING_TERM_RE.test(text)) {
-    return;
-  }
-  for (const match of text.matchAll(ASN_SPACED_RE)) {
-    const asn = normalizeAsn(match[1]);
-    if (asn) asns.add(asn);
+  ASN_SPACED_RE.lastIndex = 0;
+  let m: RegExpExecArray | null;
+  while ((m = ASN_SPACED_RE.exec(text)) !== null) {
+    const digits = m[1];
+    const asn = normalizeAsn(digits);
+    if (!asn) continue;
+    const matchStart = m.index;
+    const matchEnd = matchStart + m[0].length;
+    const afterText = text.slice(matchEnd, matchEnd + 40);
+    if (ASN_FALSE_AFTER_QUANTITY_RE.test(afterText)) continue;
+    const num = Number(digits);
+    if (num >= 1900 && num <= 2100 && ASN_FALSE_AFTER_YEAR_CLAUSE_RE.test(afterText)) {
+      continue;
+    }
+
+    // Isolate the match's local clause so unrelated lowercase text (e.g. " - Reuters" or URL handles)
+    // cannot disable the all-caps headline guard.
+    let clauseStart = matchStart;
+    while (clauseStart > 0 && matchStart - clauseStart < 32 && !/[\n.!?;|\-\u2013\u2014]/.test(text[clauseStart - 1]!)) {
+      clauseStart--;
+    }
+    let clauseEnd = matchEnd;
+    while (clauseEnd < text.length && clauseEnd - matchEnd < 32 && !/[\n.!?;|\-\u2013\u2014]/.test(text[clauseEnd]!)) {
+      clauseEnd++;
+    }
+    const clauseBefore = text.slice(clauseStart, matchStart);
+    const clauseAfter = text.slice(matchEnd, clauseEnd);
+    const clauseWithoutMatch = `${clauseBefore} ${clauseAfter}`;
+    const isAllCapsClause =
+      !/[a-z]/.test(clauseWithoutMatch) && /[A-Z]{2,}/.test(clauseWithoutMatch);
+    if (!isAllCapsClause) {
+      asns.add(asn);
+      continue;
+    }
+    if (ASN_TRUE_BEFORE_CUE_RE.test(clauseBefore) || ASN_TRUE_AFTER_CUE_RE.test(clauseAfter)) {
+      asns.add(asn);
+    }
   }
 }
 const MAX_EXTRACT_CHARS = 65_536;
@@ -736,17 +771,22 @@ export function extractNetOpsTargets(
     }
   }
 
-  let haystack = boundedClaim;
+  // Extract and mask explicit URLs independently on claim vs entity phrases so unrelated entity
+  // text never influences local clause ASN classification for the original claim.
+  const maskedClaim = extractAndMaskUrls(boundedClaim, domains, ips, asns);
+  extractAsnsFromText(maskedClaim, asns);
+  const maskedEntityParts: string[] = [];
+  let combinedLen = boundedClaim.length;
   for (const phrase of entityPhrases) {
-    const sep = haystack.length > 0 ? ' ' : '';
-    if (haystack.length + sep.length + phrase.length > MAX_EXTRACT_CHARS) break;
-    haystack += `${sep}${phrase}`;
+    const sepLen = combinedLen > 0 ? 1 : 0;
+    if (combinedLen + sepLen + phrase.length > MAX_EXTRACT_CHARS) break;
+    combinedLen += sepLen + phrase.length;
+    const maskedPhrase = extractAndMaskUrls(phrase, domains, ips, asns);
+    extractAsnsFromText(maskedPhrase, asns);
+    maskedEntityParts.push(maskedPhrase);
   }
-
-  // Extract and mask explicit URLs in one linear pass without discarding trailing delimiters or adjacent targets.
-  const withoutUrls = extractAndMaskUrls(haystack, domains, ips, asns);
-
-  extractAsnsFromText(withoutUrls, asns);
+  const withoutUrls =
+    maskedEntityParts.length > 0 ? `${maskedClaim} ${maskedEntityParts.join(' ')}` : maskedClaim;
 
   // Extract canonical public IPv6 literals from free text and mask all IPv6 literals (including labels,
   // unmatched brackets, and zone IDs) before IPv4 scanning.
