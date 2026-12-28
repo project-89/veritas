@@ -1665,6 +1665,405 @@ describe('ClaimVerificationService', () => {
       expect(res12s.reasoning).toBe(case12sSentinel);
       expect(res12s.status).toBe('unverified');
       expect(res12s.droppedUngroundedCitations).toBe(1);
+
+      // Case 13 (Claude P1-1): Provider variants with the matching identifier stay accepted; wrong identifiers drop.
+      const variantPairs: Array<{ sent: string; cited: string; excerpt: string; label: string }> = [
+        {
+          label: 'infra-pivot',
+          sent: 'Infra Pivot (Domain): foo-bar.com',
+          cited: 'Infra Pivot: foo-bar.com',
+          excerpt: 'RDAP foo-bar.com: registrar/org=Beta Registrar',
+        },
+        {
+          label: 'github-commits',
+          sent: 'GitHub Commits: a/b',
+          cited: 'GitHub: a/b',
+          excerpt: 'Commit abc123 merged into main.',
+        },
+        {
+          label: 'etherscan-tokens',
+          sent: 'Etherscan Tokens: 0xabc',
+          cited: 'Etherscan: 0xabc',
+          excerpt: 'Token balance verified on-chain.',
+        },
+        {
+          label: 'ripestat-country',
+          sent: 'RIPEstat Country Routing: IR',
+          cited: 'RIPEstat: IR',
+          excerpt: 'Iran RIS routing health within baseline.',
+        },
+      ];
+      for (const vp of variantPairs) {
+        const adapter = {
+          name: `Variant ${vp.label}`,
+          sourceType: 'network' as const,
+          claimDomains: ['network'],
+          canVerify: () => true,
+          fetchEvidence: async () => [
+            {
+              source: vp.sent,
+              sourceType: 'network' as const,
+              credibilityScore: 0.9,
+              data: {},
+              excerpt: vp.excerpt,
+              relevance: 0.9,
+              freshness: 0.95,
+              stance: 'neutral' as const,
+              retrievedAt: '2026-12-28T05:00:00.000Z',
+            },
+          ],
+        };
+        const svc = new ClaimVerificationService(makeConfigService('test-key'), undefined, undefined, [adapter]);
+        const sentinel = `Variant match accepted: ${vp.label}`;
+        installMockLlm(svc, {
+          status: 'verified',
+          confidence: 0.9,
+          supporting: [{ source: vp.cited, excerpt: vp.excerpt, credibility: 'high' }],
+          contradicting: [],
+          reasoning: sentinel,
+          caveats: [],
+        });
+        const r = await svc.verifySingleClaim(makeClaim({ claim: `Case 13a variant ${vp.label}` }));
+        expect(r.reasoning).toBe(sentinel);
+        expect(r.status).toBe('verified');
+        expect(r.droppedUngroundedCitations).toBe(0);
+      }
+
+      for (const wrongVariant of ['Infra Pivot: foo.bar.com', 'Infra Pivot (foo.bar.com)']) {
+        const adapter = {
+          name: 'Wrong Variant Adapter',
+          sourceType: 'network' as const,
+          claimDomains: ['domain'],
+          canVerify: () => true,
+          fetchEvidence: async () => [
+            {
+              source: 'Infra Pivot (Domain): foo-bar.com',
+              sourceType: 'network' as const,
+              credibilityScore: 0.9,
+              data: {},
+              excerpt: 'RDAP foo-bar.com: registrar/org=Beta Registrar',
+              relevance: 0.9,
+              freshness: 0.95,
+              stance: 'neutral' as const,
+              retrievedAt: '2026-12-28T05:00:00.000Z',
+            },
+          ],
+        };
+        const svc = new ClaimVerificationService(makeConfigService('test-key'), undefined, undefined, [adapter]);
+        const sentinel = `Wrong variant rejected: ${wrongVariant}`;
+        installMockLlm(svc, {
+          status: 'verified',
+          confidence: 0.9,
+          supporting: [
+            { source: wrongVariant, excerpt: 'RDAP foo-bar.com: registrar/org=Beta Registrar', credibility: 'high' },
+          ],
+          contradicting: [],
+          reasoning: sentinel,
+          caveats: [],
+        });
+        const r = await svc.verifySingleClaim(makeClaim({ claim: `Case 13b wrong variant ${wrongVariant}` }));
+        expect(r.reasoning).toBe(sentinel);
+        expect(r.status).toBe('unverified');
+        expect(r.droppedUngroundedCitations).toBe(1);
+      }
+
+      // Case 14 (Claude P1-2): Descriptive display names and prompt headers stay accepted.
+      const displayCases: Array<{ label: string; sent: string; cited: string; excerpt: string }> = [
+        { label: 'gdelt-global', sent: 'GDELT: reuters.com', cited: 'GDELT Global News', excerpt: 'Global fiber cut reported.' },
+        { label: 'wiki-article', sent: 'Wikipedia: Cloudflare', cited: 'Wikipedia article', excerpt: 'Cloudflare operates a global CDN.' },
+        { label: 'ripestat-ncc', sent: 'RIPEstat: AS13335', cited: 'RIPEstat (RIPE NCC)', excerpt: 'AS13335 announced=true.' },
+        { label: 'ripestat-health', sent: 'RIPEstat: AS13335', cited: 'RIPEstat BGP Health', excerpt: 'AS13335 announced=true.' },
+        {
+          label: 'ripestat-header',
+          sent: 'RIPEstat: AS13335',
+          cited: 'RIPEstat: AS13335 | credibility: high, stance: neutral',
+          excerpt: 'AS13335 announced=true.',
+        },
+        { label: 'sec-filing', sent: 'SEC EDGAR: Apple Inc. (10-K)', cited: 'SEC EDGAR filing', excerpt: 'Annual report filed.' },
+        { label: 'sec-truncated', sent: 'SEC EDGAR: Apple Inc. (10-K)', cited: 'SEC EDGAR: Apple Inc.', excerpt: 'Annual report filed.' },
+        { label: 'github-api', sent: 'GitHub: org/repo', cited: 'GitHub API', excerpt: 'Repository created in 2025.' },
+      ];
+      for (const dc of displayCases) {
+        const adapter = {
+          name: `Display ${dc.label}`,
+          sourceType: 'network' as const,
+          claimDomains: ['network'],
+          canVerify: () => true,
+          fetchEvidence: async () => [
+            {
+              source: dc.sent,
+              sourceType: 'network' as const,
+              credibilityScore: 0.9,
+              data: {},
+              excerpt: dc.excerpt,
+              relevance: 0.9,
+              freshness: 0.95,
+              stance: 'neutral' as const,
+              retrievedAt: '2026-12-28T05:00:00.000Z',
+            },
+          ],
+        };
+        const svc = new ClaimVerificationService(makeConfigService('test-key'), undefined, undefined, [adapter]);
+        const sentinel = `Display label accepted: ${dc.label}`;
+        installMockLlm(svc, {
+          status: 'verified',
+          confidence: 0.9,
+          supporting: [{ source: dc.cited, excerpt: dc.excerpt, credibility: 'high' }],
+          contradicting: [],
+          reasoning: sentinel,
+          caveats: [],
+        });
+        const r = await svc.verifySingleClaim(makeClaim({ claim: `Case 14 display ${dc.label}` }));
+        expect(r.reasoning).toBe(sentinel);
+        expect(r.status).toBe('verified');
+        expect(r.droppedUngroundedCitations).toBe(0);
+      }
+
+      // Case 15 (Codex P1-1 / Claude P1-3): Combined wrappers & reversed formats reject absent AS133.
+      const singleAs13335Adapter = {
+        name: 'Single AS13335 Adapter',
+        sourceType: 'network' as const,
+        claimDomains: ['asn'],
+        canVerify: () => true,
+        fetchEvidence: async () => [
+          {
+            source: 'RIPEstat: AS13335',
+            sourceType: 'network' as const,
+            credibilityScore: 0.92,
+            data: {},
+            excerpt: 'AS13335 (Cloudflare) announced=true, 2000 visible prefixes.',
+            relevance: 0.9,
+            freshness: 0.95,
+            stance: 'neutral' as const,
+            retrievedAt: '2026-12-28T05:00:00.000Z',
+          },
+        ],
+      };
+      for (const combined of [
+        '"RIPEstat: AS133".',
+        '[1] "RIPEstat: AS133".',
+        '(RIPEstat: AS133),',
+        '**RIPEstat: AS133**,',
+        '\u201cRIPEstat: AS133\u201d',
+        '*RIPEstat: AS133*',
+        '[1]: RIPEstat: AS133',
+        '[RIPEstat: AS133].',
+        '"[1] RIPEstat: AS133"',
+        '[1][2] RIPEstat: AS133',
+        '1. RIPEstat: AS133',
+        'Source: RIPEstat: AS133',
+        'RIPEstat, AS133',
+        'AS133 (RIPEstat)',
+      ]) {
+        const svc = new ClaimVerificationService(makeConfigService('test-key'), undefined, undefined, [singleAs13335Adapter]);
+        const sentinel = `Combined wrapper rejected: ${combined}`;
+        installMockLlm(svc, {
+          status: 'verified',
+          confidence: 0.9,
+          supporting: [
+            {
+              source: combined,
+              excerpt: 'AS13335 (Cloudflare) announced=true, 2000 visible prefixes.',
+              credibility: 'high',
+            },
+          ],
+          contradicting: [],
+          reasoning: sentinel,
+          caveats: [],
+        });
+        const r = await svc.verifySingleClaim(makeClaim({ claim: `Case 15 combined ${combined}` }));
+        expect(r.reasoning).toBe(sentinel);
+        expect(r.status).toBe('unverified');
+        expect(r.droppedUngroundedCitations).toBe(1);
+      }
+
+      // Case 16 (Codex P2-2, P2-3 / Claude P2-5): Positive IPv6 reformats, wrapper/separator mutant killers,
+      // mixed-provider multiword label, and bare IPv6 hex-provider guard.
+      const ipv6ReformatAdapter = {
+        name: 'IPv6 Reformat Adapter',
+        sourceType: 'network' as const,
+        claimDomains: ['ip'],
+        canVerify: () => true,
+        fetchEvidence: async () => [
+          {
+            source: 'RIPEstat: 2606:4700::1111',
+            sourceType: 'network' as const,
+            credibilityScore: 0.92,
+            data: {},
+            excerpt: 'IP 2606:4700::1111 routed by AS13335.',
+            relevance: 0.9,
+            freshness: 0.95,
+            stance: 'neutral' as const,
+            retrievedAt: '2026-12-28T05:00:00.000Z',
+          },
+        ],
+      };
+      for (const v6Label of [
+        'RIPEstat 2606:4700::1111',
+        'RIPEstat - 2606:4700::1111',
+        'RIPEstat (2606:4700::1111)',
+      ]) {
+        const svc = new ClaimVerificationService(makeConfigService('test-key'), undefined, undefined, [ipv6ReformatAdapter]);
+        const sentinel = `IPv6 reformat accepted: ${v6Label}`;
+        installMockLlm(svc, {
+          status: 'verified',
+          confidence: 0.9,
+          supporting: [{ source: v6Label, excerpt: 'IP 2606:4700::1111 routed by AS13335.', credibility: 'high' }],
+          contradicting: [],
+          reasoning: sentinel,
+          caveats: [],
+        });
+        const r = await svc.verifySingleClaim(makeClaim({ claim: `Case 16a ipv6 ${v6Label}` }));
+        expect(r.reasoning).toBe(sentinel);
+        expect(r.status).toBe('verified');
+        expect(r.droppedUngroundedCitations).toBe(0);
+      }
+
+      const oppositeAsnPairAdapter = {
+        name: 'Opposite ASN Pair Adapter',
+        sourceType: 'network' as const,
+        claimDomains: ['asn'],
+        canVerify: () => true,
+        fetchEvidence: async () => [
+          {
+            source: 'RIPEstat: AS13335',
+            sourceType: 'network' as const,
+            credibilityScore: 0.92,
+            data: {},
+            excerpt: 'Shared BGP observation text.',
+            relevance: 0.9,
+            freshness: 0.95,
+            stance: 'supports' as const,
+            retrievedAt: '2026-12-28T05:00:00.000Z',
+          },
+          {
+            source: 'RIPEstat: AS133',
+            sourceType: 'network' as const,
+            credibilityScore: 0.92,
+            data: {},
+            excerpt: 'Shared BGP observation text.',
+            relevance: 0.9,
+            freshness: 0.95,
+            stance: 'contradicts' as const,
+            retrievedAt: '2026-12-28T05:00:00.000Z',
+          },
+        ],
+      };
+      for (const wrappedValid of [
+        "'RIPEstat: AS13335'",
+        '`RIPEstat: AS13335`',
+        '(RIPEstat: AS13335)',
+        '[RIPEstat: AS13335]',
+        '**RIPEstat: AS13335**',
+        'RIPEstat: AS13335.',
+        'RIPEstat - AS13335',
+        'RIPEstat (AS13335)',
+      ]) {
+        const svc = new ClaimVerificationService(makeConfigService('test-key'), undefined, undefined, [oppositeAsnPairAdapter]);
+        const sentinel = `Positive wrapped/separated accepted: ${wrappedValid}`;
+        installMockLlm(svc, {
+          status: 'verified',
+          confidence: 0.9,
+          supporting: [{ source: wrappedValid, excerpt: 'Shared BGP observation text.', credibility: 'high' }],
+          contradicting: [],
+          reasoning: sentinel,
+          caveats: [],
+        });
+        const r = await svc.verifySingleClaim(makeClaim({ claim: `Case 16b wrapped ${wrappedValid}` }));
+        expect(r.reasoning).toBe(sentinel);
+        expect(r.status).toBe('verified');
+        expect(r.droppedUngroundedCitations).toBe(0);
+      }
+
+      const mixedProviderAdapter = {
+        name: 'Mixed Provider Adapter',
+        sourceType: 'network' as const,
+        claimDomains: ['routing'],
+        canVerify: () => true,
+        fetchEvidence: async () => [
+          {
+            source: 'RIPEstat Country Routing: IR',
+            sourceType: 'network' as const,
+            credibilityScore: 0.92,
+            data: {},
+            excerpt: 'Iran RIS routing health observed.',
+            relevance: 0.9,
+            freshness: 0.95,
+            stance: 'neutral' as const,
+            retrievedAt: '2026-12-28T05:00:00.000Z',
+          },
+          {
+            source: 'RIPEstat: AS13335',
+            sourceType: 'network' as const,
+            credibilityScore: 0.92,
+            data: {},
+            excerpt: 'AS13335 Cloudflare announced=true.',
+            relevance: 0.9,
+            freshness: 0.95,
+            stance: 'neutral' as const,
+            retrievedAt: '2026-12-28T05:00:00.000Z',
+          },
+        ],
+      };
+      const case16m = new ClaimVerificationService(makeConfigService('test-key'), undefined, undefined, [mixedProviderAdapter]);
+      const case16mSentinel = 'Multiword provider remains generic despite shorter sibling provider.';
+      installMockLlm(case16m, {
+        status: 'verified',
+        confidence: 0.9,
+        supporting: [{ source: 'RIPEstat Country Routing', excerpt: 'Iran RIS routing health observed.', credibility: 'high' }],
+        contradicting: [],
+        reasoning: case16mSentinel,
+        caveats: [],
+      });
+      const res16m = await case16m.verifySingleClaim(makeClaim({ claim: 'Case 16c mixed provider label' }));
+      expect(res16m.reasoning).toBe(case16mSentinel);
+      expect(res16m.status).toBe('verified');
+      expect(res16m.droppedUngroundedCitations).toBe(0);
+
+      const bareIpv6SourceAdapter = {
+        name: 'Bare IPv6 Source Adapter',
+        sourceType: 'network' as const,
+        claimDomains: ['ip'],
+        canVerify: () => true,
+        fetchEvidence: async () => [
+          {
+            source: '2606:4700::1111',
+            sourceType: 'network' as const,
+            credibilityScore: 0.9,
+            data: {},
+            excerpt: 'Anycast response observed.',
+            relevance: 0.9,
+            freshness: 0.95,
+            stance: 'contradicts' as const,
+            retrievedAt: '2026-12-28T05:00:00.000Z',
+          },
+          {
+            source: 'Other',
+            sourceType: 'network' as const,
+            credibilityScore: 0.9,
+            data: {},
+            excerpt: 'Anycast response observed.',
+            relevance: 0.9,
+            freshness: 0.95,
+            stance: 'supports' as const,
+            retrievedAt: '2026-12-28T05:00:00.000Z',
+          },
+        ],
+      };
+      const case16h = new ClaimVerificationService(makeConfigService('test-key'), undefined, undefined, [bareIpv6SourceAdapter]);
+      const case16hSentinel = 'Hex prefix 2606 must not split bare IPv6 source.';
+      installMockLlm(case16h, {
+        status: 'verified',
+        confidence: 0.9,
+        supporting: [{ source: '2606', excerpt: 'Anycast response observed.', credibility: 'high' }],
+        contradicting: [],
+        reasoning: case16hSentinel,
+        caveats: [],
+      });
+      const res16h = await case16h.verifySingleClaim(makeClaim({ claim: 'Case 16d bare ipv6 hex guard' }));
+      expect(res16h.reasoning).toBe(case16hSentinel);
+      expect(res16h.status).toBe('verified');
+      expect(res16h.droppedUngroundedCitations).toBe(0);
     });
   });
 });

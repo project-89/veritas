@@ -15,8 +15,7 @@ const MAX_ENTITY_CHARS = 512;
 const IPV4_TOKEN_RE = /\b(?:\d{1,3}\.){3}\d{1,3}\b/g;
 const FREE_TEXT_TOKEN_RE = /[^\s"'`<>(),;{}|\u2018\u2019\u201C\u201D\u2013\u2014\u2026]+/g;
 const TOKEN_RUN_RE = /[a-zA-Z0-9._-]+/g;
-const URL_TOKEN_RE =
-  /https?:\/\/(?:\[[0-9a-fA-F:.]+\][^\s"'`<>)\],;|{}\u2018\u2019\u201C\u201D\u2013\u2014\u2026]*|[^\s"'`<>)\][,;|{}\u2018\u2019\u201C\u201D\u2013\u2014\u2026][^\s"'`<>)\],;|{}\u2018\u2019\u201C\u201D\u2013\u2014\u2026]*)/gi;
+const URL_TOKEN_RE = /https?:\/\/[^\s"'`<>\u2018\u2019\u201C\u201D]+/gi;
 
 function sliceOnWhitespaceBoundary(text: string, maxLen: number): string {
   if (text.length <= maxLen) return text;
@@ -47,42 +46,92 @@ function trimTrailingChars(str: string, chars: string): string {
   return end === str.length ? str : str.slice(0, end);
 }
 
-function countChar(str: string, target: string): number {
-  let n = 0;
-  for (let i = 0; i < str.length; i++) {
-    if (str[i] === target) n++;
-  }
-  return n;
-}
-
 function trimUrlTrailingPunctuation(rawUrl: string): string {
-  let s = rawUrl;
+  // Truncate at unencoded prose breaks so e.g. "https://example.com—which" yields example.com.
+  let end = rawUrl.length;
+  for (let i = 0; i < end; i++) {
+    const ch = rawUrl[i]!;
+    if (ch === '\u2013' || ch === '\u2014' || ch === '\u2026' || ch === '|') {
+      end = i;
+      break;
+    }
+  }
+  let openParens = 0;
+  let closeParens = 0;
+  let openBrackets = 0;
+  let closeBrackets = 0;
+  let openBraces = 0;
+  let closeBraces = 0;
+  for (let i = 0; i < end; i++) {
+    const ch = rawUrl[i]!;
+    if (ch === '(') openParens++;
+    else if (ch === ')') closeParens++;
+    else if (ch === '[') openBrackets++;
+    else if (ch === ']') closeBrackets++;
+    else if (ch === '{') openBraces++;
+    else if (ch === '}') closeBraces++;
+  }
   const unconditional = '.,;!?*_~\'"`\u2018\u2019\u201C\u201D\u2013\u2014\u2026';
-  while (s.length > 0) {
-    const last = s[s.length - 1]!;
+  while (end > 0) {
+    const last = rawUrl[end - 1]!;
     if (unconditional.includes(last)) {
-      s = s.slice(0, -1);
+      end--;
       continue;
     }
-    if (last === ')' && countChar(s, ')') > countChar(s, '(')) {
-      s = s.slice(0, -1);
+    if (last === ')' && closeParens > openParens) {
+      closeParens--;
+      end--;
       continue;
     }
-    if (last === ']' && countChar(s, ']') > countChar(s, '[')) {
-      s = s.slice(0, -1);
+    if (last === ']' && closeBrackets > openBrackets) {
+      closeBrackets--;
+      end--;
       continue;
     }
-    if (last === '}' && countChar(s, '}') > countChar(s, '{')) {
-      s = s.slice(0, -1);
+    if (last === '}' && closeBraces > openBraces) {
+      closeBraces--;
+      end--;
       continue;
     }
-    if (last === ':' && !s.endsWith('::')) {
-      s = s.slice(0, -1);
+    if (last === ':' && !(end >= 2 && rawUrl[end - 2] === ':')) {
+      end--;
       continue;
     }
     break;
   }
-  return s;
+  return end === rawUrl.length ? rawUrl : rawUrl.slice(0, end);
+}
+
+function safeDecodeUrlComponent(raw: string): string {
+  return raw
+    .replace(/\+/g, ' ')
+    .replace(/(?:%[0-9a-fA-F]{2})+/g, (seq) => {
+      try {
+        return decodeURIComponent(seq);
+      } catch {
+        return ' ';
+      }
+    })
+    .replace(/%[0-9a-fA-F]{2}/g, ' ');
+}
+
+function containsBoundedSubstring(haystackLower: string, needleLower: string): boolean {
+  if (!needleLower) return false;
+  const isAlphaNum = (ch: string | undefined): boolean =>
+    ch !== undefined && ((ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9'));
+  let from = 0;
+  while (from <= haystackLower.length - needleLower.length) {
+    const idx = haystackLower.indexOf(needleLower, from);
+    if (idx === -1) return false;
+    const before = idx > 0 ? haystackLower[idx - 1] : undefined;
+    const after =
+      idx + needleLower.length < haystackLower.length
+        ? haystackLower[idx + needleLower.length]
+        : undefined;
+    if (!isAlphaNum(before) && !isAlphaNum(after)) return true;
+    from = idx + 1;
+  }
+  return false;
 }
 
 /**
@@ -382,7 +431,7 @@ function parseIpv6Token(
 ): { ip: string; isPublic: boolean; labelPrefix: string } | null {
   if (!rawToken.includes(':') || rawToken.length > 96) return null;
   let tok = trimEdgeChars(rawToken, '*_~');
-  tok = trimLeadingChars(tok, '#');
+  tok = trimLeadingChars(tok, '#@');
   tok = trimTrailingChars(tok, '.!?*_~');
   if (!tok.includes(':')) return null;
 
@@ -432,10 +481,14 @@ function parseIpv6Token(
   if (candidate.startsWith(':') && !candidate.startsWith('::')) candidate = candidate.slice(1);
   if (candidate.endsWith(':') && !candidate.endsWith('::')) candidate = candidate.slice(0, -1);
 
+  let invalidCidr = false;
   const slashIdx = candidate.indexOf('/');
   if (slashIdx !== -1) {
     const prefix = candidate.slice(slashIdx + 1);
-    if (!/^\d{1,3}$/.test(prefix) || Number(prefix) > 128) return null;
+    if (!/^\d+$/.test(prefix)) return null;
+    if (prefix.length > 3 || Number(prefix) > 128) {
+      invalidCidr = true;
+    }
     candidate = candidate.slice(0, slashIdx);
   }
 
@@ -450,12 +503,30 @@ function parseIpv6Token(
 
   if (!candidate || candidate.length > 45 || !candidate.includes(':')) return null;
   const groups = expandIpv6(candidate);
-  if (!groups) return null;
-  return {
-    ip: canonicalizeIpv6(groups),
-    isPublic: !hasZone && isPublicIpv6Groups(groups),
-    labelPrefix,
-  };
+  if (groups) {
+    return {
+      ip: canonicalizeIpv6(groups),
+      isPublic: !invalidCidr && !hasZone && isPublicIpv6Groups(groups),
+      labelPrefix,
+    };
+  }
+  // Mask unbracketed IPv4-embedded IPv6 with trailing :port (e.g. ::ffff:8.8.8.8:443).
+  const lastColon = candidate.lastIndexOf(':');
+  if (lastColon > 0) {
+    const port = candidate.slice(lastColon + 1);
+    const base = candidate.slice(0, lastColon);
+    if (/^\d{1,5}$/.test(port) && base.includes('.')) {
+      const baseGroups = expandIpv6(base);
+      if (baseGroups) {
+        return {
+          ip: canonicalizeIpv6(baseGroups),
+          isPublic: false,
+          labelPrefix,
+        };
+      }
+    }
+  }
+  return null;
 }
 
 function maskAndExtractIpv6(text: string, ips: Set<string>): string {
@@ -467,11 +538,6 @@ function maskAndExtractIpv6(text: string, ips: Set<string>): string {
       return `${parsed.labelPrefix} `;
     }
     if (tok.includes('/') || tok.includes('-')) {
-      // Do not re-split malformed numeric CIDR suffixes (e.g. 2606:4700:4700::/999).
-      const slashParts = tok.split('/');
-      if (slashParts.length === 2 && !tok.includes('-') && /^\d+$/.test(slashParts[1]!)) {
-        return tok;
-      }
       let anyMatched = false;
       const replaced = tok.split(/([/-])/).map((seg) => {
         if (seg === '/' || seg === '-' || !seg.includes(':')) return seg;
@@ -517,11 +583,10 @@ function extractUrlTarget(
   }
 
   // Extract ASNs and public IPs from URL path, query, and fragment while masking non-public IPv6 literals.
-  const suffix = `${parsed.pathname} ${parsed.search} ${parsed.hash}`
-    .replace(/%3a/gi, ':')
-    .replace(/%5b/gi, '[')
-    .replace(/%5d/gi, ']')
-    .replace(/[/?&#=]/g, ' ');
+  const suffix = safeDecodeUrlComponent(`${parsed.pathname} ${parsed.search} ${parsed.hash}`).replace(
+    /[/?&#=]/g,
+    ' ',
+  );
   for (const match of suffix.matchAll(ASN_TOKEN_RE)) {
     const asn = normalizeAsn(match[1]);
     if (asn) asns.add(asn);
@@ -587,9 +652,9 @@ export function extractNetOpsTargets(
         continue;
       }
     }
-    // Skip entity phrases already contained in the claim so org/repo fragments from masked
-    // URLs, CIDRs, or country phrases are never re-scanned out of context.
-    if (!boundedClaimLower.includes(lower)) {
+    // Skip entity phrases already contained in the claim (token-bounded) so org/repo fragments from
+    // masked URLs, CIDRs, or country phrases are never re-scanned out of context.
+    if (!containsBoundedSubstring(boundedClaimLower, lower)) {
       entityPhrases.push(trimmed);
     }
   }
@@ -601,9 +666,11 @@ export function extractNetOpsTargets(
     haystack += `${sep}${phrase}`;
   }
 
-  // Mask explicit URLs in one linear pass so hostnames keep fromUrl: true and path/query ASNs & IPs are extracted.
-  const withoutUrls = haystack.replace(URL_TOKEN_RE, (rawUrl) => {
-    extractUrlTarget(rawUrl, domains, ips, asns);
+  // Mask explicit URLs in one linear pass so balanced delimiters and URL tails never leak to prose scanners.
+  const withoutUrls = haystack.replace(URL_TOKEN_RE, (rawRun) => {
+    for (const part of rawRun.split(/[,;](?=https?:\/\/)/i)) {
+      extractUrlTarget(part, domains, ips, asns);
+    }
     return ' ';
   });
 

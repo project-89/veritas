@@ -121,9 +121,10 @@ function fastLimiter(): SourceRateLimiter {
 
 describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
   const originalCfToken = process.env['CLOUDFLARE_RADAR_API_TOKEN'];
+  let unexpectedFetchSpy: jest.SpyInstance;
 
   beforeEach(() => {
-    jest.spyOn(globalThis, 'fetch').mockImplementation(async (url) => {
+    unexpectedFetchSpy = jest.spyOn(globalThis, 'fetch').mockImplementation(async (url) => {
       throw new Error(`Unexpected unmocked global fetch: ${String(url)}`);
     });
   });
@@ -134,7 +135,11 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
     } else {
       process.env['CLOUDFLARE_RADAR_API_TOKEN'] = originalCfToken;
     }
-    jest.restoreAllMocks();
+    try {
+      expect(unexpectedFetchSpy).not.toHaveBeenCalled();
+    } finally {
+      jest.restoreAllMocks();
+    }
   });
 
   describe('Input validation & SSRF guards', () => {
@@ -239,6 +244,12 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
       expect(extractMentionedCountryCodes(`a${'\u2057'.repeat(65_000)}b`)).toEqual([]);
       expect(extractMentionedCountryCodes(`a${'`'.repeat(65_000)}b`)).toEqual([]);
       expect(extractNetOpsTargets(`a${':'.repeat(65_000)}b`, []).ips).toEqual([]);
+      expect(
+        extractNetOpsTargets(
+          'check',
+          Array.from({ length: 100 }, () => `https://example.com/${')'.repeat(2_000)}`),
+        ).domains,
+      ).toEqual(['example.com']);
       expect(Date.now() - advStart).toBeLessThan(100);
       expect(advTargets.domains).toEqual([]);
       expect(extractNetOpsTargets('Report from bbc.co.uk about outages', []).countryCodes).toEqual([]);
@@ -392,7 +403,37 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
       expect(fragTargets.ips).toEqual(['9.9.9.9']);
       expect(extractNetOpsTargets('', ['2606:4700:4700::/48']).ips).toEqual(['2606:4700:4700::']);
       expect(extractNetOpsTargets('Prefix 2606:4700:4700::/999', []).ips).toEqual([]);
+      expect(extractNetOpsTargets('2606:4700:4700::/999.', []).ips).toEqual([]);
+      expect(extractNetOpsTargets('**2606:4700:4700::/999**', []).ips).toEqual([]);
+      expect(extractNetOpsTargets('Block ::ffff:8.8.8.8/999 now', []).ips).toEqual([]);
+      expect(extractNetOpsTargets('2001:db8::1.1.1.1/129', []).ips).toEqual([]);
+      expect(extractNetOpsTargets('::ffff:8.8.8.8:443', []).ips).toEqual([]);
+      expect(extractNetOpsTargets('@::ffff:8.8.8.8', []).ips).toEqual([]);
+      expect(extractNetOpsTargets('https://example.org/?ip=%7B::ffff:8.8.8.8%7D', []).ips).toEqual([]);
       expect(extractNetOpsTargets('Local 2606:4700:4700::1111%eth0 link', []).ips).toEqual([]);
+
+      // Safe percent-decoding (%20), balanced URL delimiters, URL-tail masking, and token-boundary entity skip.
+      expect(
+        extractNetOpsTargets('https://www.google.com/search?q=whois%208.8.8.8', []).ips,
+      ).toEqual(['8.8.8.8']);
+      expect(
+        extractNetOpsTargets('https://www.google.com/search?q=whois%20AS13335', []).asns,
+      ).toEqual(['13335']);
+      expect(
+        extractNetOpsTargets('See https://en.wikipedia.org/wiki/Example_(topic) today', []).domains,
+      ).toEqual(['en.wikipedia.org']);
+      expect(extractNetOpsTargets('See (https://example.com) today', []).domains).toEqual([
+        'example.com',
+      ]);
+      const semiCountry = extractNetOpsTargets('Network outage https://example.com/x;iran', []);
+      expect(semiCountry.domains).toEqual(['example.com']);
+      expect(semiCountry.countryCodes).toEqual([]);
+      expect(extractNetOpsTargets('https://example.com/a;host=foo.net', []).domains).toEqual([
+        'example.com',
+      ]);
+      expect(extractNetOpsTargets('Iranian internet shutdown', ['Iran']).countryCodes).toEqual([
+        'IR',
+      ]);
 
       expect(() => assertSafeHttpsUrl('http://rdap.org/ip/1.1.1.1')).toThrow(/HTTPS/);
       expect(() => assertSafeHttpsUrl('https://127.0.0.1/secret')).toThrow(/IPv4/);
@@ -2483,6 +2524,10 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         { claim: 'Network outage reported at https://bbc.co.uk/news/iran/turkey', expectedResources: [] },
         { claim: 'Reported **::ffff:1.1.1.1** outage', expectedResources: [] },
         { claim: 'Reported **2606:4700:4700::1111** outage', expectedResources: ['2606:4700:4700::1111'] },
+        { claim: 'Network outage at https://example.org/wiki/Example_(topic)/iran/turkey', expectedResources: [] },
+        { claim: 'Block ::ffff:8.8.8.8/999 now', expectedResources: [] },
+        { claim: 'Check 2606:4700:4700::/999.', expectedResources: [] },
+        { claim: 'See https://www.google.com/search?q=whois%208.8.8.8', expectedResources: ['8.8.8.8'] },
       ];
       for (const mc of maskingCases) {
         const seenResources: string[] = [];

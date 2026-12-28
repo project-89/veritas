@@ -235,7 +235,7 @@ export class NetOpsHttpClient {
   private readonly inFlight = new Map<string, InFlightEntry>();
 
   constructor(deps: NetOpsHttpClientDeps = {}) {
-    this.fetchFn = deps.fetchFn ?? fetch;
+    this.fetchFn = deps.fetchFn ?? ((input, init) => globalThis.fetch(input, init));
     this.rateLimiter = deps.rateLimiter ?? SourceRateLimiter.instance;
     this.cache = deps.cache ?? new NetOpsTtlCache(DEFAULT_CACHE_MAX_ENTRIES, deps.nowFn);
   }
