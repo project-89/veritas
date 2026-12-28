@@ -401,8 +401,13 @@ export function analyzeCountryRoutingHealth(
           if (obsGap > 0 && obsGap < minObservedGap) minObservedGap = obsGap;
         }
       }
-      const positiveDeltas = [...rawDurs, ...interSpanGaps];
-      const sortedInterGaps = [...interSpanGaps].sort((a, b) => a - b);
+      const significantInterGaps =
+        rawDurs.some((d) => d >= 30 * 60_000) && rawDurs.every((d) => d >= 15 * 60_000)
+          ? interSpanGaps.filter((g) => g >= 15 * 60_000)
+          : interSpanGaps.some((g) => g >= 30 * 60_000) && rawDurs.some((d) => d >= 15 * 60_000)
+            ? interSpanGaps.filter((g) => g >= 15 * 60_000)
+            : interSpanGaps;
+      const sortedInterGaps = [...significantInterGaps].sort((a, b) => a - b);
       const medianInterGap =
         sortedInterGaps.length > 0
           ? sortedInterGaps[Math.floor((sortedInterGaps.length - 1) / 2)]!
@@ -425,13 +430,14 @@ export function analyzeCountryRoutingHealth(
         }
         return stepMinutes * 60_000;
       };
-      const allGcdMs = gcdMinutes(positiveDeltas);
       const significantRawDurs =
         medianInterGap !== null &&
         medianInterGap >= 30 * 60_000 &&
         rawDurs.some((d) => d >= 15 * 60_000)
           ? rawDurs.filter((d) => d >= 15 * 60_000)
           : rawDurs;
+      const significantDeltas = [...significantRawDurs, ...significantInterGaps];
+      const allGcdMs = gcdMinutes(significantDeltas);
       const sigRawDurGcdMs = gcdMinutes(significantRawDurs);
       const minSigRawDur = significantRawDurs.length > 0 ? Math.min(...significantRawDurs) : null;
       const minInterGap = sortedInterGaps.length > 0 ? sortedInterGaps[0]! : null;
@@ -451,12 +457,10 @@ export function analyzeCountryRoutingHealth(
             ? maxInterGap
             : null;
       const medianDividesSpans = coarseStep !== null;
-      const hourScaleDeltas = [...significantRawDurs, ...interSpanGaps].filter(
-        (d) => d >= 50 * 60_000,
-      );
+      const hourScaleDeltas = significantDeltas.filter((d) => d >= 50 * 60_000);
       const hasSubHourSignificantDelta =
         significantRawDurs.some((d) => d < 50 * 60_000) ||
-        interSpanGaps.some((g) => g >= 15 * 60_000 && g < 50 * 60_000);
+        significantInterGaps.some((g) => g >= 15 * 60_000 && g < 50 * 60_000);
       const roundedHourlyGcdMs =
         !hasSubHourSignificantDelta &&
         hourScaleDeltas.length > 0 &&

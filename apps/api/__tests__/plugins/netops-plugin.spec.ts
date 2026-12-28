@@ -5375,6 +5375,38 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         expect(dh.prefixDropPct).toBe(81.8);
         expect(dh.isAnomaly).toBe(true);
       }
+
+      // Round 32: inferred cadence ignores 1m inter-span boundary offsets between hourly spans (Codex P1-1).
+      const inferredDisjoint3 = [
+        { v4_prefixes_ris: 1000, asns_ris: 100, timeline: [{ starttime: new Date(baseMs - 60 * 60_000).toISOString(), endtime: new Date(baseMs - 60 * 60_000).toISOString() }] },
+        ...disjointA,
+      ];
+      const inferredDisjoint3Exp = ([
+        [-60, 1000],
+        [0, 1000],
+        [60, 1000],
+        [61, 100],
+        [121, 100],
+        [181, 100],
+      ] as const).map(([m, v4]) => ({
+        v4_prefixes_ris: v4,
+        asns_ris: Math.round(v4 / 10),
+        timeline: [{ starttime: new Date(baseMs + m * 60_000).toISOString(), endtime: new Date(baseMs + m * 60_000).toISOString() }],
+      }));
+      for (const [arr, opts] of [
+        [inferredDisjoint3, {}],
+        [inferredDisjoint3, { resolution: '1h' }],
+        [inferredDisjoint3Exp, { resolution: '1h' }],
+      ] as const) {
+        const ih = analyzeCountryRoutingHealth('IR', arr, opts)!;
+        expect(ih.baselineV4Prefixes).toBe(1000);
+        expect(ih.prefixDropPct).toBe(90);
+        expect(ih.isAnomaly).toBe(true);
+      }
+      const inferredDisjoint2 = analyzeCountryRoutingHealth('IR', disjointA, {})!;
+      expect(inferredDisjoint2.baselineV4Prefixes).toBe(550);
+      expect(inferredDisjoint2.prefixDropPct).toBe(81.8);
+      expect(inferredDisjoint2.isAnomaly).toBe(true);
     });
   });
 });
