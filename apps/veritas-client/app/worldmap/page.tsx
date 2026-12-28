@@ -37,6 +37,7 @@ import {
   applyFiltersToEventBackedLayer,
   collectRenderedOverlayObjectIds,
   excludeOverlayOwnedEvents,
+  resolveLiveObjectSelection,
 } from '../../lib/worldmap-layer-sync';
 
 const CATEGORY_CHIPS: ReadonlyArray<{ key: EventCategory; label: string }> = [
@@ -490,7 +491,8 @@ export default function WorldMapPage() {
   const selectedObjectInspection = useMemo(() => {
     if (!selectedObject) return null;
     const ownerLayer = globeLayers.find((l) => l.id === selectedObject.layerId);
-    return buildDefaultObjectInspection(selectedObject, ownerLayer);
+    const liveSelection = resolveLiveObjectSelection(selectedObject, ownerLayer);
+    return buildDefaultObjectInspection(liveSelection, ownerLayer);
   }, [globeLayers, selectedObject]);
 
   const pluginGlobeLayerEntries = Object.entries(GENERATED_GLOBE_LAYER_COMPONENTS);

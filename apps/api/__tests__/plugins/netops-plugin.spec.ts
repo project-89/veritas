@@ -3748,7 +3748,7 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
             rateLimiter: fastLimiter(),
             fetchFn: jest.fn(async (url: string | URL | Request) => {
               if (String(url).includes('rdap.org/')) return jsonResponse(tc.body);
-              return jsonResponse({}, 404);
+              return jsonResponse({ status: 'ok', status_code: 200, data: {} });
             }) as unknown as typeof fetch,
           }),
         });
@@ -3814,6 +3814,240 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         endDate: '2035-01-01T00:00:00.000Z',
       });
       expect(iodaFutureSignals.map((s) => s.metadata['countryCode'])).toEqual(['DE']);
+    });
+
+    it('enforces Round 19 ASN lists, live ARIN/AFRINIC RDAP shapes, role filtering, cache/window isolation, strict dates, IODA case-insensitive clearance, and Cloudflare row isolation', async () => {
+      // 1. Unambiguous ASN lists extract cleanly while ambiguous thousands-grouped integers fail closed.
+      expect(extractNetOpsTargets('AS174,701,1299 leaked', []).asns).toEqual(['174']);
+      expect(extractNetOpsTargets('AS701, 702 leaked routes', []).asns).toEqual(['701']);
+      expect(extractNetOpsTargets('AS701, AS702 leaked routes', []).asns).toEqual(['701', '702']);
+      expect(extractNetOpsTargets('AS13,335 leaked', []).asns).toEqual([]);
+      expect(extractNetOpsTargets('ASN: 13,335 leaked', []).asns).toEqual([]);
+
+      // 2. Live ARIN & AFRINIC RDAP record shapes accepted with degraded: false (Claude P1-1).
+      const realRdapCases: Array<{ claim: string; expectedSource: string; body: Record<string, unknown> }> = [
+        {
+          claim: '8.8.8.8 is down',
+          expectedSource: 'Infra Pivot (RDAP IP): 8.8.8.8',
+          body: {
+            objectClassName: 'ip network',
+            startAddress: '8.8.8.0',
+            endAddress: '8.8.8.255',
+            name: 'GOGL',
+            links: [{ rel: 'self', href: 'https://rdap.arin.net/registry/ip/8.8.8.0' }],
+          },
+        },
+        {
+          claim: '2001:4860:4860::8888 is down',
+          expectedSource: 'Infra Pivot (RDAP IP): 2001:4860:4860::8888',
+          body: {
+            objectClassName: 'ip network',
+            startAddress: '2001:4860::',
+            endAddress: '2001:4860:ffff:ffff:ffff:ffff:ffff:ffff',
+            name: 'GOOGLE-IPV6',
+            links: [{ rel: 'self', href: 'https://rdap.arin.net/registry/ip/2001:4860::' }],
+          },
+        },
+        {
+          claim: '196.216.2.1 is down',
+          expectedSource: 'Infra Pivot (RDAP IP): 196.216.2.1',
+          body: {
+            objectClassName: 'ip network',
+            startAddress: '196.216.2.0',
+            endAddress: '196.216.3.255',
+            name: 'AFRINIC-ZA',
+            links: [{ rel: 'self', href: 'https://rdap.afrinic.net/rdap/ip/196.216.2.0 - 196.216.3.255' }],
+          },
+        },
+        {
+          claim: 'Check AS722',
+          expectedSource: 'Infra Pivot (RDAP ASN): AS722',
+          body: {
+            objectClassName: 'autnum',
+            startAutnum: 721,
+            endAutnum: 726,
+            handle: 'AS721',
+            name: 'ARIN-BLOCK',
+            links: [{ rel: 'self', href: 'https://rdap.arin.net/registry/autnum/721' }],
+          },
+        },
+      ];
+      for (const tc of realRdapCases) {
+        const adp = new InfraPivotEvidenceAdapter({
+          http: new NetOpsHttpClient({
+            rateLimiter: fastLimiter(),
+            fetchFn: jest.fn(async (url: string | URL | Request) => {
+              if (String(url).includes('rdap.org/')) return jsonResponse(tc.body);
+              return jsonResponse({ status: 'ok', status_code: 200, data: {} });
+            }) as unknown as typeof fetch,
+          }),
+        });
+        const out = await adp.fetchEvidence({ claim: tc.claim, entities: [] });
+        expect({ source: out[0]?.source, degraded: adp.getHealth().degraded }).toEqual({
+          source: tc.expectedSource,
+          degraded: false,
+        });
+      }
+
+      // 3. RDAP abuse-only entity is never presented as registrar/org (Codex P2-11).
+      const abuseOnlySummary = summarizeRdapRecord({
+        objectClassName: 'domain',
+        ldhName: 'EXAMPLE.COM',
+        entities: [
+          {
+            roles: ['abuse'],
+            vcardArray: ['vcard', [['fn', {}, 'text', 'Abuse Desk']]],
+          },
+        ],
+      });
+      expect(abuseOnlySummary.registrarOrOrg).toBeNull();
+      const abusePivot = new InfraPivotEvidenceAdapter({
+        http: new NetOpsHttpClient({
+          rateLimiter: fastLimiter(),
+          fetchFn: jest.fn(async (url: string | URL | Request) => {
+            if (String(url).includes('rdap.org/')) {
+              return jsonResponse({
+                objectClassName: 'domain',
+                ldhName: 'EXAMPLE.COM',
+                entities: [{ roles: ['abuse'], vcardArray: ['vcard', [['fn', {}, 'text', 'Abuse Desk']]] }],
+              });
+            }
+            return jsonResponse({}, 404);
+          }) as unknown as typeof fetch,
+        }),
+      });
+      const abuseOut = await abusePivot.fetchEvidence({ claim: 'Check example.com', entities: [] });
+      expect(abuseOut[0]?.excerpt).toContain('registrar/org=unknown');
+      expect(abuseOut[0]?.excerpt).not.toContain('Abuse Desk');
+
+      // 4. RIPEstat distinct request windows do not share cached telemetry and reject rollover dates (Codex P2-7, P2-8).
+      const ripeNowMs = Date.parse('2026-12-28T11:00:00.000Z');
+      let ripeFetchCount = 0;
+      const ripeWindowAdapter = new RipeStatEvidenceAdapter({
+        nowFn: () => ripeNowMs,
+        http: new NetOpsHttpClient({
+          rateLimiter: fastLimiter(),
+          fetchFn: jest.fn(async () => {
+            ripeFetchCount += 1;
+            return jsonResponse({
+              status: 'ok',
+              status_code: 200,
+              data: {
+                resource: 'IR',
+                stats: [
+                  { timeline: [{ endtime: '2026-12-28T09:50:00Z' }], v4_prefixes_ris: 1000, asns_ris: 100 },
+                  { timeline: [{ endtime: '2026-12-28T10:00:00Z' }], v4_prefixes_ris: 1000, asns_ris: 100 },
+                  { timeline: [{ endtime: '2026-12-28T10:55:00Z' }], v4_prefixes_ris: 300, asns_ris: 30 },
+                  { timeline: [{ endtime: '2030-02-31T00:00:00Z' }], v4_prefixes_ris: 100, asns_ris: 10 },
+                ],
+              },
+            });
+          }) as unknown as typeof fetch,
+        }),
+      });
+      const ev1055 = await ripeWindowAdapter.fetchEvidence({
+        claim: 'Internet outage in Iran',
+        entities: [],
+        timeRange: { start: '2026-12-28T09:00:00Z', end: '2026-12-28T10:55:00Z' },
+      });
+      const ev1005 = await ripeWindowAdapter.fetchEvidence({
+        claim: 'Internet outage in Iran',
+        entities: [],
+        timeRange: { start: '2026-12-28T09:00:00Z', end: '2026-12-28T10:05:00Z' },
+      });
+      expect(ripeFetchCount).toBe(2);
+      expect(ev1055[0]?.excerpt).toContain('2026-12-28T10:55:00.000Z');
+      expect(ev1055[0]?.excerpt).not.toContain('2030-');
+      expect(ev1005[0]?.excerpt).toContain('2026-12-28T10:00:00.000Z');
+      expect(ev1005[0]?.data['isAnomaly']).toBe(false);
+      expect(
+        analyzeCountryRoutingHealth('IR', [
+          { timeline: [{ endtime: '2026-12-28T10:00:00Z' }], v4_prefixes_ris: 1000, asns_ris: 100 },
+          { timeline: [{ endtime: '2030-02-31T00:00:00Z' }], v4_prefixes_ris: 100, asns_ris: 10 },
+        ]),
+      ).toBeNull();
+
+      // 5. IODA distinct request windows & case-insensitive clearance (Codex P2-7, P2-10).
+      const t1003 = Math.floor(Date.parse('2026-12-28T10:03:00Z') / 1000);
+      const t1002 = Math.floor(Date.parse('2026-12-28T10:02:00Z') / 1000);
+      expect(
+        selectActiveIodaAlerts([
+          { datasource: 'bgp', entity: { type: 'country', code: 'IR', name: 'Iran' }, time: t1002, level: 'critical' },
+          { datasource: 'bgp', entity: { type: 'country', code: 'ir', name: 'Iran' }, time: t1002 + 50, level: 'normal' },
+        ]),
+      ).toEqual([]);
+
+      let iodaFetchCount = 0;
+      const iodaWindowAdapter = new IodaSignalAdapter({
+        nowFn: () => Date.parse('2026-12-28T10:10:00Z'),
+        http: new NetOpsHttpClient({
+          rateLimiter: fastLimiter(),
+          fetchFn: jest.fn(async (url: string | URL | Request) => {
+            iodaFetchCount += 1;
+            if (new URL(String(url)).searchParams.get('entityType') === 'country') {
+              return jsonResponse({
+                data: [
+                  { datasource: 'bgp', entity: { type: 'country', code: 'IR', name: 'Iran' }, time: t1003, level: 'critical', value: 10, historyValue: 100 },
+                ],
+              });
+            }
+            return jsonResponse({ data: [] });
+          }) as unknown as typeof fetch,
+        }),
+      });
+      const ioda1004 = await iodaWindowAdapter.fetchSignals({
+        keywords: [],
+        startDate: '2026-12-28T09:00:00Z',
+        endDate: '2026-12-28T10:04:00Z',
+      });
+      const ioda1001 = await iodaWindowAdapter.fetchSignals({
+        keywords: [],
+        startDate: '2026-12-28T09:00:00Z',
+        endDate: '2026-12-28T10:01:00Z',
+      });
+      expect(iodaFetchCount).toBe(4);
+      expect(ioda1004).toHaveLength(1);
+      expect(ioda1001).toHaveLength(0);
+
+      // 6. Cloudflare Radar isolates malformed rows, rejects rollover/future dates, and sets lastSuccessAt after mapping (Codex P2-8, P2-9).
+      const cfOut = mapCloudflareOutages(
+        [
+          { id: 'de-ok', startDate: '2026-12-28T04:00:00Z', locations: ['DE'], outage: { outageType: 'REGIONAL' } },
+          { id: 'ir-bad', startDate: '2026-12-28T04:00:00Z', locations: ['IR'], eventType: 3 as unknown as string },
+          { id: 'rollover', startDate: '2030-02-31T00:00:00Z', locations: ['US'], outage: { outageType: 'REGIONAL' } },
+        ],
+        '2026-12-28T05:00:00.000Z',
+      );
+      expect(cfOut.map((s) => s.id)).toEqual(['cf-outage-de-ok']);
+
+      const cfAdapter = new CloudflareRadarSignalAdapter({
+        getToken: () => 'cf-secret-token-xyz123',
+        nowFn: () => Date.parse('2026-12-28T05:00:00.000Z'),
+        http: new NetOpsHttpClient({
+          rateLimiter: fastLimiter(),
+          fetchFn: jest.fn(async (url: string | URL | Request) => {
+            if (String(url).includes('annotations/outages')) {
+              return jsonResponse({
+                success: true,
+                result: {
+                  annotations: [
+                    { id: 'de-ok', startDate: '2026-12-28T04:00:00Z', locations: ['DE'], outage: { outageType: 'REGIONAL' } },
+                    { id: 'ir-bad', startDate: '2026-12-28T04:00:00Z', locations: ['IR'], eventType: 3 },
+                  ],
+                },
+              });
+            }
+            return jsonResponse({ success: true, result: { trafficAnomalies: [] } });
+          }) as unknown as typeof fetch,
+        }),
+      });
+      const cfSignals = await cfAdapter.fetchSignals({
+        keywords: [],
+        startDate: '2026-12-27T00:00:00Z',
+        endDate: '2026-12-28T05:00:00Z',
+      });
+      expect(cfSignals.map((s) => s.id)).toEqual(['cf-outage-de-ok']);
+      expect(cfAdapter.getHealth().degraded).toBe(false);
     });
   });
 });

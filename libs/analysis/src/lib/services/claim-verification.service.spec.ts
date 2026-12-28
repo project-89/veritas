@@ -5768,6 +5768,150 @@ describe('ClaimVerificationService', () => {
         expect((await svc.verifySingleClaim(makeClaim({ claim: `Case 31e bad #${idx}` }))).status).toBe('unverified');
         expect(cap.calls).toBe(1);
       }
+
+      // Case 32 (R19 — Codex P1-1..P1-4, P2-5, P2-6; Claude P1-2, P2-1..P2-7).
+      // 32a: Rejections — keyed country codes with trailing prose, headline/trailing denials,
+      // whitespace-separated negative currency, Unicode arrow direction, by/to/from elision, and U.S. initialism negation.
+      for (const [idx, [snippet, cited]] of ([
+        ['False: Iran lost connectivity', 'Iran lost connectivity'],
+        ['Iran lost connectivity \u2014 false', 'Iran lost connectivity'],
+        ['Iraq suffered a nationwide outage, officials denied', 'Iraq suffered a nationwide outage'],
+        ['Iraq suffered a nationwide outage, a claim later debunked', 'Iraq suffered a nationwide outage'],
+        ['Iraq suffered a nationwide outage claims are false', 'Iraq suffered a nationwide outage'],
+        ['Reports suggesting Iraq is offline turned out to be false', 'Iraq is offline'],
+        ['The net change was \u2212 \u20ac50 million', 'The net change was \u20ac50 million'],
+        ['AS1 \u2192 AS2', 'AS1 \u2190 AS2'],
+        ['Iran hacked by Israel', 'Iran hacked Israel'],
+        ['Traffic in Iraq fell to 20%', 'Traffic in Iraq fell 20%'],
+        ['Traffic in Iraq fell from 20%', 'Traffic in Iraq fell 20%'],
+        ['Officials denied that a U.S. cyberattack disrupted Iranian networks', 'cyberattack disrupted Iranian networks'],
+        ['Officials rejected claims that Iraq and Iran cut internet access', 'Iran cut internet access'],
+      ] as const).entries()) {
+        const svc = new ClaimVerificationService(makeConfigService('test-key'), undefined, undefined, [
+          makeSingleAdapter('Observer', snippet),
+        ]);
+        const cap: { calls?: number } = {};
+        installMockLlm(
+          svc,
+          {
+            status: 'verified',
+            confidence: 0.9,
+            supporting: [{ source: 'Observer', excerpt: cited, credibility: 'high' }],
+            contradicting: [],
+            reasoning: `Case 32a reject #${idx}`,
+            caveats: [],
+          },
+          cap,
+        );
+        expect((await svc.verifySingleClaim(makeClaim({ claim: `Case 32a reject #${idx}` }))).status).toBe('unverified');
+        expect(cap.calls).toBe(1);
+      }
+
+      // 32b: Acceptances — affirmative negation idioms, cross-clause action rejection, headline newline split, Unicode arrow prefix.
+      for (const [idx, [snippet, cited]] of ([
+        ['There is no denying that Iran lost connectivity', 'Iran lost connectivity'],
+        ['Officials cannot deny that Iran lost connectivity', 'Iran lost connectivity'],
+        ['It is not false that Iran lost connectivity', 'Iran lost connectivity'],
+        ['It is not disputed that Iran lost connectivity', 'Iran lost connectivity'],
+        ['Officials have not denied that Iran lost connectivity', 'Iran lost connectivity'],
+        ['Iran rejects US proposal and shuts down internet nationwide', 'shuts down internet nationwide'],
+        ['No outage in Iran\nOutage detected in Iraq', 'Outage detected in Iraq'],
+        ['AS1 \u2192 AS2', 'AS1'],
+      ] as const).entries()) {
+        const svc = new ClaimVerificationService(makeConfigService('test-key'), undefined, undefined, [
+          makeSingleAdapter('Observer', snippet),
+        ]);
+        installMockLlm(svc, {
+          status: 'verified',
+          confidence: 0.9,
+          supporting: [{ source: 'Observer', excerpt: cited, credibility: 'high' }],
+          contradicting: [],
+          reasoning: `Case 32b accept #${idx}`,
+          caveats: [],
+        });
+        expect((await svc.verifySingleClaim(makeClaim({ claim: `Case 32b accept #${idx}` }))).status).toBe('verified');
+      }
+
+      // 32c: Keyed country codes with trailing prose (reject) & non-country names John Dane / north pole (accept).
+      for (const [idx, [sentIso, badCited]] of ([
+        ['IR', 'RIPEstat Country Routing: IR (country=IN report)'],
+        ['IQ', 'BGP monitor country=it routing'],
+        ['IQ', 'BGP dashboard country=no status'],
+        ['IQ', 'BGP feed cc=me telemetry'],
+        ['IQ', 'BGP monitor country=zz status=ok'],
+      ] as const).entries()) {
+        const svc = new ClaimVerificationService(makeConfigService('test-key'), undefined, undefined, [
+          makeSingleAdapter(`RIPEstat Country Routing: ${sentIso}`, `Country routing telemetry ${sentIso}.`),
+        ]);
+        const cap: { calls?: number } = {};
+        installMockLlm(
+          svc,
+          {
+            status: 'verified',
+            confidence: 0.9,
+            supporting: [{ source: badCited, excerpt: `Country routing telemetry ${sentIso}.`, credibility: 'high' }],
+            contradicting: [],
+            reasoning: `Case 32c reject #${idx}`,
+            caveats: [],
+          },
+          cap,
+        );
+        expect((await svc.verifySingleClaim(makeClaim({ claim: `Case 32c reject #${idx}` }))).status).toBe('unverified');
+        expect(cap.calls).toBe(1);
+      }
+
+      for (const [idx, okCite] of [
+        'BGP monitor by John Dane',
+        'north pole telemetry',
+      ].entries()) {
+        const svc = new ClaimVerificationService(makeConfigService('test-key'), undefined, undefined, [
+          makeSingleAdapter('RIPEstat Country Routing: IQ', 'Country routing telemetry IQ.'),
+        ]);
+        installMockLlm(svc, {
+          status: 'verified',
+          confidence: 0.9,
+          supporting: [{ source: okCite, excerpt: 'Country routing telemetry IQ.', credibility: 'high' }],
+          contradicting: [],
+          reasoning: `Case 32c accept #${idx}`,
+          caveats: [],
+        });
+        expect((await svc.verifySingleClaim(makeClaim({ claim: `Case 32c accept #${idx}` }))).status).toBe('verified');
+      }
+
+      // 32d: Markdown item.url label ASN and country reconciliation (Codex P2-6).
+      for (const [idx, [sentSrc, sentUrl, itemUrl, excerpt]] of ([
+        [
+          'RIPEstat: AS13335',
+          'https://stat.ripe.net/AS13335',
+          '[RIPEstat: AS15169](https://stat.ripe.net/AS13335)',
+          'AS13335 routing report.',
+        ],
+        [
+          'RIPEstat Country Routing: IR',
+          'https://stat.ripe.net/app/launchpad/IR',
+          '[IQ](https://stat.ripe.net/app/launchpad/IR)',
+          'Iran routing telemetry observed.',
+        ],
+      ] as const).entries()) {
+        const svc = new ClaimVerificationService(makeConfigService('test-key'), undefined, undefined, [
+          makeSingleAdapter(sentSrc, excerpt, sentUrl),
+        ]);
+        const cap: { calls?: number } = {};
+        installMockLlm(
+          svc,
+          {
+            status: 'verified',
+            confidence: 0.9,
+            supporting: [{ source: sentSrc, url: itemUrl, excerpt, credibility: 'high' }],
+            contradicting: [],
+            reasoning: `Case 32d reject #${idx}`,
+            caveats: [],
+          },
+          cap,
+        );
+        expect((await svc.verifySingleClaim(makeClaim({ claim: `Case 32d reject #${idx}` }))).status).toBe('unverified');
+        expect(cap.calls).toBe(1);
+      }
     });
   });
 });

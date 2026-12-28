@@ -9,7 +9,13 @@ import type { TelemetryProvenance } from '@veritas/shared/types';
 import { resolveCountryCentroid } from './country-centroids';
 import type { NetOpsAdapterHealth } from './ioda.adapter';
 import { isAbortError, NetOpsHttpClient, NetOpsHttpError } from './netops-http';
-import { canonicalizeIp, extractNetOpsTargets, ipInCidr, normalizeAsn } from './netops-validation';
+import {
+  canonicalizeIp,
+  extractNetOpsTargets,
+  ipInCidr,
+  normalizeAsn,
+  parseStrictIsoDate,
+} from './netops-validation';
 
 const RIPESTAT_BASE = 'https://stat.ripe.net/data';
 const SOURCE_APP = 'veritas-osint';
@@ -173,19 +179,23 @@ function pctDrop(latest: number, baseline: number): number {
 
 function resolveStatTimestamp(entry: RipeStatCountryStatEntry): string | null {
   const candidate = entry.timeline?.[0]?.endtime ?? entry.timeline?.[0]?.starttime ?? entry.stats_date;
-  if (typeof candidate !== 'string' || !candidate.trim()) return null;
-  const normalized = /[Z+-]\d{2}:\d{2}$|Z$/i.test(candidate) ? candidate : `${candidate}Z`;
-  const ms = Date.parse(normalized);
-  return Number.isFinite(ms) ? new Date(ms).toISOString() : null;
+  return parseStrictIsoDate(candidate);
 }
 
 export function analyzeCountryRoutingHealth(
   countryCode: string,
   stats: ReadonlyArray<RipeStatCountryStatEntry>,
-  options: { prefixDropThresholdPct?: number; asnDropThresholdPct?: number } = {},
+  options: {
+    prefixDropThresholdPct?: number;
+    asnDropThresholdPct?: number;
+    minObservedMs?: number;
+    maxObservedMs?: number;
+  } = {},
 ): CountryRoutingHealth | null {
   const prefixThreshold = options.prefixDropThresholdPct ?? DEFAULT_PREFIX_DROP_THRESHOLD_PCT;
   const asnThreshold = options.asnDropThresholdPct ?? DEFAULT_ASN_DROP_THRESHOLD_PCT;
+  const minObservedMs = options.minObservedMs;
+  const maxObservedMs = options.maxObservedMs;
   const centroid = resolveCountryCentroid(countryCode);
   if (!centroid) return null;
 
@@ -207,6 +217,12 @@ export function analyzeCountryRoutingHealth(
     if (!observedAt) continue;
     const observedMs = Date.parse(observedAt);
     if (!Number.isFinite(observedMs)) continue;
+    if (typeof minObservedMs === 'number' && Number.isFinite(minObservedMs) && observedMs < minObservedMs) {
+      continue;
+    }
+    if (typeof maxObservedMs === 'number' && Number.isFinite(maxObservedMs) && observedMs > maxObservedMs) {
+      continue;
+    }
     // Deduplicate duplicate timestamps deterministically by keeping the last observation in input order.
     dedupedByMs.set(observedMs, { entry: s, observedMs, observedAt });
   }
@@ -409,7 +425,9 @@ export class RipeStatSignalAdapter implements SignalAdapter {
           succeeded += 1;
           const stats = payload.data?.stats;
           if (!Array.isArray(stats)) continue;
-          const health = analyzeCountryRoutingHealth(countryCode, stats);
+          const health = analyzeCountryRoutingHealth(countryCode, stats, {
+            maxObservedMs: nowMs + 5 * 60 * 1000,
+          });
           const signal = health ? mapRipeStatCountryAnomaly(health, ingestedAt) : null;
           if (signal) out.push(signal);
         } catch (err) {
@@ -809,11 +827,20 @@ export class RipeStatEvidenceAdapter implements EvidenceAdapter {
     const effectiveStartMs = Number.isFinite(startMs) ? startMs : nowMs - 7 * 24 * 60 * 60 * 1000;
     const startIso = new Date(effectiveStartMs).toISOString().slice(0, 19);
 
+    const hasExplicitStart = Number.isFinite(startMs);
+    const hasExplicitEnd = Number.isFinite(endMs);
+    const endIso = hasExplicitEnd ? new Date(endMs).toISOString().slice(0, 19) : null;
+    const cacheStart = hasExplicitStart ? startIso : startIso.slice(0, 13);
+    const cacheEnd = endIso ?? 'now';
+    const maxObservedMs = hasExplicitEnd
+      ? Math.min(endMs, nowMs + 5 * 60 * 1000)
+      : nowMs + 5 * 60 * 1000;
+
     const url = new URL(`${RIPESTAT_BASE}/country-routing-stats/data.json`);
     url.searchParams.set('resource', countryCode);
     url.searchParams.set('starttime', startIso);
-    if (Number.isFinite(endMs)) {
-      url.searchParams.set('endtime', new Date(endMs).toISOString().slice(0, 19));
+    if (endIso) {
+      url.searchParams.set('endtime', endIso);
     }
     url.searchParams.set('sourceapp', SOURCE_APP);
 
@@ -821,7 +848,7 @@ export class RipeStatEvidenceAdapter implements EvidenceAdapter {
       const payload = await this.http.getJson<RipeStatEnvelope<RipeStatCountryRoutingData>>({
         platform: 'ripestat',
         url: url.toString(),
-        cacheKey: `ripestat:country-ev:${countryCode}:${startIso.slice(0, 13)}:${Number.isFinite(endMs) ? new Date(endMs).toISOString().slice(0, 13) : 'now'}`,
+        cacheKey: `ripestat:country-ev:${countryCode}:${cacheStart}:${cacheEnd}`,
         cacheTtlMs: COUNTRY_STATS_CACHE_TTL_MS,
         signal,
         validate: (p) => {
@@ -838,7 +865,10 @@ export class RipeStatEvidenceAdapter implements EvidenceAdapter {
         return { evidence: null, degraded: false, error: null };
       }
 
-      const health = analyzeCountryRoutingHealth(countryCode, stats);
+      const health = analyzeCountryRoutingHealth(countryCode, stats, {
+        minObservedMs: effectiveStartMs,
+        maxObservedMs,
+      });
       if (!health) {
         return { evidence: null, degraded: false, error: null };
       }

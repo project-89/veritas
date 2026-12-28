@@ -26,9 +26,9 @@ const ASN_TRUE_AFTER_CUE_RE =
 function extractAsnsFromText(text: string, asns: Set<string>): void {
   for (const match of text.matchAll(ASN_EXPLICIT_RE)) {
     const matchEnd = (match.index ?? 0) + match[0].length;
-    const tail = text.slice(matchEnd, matchEnd + 8);
+    const tail = text.slice(matchEnd, matchEnd + 32);
     if (/^(?:\.\d|[%kmb]\b)/i.test(tail)) continue;
-    if (match[1]!.length <= 3 && /^,\d{3}(?!\d)/.test(tail)) continue;
+    if (match[1]!.length <= 3 && /^(?:,\d{3})+(?![,\d])/.test(tail)) continue;
     const asn = normalizeAsn(match[1]);
     if (asn) asns.add(asn);
   }
@@ -42,7 +42,7 @@ function extractAsnsFromText(text: string, asns: Set<string>): void {
     const matchEnd = matchStart + m[0].length;
     const afterText = text.slice(matchEnd, matchEnd + 40);
     if (/^(?:\.\d|[%kmb]\b)/i.test(afterText)) continue;
-    if (digits && digits.length <= 3 && /^,\d{3}(?!\d)/.test(afterText)) continue;
+    if (digits && digits.length <= 3 && /^(?:,\d{3})+(?![,\d])/.test(afterText)) continue;
     if (ASN_FALSE_AFTER_QUANTITY_RE.test(afterText)) continue;
     const num = Number(digits);
     if (num >= 1900 && num <= 2100 && ASN_FALSE_AFTER_YEAR_CLAUSE_RE.test(afterText)) {
@@ -296,6 +296,45 @@ const BLOCKED_HOST_SUFFIXES = [
   '.localtest.me',
   '.lvh.me',
 ];
+
+const STRICT_ISO_DATE_RE =
+  /^(\d{4})-(\d{2})-(\d{2})(?:[T\s](\d{2}):(\d{2})(?::(\d{2})(?:\.(\d+))?)?(?:(Z)|([+-])(\d{2}):?(\d{2}))?)?$/i;
+
+export function parseStrictIsoDate(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  const match = STRICT_ISO_DATE_RE.exec(trimmed);
+  if (!match) return null;
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  if (month < 1 || month > 12 || day < 1 || day > 31) return null;
+  const calCheck = new Date(Date.UTC(year, month - 1, day));
+  if (
+    calCheck.getUTCFullYear() !== year ||
+    calCheck.getUTCMonth() + 1 !== month ||
+    calCheck.getUTCDate() !== day
+  ) {
+    return null;
+  }
+  if (match[4] !== undefined) {
+    const hour = Number(match[4]);
+    const min = Number(match[5]);
+    const sec = match[6] !== undefined ? Number(match[6]) : 0;
+    if (hour > 23 || min > 59 || sec > 59) return null;
+  }
+  if (match[10] !== undefined) {
+    const offHour = Number(match[10]);
+    const offMin = Number(match[11]);
+    if (offHour > 23 || offMin > 59) return null;
+  }
+  const hasZone = Boolean(match[8] || match[9]);
+  const isoBody = match[4] !== undefined ? trimmed.replace(' ', 'T') : `${trimmed}T00:00:00`;
+  const normalized = hasZone ? isoBody : `${isoBody}Z`;
+  const ms = Date.parse(normalized);
+  return Number.isFinite(ms) ? new Date(ms).toISOString() : null;
+}
 
 export function normalizeAsn(raw: unknown): string | null {
   if (typeof raw === 'number') {

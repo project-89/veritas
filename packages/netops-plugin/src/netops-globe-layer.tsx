@@ -42,7 +42,7 @@ export interface NetOpsGlobeEvent {
 
 function pickMarkerColor(event: NetOpsGlobeEvent): string {
   if (event.severity === 'critical') return CRITICAL_COLOR;
-  const sourceLower = event.source.toLowerCase();
+  const sourceLower = typeof event.source === 'string' ? event.source.toLowerCase() : '';
   if (sourceLower.includes('cloudflare')) return CLOUDFLARE_COLOR;
   if (sourceLower.includes('ripestat')) return RIPESTAT_COLOR;
   return DEFAULT_ACCENT;
@@ -55,6 +55,8 @@ export function mapNetworkEventsToGlobePoints(
     .filter(
       (ev) =>
         ev &&
+        typeof ev.id === 'string' &&
+        ev.id.trim().length > 0 &&
         ev.category === 'network' &&
         ev.location &&
         typeof ev.location.lat === 'number' &&
@@ -69,7 +71,7 @@ export function mapNetworkEventsToGlobePoints(
       altitude: 0.015,
       color: pickMarkerColor(ev),
       size: ev.severity === 'critical' ? 1.4 : ev.severity === 'high' ? 1.1 : 0.85,
-      label: ev.title,
+      label: typeof ev.title === 'string' && ev.title.trim() ? ev.title : ev.id,
       data: ev,
     }));
 }
@@ -78,11 +80,20 @@ export function formatNetOpsObjectInspection(
   selection: GlobeObjectSelection<NetOpsGlobeEvent>,
 ): GlobeObjectInspection {
   const ev = selection.data;
-  const meta = ev?.metadata ?? {};
+  const meta = ev?.metadata && typeof ev.metadata === 'object' ? ev.metadata : {};
   const prov = ev?.provenance;
+  const sourceLabel = typeof ev?.source === 'string' && ev.source.trim() ? ev.source : 'NetOps';
+  const severityLabel =
+    typeof ev?.severity === 'string' && ev.severity.trim() ? ev.severity.toUpperCase() : 'UNKNOWN';
+  const timestamp = typeof ev?.timestamp === 'string' && ev.timestamp.trim() ? ev.timestamp : null;
+  const locationLabel =
+    typeof ev?.location?.label === 'string' && ev.location.label.trim()
+      ? ev.location.label
+      : selection.layerName;
+  const notice = typeof ev?.description === 'string' ? ev.description : null;
   const fields: Array<{ label: string; value: string }> = [
-    { label: 'Source', value: ev?.source || 'NetOps' },
-    { label: 'Severity', value: (ev?.severity || 'unknown').toUpperCase() },
+    { label: 'Source', value: sourceLabel },
+    { label: 'Severity', value: severityLabel },
   ];
   if (typeof meta['countryCode'] === 'string' && meta['countryCode']) {
     fields.push({ label: 'Country', value: meta['countryCode'] });
@@ -96,8 +107,8 @@ export function formatNetOpsObjectInspection(
   if (typeof meta['dropPct'] === 'number' && Number.isFinite(meta['dropPct'])) {
     fields.push({ label: 'Drop %', value: `${meta['dropPct']}%` });
   }
-  if (ev?.timestamp) {
-    fields.push({ label: 'Observed', value: ev.timestamp });
+  if (timestamp) {
+    fields.push({ label: 'Observed', value: timestamp });
   }
   if (prov) {
     fields.push({ label: 'Source Tier', value: prov.sourceTier });
@@ -108,12 +119,12 @@ export function formatNetOpsObjectInspection(
   }
   return {
     title: selection.label,
-    subtitle: ev?.location?.label || selection.layerName,
+    subtitle: locationLabel,
     categoryLabel: 'NETWORK',
     accentColor: selection.accentColor,
     coordinates: { lat: selection.lat, lng: selection.lng },
-    updatedAt: ev?.timestamp ? Date.parse(ev.timestamp) || null : null,
-    notice: ev?.description ?? null,
+    updatedAt: timestamp ? Date.parse(timestamp) || null : null,
+    notice,
     fields,
   };
 }
@@ -182,7 +193,11 @@ export function NetOpsGlobeLayer({
         setEvents(
           payload.filter(
             (item): item is NetOpsGlobeEvent =>
-              Boolean(item) && typeof item === 'object' && (item as NetOpsGlobeEvent).category === 'network',
+              Boolean(item) &&
+              typeof item === 'object' &&
+              typeof (item as NetOpsGlobeEvent).id === 'string' &&
+              (item as NetOpsGlobeEvent).id.trim().length > 0 &&
+              (item as NetOpsGlobeEvent).category === 'network',
           ),
         );
         setUpdatedAt(Date.now());

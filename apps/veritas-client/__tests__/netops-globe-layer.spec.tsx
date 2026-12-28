@@ -694,4 +694,117 @@ describe('VF-07 NetOpsGlobeLayer', () => {
       mockStreamEvents = [mockNetworkStreamEvent, mockNonNetworkStreamEvent];
     }
   });
+
+  it('handles malformed network events without throwing and refreshes open selectedObject inspection details on poll updates', async () => {
+    // 1. Missing source on a low-severity network event never throws in mapNetworkEventsToGlobePoints or NetOpsGlobeLayer (Codex P2-13).
+    const malformedNetEvent = {
+      id: 'malformed-net-1',
+      category: 'network',
+      severity: 'low',
+      title: 'Malformed network alert',
+      timestamp: new Date().toISOString(),
+      location: { lat: 48.1, lng: 11.5, label: 'Munich' },
+    } as unknown as NetOpsGlobeEvent;
+    const mapped = mapNetworkEventsToGlobePoints([malformedNetEvent]);
+    expect(mapped).toHaveLength(1);
+    expect(mapped[0]?.color).toBe('#B388FF');
+
+    const registered: Array<GlobeLayerDefinition | null> = [];
+    const { unmount: unmountLayer } = render(
+      <NetOpsGlobeLayer
+        active={true}
+        onRegisterLayer={(l) => registered.push(l)}
+        fetchEvents={jest.fn(async () => [malformedNetEvent])}
+      />,
+    );
+    await waitFor(() => {
+      expect(registered[registered.length - 1]?.itemCount).toBe(1);
+    });
+    unmountLayer();
+
+    // 2. Live selectedObject inspection refreshes when a poll returns updated title/severity for the same ID (Codex P2-12).
+    jest.useFakeTimers();
+    const baseMs = Date.parse('2026-12-28T06:00:00.000Z');
+    jest.setSystemTime(baseMs);
+    const freshIso = new Date(baseMs).toISOString();
+    const initialEv: NetOpsGlobeEvent = {
+      ...sampleNetEvent,
+      id: 'refresh-net-1',
+      title: 'OLD OBSERVATION',
+      severity: 'high',
+      timestamp: freshIso,
+    };
+    const updatedEv: NetOpsGlobeEvent = {
+      ...initialEv,
+      title: 'UPDATED OBSERVATION',
+      severity: 'critical',
+      timestamp: new Date(baseMs + 60_000).toISOString(),
+    };
+    let overlayPoll = 0;
+    mockStreamEvents = [];
+    global.fetch = jest.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes('/api/capabilities')) {
+        return {
+          ok: true,
+          status: 200,
+          headers: new Headers({ 'content-type': 'application/json' }),
+          text: async () => JSON.stringify({ maritime: { available: false, source: 'AISStream' }, plugins: {} }),
+          json: async () => ({ maritime: { available: false, source: 'AISStream' }, plugins: {} }),
+        };
+      }
+      overlayPoll += 1;
+      const body = overlayPoll === 1 ? [initialEv] : [updatedEv];
+      return {
+        ok: true,
+        status: 200,
+        headers: new Headers({ 'content-type': 'application/json' }),
+        text: async () => JSON.stringify(body),
+        json: async () => body,
+      };
+    }) as unknown as typeof fetch;
+
+    try {
+      const { unmount } = render(<WorldMapPage />);
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      fireEvent.click(screen.getByRole('button', { name: /LAYERS/i }));
+      const netopsRow = screen.getByText('Network Outages (24h)').closest('div.p-2\\.5')!;
+      await act(async () => {
+        fireEvent.click(netopsRow.querySelector('button')!);
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(overlayPoll).toBe(1);
+      act(() => {
+        mockGlobeCapture.onObjectClick?.({
+          layerId: 'netops-outages',
+          layerName: 'Network Outages (24h)',
+          kind: 'points',
+          objectId: initialEv.id,
+          label: initialEv.title,
+          lat: initialEv.location.lat,
+          lng: initialEv.location.lng,
+          accentColor: '#B388FF',
+          data: initialEv,
+        });
+      });
+      expect(screen.getByText('OLD OBSERVATION')).not.toBeNull();
+
+      await act(async () => {
+        await jest.advanceTimersByTimeAsync(61_000);
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(overlayPoll).toBeGreaterThanOrEqual(2);
+      expect(screen.getByText('UPDATED OBSERVATION')).not.toBeNull();
+      expect(screen.queryByText('OLD OBSERVATION')).toBeNull();
+      unmount();
+    } finally {
+      jest.useRealTimers();
+      mockStreamEvents = [mockNetworkStreamEvent, mockNonNetworkStreamEvent];
+    }
+  });
 });

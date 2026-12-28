@@ -7,7 +7,7 @@ import {
 } from './country-centroids';
 import type { NetOpsAdapterHealth } from './ioda.adapter';
 import { isAbortError, NetOpsHttpClient, NetOpsHttpError } from './netops-http';
-import { normalizeAsn } from './netops-validation';
+import { normalizeAsn, parseStrictIsoDate } from './netops-validation';
 
 const CF_OUTAGES_URL = 'https://api.cloudflare.com/client/v4/radar/annotations/outages';
 const CF_ANOMALIES_URL = 'https://api.cloudflare.com/client/v4/radar/traffic_anomalies';
@@ -68,10 +68,15 @@ function redactToken(text: string, token: string): string {
   return text.split(token).join('[REDACTED]');
 }
 
-function resolveIso(raw: unknown): string | null {
-  if (typeof raw !== 'string') return null;
-  const ms = Date.parse(raw);
-  return Number.isFinite(ms) ? new Date(ms).toISOString() : null;
+function resolveMaxObservedMs(
+  ingestedAt: string,
+  options?: { maxObservedMs?: number },
+): number | undefined {
+  if (typeof options?.maxObservedMs === 'number' && Number.isFinite(options.maxObservedMs)) {
+    return options.maxObservedMs;
+  }
+  const ingestedMs = Date.parse(ingestedAt);
+  return Number.isFinite(ingestedMs) ? ingestedMs + 5 * 60 * 1000 : undefined;
 }
 
 function resolveAsnLocation(detail: CloudflareAsnDetail | undefined): {
@@ -88,16 +93,24 @@ function resolveAsnLocation(detail: CloudflareAsnDetail | undefined): {
 export function mapCloudflareOutages(
   annotations: ReadonlyArray<CloudflareOutageAnnotation>,
   ingestedAt = new Date().toISOString(),
+  options?: { maxObservedMs?: number },
 ): ExternalSignal[] {
   const out: ExternalSignal[] = [];
+  const maxObservedMs = resolveMaxObservedMs(ingestedAt, options);
 
   for (const item of annotations) {
     if (!item || typeof item !== 'object') continue;
-    const observedAt = resolveIso(item.startDate);
+    const observedAt = parseStrictIsoDate(item.startDate);
     if (!observedAt) continue;
+    const observedMs = Date.parse(observedAt);
+    if (maxObservedMs !== undefined && observedMs > maxObservedMs) continue;
 
-    const firstAsnDetail = item.asnsDetails?.[0];
-    const firstAsnRaw = firstAsnDetail?.asn ?? item.asns?.[0];
+    const outageObj = item.outage && typeof item.outage === 'object' ? item.outage : undefined;
+    if (outageObj?.outageType !== undefined && typeof outageObj.outageType !== 'string') continue;
+    if (item.eventType !== undefined && typeof item.eventType !== 'string') continue;
+
+    const firstAsnDetail = Array.isArray(item.asnsDetails) ? item.asnsDetails[0] : undefined;
+    const firstAsnRaw = firstAsnDetail?.asn ?? (Array.isArray(item.asns) ? item.asns[0] : undefined);
     const asn = normalizeAsn(firstAsnRaw);
     const asnLoc = resolveAsnLocation(firstAsnDetail);
 
@@ -135,17 +148,27 @@ export function mapCloudflareOutages(
 
     if (targets.size === 0) continue;
 
-    const outageType = item.outage?.outageType ?? item.eventType ?? 'outage';
-    const cause = item.outage?.outageCause;
+    const outageType =
+      (typeof outageObj?.outageType === 'string' && outageObj.outageType.trim()) ||
+      (typeof item.eventType === 'string' && item.eventType.trim()) ||
+      'outage';
+    const cause =
+      typeof outageObj?.outageCause === 'string' && outageObj.outageCause.trim()
+        ? outageObj.outageCause.trim()
+        : undefined;
+    const asnName =
+      typeof firstAsnDetail?.name === 'string' && firstAsnDetail.name.trim()
+        ? firstAsnDetail.name.trim()
+        : undefined;
+    const rawId =
+      typeof item.id === 'string' || typeof item.id === 'number' ? String(item.id).trim() : '';
+    const parsedEndDate = item.endDate ? parseStrictIsoDate(item.endDate) : null;
     const multiCountry = targets.size > 1;
 
     for (const centroid of targets.values()) {
-      const baseId = item.id ?? `${centroid.code}-${asn ?? 'region'}-${observedAt}`;
+      const baseId = rawId || `${centroid.code}-${asn ?? 'region'}-${observedAt}`;
       const id = multiCountry ? `cf-outage-${baseId}-${centroid.code}` : `cf-outage-${baseId}`;
-      const place =
-        asn && firstAsnDetail?.name
-          ? `${firstAsnDetail.name} (AS${asn}, ${centroid.name})`
-          : centroid.name;
+      const place = asn && asnName ? `${asnName} (AS${asn}, ${centroid.name})` : centroid.name;
       const description =
         (typeof item.description === 'string' && item.description.trim()) ||
         `Cloudflare Radar reported a ${outageType} event affecting ${place}${cause ? ` (cause: ${cause})` : ''}.`;
@@ -176,7 +199,7 @@ export function mapCloudflareOutages(
           ...(asn ? { asn } : {}),
           outageType,
           ...(cause ? { outageCause: cause } : {}),
-          ...(item.endDate ? { endDate: resolveIso(item.endDate) ?? item.endDate } : {}),
+          ...(parsedEndDate ? { endDate: parsedEndDate } : {}),
           provenance,
         },
       });
@@ -189,8 +212,10 @@ export function mapCloudflareOutages(
 export function mapCloudflareAnomalies(
   anomalies: ReadonlyArray<CloudflareTrafficAnomaly>,
   ingestedAt = new Date().toISOString(),
+  options?: { maxObservedMs?: number },
 ): ExternalSignal[] {
   const out: ExternalSignal[] = [];
+  const maxObservedMs = resolveMaxObservedMs(ingestedAt, options);
 
   for (const item of anomalies) {
     if (!item || typeof item !== 'object') continue;
@@ -201,8 +226,11 @@ export function mapCloudflareAnomalies(
     ) {
       continue;
     }
-    const observedAt = resolveIso(item.startDate);
+    if (item.type !== undefined && typeof item.type !== 'string') continue;
+    const observedAt = parseStrictIsoDate(item.startDate);
     if (!observedAt) continue;
+    const observedMs = Date.parse(observedAt);
+    if (maxObservedMs !== undefined && observedMs > maxObservedMs) continue;
 
     const asn = normalizeAsn(item.asnDetails?.asn);
     const asnLoc = resolveAsnLocation(item.asnDetails);
@@ -214,12 +242,22 @@ export function mapCloudflareAnomalies(
       (asn ? resolveCountryCentroid(WELL_KNOWN_ASN_COUNTRIES[asn]) : null);
     if (!centroid) continue;
 
-    const id = `cf-anomaly-${item.uuid ?? `${centroid.code}-${asn ?? 'loc'}-${observedAt}`}`;
-    const anomalyType = item.type ?? 'traffic_anomaly';
-    const place =
-      asn && item.asnDetails?.name
-        ? `${item.asnDetails.name} (AS${asn}, ${centroid.name})`
-        : item.locationDetails?.name || centroid.name;
+    const rawUuid =
+      typeof item.uuid === 'string' || typeof item.uuid === 'number' ? String(item.uuid).trim() : '';
+    const id = `cf-anomaly-${rawUuid || `${centroid.code}-${asn ?? 'loc'}-${observedAt}`}`;
+    const anomalyType =
+      typeof item.type === 'string' && item.type.trim() ? item.type.trim() : 'traffic_anomaly';
+    const asnName =
+      typeof item.asnDetails?.name === 'string' && item.asnDetails.name.trim()
+        ? item.asnDetails.name.trim()
+        : undefined;
+    const locName =
+      typeof item.locationDetails?.name === 'string' && item.locationDetails.name.trim()
+        ? item.locationDetails.name.trim()
+        : undefined;
+    const statusStr =
+      typeof item.status === 'string' && item.status.trim() ? item.status.trim() : undefined;
+    const place = asn && asnName ? `${asnName} (AS${asn}, ${centroid.name})` : locName || centroid.name;
 
     const provenance: TelemetryProvenance = {
       sourceTier: 'tier-1',
@@ -236,7 +274,7 @@ export function mapCloudflareAnomalies(
       domain: 'social',
       source: 'Cloudflare Radar',
       title: `Cloudflare Radar anomaly (${anomalyType}): ${place}`,
-      description: `Verified Cloudflare Radar ${anomalyType} traffic anomaly affecting ${place} (status: ${item.status ?? 'VERIFIED'}).`,
+      description: `Verified Cloudflare Radar ${anomalyType} traffic anomaly affecting ${place} (status: ${statusStr ?? 'VERIFIED'}).`,
       timestamp: observedAt,
       magnitude: anomalyType.toUpperCase() === 'LOCATION' ? 0.8 : 0.72,
       metadata: {
@@ -246,7 +284,7 @@ export function mapCloudflareAnomalies(
         countryCode: centroid.code,
         ...(asn ? { asn } : {}),
         anomalyType,
-        ...(item.status ? { anomalyStatus: item.status } : {}),
+        ...(statusStr ? { anomalyStatus: statusStr } : {}),
         provenance,
       },
     });
@@ -345,8 +383,8 @@ export class CloudflareRadarSignalAdapter implements SignalAdapter {
           }
         },
       });
-      succeeded += 1;
       out.push(...mapCloudflareOutages(outagesPayload.result!.annotations!, ingestedAt));
+      succeeded += 1;
     } catch (err) {
       if (isAbortError(err) || params.signal?.aborted) {
         this.health = {
@@ -396,8 +434,8 @@ export class CloudflareRadarSignalAdapter implements SignalAdapter {
           }
         },
       });
-      succeeded += 1;
       out.push(...mapCloudflareAnomalies(anomaliesPayload.result!.trafficAnomalies!, ingestedAt));
+      succeeded += 1;
     } catch (err) {
       if (isAbortError(err) || params.signal?.aborted) {
         this.health = {

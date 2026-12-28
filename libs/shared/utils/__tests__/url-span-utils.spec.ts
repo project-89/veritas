@@ -193,13 +193,16 @@ describe('url-span-utils and country-codes', () => {
         ['Finns', ['fi']],
         ['Spaniards', ['es']],
         ['Britons', ['gb']],
+        ['Brits', ['gb']],
         ['Icelanders', ['is']],
         ['Koreans', ['kp', 'kr']],
         ['Congolese', ['cd', 'cg']],
       ] as const) {
         expect([...(resolveCountryIso2Candidates(term, { includeDemonyms: true }) ?? [])].sort()).toEqual(expected);
       }
-      expect(resolveCountryIso2Candidates('English', { includeDemonyms: true })).toBeNull();
+      for (const excluded of ['English', 'Dane', 'pole', 'Finn', 'Brit']) {
+        expect(resolveCountryIso2Candidates(excluded, { includeDemonyms: true })).toBeNull();
+      }
     });
   });
 });

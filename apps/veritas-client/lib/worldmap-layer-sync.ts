@@ -1,4 +1,4 @@
-import type { GlobeLayerDefinition } from '@veritas/shared/types';
+import type { GlobeLayerDefinition, GlobeObjectSelection } from '@veritas/shared/types';
 import {
   GLOBAL_MAX_OVERLAY_OBJECTS,
   normalizeHeatCellLayerObjects,
@@ -143,6 +143,77 @@ export function collectRenderedOverlayObjectIds(
   }
 
   return rendered;
+}
+
+/**
+ * Rebind a selected overlay object snapshot to the latest matching object inside
+ * its live layer definition so inspection cards refresh on poll updates.
+ */
+export function resolveLiveObjectSelection(
+  selection: GlobeObjectSelection,
+  layer: GlobeLayerDefinition | undefined,
+): GlobeObjectSelection {
+  if (!layer) return selection;
+  if (layer.kind === 'points') {
+    const pt = (layer.points ?? []).find((p) => p.id === selection.objectId);
+    if (!pt) return selection;
+    return {
+      ...selection,
+      layerName: layer.name,
+      label: pt.label?.trim() || pt.id,
+      lat: pt.lat,
+      lng: pt.lng,
+      accentColor: pt.color || layer.accentColor,
+      data: pt.data,
+    };
+  }
+  if (layer.kind === 'polylines') {
+    const line = (layer.polylines ?? []).find((p) => p.id === selection.objectId);
+    if (!line) return selection;
+    const mid = line.coordinates[Math.floor(line.coordinates.length / 2)];
+    return {
+      ...selection,
+      layerName: layer.name,
+      label: line.label?.trim() || line.id,
+      ...(mid ? { lat: mid[0], lng: mid[1] } : {}),
+      accentColor: line.color || layer.accentColor,
+      data: line.data,
+    };
+  }
+  if (layer.kind === 'polygons') {
+    const poly = (layer.polygons ?? []).find((p) => p.id === selection.objectId);
+    if (!poly) return selection;
+    const len = poly.ring.length;
+    const center =
+      len > 0
+        ? {
+            lat: poly.ring.reduce((sum, c) => sum + c[0], 0) / len,
+            lng: poly.ring.reduce((sum, c) => sum + c[1], 0) / len,
+          }
+        : null;
+    return {
+      ...selection,
+      layerName: layer.name,
+      label: poly.label?.trim() || poly.id,
+      ...(center ? center : {}),
+      accentColor: poly.strokeColor || poly.fillColor || layer.accentColor,
+      data: poly.data,
+    };
+  }
+  if (layer.kind === 'heat-cells') {
+    const cell = (layer.heatCells ?? []).find((c) => c.id === selection.objectId);
+    if (!cell) return selection;
+    return {
+      ...selection,
+      layerName: layer.name,
+      label: cell.label?.trim() || cell.id,
+      lat: cell.lat,
+      lng: cell.lng,
+      accentColor: cell.color || layer.accentColor,
+      data: cell.data,
+    };
+  }
+  return selection;
 }
 
 /**
