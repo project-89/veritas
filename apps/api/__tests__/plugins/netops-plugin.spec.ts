@@ -2383,6 +2383,33 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
       const irUnlocated = tieredOrder.find((x) => x.id === 'cf-outage-ir-unlocated-beats-inferred-foreign')!;
       expect(irUnlocated.metadata['asn']).toBe('64512');
       expect(irUnlocated.metadata['place']).toBe('Local ISP (AS64512, Iran)');
+
+      // Round 38: blank location.code does not mask a valid location.alpha2 (Codex P2-9).
+      const blankCodeOrder = mapCloudflareOutages(
+        [
+          {
+            id: 'ir-blank-code-alpha2-fr',
+            startDate: '2026-01-01T00:00:00Z',
+            locations: ['IR'],
+            asnsDetails: [{ asn: 3320, name: 'Test', location: { code: '', alpha2: 'FR' } }],
+          },
+          {
+            id: 'de-fr-blank-code-alpha2-fr',
+            startDate: '2026-01-01T00:00:00Z',
+            locations: ['DE', 'FR'],
+            asnsDetails: [{ asn: 3320, name: 'Test', location: { code: '', alpha2: 'FR' } }],
+          },
+        ],
+        '2026-01-01T00:10:00.000Z',
+      );
+      const irBlank = blankCodeOrder.find((x) => x.id === 'cf-outage-ir-blank-code-alpha2-fr')!;
+      expect(irBlank.metadata['asn']).toBeUndefined();
+      expect(irBlank.metadata['place']).toBe('Iran');
+      const deBlank = blankCodeOrder.find((x) => x.id === 'cf-outage-de-fr-blank-code-alpha2-fr-DE')!;
+      expect(deBlank.metadata['asn']).toBeUndefined();
+      const frBlank = blankCodeOrder.find((x) => x.id === 'cf-outage-de-fr-blank-code-alpha2-fr-FR')!;
+      expect(frBlank.metadata['asn']).toBe('3320');
+      expect(frBlank.metadata['place']).toBe('Test (AS3320, France)');
     });
 
     it('sends bearer auth and redacts token in Logger warnings', async () => {
@@ -5786,6 +5813,64 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         expect(inf.baselineV4Prefixes).toBe(pts.baselineV4Prefixes);
         expect(inf.prefixDropPct).toBe(pts.prefixDropPct);
         expect(inf.isAnomaly).toBe(pts.isAnomaly);
+      }
+
+      // Round 38: corroborated cadence >= 15m (Codex P1-3, Claude P2-7) and sub-minute jitter tolerance (Codex P2-4, Claude P2-7).
+      const base15m: ReadonlyArray<readonly [number, number, number]> = [
+        [0, 60, 1000],
+        [75, 135, 900],
+        [150, 330, 100],
+        [390, 390, 1000],
+        [450, 450, 1000],
+        [510, 510, 100],
+      ];
+      for (const [scale, stepM, res] of [
+        [1, 15, '15m'],
+        [2, 30, '30m'],
+        [4, 60, '1h'],
+        [32, 480, '8h'],
+      ] as const) {
+        const rows = base15m.map(([s, e, v4]) => [s * scale, e * scale, v4] as const);
+        const inf = analyzeCountryRoutingHealth('IR', spanSeries(rows), {})!;
+        const exp = analyzeCountryRoutingHealth('IR', spanSeries(rows), { resolution: res })!;
+        const pts = analyzeCountryRoutingHealth('IR', expandRange(rows, stepM), {})!;
+        expect(inf.baselineV4Prefixes).toBe(100);
+        expect(inf.prefixDropPct).toBe(0);
+        expect(inf.isAnomaly).toBe(false);
+        expect(inf).toEqual(exp);
+        expect(inf.baselineV4Prefixes).toBe(pts.baselineV4Prefixes);
+        expect(inf.prefixDropPct).toBe(pts.prefixDropPct);
+        expect(inf.isAnomaly).toBe(pts.isAnomaly);
+      }
+      for (const [rows, stepM, res] of [
+        [[[0, 240, 800], [255, 615, 100], [735, 855, 900], [975, 975, 800], [1095, 1215, 800], [1230, 1590, 100]], 15, '15m'],
+        [[[0, 240, 800], [360, 720, 100], [840, 1080, 900], [1200, 1200, 1000], [1230, 1230, 900], [1260, 1620, 100]], 30, '30m'],
+        [[[0, 0, 900], [480, 1440, 100], [1920, 1920, 800], [1980, 1980, 900], [2040, 2040, 800], [2520, 2520, 100]], 60, '1h'],
+      ] as const) {
+        const inf = analyzeCountryRoutingHealth('IR', spanSeries(rows), {})!;
+        const exp = analyzeCountryRoutingHealth('IR', spanSeries(rows), { resolution: res })!;
+        const pts = analyzeCountryRoutingHealth('IR', expandRange(rows, stepM), {})!;
+        expect(inf.baselineV4Prefixes).toBe(100);
+        expect(inf.prefixDropPct).toBe(0);
+        expect(inf.isAnomaly).toBe(false);
+        expect(inf).toEqual(exp);
+        expect(inf.baselineV4Prefixes).toBe(pts.baselineV4Prefixes);
+        expect(inf.prefixDropPct).toBe(pts.prefixDropPct);
+        expect(inf.isAnomaly).toBe(pts.isAnomaly);
+      }
+      for (const [rows, res] of [
+        [[[0, 55, 1000], [60, 115, 900], [120, 235, 100], [295 + 1 / 60, 295 + 1 / 60, 100], [355, 355, 1000], [415, 415, 100]], '5m'],
+        [[[0, 55.05, 1000], [60, 115, 900], [120, 235, 100], [295, 295, 100], [355, 355, 1000], [415, 415, 100]], '5m'],
+        [[[0, 50, 1000], [60, 110, 900], [120, 230, 100], [290 + 1 / 60, 290 + 1 / 60, 100], [350, 350, 1000], [410, 410, 100]], '10m'],
+      ] as const) {
+        const inf = analyzeCountryRoutingHealth('IR', spanSeries(rows), {})!;
+        const exp = analyzeCountryRoutingHealth('IR', spanSeries(rows), { resolution: res })!;
+        expect(inf.baselineV4Prefixes).toBe(500);
+        expect(inf.prefixDropPct).toBe(80);
+        expect(inf.isAnomaly).toBe(true);
+        expect(inf.baselineV4Prefixes).toBe(exp.baselineV4Prefixes);
+        expect(inf.prefixDropPct).toBe(exp.prefixDropPct);
+        expect(inf.isAnomaly).toBe(exp.isAnomaly);
       }
     });
   });

@@ -83,10 +83,34 @@ function resolveAsnLocation(detail: CloudflareAsnDetail | undefined): {
   code?: string;
   name?: string;
 } {
-  const loc = detail?.location ?? detail?.locations;
+  let validCode: string | undefined;
+  let fallbackCode: string | undefined;
+  let validName: string | undefined;
+  let fallbackName: string | undefined;
+  for (const loc of [detail?.location, detail?.locations]) {
+    if (!loc || typeof loc !== 'object') continue;
+    for (const raw of [loc.code, loc.alpha2]) {
+      if (typeof raw !== 'string') continue;
+      const trimmed = raw.trim();
+      if (!trimmed) continue;
+      if (!fallbackCode) fallbackCode = trimmed;
+      if (!validCode && resolveCountryCentroid(trimmed)) {
+        validCode = trimmed;
+      }
+    }
+    if (typeof loc.name === 'string') {
+      const trimmed = loc.name.trim();
+      if (trimmed) {
+        if (!fallbackName) fallbackName = trimmed;
+        if (!validName && resolveCountryCentroid(trimmed)) {
+          validName = trimmed;
+        }
+      }
+    }
+  }
   return {
-    code: loc?.code ?? loc?.alpha2,
-    name: loc?.name,
+    code: validCode ?? fallbackCode,
+    name: validName ?? fallbackName,
   };
 }
 

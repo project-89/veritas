@@ -8258,6 +8258,162 @@ describe('ClaimVerificationService', () => {
         });
         expect((await svc.verifySingleClaim(makeClaim({ claim: `Case 50b accept headline #${idx}` }))).status).toBe('verified');
       }
+
+      // Case 51 (R38): =:(?!:) vs IPv6, soft-wrapped ±/∓ & ISO currency codes, ~ range truncation,
+      // combining negation overlays, structured ASN lists / traffic nouns / multi-word holders / years,
+      // and valid all-caps & mixed-case headlines.
+      for (const [idx, [snippet, cited]] of ([
+        ['Gateway=::1', 'Gateway \u2255 1'],
+        ['next-hop=::5 withdrawn today', '5 withdrawn today'],
+        ['peer host=::1 is up', '1 is up'],
+        ['Loss \u00b1\n5% since noon', '5% since noon'],
+        ['Loss \u2213\n$5 million', '$5 million'],
+        ['Change \u00b1 USD 5 million', 'USD 5 million'],
+        ['Cost \u00b1USD 5 today', 'USD 5 today'],
+        ['Cost \u00b1EUR5', 'EUR5'],
+        ['Cost \u2212USD 5 today', 'Cost USD 5 today'],
+        ['Latency 10~20 ms', 'Latency 10'],
+        ['Loss 5~80% of users', 'Loss 5'],
+        ['Latency ~USD 5 today', 'Latency USD 5 today'],
+        ['Traffic \uff5e\u0338 80%', 'Traffic ~ 80%'],
+        ['Latency ~\u0338 5 ms', 'Latency ~ 5 ms'],
+        ['AS13335 announced \u2254\u0338 false', 'AS13335 announced := false'],
+        ['AS13335 announced \u2255\u0338 false', 'AS13335 announced =: false'],
+      ] as const).entries()) {
+        const svc = new ClaimVerificationService(makeConfigService('test-key'), undefined, undefined, [
+          makeSingleAdapter('Observer', snippet),
+        ]);
+        const cap: { calls?: number } = {};
+        installMockLlm(
+          svc,
+          {
+            status: 'verified',
+            confidence: 0.9,
+            supporting: [{ source: 'Observer', excerpt: cited, credibility: 'high' }],
+            contradicting: [],
+            reasoning: `Case 51a reject #${idx}`,
+            caveats: [],
+          },
+          cap,
+        );
+        expect((await svc.verifySingleClaim(makeClaim({ claim: `Case 51a reject #${idx}` }))).status).toBe('unverified');
+        expect(cap.calls).toBe(1);
+      }
+
+      for (const [idx, [snippet, cited]] of ([
+        ['Gateway=::1', 'Gateway = ::1'],
+        ['IP=::/0', 'IP = ::/0'],
+        ['peer host=::1 is up', '::1 is up'],
+        ['prefix=::/0 announced by peer', '::/0 announced by peer'],
+        ['next-hop=::ffff:8.8.8.8 is up', '::ffff:8.8.8.8 is up'],
+        ['Loss \u00b1\n5% since noon', '\u00b15% since noon'],
+        ['Loss \u2213\n$5 million', '\u2213$5 million'],
+        ['Change \u00b1 USD 5 million', '\u00b1USD 5 million'],
+        ['Cost \u2212USD 5 today', 'Cost -USD 5 today'],
+        ['Latency ~USD 5 today', 'Latency'],
+        ['Traffic \uff5e\u0338 80%', 'Traffic \u2241 80%'],
+        ['Latency ~\u0338 5 ms', 'Latency \u2241 5 ms'],
+      ] as const).entries()) {
+        const svc = new ClaimVerificationService(makeConfigService('test-key'), undefined, undefined, [
+          makeSingleAdapter('Observer', snippet),
+        ]);
+        installMockLlm(svc, {
+          status: 'verified',
+          confidence: 0.9,
+          supporting: [{ source: 'Observer', excerpt: cited, credibility: 'high' }],
+          contradicting: [],
+          reasoning: `Case 51a accept #${idx}`,
+          caveats: [],
+        });
+        expect((await svc.verifySingleClaim(makeClaim({ claim: `Case 51a accept #${idx}` }))).status).toBe('verified');
+      }
+
+      for (const [idx, source] of ([
+        'RIPESTAT: AS13335; AS 15169 USERS BY COUNTRY',
+        'RIPESTAT: AS13335; AS 15169 PORT STATUS',
+        'RIPEstat: AS13335, as 15169 users by country',
+        'RIPESTAT: AS13335, AS 15169 PREFIXES VANISH',
+        'RIPESTAT: AS13335, AS 15169 USERS OFFLINE',
+        'RIPESTAT: AS13335 AND AS 15169 PREFIXES VANISH',
+        'RIPESTAT: AS13335 & AS 15169 ROUTERS OFFLINE',
+        'RIPESTAT: AS13335 -> AS 15169 ROUTES DROPPED',
+        'RIPESTAT: AS13335 CLOUDFLARE, AS 15169 ROUTERS OFFLINE',
+        'RIPESTAT: AS13335; AS 15169 USERS OFFLINE',
+        'RIPEstat: AS13335 traffic overview, as 15169 Google',
+        'RIPEstat: AS13335 traffic data, as 15169 Google',
+        'AS13335 traffic report, as 15169 Google',
+        'RIPESTAT: AS13335; DEUTSCHE TELEKOM AS 3320 PREFIXES VANISH',
+        'RIPESTAT: AS13335; HURRICANE ELECTRIC AS 6939 PREFIXES VANISH',
+        'RIPESTAT: AS13335; LEVEL 3 AS 3356 USERS OFFLINE',
+        'RIPESTAT: AS13335; GOOGLE: AS 15169 PREFIXES VANISH',
+        'RIPESTAT: AS13335; BGP ROUTES FOR AS 2025 REPORT',
+        'PREFIXES ON AS 2025 DATA',
+        'RIPEstat: AS13335, AS 2025 data',
+      ] as const).entries()) {
+        const svc = new ClaimVerificationService(makeConfigService('test-key'), undefined, undefined, [
+          makeSingleAdapter('RIPEstat: AS13335', '300 visible originating prefixes in RIPE RIS', 'https://stat.ripe.net/AS13335'),
+        ]);
+        const cap: { calls?: number } = {};
+        installMockLlm(
+          svc,
+          {
+            status: 'verified',
+            confidence: 0.9,
+            supporting: [
+              {
+                source,
+                excerpt: '300 visible originating prefixes in RIPE RIS',
+                credibility: 'high',
+              },
+            ],
+            contradicting: [],
+            reasoning: `Case 51b reject ASN #${idx}`,
+            caveats: [],
+          },
+          cap,
+        );
+        expect((await svc.verifySingleClaim(makeClaim({ claim: `Case 51b reject ASN #${idx}` }))).status).toBe('unverified');
+        expect(cap.calls).toBe(1);
+      }
+
+      for (const [idx, [adapterSource, adapterUrl, citation]] of ([
+        ['GDELT: reuters.com', 'https://reuters.com/a', { source: 'GDELT: reuters.com', url: '[ALARM AS 40 COUNTRIES GO DARK](https://reuters.com/a)' }],
+        ['Wikipedia: Outage', 'https://en.wikipedia.org/wiki/Outage', { source: 'Wikipedia: Outage', url: '[ALARM AS 40 COUNTRIES GO DARK](https://en.wikipedia.org/wiki/Outage)' }],
+        ['GDELT: reuters.com', 'https://reuters.com/a', { source: 'GDELT: reuters.com', url: '[FEARS GROW AS 40 INTERNET PROVIDERS GO DARK](https://reuters.com/a)' }],
+        ['GDELT: reuters.com', 'https://reuters.com/a', { source: 'GDELT: reuters.com', url: '[AS 40 DIE, RESCUE BEGINS](https://reuters.com/a)' }],
+        ['GDELT: reuters.com', 'https://reuters.com/a', { source: 'GDELT: reuters.com', url: '[SHUTDOWN AS 40 CITIES GO DARK](https://reuters.com/a)' }],
+        ['GDELT: reuters.com', 'https://reuters.com/a', { source: 'GDELT: reuters.com', url: '[UNREST AS 12 PROVINCES LOSE INTERNET](https://reuters.com/a)' }],
+        ['GDELT: reuters.com', 'https://reuters.com/a', { source: 'GDELT: reuters.com', url: '[EARTHQUAKE AS 40 CITIES LOSE POWER](https://reuters.com/a)' }],
+        ['GDELT: reuters.com', 'https://reuters.com/a', { source: 'GDELT: reuters.com', url: '[IRAN AS 40 CITIES LOSE POWER](https://reuters.com/a)' }],
+        ['GDELT: reuters.com', 'https://reuters.com/a', { source: 'GDELT: reuters.com', url: '[AS 12 CABLES CUT, IRAN GOES DARK](https://reuters.com/a)' }],
+        ['GDELT: reuters.com', 'https://reuters.com/a', { source: 'GDELT: reuters.com', url: '[AS 40 KILLED, IRAN CUTS INTERNET](https://reuters.com/a)' }],
+        ['GDELT: reuters.com', 'https://reuters.com/a', { source: 'GDELT: reuters.com', url: '[IRAN GOES DARK AS 12 INTERNET PROVIDERS FAIL](https://reuters.com/a)' }],
+        ['GDELT: reuters.com', 'https://reuters.com/a', { source: 'GDELT: reuters.com', url: '[IRAN GOES DARK AS 12 TELECOM NETWORKS FAIL](https://reuters.com/a)' }],
+        ['GDELT: reuters.com', 'https://reuters.com/a', { source: 'GDELT: reuters.com', url: '[IRAN GOES DARK AS 3 RED SEA CABLES CUT](https://reuters.com/a)' }],
+        ['RIPEstat: AS13335', 'https://stat.ripe.net/AS13335', { source: 'AS13335 users report slowdowns, as 40 networks fail' }],
+        ['RIPEstat: AS13335', 'https://stat.ripe.net/AS13335', { source: 'AS13335 customers report slow service, as 3 major cables cut' }],
+        ['RIPEstat: AS13335', 'https://stat.ripe.net/AS13335', { source: 'AS13335 peers see packet loss, as 12 operators react' }],
+      ] as ReadonlyArray<readonly [string, string, { source: string; url?: string }]>).entries()) {
+        const svc = new ClaimVerificationService(makeConfigService('test-key'), undefined, undefined, [
+          makeSingleAdapter(adapterSource, 'Global outage coverage report.', adapterUrl),
+        ]);
+        installMockLlm(svc, {
+          status: 'verified',
+          confidence: 0.9,
+          supporting: [
+            {
+              source: citation.source,
+              ...(citation.url ? { url: citation.url } : {}),
+              excerpt: 'Global outage coverage report.',
+              credibility: 'high',
+            },
+          ],
+          contradicting: [],
+          reasoning: `Case 51b accept headline #${idx}`,
+          caveats: [],
+        });
+        expect((await svc.verifySingleClaim(makeClaim({ claim: `Case 51b accept headline #${idx}` }))).status).toBe('verified');
+      }
     });
   });
 });

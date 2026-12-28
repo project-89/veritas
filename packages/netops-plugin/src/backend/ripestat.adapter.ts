@@ -407,8 +407,15 @@ export function analyzeCountryRoutingHealth(
           if (obsGap > 0 && obsGap < minObservedGap) minObservedGap = obsGap;
         }
       }
+      const snapSubMinuteJitter = (d: number): number => {
+        if (d < 55_000) return d;
+        const rounded = Math.round(d / 60_000) * 60_000;
+        const tol = Math.min(10_000, Math.floor(rounded * 0.05));
+        return Math.abs(d - rounded) <= tol ? rounded : d;
+      };
       const gcdMinutes = (arr: number[]): number | null => {
-        if (arr.length === 0 || !arr.every((d) => d % 60_000 === 0)) return null;
+        const snapped = arr.map(snapSubMinuteJitter);
+        if (snapped.length === 0 || !snapped.every((d) => d % 60_000 === 0)) return null;
         const gcd = (a: number, b: number): number => {
           let x = Math.abs(a);
           let y = Math.abs(b);
@@ -419,13 +426,15 @@ export function analyzeCountryRoutingHealth(
           }
           return x;
         };
-        let stepMinutes = Math.round(arr[0]! / 60_000);
-        for (let i = 1; i < arr.length; i++) {
-          stepMinutes = gcd(stepMinutes, Math.round(arr[i]! / 60_000));
+        let stepMinutes = Math.round(snapped[0]! / 60_000);
+        for (let i = 1; i < snapped.length; i++) {
+          stepMinutes = gcd(stepMinutes, Math.round(snapped[i]! / 60_000));
         }
         return stepMinutes * 60_000;
       };
       const coarseGaps = interGapInfos.filter((x) => x.gap >= 30 * 60_000).map((x) => x.gap);
+      const snappedRawDurs = rawDurs.map(snapSubMinuteJitter);
+      const snappedCoarseGaps = coarseGaps.map(snapSubMinuteJitter);
       const smallGapInfos = interGapInfos.filter((x) => x.gap < 15 * 60_000);
       const tinyGapInfos = interGapInfos.filter((x) => x.gap <= 2 * 60_000);
       const allRawDursAtLeast30m = rawDurs.length > 0 && rawDurs.every((d) => d >= 30 * 60_000);
@@ -469,12 +478,15 @@ export function analyzeCountryRoutingHealth(
           }
           return tinyGapInfos.every((t) => t.prevDur >= 30 * 60_000 && t.currDur >= 30 * 60_000);
         }
-        const sameExactSmallCount = smallGapInfos.filter((s) => s.gap === info.gap).length;
+        const snappedGap = snapSubMinuteJitter(info.gap);
+        const sameExactSmallCount = smallGapInfos.filter(
+          (s) => snapSubMinuteJitter(s.gap) === snappedGap,
+        ).length;
         if (
           sameExactSmallCount >= 2 &&
-          info.gap % (5 * 60_000) === 0 &&
-          rawDurs.every((d) => d % info.gap === 0) &&
-          coarseGaps.every((g) => g % info.gap === 0)
+          snappedGap % (5 * 60_000) === 0 &&
+          snappedRawDurs.every((d) => d % snappedGap === 0) &&
+          snappedCoarseGaps.every((g) => g % snappedGap === 0)
         ) {
           return false;
         }
@@ -492,7 +504,7 @@ export function analyzeCountryRoutingHealth(
           }
         }
         if (coarseGaps.length === 0 && rawDurs.length >= 2 && allRawDursAtLeast30m) {
-          if (rawDurs.every((d) => d % info.gap === 0) && info.gap % (5 * 60_000) === 0) {
+          if (snappedRawDurs.every((d) => d % snappedGap === 0) && snappedGap % (5 * 60_000) === 0) {
             return false;
           }
           if (
@@ -537,28 +549,30 @@ export function analyzeCountryRoutingHealth(
           : rawDurs;
       const significantDeltas = [...significantRawDurs, ...significantInterGaps];
       const allGcdMs = gcdMinutes(significantDeltas);
-      let corroboratedFineStepMs: number | null = null;
-      if (
-        allGcdMs !== null &&
-        allGcdMs >= 5 * 60_000 &&
-        allGcdMs < 15 * 60_000 &&
-        allGcdMs % (5 * 60_000) === 0
-      ) {
-        const exactHits = significantInterGaps.filter((g) => g === allGcdMs).length;
-        if (
-          exactHits >= 2 &&
-          rawDurs.every((d) => d % allGcdMs === 0) &&
-          significantInterGaps.every((g) => g % allGcdMs === 0)
-        ) {
-          corroboratedFineStepMs = allGcdMs;
-        }
-      }
       const sigRawDurGcdMs = gcdMinutes(significantRawDurs);
       const minSigRawDur = significantRawDurs.length > 0 ? Math.min(...significantRawDurs) : null;
       const minInterGap = sortedInterGaps.length > 0 ? sortedInterGaps[0]! : null;
       const maxInterGap =
         sortedInterGaps.length > 0 ? sortedInterGaps[sortedInterGaps.length - 1]! : null;
       const maxInferredStepMs = minInterGap === null ? 3_600_000 : 86_400_000;
+      const snappedSigInterGaps = significantInterGaps.map(snapSubMinuteJitter);
+      let corroboratedStepMs: number | null = null;
+      if (
+        allGcdMs !== null &&
+        allGcdMs >= 5 * 60_000 &&
+        allGcdMs <= maxInferredStepMs &&
+        allGcdMs % (5 * 60_000) === 0
+      ) {
+        const exactHits = snappedSigInterGaps.filter((g) => g === allGcdMs).length;
+        const minExactHits = allGcdMs < 15 * 60_000 ? 2 : 1;
+        if (
+          exactHits >= minExactHits &&
+          snappedRawDurs.every((d) => d % allGcdMs === 0) &&
+          snappedSigInterGaps.every((g) => g % allGcdMs === 0)
+        ) {
+          corroboratedStepMs = allGcdMs;
+        }
+      }
       const coarseStep =
         medianInterGap !== null &&
         significantRawDurs.length > 0 &&
@@ -591,8 +605,8 @@ export function analyzeCountryRoutingHealth(
         if (!medianDividesSpans && gcdMs >= 15 * 60_000) return true;
         return false;
       };
-      if (corroboratedFineStepMs !== null) {
-        sampleStepMs = corroboratedFineStepMs;
+      if (corroboratedStepMs !== null) {
+        sampleStepMs = corroboratedStepMs;
       } else if (isTrustableGcd(allGcdMs)) {
         sampleStepMs = Math.max(60_000, Math.min(maxInferredStepMs, allGcdMs));
       } else if (isTrustableGcd(roundedHourlyGcdMs)) {
