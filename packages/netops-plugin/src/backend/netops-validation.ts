@@ -297,6 +297,13 @@ const BLOCKED_HOST_SUFFIXES = [
   '.lvh.me',
 ];
 
+function isBlockedHostSuffix(host: string): boolean {
+  return BLOCKED_HOST_SUFFIXES.some((suffix) => {
+    const bare = suffix.startsWith('.') ? suffix.slice(1) : suffix;
+    return host === bare || host.endsWith(suffix);
+  });
+}
+
 const STRICT_ISO_DATE_RE =
   /^(\d{4})-(\d{2})-(\d{2})(?:[T\s](\d{2}):(\d{2})(?::(\d{2})(?:\.(\d+))?)?(?:(Z)|([+-])(\d{2}):?(\d{2}))?)?$/i;
 
@@ -583,7 +590,7 @@ export function normalizeDomain(
   if (!candidate || candidate.length > 253) return null;
   if (candidate.startsWith('[') || IPV4_RE.test(candidate)) return null;
   if (RESERVED_HOSTNAMES.has(candidate)) return null;
-  if (BLOCKED_HOST_SUFFIXES.some((suffix) => candidate.endsWith(suffix))) return null;
+  if (isBlockedHostSuffix(candidate)) return null;
 
   const labels = candidate.split('.');
   if (labels.length < 2) return null;
@@ -1007,7 +1014,7 @@ export function assertSafeHttpsUrl(rawUrl: string): URL {
   if (!isIpv6Literal && !bareHost.includes('.')) {
     throw new Error(`Blocked single-label host: ${bareHost}`);
   }
-  if (BLOCKED_HOST_SUFFIXES.some((suffix) => host.endsWith(suffix))) {
+  if (isBlockedHostSuffix(host)) {
     throw new Error(`Blocked local/internal hostname: ${host}`);
   }
   if (IPV4_RE.test(bareHost) && !isPublicIpv4(bareHost)) {

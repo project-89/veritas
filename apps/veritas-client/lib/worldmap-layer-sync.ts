@@ -62,14 +62,12 @@ export function applyFiltersToEventBackedLayer(
   const filteredPoints = rawPoints.filter((pt) => {
     if (!pt || typeof pt !== 'object') return false;
     const data = (pt.data && typeof pt.data === 'object' ? pt.data : {}) as EventLikeData;
-    if (typeof data.severity === 'string' && !filters.severities.has(data.severity)) {
+    if (typeof data.severity !== 'string' || !filters.severities.has(data.severity)) {
       return false;
     }
-    if (data.timestamp !== undefined) {
-      const ts = typeof data.timestamp === 'string' ? Date.parse(data.timestamp) : Number.NaN;
-      if (!Number.isFinite(ts) || ts < filters.cutoffMs) {
-        return false;
-      }
+    const ts = typeof data.timestamp === 'string' ? Date.parse(data.timestamp) : Number.NaN;
+    if (!Number.isFinite(ts) || ts < filters.cutoffMs) {
+      return false;
     }
     if (q) {
       const title = typeof data.title === 'string' ? data.title.toLowerCase() : '';

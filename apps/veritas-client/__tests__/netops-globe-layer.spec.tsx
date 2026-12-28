@@ -993,5 +993,50 @@ describe('VF-07 NetOpsGlobeLayer', () => {
     expect(() =>
       resolveLiveObjectSelection(movedPointSelection, malformedCollectionLayer),
     ).not.toThrow();
+
+    // 6. Malformed overlay events missing timestamp or severity are dropped by active filters (Codex R23 P2-6).
+    const missingFieldsLayer: GlobeLayerDefinition = {
+      id: 'netops-outages',
+      name: 'Network Outages (24h)',
+      kind: 'points',
+      enabled: true,
+      accentColor: '#FF1744',
+      capability: { status: 'available' },
+      itemCount: 3,
+      points: [
+        {
+          id: 'missing-ts',
+          lat: 35,
+          lng: 51,
+          label: 'Missing TS',
+          data: { category: 'network', severity: 'critical' },
+        },
+        {
+          id: 'missing-sev',
+          lat: 36,
+          lng: 52,
+          label: 'Missing Sev',
+          data: { category: 'network', timestamp: '2026-12-28T05:00:00Z' },
+        },
+        {
+          id: 'valid-pt',
+          lat: 37,
+          lng: 53,
+          label: 'Valid Pt',
+          data: { category: 'network', severity: 'critical', timestamp: '2026-12-28T05:00:00Z' },
+        },
+      ],
+    };
+    const filteredMissing = applyFiltersToEventBackedLayer(missingFieldsLayer, {
+      categories: new Set(['network']),
+      severities: new Set(['critical']),
+      cutoffMs: Date.parse('2026-12-28T00:00:00Z'),
+      search: '',
+    });
+    expect(filteredMissing.points?.map((p) => p.id)).toEqual(['valid-pt']);
+    expect(filteredMissing.itemCount).toBe(1);
+    expect([...(collectRenderedOverlayObjectIds([filteredMissing]).get('netops-outages') ?? [])]).toEqual([
+      'valid-pt',
+    ]);
   });
 });

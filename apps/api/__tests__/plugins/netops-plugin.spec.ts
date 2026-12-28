@@ -4665,6 +4665,91 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
       })!;
       expect(clippedNoRes.baselineV4Prefixes).toBe(100);
       expect(clippedNoRes.isAnomaly).toBe(false);
+      // Round 24: discrete grid snapping for clipped spans (Codex P1-3), jitter-robust cadence (Claude P2-4),
+      // and bare loopback wildcard host blocking (Claude P2-5).
+      const clipInd = [1000, 1000, 1000, 870, 870, 870].map((v4, h) => ({
+        v4_prefixes_ris: v4,
+        asns_ris: 100,
+        timeline: [
+          {
+            starttime: new Date(baseMs + h * 3_600_000).toISOString(),
+            endtime: new Date(baseMs + h * 3_600_000).toISOString(),
+          },
+        ],
+      }));
+      const clipCmp = [
+        {
+          v4_prefixes_ris: 1000,
+          asns_ris: 100,
+          timeline: [
+            {
+              starttime: new Date(baseMs).toISOString(),
+              endtime: new Date(baseMs + 2 * 3_600_000).toISOString(),
+            },
+          ],
+        },
+        {
+          v4_prefixes_ris: 870,
+          asns_ris: 100,
+          timeline: [
+            {
+              starttime: new Date(baseMs + 3 * 3_600_000).toISOString(),
+              endtime: new Date(baseMs + 5 * 3_600_000).toISOString(),
+            },
+          ],
+        },
+      ];
+      for (const opts of [
+        { minObservedMs: baseMs + 30 * 60_000, maxObservedMs: baseMs + 5 * 3_600_000 },
+        { minObservedMs: baseMs + 30 * 60_000, maxObservedMs: baseMs + 5 * 3_600_000, resolution: '1h' },
+      ]) {
+        const indH = analyzeCountryRoutingHealth('IR', clipInd, opts)!;
+        const cmpH = analyzeCountryRoutingHealth('IR', clipCmp, opts)!;
+        expect(indH.baselineV4Prefixes).toBe(935);
+        expect(indH.prefixDropPct).toBe(7);
+        expect(indH.isAnomaly).toBe(false);
+        expect(cmpH.baselineV4Prefixes).toBe(935);
+        expect(cmpH.prefixDropPct).toBe(7);
+        expect(cmpH.isAnomaly).toBe(false);
+      }
+      const jitterStats = [
+        {
+          v4_prefixes_ris: 100,
+          asns_ris: 10,
+          timeline: [
+            {
+              starttime: new Date(baseMs).toISOString(),
+              endtime: new Date(baseMs + 1 * 3_600_000).toISOString(),
+            },
+          ],
+        },
+        ...([
+          [2 * 3_600_000 + 60_000, 1000],
+          [3 * 3_600_000, 1000],
+          [4 * 3_600_000, 1000],
+          [5 * 3_600_000, 1000],
+          [6 * 3_600_000, 1000],
+          [7 * 3_600_000, 100],
+        ] as const).map(([offset, v4]) => ({
+          v4_prefixes_ris: v4,
+          asns_ris: Math.round(v4 / 10),
+          timeline: [
+            {
+              starttime: new Date(baseMs + offset).toISOString(),
+              endtime: new Date(baseMs + offset).toISOString(),
+            },
+          ],
+        })),
+      ];
+      const jitterHealth = analyzeCountryRoutingHealth('IR', jitterStats)!;
+      expect(jitterHealth.baselineV4Prefixes).toBe(1000);
+      expect(jitterHealth.prefixDropPct).toBe(90);
+      expect(jitterHealth.isAnomaly).toBe(true);
+      expect(() => assertSafeHttpsUrl('https://lvh.me')).toThrow(/Blocked/i);
+      expect(() => assertSafeHttpsUrl('https://localtest.me')).toThrow(/Blocked/i);
+      expect(() => assertSafeHttpsUrl('https://nip.io')).toThrow(/Blocked/i);
+      expect(normalizeDomain('lvh.me')).toBeNull();
+      expect(normalizeDomain('localtest.me')).toBeNull();
       expect(extractNetOpsTargets('Internet outage cost 50 million U.S. dollars', []).countryCodes).toEqual([]);
     });
   });

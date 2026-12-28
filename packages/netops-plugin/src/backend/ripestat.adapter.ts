@@ -370,11 +370,125 @@ export function analyzeCountryRoutingHealth(
       dedupedByMs.set(obs.observedMs, obs);
     }
   }
-  const ordered = [...dedupedByMs.values()].sort((a, b) => a.observedMs - b.observedMs);
-  if (ordered.length === 0) return null;
+  const rawOrdered = [...dedupedByMs.values()].sort((a, b) => a.observedMs - b.observedMs);
+  if (rawOrdered.length === 0) return null;
 
-  if (ordered.length === 1) {
-    const only = ordered[0]!;
+  const hasMin = typeof minObservedMs === 'number' && Number.isFinite(minObservedMs);
+  const hasMax = typeof maxObservedMs === 'number' && Number.isFinite(maxObservedMs);
+  const anyHasSpan = rawOrdered.some((item) => item.rawEndMs > item.rawStartMs);
+  const explicitResMs = parseRipeStatResolutionMs(options.resolution);
+  let sampleStepMs = 1;
+  if (anyHasSpan || explicitResMs !== null) {
+    if (explicitResMs !== null) {
+      sampleStepMs = explicitResMs;
+    } else {
+      const positiveDeltas: number[] = [];
+      const interSpanGaps: number[] = [];
+      let minInterSpanGap = Number.POSITIVE_INFINITY;
+      let minObservedGap = Number.POSITIVE_INFINITY;
+      for (let i = 0; i < rawOrdered.length; i++) {
+        const rawDur = rawOrdered[i]!.rawEndMs - rawOrdered[i]!.rawStartMs;
+        if (rawDur > 0) positiveDeltas.push(rawDur);
+        if (i > 0) {
+          const interGap = rawOrdered[i]!.rawStartMs - rawOrdered[i - 1]!.rawEndMs;
+          if (interGap > 0) {
+            positiveDeltas.push(interGap);
+            interSpanGaps.push(interGap);
+            if (interGap < minInterSpanGap) minInterSpanGap = interGap;
+          }
+          const obsGap = rawOrdered[i]!.observedMs - rawOrdered[i - 1]!.observedMs;
+          if (obsGap > 0 && obsGap < minObservedGap) minObservedGap = obsGap;
+        }
+      }
+      let gcdMs: number | null = null;
+      if (positiveDeltas.length > 0 && positiveDeltas.every((d) => d % 60_000 === 0)) {
+        const gcd = (a: number, b: number): number => {
+          let x = Math.abs(a);
+          let y = Math.abs(b);
+          while (y !== 0) {
+            const t = x % y;
+            x = y;
+            y = t;
+          }
+          return x;
+        };
+        let stepMinutes = Math.round(positiveDeltas[0]! / 60_000);
+        for (let i = 1; i < positiveDeltas.length; i++) {
+          stepMinutes = gcd(stepMinutes, Math.round(positiveDeltas[i]! / 60_000));
+        }
+        gcdMs = stepMinutes * 60_000;
+      }
+      if (
+        gcdMs !== null &&
+        (gcdMs >= 5 * 60_000 || (gcdMs >= 60_000 && gcdMs === minInterSpanGap))
+      ) {
+        sampleStepMs = Math.max(60_000, Math.min(86_400_000, gcdMs));
+      } else if (interSpanGaps.length > 0) {
+        interSpanGaps.sort((a, b) => a - b);
+        const lowerMedian = interSpanGaps[Math.floor((interSpanGaps.length - 1) / 2)]!;
+        sampleStepMs = Math.max(60_000, Math.min(86_400_000, lowerMedian));
+      } else {
+        sampleStepMs = Number.isFinite(minObservedGap)
+          ? Math.max(60_000, Math.min(86_400_000, minObservedGap))
+          : 3_600_000;
+      }
+    }
+  }
+
+  const snapped: Array<{
+    observedMs: number;
+    observedAt: string;
+    sampleCount: number;
+    hasSpan: boolean;
+    v4: number;
+    asns: number;
+  }> = [];
+  for (const item of rawOrdered) {
+    if (item.rawEndMs <= item.rawStartMs) {
+      snapped.push({
+        observedMs: item.observedMs,
+        observedAt: item.observedAt,
+        sampleCount: 1,
+        hasSpan: false,
+        v4: item.v4,
+        asns: item.asns,
+      });
+      continue;
+    }
+    const kMin =
+      hasMin && minObservedMs! > item.rawStartMs
+        ? Math.ceil((minObservedMs! - item.rawStartMs) / sampleStepMs)
+        : 0;
+    const endCapMs = hasMax ? Math.min(item.rawEndMs, maxObservedMs!) : item.rawEndMs;
+    const kMax = Math.floor((endCapMs - item.rawStartMs) / sampleStepMs);
+    if (rawOrdered.length > 1 || explicitResMs !== null) {
+      if (kMax < kMin) continue;
+      const sampleCount = kMax - kMin + 1;
+      const snappedEndMs = item.rawStartMs + kMax * sampleStepMs;
+      snapped.push({
+        observedMs: snappedEndMs,
+        observedAt: new Date(snappedEndMs).toISOString(),
+        sampleCount,
+        hasSpan: true,
+        v4: item.v4,
+        asns: item.asns,
+      });
+    } else {
+      snapped.push({
+        observedMs: item.observedMs,
+        observedAt: item.observedAt,
+        sampleCount: Math.max(1, kMax - kMin + 1),
+        hasSpan: item.hasSpan,
+        v4: item.v4,
+        asns: item.asns,
+      });
+    }
+  }
+  snapped.sort((a, b) => a.observedMs - b.observedMs);
+  if (snapped.length === 0) return null;
+
+  if (snapped.length === 1) {
+    const only = snapped[0]!;
     if (!only.hasSpan) return null;
     return {
       countryCode: centroid.code,
@@ -391,68 +505,15 @@ export function analyzeCountryRoutingHealth(
     };
   }
 
-  const latestItem = ordered[ordered.length - 1]!;
+  const latestItem = snapped[snapped.length - 1]!;
   const latestObservedAt = latestItem.observedAt;
-  const anyHasSpan = ordered.some((item) => item.hasSpan);
-  const explicitResMs = parseRipeStatResolutionMs(options.resolution);
-  let sampleStepMs = 1;
-  if (anyHasSpan || explicitResMs !== null) {
-    if (explicitResMs !== null) {
-      sampleStepMs = explicitResMs;
-    } else {
-      const positiveDeltas: number[] = [];
-      let minInterSpanGap = Number.POSITIVE_INFINITY;
-      let minObservedGap = Number.POSITIVE_INFINITY;
-      for (let i = 0; i < ordered.length; i++) {
-        const rawDur = ordered[i]!.rawEndMs - ordered[i]!.rawStartMs;
-        if (rawDur > 0) positiveDeltas.push(rawDur);
-        if (i > 0) {
-          const interGap = ordered[i]!.rawStartMs - ordered[i - 1]!.rawEndMs;
-          if (interGap > 0) {
-            positiveDeltas.push(interGap);
-            if (interGap < minInterSpanGap) minInterSpanGap = interGap;
-          }
-          const obsGap = ordered[i]!.observedMs - ordered[i - 1]!.observedMs;
-          if (obsGap > 0 && obsGap < minObservedGap) minObservedGap = obsGap;
-        }
-      }
-      const allWholeMinutes =
-        positiveDeltas.length > 0 && positiveDeltas.every((d) => d % 60_000 === 0);
-      if (allWholeMinutes) {
-        const gcd = (a: number, b: number): number => {
-          let x = Math.abs(a);
-          let y = Math.abs(b);
-          while (y !== 0) {
-            const t = x % y;
-            x = y;
-            y = t;
-          }
-          return x;
-        };
-        let stepMinutes = Math.round(positiveDeltas[0]! / 60_000);
-        for (let i = 1; i < positiveDeltas.length; i++) {
-          stepMinutes = gcd(stepMinutes, Math.round(positiveDeltas[i]! / 60_000));
-        }
-        sampleStepMs = Math.max(60_000, Math.min(86_400_000, stepMinutes * 60_000));
-      } else {
-        const fallbackGap = Number.isFinite(minInterSpanGap) ? minInterSpanGap : minObservedGap;
-        sampleStepMs = Number.isFinite(fallbackGap)
-          ? Math.max(60_000, Math.min(86_400_000, fallbackGap))
-          : 3_600_000;
-      }
+  const totalSamples = snapped.reduce((sum, item) => sum + item.sampleCount, 0);
+  const buildBaselineEntries = (pick: (item: (typeof snapped)[number]) => number) => {
+    if (totalSamples < 4) {
+      return snapped.map((item) => ({ value: pick(item), weight: item.sampleCount }));
     }
-  }
-  const weightOf = (item: { durationMs: number }): number =>
-    anyHasSpan || explicitResMs !== null ? item.durationMs + sampleStepMs : 1;
-
-  const totalWeight = ordered.reduce((sum, item) => sum + weightOf(item), 0);
-  const latestWeight = weightOf(latestItem);
-  const buildBaselineEntries = (pick: (item: (typeof ordered)[number]) => number) => {
-    if (totalWeight < 4 * sampleStepMs) {
-      return ordered.map((item) => ({ value: pick(item), weight: weightOf(item) }));
-    }
-    const entries = ordered.slice(0, -1).map((item) => ({ value: pick(item), weight: weightOf(item) }));
-    const latestExcessWeight = latestWeight - sampleStepMs;
+    const entries = snapped.slice(0, -1).map((item) => ({ value: pick(item), weight: item.sampleCount }));
+    const latestExcessWeight = latestItem.sampleCount - 1;
     if (latestExcessWeight > 0) {
       entries.push({ value: pick(latestItem), weight: latestExcessWeight });
     }
@@ -469,7 +530,7 @@ export function analyzeCountryRoutingHealth(
   return {
     countryCode: centroid.code,
     countryName: centroid.name,
-    sampleCount: ordered.length,
+    sampleCount: snapped.length,
     latestObservedAt,
     latestV4Prefixes,
     baselineV4Prefixes,

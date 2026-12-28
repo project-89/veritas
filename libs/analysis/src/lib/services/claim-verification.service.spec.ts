@@ -6449,7 +6449,7 @@ describe('ClaimVerificationService', () => {
         ['The court dismissed the appeal and ruled that Iran violated sanctions', 'Iran violated sanctions'],
         ['The outage did not affect the U.S. Iran lost connectivity', 'Iran lost connectivity'],
         ['No outages were seen in U.S. Iran lost connectivity', 'Iran lost connectivity'],
-        ['The blackout did not reach the U.S. Monitors confirmed Iran lost connectivity', 'Monitors confirmed Iran lost connectivity'],
+        ['No disruptions occurred in the U.S. Monitors confirmed Iran lost connectivity', 'Monitors confirmed Iran lost connectivity'],
         ['Iran lost connectivity, authorities denied access during protests', 'Iran lost connectivity'],
         ['Iran lost connectivity, authorities denied services in Tehran', 'Iran lost connectivity'],
         ['Iran lost connectivity, authorities denied access by foreign journalists', 'Iran lost connectivity'],
@@ -6542,6 +6542,112 @@ describe('ClaimVerificationService', () => {
         caveats: [],
       });
       expect((await proseAsnSvc.verifySingleClaim(makeClaim({ claim: 'Case 36c accept prose' }))).status).toBe('verified');
+
+      // Case 37 (R24 — Codex R23 P1-1..P1-3, P2-4..P2-6; Claude R23 P1-1..P1-3, P2-1..P2-6).
+      // 37a: Rejections — fail-closed U.S. epistemic verbs/nouns, fail-closed transitive denials,
+      // fail-closed headline prefixes, extended wrapped-denial lookback, coordinated rejection verbs,
+      // and expanded standalone verdict lines (ASCII hyphen, degree modifier, blockquote, blank line).
+      for (const [idx, [snippet, cited]] of ([
+        ['Officials did not confirm the U.S. Postal Service lost connectivity', 'Postal Service lost connectivity'],
+        ['Officials could not confirm the U.S. Navy attacked Iran', 'Navy attacked Iran'],
+        ['Reuters could not verify the U.S. Navy attacked Iran', 'Navy attacked Iran'],
+        ['It is not true the U.S. Navy attacked Iran', 'Navy attacked Iran'],
+        ['Officials have not verified the U.S. Border Patrol killed migrants', 'Border Patrol killed migrants'],
+        ['Investigators found no sign of the U.S. Navy attacking Iran', 'Navy attacking Iran'],
+        ['Iran lost connectivity but officials denied any loss of connectivity', 'Iran lost connectivity'],
+        ['Iran lost connectivity but officials denied this was true', 'Iran lost connectivity'],
+        ['Iran lost connectivity but officials denied any such thing', 'Iran lost connectivity'],
+        ['Iran lost connectivity, officials denied on Monday', 'Iran lost connectivity'],
+        ['Iran lost connectivity, officials denied Monday', 'Iran lost connectivity'],
+        ['Iran lost connectivity, officials denied again', 'Iran lost connectivity'],
+        ['Iran lost connectivity, officials denied vehemently', 'Iran lost connectivity'],
+        ['Iran lost connectivity, officials denied in a statement', 'Iran lost connectivity'],
+        ['Iran lost connectivity, officials denied when asked', 'Iran lost connectivity'],
+        ['Iran lost connectivity, the ministry denied to Reuters', 'Iran lost connectivity'],
+        ['Iran lost connectivity, officials denied the incident', 'Iran lost connectivity'],
+        ['Iran lost connectivity, officials disputed the finding', 'Iran lost connectivity'],
+        ['Iran lost connectivity, officials dismissed the news', 'Iran lost connectivity'],
+        ['Iran lost connectivity: denied on Monday by officials', 'Iran lost connectivity'],
+        ['Iran lost connectivity \u2014 disputed in Tehran', 'Iran lost connectivity'],
+        ['Iran attacked the base, officials denied the attack', 'Iran attacked the base'],
+        ['Israel struck Tehran, but officials denied the strike', 'Israel struck Tehran'],
+        ['Iran executed two protesters but officials denied the executions', 'Iran executed two protesters'],
+        ['Viral claim not true: Iran lost connectivity', 'Iran lost connectivity'],
+        ['Officials say not true: Iran lost connectivity', 'Iran lost connectivity'],
+        ['Still not confirmed: Iran lost connectivity', 'Iran lost connectivity'],
+        ['Social media claim is not accurate: Iran lost connectivity', 'Iran lost connectivity'],
+        ['Tehran blackout claim not true: Iran lost connectivity', 'Iran lost connectivity'],
+        ['Officials denied the viral online claim\nIran lost connectivity', 'Iran lost connectivity'],
+        ['Officials rejected and ridiculed that Iran lost connectivity', 'Iran lost connectivity'],
+        ['Officials rejected the document and news that Iran lost connectivity', 'Iran lost connectivity'],
+        ['Iran lost connectivity.\nVerdict: False - no outage occurred.', 'Iran lost connectivity'],
+        ['Iran lost connectivity\nThis claim is false', 'Iran lost connectivity'],
+        ['Iran lost connectivity\nOur rating: False', 'Iran lost connectivity'],
+        ['Iran lost connectivity\nRating: Mostly false', 'Iran lost connectivity'],
+        ['Iran lost connectivity\nVerdict: Misleading', 'Iran lost connectivity'],
+        ['Iran lost connectivity\nFalse - officials say', 'Iran lost connectivity'],
+        ['Iran lost connectivity\nFact check \u2013 False', 'Iran lost connectivity'],
+        ['Iran lost connectivity\n> False', 'Iran lost connectivity'],
+        ['Iran lost connectivity\n\nFact check: False', 'Iran lost connectivity'],
+      ] as const).entries()) {
+        const svc = new ClaimVerificationService(makeConfigService('test-key'), undefined, undefined, [
+          makeSingleAdapter('Observer', snippet),
+        ]);
+        const cap: { calls?: number } = {};
+        installMockLlm(
+          svc,
+          {
+            status: 'verified',
+            confidence: 0.9,
+            supporting: [{ source: 'Observer', excerpt: cited, credibility: 'high' }],
+            contradicting: [],
+            reasoning: `Case 37a reject #${idx}`,
+            caveats: [],
+          },
+          cap,
+        );
+        expect((await svc.verifySingleClaim(makeClaim({ claim: `Case 37a reject #${idx}` }))).status).toBe('unverified');
+        expect(cap.calls).toBe(1);
+      }
+
+      // 37b: Acceptances — non-verdict participial continuation and safe U.S. splits.
+      for (const [idx, [snippet, cited]] of ([
+        ['Iran lost connectivity\nRejected, the deal collapsed', 'Iran lost connectivity'],
+        ['No disruptions occurred in the U.S. Monitors confirmed Iran lost connectivity', 'Monitors confirmed Iran lost connectivity'],
+        ['The blackout did not reach the U.S. Iraq lost connectivity', 'Iraq lost connectivity'],
+      ] as const).entries()) {
+        const svc = new ClaimVerificationService(makeConfigService('test-key'), undefined, undefined, [
+          makeSingleAdapter('Observer', snippet),
+        ]);
+        installMockLlm(svc, {
+          status: 'verified',
+          confidence: 0.9,
+          supporting: [{ source: 'Observer', excerpt: cited, credibility: 'high' }],
+          contradicting: [],
+          reasoning: `Case 37b accept #${idx}`,
+          caveats: [],
+        });
+        expect((await svc.verifySingleClaim(makeClaim({ claim: `Case 37b accept #${idx}` }))).status).toBe('verified');
+      }
+
+      // 37c: Tightened lowercase "as <digits>" URL label checks accept prose after verbs/nouns.
+      for (const [idx, [itemUrl, excerpt]] of ([
+        ['[RIPEstat network failing as 3 cables cut](https://stat.ripe.net/AS13335)', 'AS13335 routing report.'],
+        ['[Network outage deepened as 14 operators failed](https://stat.ripe.net/AS13335)', 'AS13335 routing report.'],
+      ] as const).entries()) {
+        const svc = new ClaimVerificationService(makeConfigService('test-key'), undefined, undefined, [
+          makeSingleAdapter('RIPEstat: AS13335', excerpt, 'https://stat.ripe.net/AS13335'),
+        ]);
+        installMockLlm(svc, {
+          status: 'verified',
+          confidence: 0.9,
+          supporting: [{ source: 'RIPEstat: AS13335', url: itemUrl, excerpt, credibility: 'high' }],
+          contradicting: [],
+          reasoning: `Case 37c accept #${idx}`,
+          caveats: [],
+        });
+        expect((await svc.verifySingleClaim(makeClaim({ claim: `Case 37c accept #${idx}` }))).status).toBe('verified');
+      }
     });
   });
 });
