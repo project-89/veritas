@@ -2711,7 +2711,7 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
               annotations: [
                 {
                   id: 'ann-2',
-                  startDate: '2026-12-28T03:00:00Z',
+                  startDate: '2026-12-27T18:00:00Z',
                   locations: ['SD'],
                   outage: { outageType: 'REGIONAL' },
                 },
@@ -6720,6 +6720,136 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         expect(emptyEv.getHealth().lastSuccessAt).not.toBeNull();
         expect(await emptyEv.fetchEvidence({ claim: 'Internet outage in Iran', entities: [] })).toEqual([]);
         expect(emptyEvFetch).toHaveBeenCalledTimes(1);
+      }
+
+      // Round 45: Cloudflare Radar observation window enforcement, upstream query alignment, and cache isolation (Codex P2-6).
+      {
+        const cfNow = () => Date.parse('2026-12-28T05:40:00.000Z');
+        const seenUrls: string[] = [];
+        const cfWindowFetch = jest.fn(async (url: string | URL | Request) => {
+          const u = String(url);
+          seenUrls.push(u);
+          if (u.includes('annotations/outages')) {
+            return jsonResponse({
+              success: true,
+              result: {
+                annotations: [
+                  { id: 'out-in', startDate: '2026-12-27T12:00:00Z', locations: ['IR'], outage: { outageType: 'REGIONAL' } },
+                  { id: 'out-after', startDate: '2026-12-28T03:00:00Z', locations: ['SD'], outage: { outageType: 'REGIONAL' } },
+                ],
+              },
+            });
+          }
+          return jsonResponse({
+            success: true,
+            result: {
+              trafficAnomalies: [
+                {
+                  uuid: 'anom-before',
+                  type: 'LOCATION',
+                  status: 'VERIFIED',
+                  startDate: '2026-12-26T03:00:00Z',
+                  locationDetails: { code: 'IR', name: 'Iran' },
+                },
+                {
+                  uuid: 'anom-in',
+                  type: 'LOCATION',
+                  status: 'VERIFIED',
+                  startDate: '2026-12-27T12:00:00Z',
+                  locationDetails: { code: 'IR', name: 'Iran' },
+                },
+              ],
+            },
+          });
+        }) as unknown as typeof fetch;
+        const cfWindowAdapter = new CloudflareRadarSignalAdapter({
+          nowFn: cfNow,
+          getToken: () => 'cf-window-token-123456',
+          http: new NetOpsHttpClient({ nowFn: cfNow, fetchFn: cfWindowFetch, rateLimiter: fastLimiter() }),
+        });
+        const win1 = await cfWindowAdapter.fetchSignals({
+          keywords: [],
+          startDate: '2026-12-27T00:00:00Z',
+          endDate: '2026-12-28T00:00:00Z',
+        });
+        expect(win1.map((s) => s.id).sort()).toEqual(['cf-anomaly-anom-in', 'cf-outage-out-in']);
+        expect(seenUrls).toHaveLength(2);
+        for (const rawUrl of seenUrls) {
+          const parsed = new URL(rawUrl);
+          expect(parsed.searchParams.get('dateRange')).toBeNull();
+          expect(parsed.searchParams.get('dateStart')).toBe('2026-12-27T00:00:00.000Z');
+          expect(parsed.searchParams.get('dateEnd')).toBe('2026-12-28T00:00:00.000Z');
+        }
+        // A distinct window must bypass the prior window's cache and call upstream again.
+        await cfWindowAdapter.fetchSignals({
+          keywords: [],
+          startDate: '2026-12-27T06:00:00Z',
+          endDate: '2026-12-28T00:00:00Z',
+        });
+        expect(cfWindowFetch).toHaveBeenCalledTimes(4);
+      }
+
+      // Round 45: RIPEstat block-rebalancing under fragmentation and indexed jitter coverage (Codex P2-5, Claude P2-3).
+      {
+        const perfBase = Date.parse('2026-01-01T00:00:00Z');
+        const fragStats = [
+          {
+            v4_prefixes_ris: 1000,
+            asns_ris: 100,
+            timeline: [
+              {
+                starttime: new Date(perfBase).toISOString(),
+                endtime: new Date(perfBase + 24_000 * 15_000).toISOString(),
+              },
+            ],
+          },
+          {
+            v4_prefixes_ris: 500,
+            asns_ris: 50,
+            timeline: Array.from({ length: 12_000 }, (_, k) => {
+              const ts = new Date(perfBase + (k * 2 + 1) * 15_000).toISOString();
+              return { starttime: ts, endtime: ts };
+            }),
+          },
+        ];
+        const tFrag = Date.now();
+        const fragRes = analyzeCountryRoutingHealth('IR', fragStats, { resolution: '15s' })!;
+        expect(Date.now() - tFrag).toBeLessThan(150);
+        expect(fragRes.baselineV4Prefixes).toBe(750);
+        expect(fragRes.prefixDropPct).toBe(-33.3);
+        expect(fragRes.isAnomaly).toBe(false);
+
+        const jitter14s = [
+          {
+            v4_prefixes_ris: 1000,
+            asns_ris: 100,
+            timeline: Array.from({ length: 12_000 }, (_, k) => ({
+              starttime: new Date(perfBase + k * 45_000).toISOString(),
+              endtime: new Date(perfBase + k * 45_000 + 14_000).toISOString(),
+            })),
+          },
+        ];
+        const tJ14 = Date.now();
+        const j14Res = analyzeCountryRoutingHealth('IR', jitter14s, { resolution: '15s' })!;
+        expect(Date.now() - tJ14).toBeLessThan(150);
+        expect(j14Res.baselineV4Prefixes).toBe(1000);
+        expect(j14Res.isAnomaly).toBe(false);
+
+        const jitter59m = [
+          {
+            v4_prefixes_ris: 1000,
+            asns_ris: 100,
+            timeline: Array.from({ length: 8_000 }, (_, k) => ({
+              starttime: new Date(perfBase + k * 180 * 60_000).toISOString(),
+              endtime: new Date(perfBase + (k * 180 + 59) * 60_000).toISOString(),
+            })),
+          },
+        ];
+        const tJ59 = Date.now();
+        const j59Res = analyzeCountryRoutingHealth('IR', jitter59m, { resolution: '1h' })!;
+        expect(Date.now() - tJ59).toBeLessThan(150);
+        expect(j59Res.baselineV4Prefixes).toBe(1000);
+        expect(j59Res.isAnomaly).toBe(false);
       }
     });
   });

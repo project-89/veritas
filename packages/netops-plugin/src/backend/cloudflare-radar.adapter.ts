@@ -69,15 +69,24 @@ function redactToken(text: string, token: string): string {
   return text.split(token).join('[REDACTED]');
 }
 
-function resolveMaxObservedMs(
+function resolveObservedBoundsMs(
   ingestedAt: string,
-  options?: { maxObservedMs?: number },
-): number | undefined {
-  if (typeof options?.maxObservedMs === 'number' && Number.isFinite(options.maxObservedMs)) {
-    return options.maxObservedMs;
-  }
+  options?: { minObservedMs?: number; maxObservedMs?: number },
+): { minObservedMs?: number; maxObservedMs?: number } {
   const ingestedMs = Date.parse(ingestedAt);
-  return Number.isFinite(ingestedMs) ? ingestedMs + 5 * 60 * 1000 : undefined;
+  const futureBoundMs = Number.isFinite(ingestedMs) ? ingestedMs + 5 * 60 * 1000 : undefined;
+  const minObservedMs =
+    typeof options?.minObservedMs === 'number' && Number.isFinite(options.minObservedMs)
+      ? options.minObservedMs
+      : undefined;
+  let maxObservedMs = futureBoundMs;
+  if (typeof options?.maxObservedMs === 'number' && Number.isFinite(options.maxObservedMs)) {
+    maxObservedMs =
+      futureBoundMs !== undefined
+        ? Math.min(options.maxObservedMs, futureBoundMs)
+        : options.maxObservedMs;
+  }
+  return { minObservedMs, maxObservedMs };
 }
 
 function resolveAsnLocation(detail: CloudflareAsnDetail | undefined): {
@@ -123,16 +132,17 @@ function resolveAsnLocation(detail: CloudflareAsnDetail | undefined): {
 export function mapCloudflareOutages(
   annotations: ReadonlyArray<CloudflareOutageAnnotation>,
   ingestedAt = new Date().toISOString(),
-  options?: { maxObservedMs?: number },
+  options?: { minObservedMs?: number; maxObservedMs?: number },
 ): ExternalSignal[] {
   const out: ExternalSignal[] = [];
-  const maxObservedMs = resolveMaxObservedMs(ingestedAt, options);
+  const { minObservedMs, maxObservedMs } = resolveObservedBoundsMs(ingestedAt, options);
 
   for (const item of annotations) {
     if (!item || typeof item !== 'object') continue;
     const observedAt = parseStrictIsoDate(item.startDate);
     if (!observedAt) continue;
     const observedMs = Date.parse(observedAt);
+    if (minObservedMs !== undefined && observedMs < minObservedMs) continue;
     if (maxObservedMs !== undefined && observedMs > maxObservedMs) continue;
 
     const outageObj = item.outage && typeof item.outage === 'object' ? item.outage : undefined;
@@ -338,10 +348,10 @@ export function mapCloudflareOutages(
 export function mapCloudflareAnomalies(
   anomalies: ReadonlyArray<CloudflareTrafficAnomaly>,
   ingestedAt = new Date().toISOString(),
-  options?: { maxObservedMs?: number },
+  options?: { minObservedMs?: number; maxObservedMs?: number },
 ): ExternalSignal[] {
   const out: ExternalSignal[] = [];
-  const maxObservedMs = resolveMaxObservedMs(ingestedAt, options);
+  const { minObservedMs, maxObservedMs } = resolveObservedBoundsMs(ingestedAt, options);
 
   for (const item of anomalies) {
     if (!item || typeof item !== 'object') continue;
@@ -356,6 +366,7 @@ export function mapCloudflareAnomalies(
     const observedAt = parseStrictIsoDate(item.startDate);
     if (!observedAt) continue;
     const observedMs = Date.parse(observedAt);
+    if (minObservedMs !== undefined && observedMs < minObservedMs) continue;
     if (maxObservedMs !== undefined && observedMs > maxObservedMs) continue;
 
     const asn = normalizeAsn(item.asnDetails?.asn);
@@ -513,7 +524,24 @@ export class CloudflareRadarSignalAdapter implements SignalAdapter {
     }
 
     const headers = { Authorization: `Bearer ${token}` };
-    const ingestedAt = new Date(this.nowFn()).toISOString();
+    const nowMs = this.nowFn();
+    const ingestedAt = new Date(nowMs).toISOString();
+    const parsedStart = Date.parse(params.startDate);
+    const parsedEnd = Date.parse(params.endDate);
+    const hasExplicitEnd = Number.isFinite(parsedEnd);
+    const effectiveEndMs = hasExplicitEnd ? Math.min(parsedEnd, nowMs) : nowMs;
+    const hasExplicitStart = Number.isFinite(parsedStart) && parsedStart < effectiveEndMs;
+    const effectiveStartMs = hasExplicitStart
+      ? parsedStart
+      : effectiveEndMs - 24 * 60 * 60 * 1000;
+    const hasExplicitWindow = hasExplicitStart || hasExplicitEnd;
+    const startIso = new Date(effectiveStartMs).toISOString();
+    const endIso = new Date(effectiveEndMs).toISOString();
+    const maxObservedMs = hasExplicitEnd
+      ? Math.min(parsedEnd, nowMs + 5 * 60 * 1000)
+      : nowMs + 5 * 60 * 1000;
+    const windowOpts = { minObservedMs: effectiveStartMs, maxObservedMs };
+    const cacheWindow = hasExplicitWindow ? `${startIso}:${endIso}` : '1d';
     const out: ExternalSignal[] = [];
     let succeeded = 0;
     let failed = 0;
@@ -521,7 +549,12 @@ export class CloudflareRadarSignalAdapter implements SignalAdapter {
 
     try {
       const outagesUrl = new URL(CF_OUTAGES_URL);
-      outagesUrl.searchParams.set('dateRange', '1d');
+      if (hasExplicitWindow) {
+        outagesUrl.searchParams.set('dateStart', startIso);
+        outagesUrl.searchParams.set('dateEnd', endIso);
+      } else {
+        outagesUrl.searchParams.set('dateRange', '1d');
+      }
       outagesUrl.searchParams.set('limit', '50');
       outagesUrl.searchParams.set('format', 'json');
 
@@ -530,7 +563,7 @@ export class CloudflareRadarSignalAdapter implements SignalAdapter {
       >({
         platform: 'cloudflare-radar',
         url: outagesUrl.toString(),
-        cacheKey: 'cf-radar:outages:1d',
+        cacheKey: `cf-radar:outages:${cacheWindow}`,
         cacheTtlMs: CF_CACHE_TTL_MS,
         headers,
         signal: params.signal,
@@ -544,7 +577,9 @@ export class CloudflareRadarSignalAdapter implements SignalAdapter {
           }
         },
       });
-      out.push(...mapCloudflareOutages(outagesPayload.result!.annotations!, ingestedAt));
+      out.push(
+        ...mapCloudflareOutages(outagesPayload.result!.annotations!, ingestedAt, windowOpts),
+      );
       succeeded += 1;
     } catch (err) {
       if (isAbortError(err) || params.signal?.aborted) {
@@ -572,7 +607,12 @@ export class CloudflareRadarSignalAdapter implements SignalAdapter {
     try {
       const anomaliesUrl = new URL(CF_ANOMALIES_URL);
       anomaliesUrl.searchParams.set('status', 'VERIFIED');
-      anomaliesUrl.searchParams.set('dateRange', '1d');
+      if (hasExplicitWindow) {
+        anomaliesUrl.searchParams.set('dateStart', startIso);
+        anomaliesUrl.searchParams.set('dateEnd', endIso);
+      } else {
+        anomaliesUrl.searchParams.set('dateRange', '1d');
+      }
       anomaliesUrl.searchParams.set('limit', '50');
       anomaliesUrl.searchParams.set('format', 'json');
 
@@ -581,7 +621,7 @@ export class CloudflareRadarSignalAdapter implements SignalAdapter {
       >({
         platform: 'cloudflare-radar',
         url: anomaliesUrl.toString(),
-        cacheKey: 'cf-radar:anomalies:1d',
+        cacheKey: `cf-radar:anomalies:${cacheWindow}`,
         cacheTtlMs: CF_CACHE_TTL_MS,
         headers,
         signal: params.signal,
@@ -595,7 +635,9 @@ export class CloudflareRadarSignalAdapter implements SignalAdapter {
           }
         },
       });
-      out.push(...mapCloudflareAnomalies(anomaliesPayload.result!.trafficAnomalies!, ingestedAt));
+      out.push(
+        ...mapCloudflareAnomalies(anomaliesPayload.result!.trafficAnomalies!, ingestedAt, windowOpts),
+      );
       succeeded += 1;
     } catch (err) {
       if (isAbortError(err) || params.signal?.aborted) {

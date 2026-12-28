@@ -9257,5 +9257,122 @@ describe('ClaimVerificationService', () => {
         expect(Date.now() - start).toBeLessThan(120);
       }
     });
+
+    it('Case 58 (R45): case-sensitive units, currency scale aliases/microseconds/detached units, dash ranges, quoted/non-numeric bullets, and PHP ranges', async () => {
+      mockEvidenceFetch(fetchSpy, [], []);
+      const makeSingleAdapter = (source: string, excerpt: string, url?: string) => ({
+        name: `R45 ${source}`,
+        sourceType: 'network' as const,
+        claimDomains: ['r45'],
+        canVerify: () => true,
+        fetchEvidence: async () => [
+          {
+            source,
+            sourceType: 'network' as const,
+            credibilityScore: 0.9,
+            url,
+            data: {},
+            excerpt,
+            relevance: 0.9,
+            freshness: 0.95,
+            stance: 'neutral' as const,
+            retrievedAt: '2026-12-28T05:00:00.000Z',
+          },
+        ],
+      });
+
+      for (const [idx, [snippet, cited]] of ([
+        // Case-sensitive measurement units (Codex P1-1).
+        ['Throughput dropped to 10 Mbps', 'Throughput dropped to 10 MBps'],
+        ['Peak link 5Gb/s recorded', 'Peak link 5GB/s recorded'],
+        ['Output measured at 10 mW', 'Output measured at 10 MW'],
+        // Currency scale aliases, microseconds, and detached units (Codex P1-2, Claude P2-2).
+        ['Budget PHP 5.5mio~PHP 10mio', 'Budget PHP 5.5mio'],
+        ['Paid PHP 5.5mm ~ PHP 10mm', 'Paid PHP 5.5mm'],
+        ['Raised $5mm ~ $10mm in seed', 'Raised $5mm'],
+        ['\u20ac5mio ~ \u20ac10mio', '\u20ac5mio'],
+        ['Latency 1\u00b5s~10\u00b5s', 'Latency 1\u00b5s'],
+        ['Latency 1\u03bcs~10\u03bcs', 'Latency 1\u03bcs'],
+        ['Latency 5 ms ~ 10 ms', 'Latency 5'],
+        // PHP range and hyphenated monetary scales (Claude P2-1).
+        ['Net change - PHP 5.5-6.0 billion in Q3', 'Net change PHP 5.5-6.0 billion in Q3'],
+        ['Net change - PHP 5.5 to 6.0 billion in Q3', 'Net change PHP 5.5 to 6.0 billion in Q3'],
+        ['Net change - PHP 5.5-billion in Q3', 'Net change PHP 5.5-billion in Q3'],
+        // Hyphen and en-dash ranges cited as single values (Codex P1-3).
+        ['Latency 5ms\u201310ms', 'Latency 5ms'],
+        ['Outage 20\u201330 minutes', 'Outage 20'],
+        ['Price $5\u2013$10 today', 'Price $5'],
+        ['Loss = -$5-10', 'Loss = -$5'],
+        // Quoted and parenthesized fabricated bullets (Codex P2-4).
+        ['Cost $5m. $9m', 'Cost $5m.\n- "$9m"'],
+        ['Cost $5m. $9m', 'Cost $5m.\n- ($9m)'],
+        ['Cost $5m', '- "$5m"'],
+      ] as const).entries()) {
+        const svc = new ClaimVerificationService(makeConfigService('test-key'), undefined, undefined, [
+          makeSingleAdapter('Observer', snippet),
+        ]);
+        const cap: { calls?: number } = {};
+        installMockLlm(
+          svc,
+          {
+            status: 'verified',
+            confidence: 0.9,
+            supporting: [{ source: 'Observer', excerpt: cited, credibility: 'high' }],
+            contradicting: [],
+            reasoning: `Case 58 reject #${idx}`,
+            caveats: [],
+          },
+          cap,
+        );
+        expect((await svc.verifySingleClaim(makeClaim({ claim: `Case 58 reject #${idx}` }))).status).toBe('unverified');
+        expect(cap.calls).toBe(1);
+      }
+
+      for (const [idx, [snippet, cited]] of ([
+        // Unit case equivalence and standalone country code controls.
+        ['Throughput dropped to 10 Mbps', 'Throughput dropped to 10 mbps'],
+        ['Link speed 10 Kbps', 'Link speed 10 kbps'],
+        ['Transfer 100 kB/s sustained', 'Transfer 100 KB/s sustained'],
+        ['Observed in UK (GB)', 'Observed in UK (gb)'],
+        // PHP version and ~ approximation controls.
+        ['PHP 8.2 to 8.3 upgrade completed', 'PHP 8.2 to 8.3 upgrade completed'],
+        ['Lasted 3 hours ~2 minutes per failover', 'Lasted 3 hours'],
+        // Signed numbers, ISO dates, year-month, and version string controls.
+        ['Net change was -$5 million', 'Net change was -$5 million'],
+        ['Observed 2026-12-28 in Iran', 'Observed 2026-12-28'],
+        ['Issued 2026-01 report', 'Issued 2026'],
+        ['Release 8.2-1 deployed', 'Release 8.2'],
+        ['Release PHP 8.2-1 deployed', 'Release PHP 8.2-1'],
+        ['Version 1.2-3 installed', 'Version 1.2'],
+        // Verbatim non-numeric bullet accepts (Claude P1-1) and matching quoted bullet.
+        [
+          'Internet outage in Iran - NetBlocks reports traffic at 40% of normal levels',
+          '- NetBlocks reports traffic at 40% of normal levels',
+        ],
+        [
+          '\u2022 Internet outage reported in Iran\n\u2022 Traffic fell 40%',
+          '- Internet outage reported in Iran\n- Traffic fell 40%',
+        ],
+        [
+          '* Internet outage reported in Iran\n* Traffic fell 40%',
+          '- Internet outage reported in Iran\n- Traffic fell 40%',
+        ],
+        ['Internet outage reported in Iran', '- Internet outage reported in Iran'],
+        ['- "$5m"', '- "$5m"'],
+      ] as const).entries()) {
+        const svc = new ClaimVerificationService(makeConfigService('test-key'), undefined, undefined, [
+          makeSingleAdapter('Observer', snippet),
+        ]);
+        installMockLlm(svc, {
+          status: 'verified',
+          confidence: 0.9,
+          supporting: [{ source: 'Observer', excerpt: cited, credibility: 'high' }],
+          contradicting: [],
+          reasoning: `Case 58 accept #${idx}`,
+          caveats: [],
+        });
+        expect((await svc.verifySingleClaim(makeClaim({ claim: `Case 58 accept #${idx}` }))).status).toBe('verified');
+      }
+    });
   });
 });
