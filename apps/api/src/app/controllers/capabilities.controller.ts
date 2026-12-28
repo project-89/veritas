@@ -17,13 +17,25 @@ export const DEFAULT_CAPABILITY_PROVIDER_TIMEOUT_MS = 1_500;
 const VALID_CAPABILITY_STATUSES = new Set(['live', 'degraded', 'unavailable']);
 
 function formatUnknownError(err: unknown): string {
+  let isError = false;
   try {
-    if (err instanceof Error) {
-      const msg: unknown = err.message;
+    isError = err instanceof Error;
+  } catch {
+    return 'Unknown error';
+  }
+  if (isError) {
+    try {
+      const msg: unknown = (err as Error).message;
       if (typeof msg === 'string' && msg) {
         return msg;
       }
+      const name: unknown = (err as Error).name;
+      return typeof name === 'string' && name ? name : 'Error';
+    } catch {
+      return 'Error';
     }
+  }
+  try {
     return String(err);
   } catch {
     try {

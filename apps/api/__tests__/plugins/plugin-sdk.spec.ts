@@ -3462,13 +3462,20 @@ describe('VF-03 generalized plugin SDK', () => {
     consoleWarnSpy.mockRestore();
   });
 
-  it('captures err.message once in error formatters so stateful getters returning a Symbol on re-read isolate cleanly', async () => {
-    const makeStatefulMessageError = () => {
+  it('captures err.message once in error formatters so stateful getters returning a Symbol or changing from empty string isolate cleanly', async () => {
+    const makeStatefulMessageError = (variant: 'symbol' | 'empty') => {
       let reads = 0;
-      return Object.defineProperty(new Error(), 'message', {
+      const err = Object.defineProperty(new Error(), 'message', {
         configurable: true,
-        get: () => (++reads === 1 ? 'first' : Symbol('other')),
+        get: () => {
+          reads += 1;
+          if (variant === 'symbol') {
+            return reads === 1 ? 'first' : Symbol('other');
+          }
+          return reads === 1 ? '' : 'second';
+        },
       });
+      return { err, getReads: () => reads };
     };
 
     const warnSpy = jest.spyOn(Logger.prototype, 'warn').mockImplementation(() => undefined);
@@ -3508,12 +3515,20 @@ describe('VF-03 generalized plugin SDK', () => {
       },
     }).outputText;
 
+    const codegenSymbolErr = makeStatefulMessageError('symbol');
+    const codegenEmptyErr = makeStatefulMessageError('empty');
     const badConnectors: unknown[] = [];
-    badConnectors.length = 1;
+    badConnectors.length = 2;
     Object.defineProperty(badConnectors, 0, {
       enumerable: true,
       get() {
-        throw makeStatefulMessageError();
+        throw codegenSymbolErr.err;
+      },
+    });
+    Object.defineProperty(badConnectors, 1, {
+      enumerable: true,
+      get() {
+        throw codegenEmptyErr.err;
       },
     });
 
@@ -3541,15 +3556,27 @@ describe('VF-03 generalized plugin SDK', () => {
 
     expect(mod.exports.GENERATED_PLUGIN_CONNECTORS).toHaveLength(1);
     expect(mod.exports.GENERATED_PLUGIN_CONNECTORS[0]?.platform).toBe('rss');
-    expect(consoleWarnSpy).toHaveBeenCalledWith(expect.stringContaining('first'));
+    expect(codegenSymbolErr.getReads()).toBe(1);
+    expect(codegenEmptyErr.getReads()).toBe(1);
+    expect(consoleWarnSpy).toHaveBeenCalledWith(expect.stringContaining(': first'));
+    expect(consoleWarnSpy).toHaveBeenCalledWith(expect.stringContaining(': Error'));
+    expect(consoleWarnSpy).not.toHaveBeenCalledWith(expect.stringContaining('second'));
 
     // 2. CapabilitiesController (formatUnknownError).
+    const capSymbolErr = makeStatefulMessageError('symbol');
+    const capEmptyErr = makeStatefulMessageError('empty');
     const { ingestion, webSearch } = makeMockServices();
     const ctrl = new CapabilitiesController(ingestion, webSearch, [
       {
-        pluginId: 'veritas.plugin.stateful-cap',
+        pluginId: 'veritas.plugin.stateful-cap-symbol',
         getCapabilities: async () => {
-          throw makeStatefulMessageError();
+          throw capSymbolErr.err;
+        },
+      },
+      {
+        pluginId: 'veritas.plugin.stateful-cap-empty',
+        getCapabilities: async () => {
+          throw capEmptyErr.err;
         },
       },
       {
@@ -3563,8 +3590,14 @@ describe('VF-03 generalized plugin SDK', () => {
       },
     ]);
     const caps = await ctrl.getCapabilities();
-    expect(caps.plugins['veritas.plugin.stateful-cap']).toMatchObject({
-      pluginId: 'veritas.plugin.stateful-cap',
+    expect(caps.plugins['veritas.plugin.stateful-cap-symbol']).toMatchObject({
+      pluginId: 'veritas.plugin.stateful-cap-symbol',
+      available: false,
+      status: 'unavailable',
+      detail: 'Capability check failed',
+    });
+    expect(caps.plugins['veritas.plugin.stateful-cap-empty']).toMatchObject({
+      pluginId: 'veritas.plugin.stateful-cap-empty',
       available: false,
       status: 'unavailable',
       detail: 'Capability check failed',
@@ -3574,24 +3607,44 @@ describe('VF-03 generalized plugin SDK', () => {
       available: true,
       status: 'live',
     });
-    expect(warnSpy).toHaveBeenCalledWith(expect.stringContaining('first'));
+    expect(capSymbolErr.getReads()).toBe(1);
+    expect(capEmptyErr.getReads()).toBe(1);
+    expect(warnSpy).toHaveBeenCalledWith(expect.stringContaining(': first'));
+    expect(warnSpy).toHaveBeenCalledWith(expect.stringContaining(': Error'));
+    expect(warnSpy).not.toHaveBeenCalledWith(expect.stringContaining('second'));
 
     // 3. GlobalEventAggregationService poll error handling (formatUnknownError).
+    const pollSymbolErr = makeStatefulMessageError('symbol');
+    const pollEmptyErr = makeStatefulMessageError('empty');
     jest.useFakeTimers();
     const healthyFetch = jest.fn().mockResolvedValue([]);
     const svc = makeService([
       {
-        pluginId: 'veritas.plugin.stateful-poll',
-        name: 'StatefulPoll',
+        pluginId: 'veritas.plugin.stateful-poll-symbol',
+        name: 'StatefulPollSymbol',
         kind: 'network',
         intervalMinutes: 1,
         initialDelayMs: 50,
         adapter: {
           domain: 'political',
-          name: 'StatefulPoll',
+          name: 'StatefulPollSymbol',
           scope: 'global',
           maxAgeMs: 60_000,
-          fetchSignals: jest.fn().mockRejectedValue(makeStatefulMessageError()),
+          fetchSignals: jest.fn().mockRejectedValue(pollSymbolErr.err),
+        },
+      },
+      {
+        pluginId: 'veritas.plugin.stateful-poll-empty',
+        name: 'StatefulPollEmpty',
+        kind: 'network',
+        intervalMinutes: 1,
+        initialDelayMs: 50,
+        adapter: {
+          domain: 'political',
+          name: 'StatefulPollEmpty',
+          scope: 'global',
+          maxAgeMs: 60_000,
+          fetchSignals: jest.fn().mockRejectedValue(pollEmptyErr.err),
         },
       },
       {
@@ -3612,7 +3665,11 @@ describe('VF-03 generalized plugin SDK', () => {
     svc.onModuleInit();
     await jest.advanceTimersByTimeAsync(100);
     expect(healthyFetch).toHaveBeenCalledTimes(1);
-    expect(errorSpy).toHaveBeenCalledWith(expect.stringContaining('first'));
+    expect(pollSymbolErr.getReads()).toBe(1);
+    expect(pollEmptyErr.getReads()).toBe(1);
+    expect(errorSpy).toHaveBeenCalledWith(expect.stringContaining(': first'));
+    expect(errorSpy).toHaveBeenCalledWith(expect.stringContaining(': Error'));
+    expect(errorSpy).not.toHaveBeenCalledWith(expect.stringContaining('second'));
     svc.onModuleDestroy();
 
     warnSpy.mockRestore();
