@@ -154,6 +154,35 @@ const EVIDENCE_ADAPTER_GRACE_MS = 1_000;
 /** Confidence ceiling for verdicts downgraded by the grounding check. */
 const DOWNGRADED_CONFIDENCE_CAP = 0.3;
 
+const GENERIC_PROVIDER_SUFFIXES = new Set([
+  'api',
+  'article',
+  'articles',
+  'bgp',
+  'bgp health',
+  'bgp routing',
+  'data',
+  'database',
+  'en',
+  'english',
+  'feed',
+  'filing',
+  'filings',
+  'global news',
+  'news',
+  'records',
+  'registry',
+  'report',
+  'reports',
+  'ripe ncc',
+  'routing',
+  'search',
+  'service',
+  'telemetry',
+  'tv',
+  'web',
+]);
+
 const STOP_WORDS = new Set([
   'the',
   'a',
@@ -835,18 +864,145 @@ Rules:
     return side === 'supporting' ? stance === 'contradicts' : stance === 'supports';
   }
 
+  private hasMatchingOuterBracket(s: string, open: string, close: string): boolean {
+    if (s.length < 2 || s[0] !== open || s[s.length - 1] !== close) return false;
+    let depth = 0;
+    for (let i = 0; i < s.length; i++) {
+      const ch = s[i]!;
+      if (ch === open) depth++;
+      else if (ch === close) depth--;
+      if (depth === 0 && i < s.length - 1) return false;
+      if (depth < 0) return false;
+    }
+    return depth === 0;
+  }
+
+  private unwrapOuterFormatting(raw: string): string {
+    let s = raw.trim();
+    for (let i = 0; i < 6; i++) {
+      const prev = s;
+      if (s.length > 4 && s.startsWith('**') && s.endsWith('**')) {
+        const inner = s.slice(2, -2).trim();
+        if (inner) s = inner;
+      } else if (s.length > 4 && s.startsWith('~~') && s.endsWith('~~')) {
+        const inner = s.slice(2, -2).trim();
+        if (inner) s = inner;
+      } else if (s.length >= 2) {
+        const first = s[0]!;
+        const last = s[s.length - 1]!;
+        const isMatchedPair =
+          (first === '"' && last === '"') ||
+          (first === "'" && last === "'") ||
+          (first === '`' && last === '`') ||
+          (first === '*' && last === '*') ||
+          (first === '_' && last === '_') ||
+          (first === '\u201c' && last === '\u201d') ||
+          (first === '\u2018' && last === '\u2019');
+        if (isMatchedPair) {
+          const inner = s.slice(1, -1).trim();
+          if (inner) s = inner;
+        }
+      }
+      if (s === prev) break;
+    }
+    return s;
+  }
+
+  private normalizeAsnLike(val: string): string {
+    const match = /^(?:asn[\s:#-]+|as[\s-]+)(\d{1,10})$/i.exec(val.trim());
+    return match && match[1] ? `as${match[1]}` : val;
+  }
+
+  private extractTechnicalIdentifiers(
+    text: string,
+    knownProviders: ReadonlyArray<string> = [],
+  ): string[] {
+    const ids = new Set<string>();
+    const lower = text.toLowerCase();
+
+    for (const match of lower.matchAll(/(?<![a-z0-9])(?:asn[\s:#-]*|as(?:\s+|-)?)(?=\d)(\d{1,10})(?![a-z0-9])/gi)) {
+      if (match[1]) ids.add(`as${match[1]}`);
+    }
+
+    for (const match of lower.matchAll(/(?<![\da-z.:])(\d{1,3}(?:\.\d{1,3}){3})(?![\da-z.:])/gi)) {
+      const ip = match[1]!;
+      const octets = ip.split('.').map(Number);
+      if (octets.length === 4 && octets.every((o) => Number.isInteger(o) && o >= 0 && o <= 255)) {
+        ids.add(ip);
+      }
+    }
+
+    for (const rawTok of lower.split(/[\s,;|()\[\]{}"'\u201c\u201d\u2018\u2019<>#]+/)) {
+      if (!rawTok || !rawTok.includes(':')) continue;
+      let tok = rawTok.replace(/^[.,;!?*_~]+/, '');
+      while (tok.length > 0) {
+        const ch = tok[tok.length - 1]!;
+        if ('.,;!?*_~'.includes(ch)) {
+          tok = tok.slice(0, -1);
+          continue;
+        }
+        if (ch === ':' && !(tok.length >= 2 && tok[tok.length - 2] === ':')) {
+          tok = tok.slice(0, -1);
+          continue;
+        }
+        break;
+      }
+      if (!tok.includes(':') || !/^[0-9a-f:.]+$/i.test(tok)) continue;
+      if (
+        (tok.includes('::') && /[0-9a-f]/i.test(tok)) ||
+        tok.split(':').length === 8 ||
+        (tok.split(':').length === 7 && tok.includes('.'))
+      ) {
+        ids.add(tok);
+      }
+    }
+
+    for (const match of lower.matchAll(/(?<![a-z0-9])(0x[0-9a-f]{3,})(?![a-z0-9])/gi)) {
+      if (match[1]) ids.add(match[1]);
+    }
+
+    for (const match of lower.matchAll(
+      /(?<![a-z0-9_.-])([a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)+)(?![a-z0-9_.-])/gi,
+    )) {
+      const domain = match[1]!;
+      const lastLabel = domain.slice(domain.lastIndexOf('.') + 1);
+      if (/^(?:xn--[a-z0-9-]{2,}|[a-z]{2,24})$/.test(lastLabel)) {
+        ids.add(domain);
+      }
+    }
+
+    const knownProviderSet = new Set(knownProviders.map((kp) => kp.toLowerCase()));
+    for (const match of lower.matchAll(
+      /(?<![a-z0-9_.-])([a-z0-9_.-]+\/[a-z0-9_.-]+)(?![a-z0-9_.-])/gi,
+    )) {
+      const repo = match[1]!;
+      if (/^\d+\/\d+$/.test(repo)) continue;
+      const left = repo.slice(0, repo.indexOf('/'));
+      if (knownProviderSet.has(left)) continue;
+      ids.add(repo);
+    }
+
+    return [...ids];
+  }
+
   /** Convergently strip citation indexes, prompt headers, trailing punctuation, and outer wrappers. */
   private cleanSourceLabel(raw: string): string {
     let s = raw.trim().replace(/\s+/g, ' ');
     if (!s) return '';
     for (let i = 0; i < 8; i++) {
       const prev = s;
-      // Strip prompt evidence header metadata suffix (e.g. "| credibility: high, stance: neutral").
-      s = s.replace(/\s*\|\s*credibility\s*:.*$/i, '').trim();
-      // Strip leading citation markers and "Source:" prefix (without touching labels like "Source A").
-      s = s.replace(/^(?:\[\d+\]:?|\(\d+\):?|\d+\.)\s*/, '').trim();
+      // 1. Strip consecutive leading citation markers and list bullets (requiring whitespace after n./n) and bullets).
+      s = s
+        .replace(
+          /^(?:(?:\[\s*\d+(?:\s*[,;\-–]\s*\d+)*\s*\]:?|\(\s*\d+(?:\s*[,;\-–]\s*\d+)*\s*\):?|\d+[.)](?=\s)|[-–—•*](?=\s))\s*)+/,
+          '',
+        )
+        .trim();
+      // 2. Strip leading "Source:" prefix (without touching labels like "Source A").
       s = s.replace(/^source\s*:\s*(?=\S)/i, '').trim();
-      // Strip trailing prose punctuation (keeping terminal IPv6 "::").
+      // 3. Strip trailing citation markers (when preceded by non-space).
+      s = s.replace(/(?<=\S)\s*\[\s*\d+(?:\s*[,;\-–]\s*\d+)*\s*\]$/, '').trim();
+      // 4. Strip trailing prose punctuation (keeping terminal IPv6 "::").
       let end = s.length;
       while (end > 0) {
         const ch = s[end - 1]!;
@@ -861,7 +1017,7 @@ Rules:
         break;
       }
       if (end < s.length) s = s.slice(0, end).trim();
-      // Unwrap matched outer quotes/emphasis/brackets when inner content is non-empty.
+      // 5. Unwrap matched outer quotes/emphasis/balanced brackets when inner content is non-empty.
       if (s.length >= 2) {
         if (s.startsWith('**') && s.endsWith('**') && s.length > 4) {
           const inner = s.slice(2, -2).trim();
@@ -880,14 +1036,21 @@ Rules:
             (first === '_' && last === '_') ||
             (first === '\u201c' && last === '\u201d') ||
             (first === '\u2018' && last === '\u2019') ||
-            (first === '(' && last === ')') ||
-            (first === '[' && last === ']');
+            this.hasMatchingOuterBracket(s, '(', ')') ||
+            this.hasMatchingOuterBracket(s, '[', ']');
           if (isMatchedPair) {
             const inner = s.slice(1, -1).trim();
             if (inner) s = inner;
           }
         }
       }
+      // 6. Strip prompt evidence metadata while preserving a closing ")" when outer parens were not yet unwrapped.
+      s = s.replace(/\s*\|\s*credibility\s*:[^)]*(\)?).*$/i, '$1').trim();
+      // 7. Unwrap leading inline bold/code span around provider prefix when followed by a delimiter.
+      s = s
+        .replace(/^\*\*([^*]+)\*\*(?=\s*[:\s\-–—(,\/\[#])/, '$1')
+        .replace(/^`([^`]+)`(?=\s*[:\s\-–—(,\/\[#])/, '$1')
+        .trim();
       if (s === prev) break;
     }
     return s.toLowerCase().replace(/\s+/g, ' ').trim();
@@ -923,11 +1086,17 @@ Rules:
   } {
     const full = this.cleanSourceLabel(raw);
     if (!full) return { full: '', provider: '', identifier: null };
-    const colonMatch = /^([^:]+?)\s*:\s*(.+)$/.exec(full);
-    if (colonMatch) {
-      const provider = colonMatch[1]!.trim();
-      const identifier = colonMatch[2]!.trim();
-      if (provider && identifier && !/^[0-9a-f]{1,4}$/.test(provider)) {
+    const colonIdx = full.indexOf(':');
+    if (colonIdx > 0) {
+      const provider = full.slice(0, colonIdx).trim();
+      const afterColon = full[colonIdx + 1] ?? '';
+      const identifier = full.slice(colonIdx + 1).trim();
+      const looksLikeIpv6 =
+        identifier.includes(':') &&
+        /^[0-9a-f:]/i.test(identifier) &&
+        !/\s/.test(afterColon) &&
+        /^[0-9a-f]{1,4}$/i.test(provider);
+      if (provider && identifier && !looksLikeIpv6) {
         return { full, provider, identifier };
       }
     }
@@ -950,60 +1119,90 @@ Rules:
       return { full: cleaned, provider: cleaned, identifier: null };
     }
 
-    const sentIds = new Set(
-      parsedSnippets.filter((ps) => ps.identifier !== null).map((ps) => ps.identifier!),
-    );
-    const hasTwoCharSentId = [...sentIds].some((id) => /^[a-z]{2}$/i.test(id));
+    // Rule 2: Explicit colon split ("provider: identifier"), guarding against splitting IPv6 literals.
+    const colonIdx = cleaned.indexOf(':');
+    if (colonIdx > 0) {
+      const rawLeft = cleaned.slice(0, colonIdx).trim();
+      const afterColon = cleaned[colonIdx + 1] ?? '';
+      const rawRight = cleaned.slice(colonIdx + 1).trim();
+      const looksLikeIpv6Split =
+        afterColon !== ' ' &&
+        rawRight.includes(':') &&
+        /^[0-9a-f:]/i.test(rawRight) &&
+        (/^[0-9a-f]{1,4}$/i.test(rawLeft) ||
+          /(?:^|[\s(,/\[\-#\u2013\u2014])[0-9a-f]{1,4}$/i.test(rawLeft));
+      if (!looksLikeIpv6Split) {
+        const provider = this.unwrapOuterFormatting(rawLeft);
+        const identifier = this.normalizeAsnLike(this.unwrapOuterFormatting(rawRight));
+        if (provider && identifier) {
+          return { full: cleaned, provider, identifier };
+        }
+      }
+    }
 
-    // Rule 2: Longest known provider prefix BEFORE generic colon split (preserves IPv6 identifiers).
+    // Rule 3: Longest known provider prefix (non-colon separators) with per-provider identifier scoping.
     for (const kp of knownProviders) {
       if (!cleaned.startsWith(kp) || cleaned.length <= kp.length) continue;
       const rest = cleaned.slice(kp.length);
-      const explicitColon = /^\s*:\s*(.+)$/.exec(rest);
-      if (explicitColon && explicitColon[1]?.trim()) {
-        return { full: cleaned, provider: kp, identifier: explicitColon[1].trim() };
-      }
       const sepMatch =
         /^\s*,\s*(.+)$/.exec(rest) ??
-        /^\s+-\s+(.+)$/.exec(rest) ??
+        /^\s*[-–—/]\s*(.+)$/.exec(rest) ??
+        /^\s*#\s*(.+)$/.exec(rest) ??
         /^\s*\(([^()]+)\)$/.exec(rest) ??
+        /^\s*\[([^\[\]]+)\]$/.exec(rest) ??
         /^\s+(.+)$/.exec(rest);
       if (sepMatch && sepMatch[1]?.trim()) {
-        const cand = sepMatch[1].trim();
-        if (this.isSpecificIdentifier(cand, sentIds, hasTwoCharSentId)) {
-          return { full: cleaned, provider: kp, identifier: cand };
+        const providerSentIds = new Set(
+          parsedSnippets
+            .filter((ps) => ps.identifier !== null && this.providerMatches(kp, ps.provider))
+            .map((ps) => ps.identifier!),
+        );
+        const providerHasTwoCharSentId = [...providerSentIds].some((id) => /^[a-z]{2}$/i.test(id));
+        const cand = this.unwrapOuterFormatting(sepMatch[1].trim());
+        const normCand = this.normalizeAsnLike(cand);
+        if (this.isSpecificIdentifier(normCand, providerSentIds, providerHasTwoCharSentId)) {
+          return { full: cleaned, provider: kp, identifier: normCand };
         }
-        // Descriptive suffix (e.g. "GDELT Global News", "Wikipedia article", "RIPEstat BGP Health").
-        return { full: cleaned, provider: kp, identifier: null };
+        const techIds = this.extractTechnicalIdentifiers(cand, knownProviders);
+        if (techIds.length > 0) {
+          const chosenId = techIds.find((id) => !providerSentIds.has(id)) ?? techIds[0]!;
+          return { full: cleaned, provider: kp, identifier: chosenId };
+        }
+        if (GENERIC_PROVIDER_SUFFIXES.has(cand)) {
+          return { full: cleaned, provider: kp, identifier: null };
+        }
+        return { full: cleaned, provider: kp, identifier: cand };
       }
     }
 
-    // Rule 3: Parenthesized reversed ("AS133 (RIPEstat)") or shortened-provider ("Infra Pivot (foo.bar.com)").
+    // Rule 4: Parenthesized reversed ("AS133 (RIPEstat)", "8.8.8.8 (RIPEstat)") or shortened-provider ("Infra Pivot (foo.bar.com)").
     const parenMatch = /^(.+?)\s*\(([^()]+)\)$/.exec(cleaned);
     if (parenMatch && parenMatch[1]?.trim() && parenMatch[2]?.trim()) {
-      const left = parenMatch[1].trim();
-      const right = parenMatch[2].trim();
-      if (
-        knownProviders.some((kp) => this.providerMatches(right, kp)) &&
-        this.isSpecificIdentifier(left, sentIds, hasTwoCharSentId)
-      ) {
-        return { full: cleaned, provider: right, identifier: left };
+      const left = this.unwrapOuterFormatting(parenMatch[1].trim());
+      const right = this.unwrapOuterFormatting(parenMatch[2].trim());
+      if (knownProviders.some((kp) => this.providerMatches(right, kp))) {
+        const providerSentIds = new Set(
+          parsedSnippets
+            .filter((ps) => ps.identifier !== null && this.providerMatches(right, ps.provider))
+            .map((ps) => ps.identifier!),
+        );
+        const providerHasTwoCharSentId = [...providerSentIds].some((id) => /^[a-z]{2}$/i.test(id));
+        const normLeft = this.normalizeAsnLike(left);
+        if (this.isSpecificIdentifier(normLeft, providerSentIds, providerHasTwoCharSentId)) {
+          return { full: cleaned, provider: right, identifier: normLeft };
+        }
       }
-      if (
-        knownProviders.some((kp) => this.providerMatches(left, kp)) &&
-        this.isSpecificIdentifier(right, sentIds, hasTwoCharSentId)
-      ) {
-        return { full: cleaned, provider: left, identifier: right };
-      }
-    }
-
-    // Rule 4: Generic colon split (e.g. "Infra Pivot: foo-bar.com", "GitHub: a/b", "RIPEstat: IR").
-    const colonMatch = /^([^:]+?)\s*:\s*(.+)$/.exec(cleaned);
-    if (colonMatch) {
-      const provider = colonMatch[1]!.trim();
-      const identifier = colonMatch[2]!.trim();
-      if (provider && identifier && !/^[0-9a-f]{1,4}$/.test(provider)) {
-        return { full: cleaned, provider, identifier };
+      if (knownProviders.some((kp) => this.providerMatches(left, kp))) {
+        const providerSentIds = new Set(
+          parsedSnippets
+            .filter((ps) => ps.identifier !== null && this.providerMatches(left, ps.provider))
+            .map((ps) => ps.identifier!),
+        );
+        const providerHasTwoCharSentId = [...providerSentIds].some((id) => /^[a-z]{2}$/i.test(id));
+        const normRight = this.normalizeAsnLike(right);
+        if (this.isSpecificIdentifier(normRight, providerSentIds, providerHasTwoCharSentId)) {
+          return { full: cleaned, provider: left, identifier: normRight };
+        }
       }
     }
 
@@ -1045,6 +1244,21 @@ Rules:
     ].sort((a, b) => b.length - a.length);
     const cited = this.parseCitedSource(item.source, parsedSnippets, knownProviders);
 
+    const hasExactProviderInSent = parsedSnippets.some((ps) => ps.provider === cited.provider);
+    const isDelimiterPrefix = (prefix: string, full: string): boolean => {
+      if (!full.startsWith(prefix)) return false;
+      const next = full[prefix.length];
+      return next === ' ' || next === '(';
+    };
+    const providerMatchesForAttribution = (citedProvider: string, sentProvider: string): boolean => {
+      if (!citedProvider || !sentProvider) return false;
+      if (citedProvider === sentProvider) return true;
+      if (citedProvider.length < 3 || sentProvider.length < 3) return false;
+      if (isDelimiterPrefix(citedProvider, sentProvider)) return true;
+      if (!hasExactProviderInSent && isDelimiterPrefix(sentProvider, citedProvider)) return true;
+      return false;
+    };
+
     const exactSourceMatchesFn = (ps: {
       full: string;
       provider: string;
@@ -1066,19 +1280,36 @@ Rules:
     }): boolean => {
       if (!cited.full) return false;
       if (cited.identifier !== null) {
-        return (
-          ps.identifier !== null &&
-          this.providerMatches(cited.provider, ps.provider) &&
-          (ps.identifier === cited.identifier ||
-            (!this.isTechnicalIdentifier(cited.identifier) &&
-              (ps.identifier.startsWith(`${cited.identifier} (`) ||
-                ps.identifier.startsWith(`${cited.identifier}. (`))))
-        );
+        if (
+          ps.identifier === null ||
+          !providerMatchesForAttribution(cited.provider, ps.provider)
+        ) {
+          return false;
+        }
+        if (ps.identifier === cited.identifier) return true;
+        if (
+          !this.isTechnicalIdentifier(cited.identifier) &&
+          (ps.identifier.startsWith(`${cited.identifier} (`) ||
+            ps.identifier.startsWith(`${cited.identifier}. (`))
+        ) {
+          return true;
+        }
+        if (
+          cited.identifier.startsWith(`${ps.identifier} (`) &&
+          cited.identifier.endsWith(')') &&
+          this.hasMatchingOuterBracket(cited.identifier.slice(ps.identifier.length + 1), '(', ')')
+        ) {
+          const note = cited.identifier.slice(ps.identifier.length + 2, -1);
+          return this.extractTechnicalIdentifiers(note, knownProviders).every(
+            (id) => id === ps.identifier,
+          );
+        }
+        return false;
       }
       if (cited.provider.length < 3) return false;
       return (
-        this.providerMatches(cited.provider, ps.provider) ||
-        this.providerMatches(cited.full, ps.full) ||
+        providerMatchesForAttribution(cited.provider, ps.provider) ||
+        providerMatchesForAttribution(cited.full, ps.full) ||
         (ps.identifier !== null && ps.identifier === cited.full)
       );
     };
@@ -1089,7 +1320,7 @@ Rules:
     const isAbsentStructuredForKnownProvider =
       !hasAnySourceInSent &&
       cited.identifier !== null &&
-      parsedSnippets.some((ps) => this.providerMatches(cited.provider, ps.provider));
+      parsedSnippets.some((ps) => providerMatchesForAttribution(cited.provider, ps.provider));
 
     // Reject structured provider+identifier citations when the provider is present in retrieved
     // snippets but the cited identifier is absent, instead of falling through to unmatched fallback.
@@ -1197,7 +1428,36 @@ Rules:
       return true;
     }
 
-    // Fallback for paraphrased/unmatched source labels: verbatim precedence, then best overlap.
+    // Fallback for paraphrased/unmatched source labels: reject explicit absent technical identifiers,
+    // then apply verbatim precedence and best lexical overlap.
+    const citedTechIds = this.extractTechnicalIdentifiers(cited.full, knownProviders);
+    if (citedTechIds.length > 0) {
+      const sentAllIds = new Set<string>();
+      for (let i = 0; i < sentSnippets.length; i++) {
+        const ps = parsedSnippets[i]!;
+        if (ps.identifier !== null) sentAllIds.add(ps.identifier);
+        if (ps.full) sentAllIds.add(ps.full);
+        for (const id of this.extractTechnicalIdentifiers(ps.full, knownProviders)) {
+          sentAllIds.add(id);
+        }
+        const rawUrl = sentSnippets[i]?.url;
+        if (rawUrl) {
+          try {
+            sentAllIds.add(new URL(rawUrl).hostname.toLowerCase());
+          } catch {
+            // ignore invalid URL
+          }
+        }
+      }
+      const absentId = citedTechIds.find((id) => !sentAllIds.has(id));
+      if (absentId) {
+        this.logger.debug(
+          `Dropping misattributed ${side} citation from "${item.source}": identifier "${absentId}" not present in retrieved evidence sources`,
+        );
+        return false;
+      }
+    }
+
     const verbatimMatches = matches.filter((m) => m.verbatim);
     if (verbatimMatches.length > 0) {
       if (!verbatimMatches.some((m) => !this.isOppositeStance(side, m.snippet.stance))) {
@@ -1485,8 +1745,9 @@ Rules:
       }
     }
 
-    // Ticker symbols ($BTC, $ETH, etc.)
-    const tickerMatches = claim.match(/\$[A-Z]{2,10}/g);
+    // Ticker symbols ($BTC, $ETH, etc.) — exclude URL path/query fragments like https://example.org/a/$IT
+    const claimWithoutUrls = claim.replace(/https?:\/\/[^\s"'`<>]+/gi, ' ');
+    const tickerMatches = claimWithoutUrls.match(/(?<![A-Za-z0-9/$])\$[A-Z]{2,10}\b/g);
     if (tickerMatches) {
       for (const ticker of tickerMatches) {
         entities.push({ type: 'ticker', value: ticker.slice(1) }); // remove $

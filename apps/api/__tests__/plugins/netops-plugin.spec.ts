@@ -250,6 +250,13 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
           Array.from({ length: 100 }, () => `https://example.com/${')'.repeat(2_000)}`),
         ).domains,
       ).toEqual(['example.com']);
+      expect(extractNetOpsTargets('('.repeat(65_000), []).domains).toEqual([]);
+      expect(
+        extractNetOpsTargets(
+          'a'.repeat(65_536),
+          Array.from({ length: 100 }, () => 'a'.repeat(512)),
+        ).domains,
+      ).toEqual([]);
       expect(Date.now() - advStart).toBeLessThan(100);
       expect(advTargets.domains).toEqual([]);
       expect(extractNetOpsTargets('Report from bbc.co.uk about outages', []).countryCodes).toEqual([]);
@@ -434,6 +441,77 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
       expect(extractNetOpsTargets('Iranian internet shutdown', ['Iran']).countryCodes).toEqual([
         'IR',
       ]);
+
+      // Authority/delimiter boundaries preserve hosts and adjacent targets (Claude P1-4).
+      const commaAsn = extractNetOpsTargets('https://example.com,AS13335 is down', []);
+      expect(commaAsn.domains).toEqual(['example.com']);
+      expect(commaAsn.asns).toEqual(['13335']);
+      expect(infraPivotEvidenceAdapter.canVerify('https://example.com,AS13335 is down', [])).toBe(true);
+
+      const mdLink = extractNetOpsTargets('[https://example.com](https://example.com)', []);
+      expect(mdLink.domains).toEqual(['example.com']);
+      expect(infraPivotEvidenceAdapter.canVerify('[https://example.com](https://example.com)', [])).toBe(true);
+
+      const parenPair = extractNetOpsTargets('(https://example.com),(https://cloudflare.com)', []);
+      expect(parenPair.domains).toEqual(['example.com', 'cloudflare.com']);
+      expect(infraPivotEvidenceAdapter.canVerify('(https://example.com),(https://cloudflare.com)', [])).toBe(true);
+
+      const v6CommaV4 = extractNetOpsTargets('https://[2606:4700:4700::1111],8.8.8.8', []);
+      expect(v6CommaV4.ips).toEqual(['2606:4700:4700::1111', '8.8.8.8']);
+
+      const emDashCountry = extractNetOpsTargets('https://example.com\u2014Iran outage', []);
+      expect(emDashCountry.domains).toEqual(['example.com']);
+      expect(emDashCountry.countryCodes).toEqual(['IR']);
+
+      const pipeTargets = extractNetOpsTargets('https://example.com/x|AS13335|8.8.8.8', []);
+      expect(pipeTargets.domains).toEqual(['example.com']);
+      expect(pipeTargets.asns).toEqual(['13335']);
+      expect(pipeTargets.ips).toEqual(['8.8.8.8']);
+
+      const pipeUrls = extractNetOpsTargets('https://example.com|https://cloudflare.com', []);
+      expect(pipeUrls.domains).toEqual(['example.com', 'cloudflare.com']);
+
+      // Bracketed/encoded CIDR validation, lossy UTF-8 decoding, +, unmatched ]/}, leading IPv6 punctuation, :123456, #x.
+      expect(extractNetOpsTargets('Check [2606:4700:4700::]/999 now', []).ips).toEqual([]);
+      expect(extractNetOpsTargets('Check [2606:4700:4700::]/48 now', []).ips).toEqual([
+        '2606:4700:4700::',
+      ]);
+      expect(
+        extractNetOpsTargets('https://example.org/?prefix=2606:4700:4700::%2F999', []).ips,
+      ).toEqual([]);
+      expect(
+        extractNetOpsTargets('https://example.org/?prefix=2606:4700:4700::%2F48', []).ips,
+      ).toEqual(['2606:4700:4700::']);
+      expect(extractNetOpsTargets('https://example.org/ip/2606:4700:4700::/999', []).ips).toEqual(
+        [],
+      );
+      expect(extractNetOpsTargets('https://example.org/?q=%FF%3A%3Affff%3A8.8.8.8', []).ips).toEqual(
+        [],
+      );
+      expect(extractNetOpsTargets('https://example.org/?q=%FF%208.8.8.8', []).ips).toEqual([
+        '8.8.8.8',
+      ]);
+      expect(extractNetOpsTargets('https://example.org/?q=whois+8.8.8.8', []).ips).toEqual([
+        '8.8.8.8',
+      ]);
+      expect(extractNetOpsTargets('', ['https://example.com/path]']).domains).toEqual([
+        'example.com',
+      ]);
+      expect(extractNetOpsTargets('', ['https://example.com/path}']).domains).toEqual([
+        'example.com',
+      ]);
+      for (const maskedV6 of [
+        '$::ffff:8.8.8.8',
+        '\u2022::ffff:8.8.8.8',
+        '+::ffff:8.8.8.8',
+        '::ffff:8.8.8.8:123456',
+        '[::ffff:8.8.8.8]:123456',
+        '::ffff:8.8.8.8#x',
+      ]) {
+        expect(extractNetOpsTargets(maskedV6, []).ips).toEqual([]);
+      }
+      // Independently supplied country-code entity is retained when not a URL/ticker fragment.
+      expect(extractNetOpsTargets('Network outage', ['IT']).countryCodes).toEqual(['IT']);
 
       expect(() => assertSafeHttpsUrl('http://rdap.org/ip/1.1.1.1')).toThrow(/HTTPS/);
       expect(() => assertSafeHttpsUrl('https://127.0.0.1/secret')).toThrow(/IPv4/);
@@ -2528,6 +2606,13 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         { claim: 'Block ::ffff:8.8.8.8/999 now', expectedResources: [] },
         { claim: 'Check 2606:4700:4700::/999.', expectedResources: [] },
         { claim: 'See https://www.google.com/search?q=whois%208.8.8.8', expectedResources: ['8.8.8.8'] },
+        { claim: 'Network outage https://example.org/a/$IT', expectedResources: [] },
+        { claim: 'Network outage https://example.org/a/$US', expectedResources: [] },
+        { claim: 'Network outage https://example.org/a/$IR', expectedResources: [] },
+        { claim: 'Check [2606:4700:4700::]/999 now', expectedResources: [] },
+        { claim: 'https://example.org/?prefix=2606:4700:4700::%2F999', expectedResources: [] },
+        { claim: 'https://example.org/?q=%FF%3A%3Affff%3A8.8.8.8', expectedResources: [] },
+        { claim: 'https://example.org/?prefix=2606:4700:4700::%2F48', expectedResources: ['2606:4700:4700::'] },
       ];
       for (const mc of maskingCases) {
         const seenResources: string[] = [];
@@ -2898,6 +2983,27 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
           },
         ]);
         expect(blended).toBe(0.1);
+
+      // NetOpsHttpClient resolves globalThis.fetch dynamically at call time (not constructor capture).
+      const prevFetch = globalThis.fetch;
+      const sentinelFetch = jest.fn(async () => {
+        throw new Error('Sentinel fetch should not be captured at construction');
+      }) as unknown as typeof fetch;
+      const dynamicFetch = jest.fn(async () => jsonResponse({ dynamic: true })) as unknown as typeof fetch;
+      try {
+        globalThis.fetch = sentinelFetch;
+        const dynamicClient = new NetOpsHttpClient({ rateLimiter: fastLimiter() });
+        globalThis.fetch = dynamicFetch;
+        const payload = await dynamicClient.getJson<{ dynamic: boolean }>({
+          platform: 'ripestat',
+          url: 'https://stat.ripe.net/data/network-info/data.json?resource=1.1.1.1',
+        });
+        expect(payload).toEqual({ dynamic: true });
+        expect(sentinelFetch).not.toHaveBeenCalled();
+        expect(dynamicFetch).toHaveBeenCalledTimes(1);
+      } finally {
+        globalThis.fetch = prevFetch;
+      }
       } finally {
         await moduleRef.close();
       }

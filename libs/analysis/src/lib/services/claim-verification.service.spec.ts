@@ -2064,6 +2064,716 @@ describe('ClaimVerificationService', () => {
       expect(res16h.reasoning).toBe(case16hSentinel);
       expect(res16h.status).toBe('verified');
       expect(res16h.droppedUngroundedCitations).toBe(0);
+
+      // Case 17 (Codex P1-1 / Claude P1-1): Literal formatRankedEvidenceForPrompt headers preserve balanced parens and stance checks.
+      const formatHeaders = (
+        svc: ClaimVerificationService,
+        snippets: Array<{
+          text: string;
+          source: string;
+          credibility: 'high' | 'medium' | 'low';
+          stance?: 'supports' | 'contradicts' | 'neutral';
+        }>,
+      ): string =>
+        (
+          svc as unknown as {
+            formatRankedEvidenceForPrompt: (s: typeof snippets) => string;
+          }
+        ).formatRankedEvidenceForPrompt(snippets);
+
+      const headerLines = formatHeaders(new ClaimVerificationService(makeConfigService('test-key'), undefined, undefined, [oppositeAsnPairAdapter]), [
+        { text: 'Shared BGP observation text.', source: 'RIPEstat: AS13335', credibility: 'high', stance: 'supports' },
+        { text: 'Shared BGP observation text.', source: 'RIPEstat: AS133', credibility: 'high', stance: 'contradicts' },
+      ])
+        .split('\n')
+        .map((line) => line.replace(/^\s*/, '').replace(/\s+"[^"]*"$/, ''));
+
+      const svcHdrOk = new ClaimVerificationService(makeConfigService('test-key'), undefined, undefined, [oppositeAsnPairAdapter]);
+      const hdrOkSentinel = 'Literal prompt header AS13335 accepted.';
+      installMockLlm(svcHdrOk, {
+        status: 'verified',
+        confidence: 0.9,
+        supporting: [{ source: headerLines[0]!, excerpt: 'Shared BGP observation text.', credibility: 'high' }],
+        contradicting: [],
+        reasoning: hdrOkSentinel,
+        caveats: [],
+      });
+      const resHdrOk = await svcHdrOk.verifySingleClaim(makeClaim({ claim: 'Case 17a literal header accept' }));
+      expect(resHdrOk.reasoning).toBe(hdrOkSentinel);
+      expect(resHdrOk.status).toBe('verified');
+      expect(resHdrOk.droppedUngroundedCitations).toBe(0);
+
+      const svcHdrOpp = new ClaimVerificationService(makeConfigService('test-key'), undefined, undefined, [oppositeAsnPairAdapter]);
+      const hdrOppSentinel = 'Literal prompt header AS133 opposite stance rejected.';
+      installMockLlm(svcHdrOpp, {
+        status: 'verified',
+        confidence: 0.9,
+        supporting: [{ source: headerLines[1]!, excerpt: 'Shared BGP observation text.', credibility: 'high' }],
+        contradicting: [],
+        reasoning: hdrOppSentinel,
+        caveats: [],
+      });
+      const resHdrOpp = await svcHdrOpp.verifySingleClaim(makeClaim({ claim: 'Case 17b literal header opposite stance' }));
+      expect(resHdrOpp.reasoning).toBe(hdrOppSentinel);
+      expect(resHdrOpp.status).toBe('unverified');
+      expect(resHdrOpp.droppedUngroundedCitations).toBe(1);
+
+      const singleNeutralHdr = formatHeaders(new ClaimVerificationService(makeConfigService('test-key'), undefined, undefined, [singleAs13335Adapter]), [
+        { text: 'AS13335 (Cloudflare) announced=true, 2000 visible prefixes.', source: 'RIPEstat: AS13335', credibility: 'high', stance: 'neutral' },
+      ])
+        .replace(/^\s*/, '')
+        .replace(/\s+"[^"]*"$/, '');
+      const svcHdrSingleOk = new ClaimVerificationService(makeConfigService('test-key'), undefined, undefined, [singleAs13335Adapter]);
+      const hdrSingleOkSentinel = 'Single neutral literal header accepted.';
+      installMockLlm(svcHdrSingleOk, {
+        status: 'verified',
+        confidence: 0.9,
+        supporting: [
+          {
+            source: singleNeutralHdr,
+            excerpt: 'AS13335 (Cloudflare) announced=true, 2000 visible prefixes.',
+            credibility: 'high',
+          },
+        ],
+        contradicting: [],
+        reasoning: hdrSingleOkSentinel,
+        caveats: [],
+      });
+      const resHdrSingleOk = await svcHdrSingleOk.verifySingleClaim(makeClaim({ claim: 'Case 17c single header ok' }));
+      expect(resHdrSingleOk.reasoning).toBe(hdrSingleOkSentinel);
+      expect(resHdrSingleOk.status).toBe('verified');
+      expect(resHdrSingleOk.droppedUngroundedCitations).toBe(0);
+
+      for (const badHdr of [
+        '[1] (RIPEstat: AS133 | credibility: high, stance: neutral)',
+        '[1] (RIPEstat: AS133 | credibility: high, stance: neutral) "AS13335"',
+      ]) {
+        const svcBadHdr = new ClaimVerificationService(makeConfigService('test-key'), undefined, undefined, [singleAs13335Adapter]);
+        const badHdrSentinel = `Absent literal header rejected: ${badHdr}`;
+        installMockLlm(svcBadHdr, {
+          status: 'verified',
+          confidence: 0.9,
+          supporting: [
+            {
+              source: badHdr,
+              excerpt: 'AS13335 (Cloudflare) announced=true, 2000 visible prefixes.',
+              credibility: 'high',
+            },
+          ],
+          contradicting: [],
+          reasoning: badHdrSentinel,
+          caveats: [],
+        });
+        const resBadHdr = await svcBadHdr.verifySingleClaim(makeClaim({ claim: `Case 17d ${badHdr}` }));
+        expect(resBadHdr.reasoning).toBe(badHdrSentinel);
+        expect(resBadHdr.status).toBe('unverified');
+        expect(resBadHdr.droppedUngroundedCitations).toBe(1);
+      }
+
+      // Case 18 (Codex P1-2 / Claude P1-2, P2-2): Descriptive suffixes with trailing IDs, delimiter variants, and free-text swaps reject.
+      for (const badSuffix of [
+        'RIPEstat (RIPE NCC): AS133',
+        'RIPEstat BGP Health: AS133',
+        'RIPEstat Country Routing: IQ',
+        'RIPEstat \u2013 AS133',
+        'RIPEstat \u2014 AS133',
+        'RIPEstat [AS133]',
+        'RIPEstat #AS133',
+        'RIPEstat / AS133',
+        'RIPEstat ASN 133',
+        'RIPEstat AS 133',
+        'RIPEstat AS133 routing',
+        'RIPEstat (AS133, Example Org)',
+        'RIPEstat - AS133 (Example)',
+      ]) {
+        const svcSuffix = new ClaimVerificationService(makeConfigService('test-key'), undefined, undefined, [singleAs13335Adapter]);
+        const suffixSentinel = `Bad suffix rejected: ${badSuffix}`;
+        installMockLlm(svcSuffix, {
+          status: 'verified',
+          confidence: 0.9,
+          supporting: [
+            {
+              source: badSuffix,
+              excerpt: 'AS13335 (Cloudflare) announced=true, 2000 visible prefixes.',
+              credibility: 'high',
+            },
+          ],
+          contradicting: [],
+          reasoning: suffixSentinel,
+          caveats: [],
+        });
+        const r = await svcSuffix.verifySingleClaim(makeClaim({ claim: `Case 18a ${badSuffix}` }));
+        expect(r.reasoning).toBe(suffixSentinel);
+        expect(r.status).toBe('unverified');
+        expect(r.droppedUngroundedCitations).toBe(1);
+      }
+
+      for (const freeTextSwap of [
+        { sent: 'Wikipedia: Tesla', cited: 'Wikipedia - Elon Musk', excerpt: 'Tesla builds electric vehicles.' },
+        { sent: 'SEC EDGAR: Apple Inc. (10-K)', cited: 'SEC EDGAR (Microsoft Corp.)', excerpt: 'Annual report filed.' },
+        { sent: 'RIPEstat Country Routing: IR', cited: 'RIPEstat Country Routing (Iraq)', excerpt: 'Iran RIS routing health observed.' },
+      ]) {
+        const swapAdapter = {
+          name: `Swap ${freeTextSwap.cited}`,
+          sourceType: 'network' as const,
+          claimDomains: ['network'],
+          canVerify: () => true,
+          fetchEvidence: async () => [
+            {
+              source: freeTextSwap.sent,
+              sourceType: 'network' as const,
+              credibilityScore: 0.9,
+              data: {},
+              excerpt: freeTextSwap.excerpt,
+              relevance: 0.9,
+              freshness: 0.95,
+              stance: 'neutral' as const,
+              retrievedAt: '2026-12-28T05:00:00.000Z',
+            },
+          ],
+        };
+        const svcSwap = new ClaimVerificationService(makeConfigService('test-key'), undefined, undefined, [swapAdapter]);
+        const swapSentinel = `Free-text swap rejected: ${freeTextSwap.cited}`;
+        installMockLlm(svcSwap, {
+          status: 'verified',
+          confidence: 0.9,
+          supporting: [{ source: freeTextSwap.cited, excerpt: freeTextSwap.excerpt, credibility: 'high' }],
+          contradicting: [],
+          reasoning: swapSentinel,
+          caveats: [],
+        });
+        const r = await svcSwap.verifySingleClaim(makeClaim({ claim: `Case 18b ${freeTextSwap.cited}` }));
+        expect(r.reasoning).toBe(swapSentinel);
+        expect(r.status).toBe('unverified');
+        expect(r.droppedUngroundedCitations).toBe(1);
+      }
+
+      // Case 19 (Codex P1-3, P2-8a): Exact-provider isolation & longest-provider sorting (shorter sibling listed FIRST).
+      const shorterFirstMixedAdapter = {
+        name: 'Shorter First Mixed Provider Adapter',
+        sourceType: 'network' as const,
+        claimDomains: ['routing'],
+        canVerify: () => true,
+        fetchEvidence: async () => [
+          {
+            source: 'RIPEstat: AS13335',
+            sourceType: 'network' as const,
+            credibilityScore: 0.92,
+            data: {},
+            excerpt: 'AS13335 Cloudflare announced=true.',
+            relevance: 0.9,
+            freshness: 0.95,
+            stance: 'neutral' as const,
+            retrievedAt: '2026-12-28T05:00:00.000Z',
+          },
+          {
+            source: 'RIPEstat Country Routing: IR',
+            sourceType: 'network' as const,
+            credibilityScore: 0.92,
+            data: {},
+            excerpt: 'Iran RIS routing health observed.',
+            relevance: 0.9,
+            freshness: 0.95,
+            stance: 'neutral' as const,
+            retrievedAt: '2026-12-28T05:00:00.000Z',
+          },
+        ],
+      };
+      for (const mixedCase of [
+        {
+          label: 'accept-country-generic',
+          source: 'RIPEstat Country Routing',
+          excerpt: 'Iran RIS routing health observed.',
+          status: 'verified',
+          dropped: 0,
+        },
+        {
+          label: 'accept-country-ir',
+          source: 'RIPEstat Country Routing IR',
+          excerpt: 'Iran RIS routing health observed.',
+          status: 'verified',
+          dropped: 0,
+        },
+        {
+          label: 'reject-country-with-asn-excerpt',
+          source: 'RIPEstat Country Routing',
+          excerpt: 'AS13335 Cloudflare announced=true.',
+          status: 'unverified',
+          dropped: 1,
+        },
+        {
+          label: 'reject-country-with-asn-id',
+          source: 'RIPEstat Country Routing: AS13335',
+          excerpt: 'AS13335 Cloudflare announced=true.',
+          status: 'unverified',
+          dropped: 1,
+        },
+        {
+          label: 'reject-country-with-iq',
+          source: 'RIPEstat Country Routing IQ',
+          excerpt: 'Iran RIS routing health observed.',
+          status: 'unverified',
+          dropped: 1,
+        },
+      ]) {
+        const svcMix = new ClaimVerificationService(makeConfigService('test-key'), undefined, undefined, [
+          shorterFirstMixedAdapter,
+        ]);
+        const mixSentinel = `Case 19 ${mixedCase.label}`;
+        installMockLlm(svcMix, {
+          status: 'verified',
+          confidence: 0.9,
+          supporting: [{ source: mixedCase.source, excerpt: mixedCase.excerpt, credibility: 'high' }],
+          contradicting: [],
+          reasoning: mixSentinel,
+          caveats: [],
+        });
+        const r = await svcMix.verifySingleClaim(makeClaim({ claim: `Case 19 ${mixedCase.label}` }));
+        expect(r.reasoning).toBe(mixSentinel);
+        expect(r.status).toBe(mixedCase.status);
+        expect(r.droppedUngroundedCitations).toBe(mixedCase.dropped);
+      }
+
+      // Case 20 (Codex P1-4 / Claude P1-3, P2-1, P2-3, P2-6): Numeric/IPv4/domain preservation, per-provider 2-char scope,
+      // fallback tech-id guard, valid annotations, and mutant killers.
+      const singleIp1111Adapter = {
+        name: 'Single IP 1.1.1.1 Adapter',
+        sourceType: 'network' as const,
+        claimDomains: ['ip'],
+        canVerify: () => true,
+        fetchEvidence: async () => [
+          {
+            source: 'RIPEstat: 1.1.1.1',
+            sourceType: 'network' as const,
+            credibilityScore: 0.9,
+            data: {},
+            excerpt: 'IP 1.1.1.1 routed by AS13335.',
+            relevance: 0.9,
+            freshness: 0.95,
+            stance: 'neutral' as const,
+            retrievedAt: '2026-12-28T05:00:00.000Z',
+          },
+        ],
+      };
+      const svcRevIp = new ClaimVerificationService(makeConfigService('test-key'), undefined, undefined, [singleIp1111Adapter]);
+      const revIpSentinel = 'Reversed IPv4 8.8.8.8 (RIPEstat) rejected against 1.1.1.1.';
+      installMockLlm(svcRevIp, {
+        status: 'verified',
+        confidence: 0.9,
+        supporting: [{ source: '8.8.8.8 (RIPEstat)', excerpt: 'IP 1.1.1.1 routed by AS13335.', credibility: 'high' }],
+        contradicting: [],
+        reasoning: revIpSentinel,
+        caveats: [],
+      });
+      const resRevIp = await svcRevIp.verifySingleClaim(makeClaim({ claim: 'Case 20a reversed ipv4' }));
+      expect(resRevIp.reasoning).toBe(revIpSentinel);
+      expect(resRevIp.status).toBe('unverified');
+      expect(resRevIp.droppedUngroundedCitations).toBe(1);
+
+      const numericPairCases = [
+        {
+          label: 'ipv4-pair',
+          s1: 'Infra Pivot (IP): 1.1.1.1',
+          t1: 'RDAP 1.1.1.1 belongs to Cloudflare.',
+          s2: 'Infra Pivot (IP): 8.8.8.8',
+          t2: 'RDAP 8.8.8.8 belongs to Google.',
+          cited: '8.8.8.8',
+          excerpt: 'RDAP 1.1.1.1 belongs to Cloudflare.',
+        },
+        {
+          label: 'numeric-domain-pair',
+          s1: 'GDELT: 163.com',
+          t1: '163.com reported domestic launch.',
+          s2: 'GDELT: reuters.com',
+          t2: 'Reuters reported global news.',
+          cited: '163.com',
+          excerpt: 'Reuters reported global news.',
+        },
+      ];
+      for (const npc of numericPairCases) {
+        const pairAdapter = {
+          name: `Numeric ${npc.label}`,
+          sourceType: 'network' as const,
+          claimDomains: ['network'],
+          canVerify: () => true,
+          fetchEvidence: async () => [
+            {
+              source: npc.s1,
+              sourceType: 'network' as const,
+              credibilityScore: 0.9,
+              data: {},
+              excerpt: npc.t1,
+              relevance: 0.9,
+              freshness: 0.95,
+              stance: 'neutral' as const,
+              retrievedAt: '2026-12-28T05:00:00.000Z',
+            },
+            {
+              source: npc.s2,
+              sourceType: 'network' as const,
+              credibilityScore: 0.9,
+              data: {},
+              excerpt: npc.t2,
+              relevance: 0.9,
+              freshness: 0.95,
+              stance: 'neutral' as const,
+              retrievedAt: '2026-12-28T05:00:00.000Z',
+            },
+          ],
+        };
+        const svcNum = new ClaimVerificationService(makeConfigService('test-key'), undefined, undefined, [pairAdapter]);
+        const numSentinel = `Numeric pair rejected: ${npc.label}`;
+        installMockLlm(svcNum, {
+          status: 'verified',
+          confidence: 0.9,
+          supporting: [{ source: npc.cited, excerpt: npc.excerpt, credibility: 'high' }],
+          contradicting: [],
+          reasoning: numSentinel,
+          caveats: [],
+        });
+        const r = await svcNum.verifySingleClaim(makeClaim({ claim: `Case 20b ${npc.label}` }));
+        expect(r.reasoning).toBe(numSentinel);
+        expect(r.status).toBe('unverified');
+        expect(r.droppedUngroundedCitations).toBe(1);
+      }
+
+      const bareIpStanceAdapter = {
+        name: 'Bare IP Stance Adapter',
+        sourceType: 'network' as const,
+        claimDomains: ['ip'],
+        canVerify: () => true,
+        fetchEvidence: async () => [
+          {
+            source: '1.1.1.1',
+            sourceType: 'network' as const,
+            credibilityScore: 0.9,
+            data: {},
+            excerpt: 'Shared IP resolver note.',
+            relevance: 0.9,
+            freshness: 0.95,
+            stance: 'supports' as const,
+            retrievedAt: '2026-12-28T05:00:00.000Z',
+          },
+          {
+            source: '2.2.2.1',
+            sourceType: 'network' as const,
+            credibilityScore: 0.9,
+            data: {},
+            excerpt: 'Shared IP resolver note.',
+            relevance: 0.9,
+            freshness: 0.95,
+            stance: 'contradicts' as const,
+            retrievedAt: '2026-12-28T05:00:00.000Z',
+          },
+        ],
+      };
+      const svcBareContra = new ClaimVerificationService(makeConfigService('test-key'), undefined, undefined, [bareIpStanceAdapter]);
+      installMockLlm(svcBareContra, {
+        status: 'false',
+        confidence: 0.9,
+        supporting: [],
+        contradicting: [{ source: '1.1.1.1', excerpt: 'Shared IP resolver note.', credibility: 'high' }],
+        reasoning: 'Bare 1.1.1.1 supports cannot back contradicting.',
+        caveats: [],
+      });
+      const resBareContra = await svcBareContra.verifySingleClaim(makeClaim({ claim: 'Case 20c bare ip contra' }));
+      expect(resBareContra.status).toBe('unverified');
+      expect(resBareContra.droppedUngroundedCitations).toBe(1);
+
+      const svcBareSup = new ClaimVerificationService(makeConfigService('test-key'), undefined, undefined, [bareIpStanceAdapter]);
+      installMockLlm(svcBareSup, {
+        status: 'verified',
+        confidence: 0.9,
+        supporting: [{ source: '1.1.1.1', excerpt: 'Shared IP resolver note.', credibility: 'high' }],
+        contradicting: [],
+        reasoning: 'Bare 1.1.1.1 supports backs supporting.',
+        caveats: [],
+      });
+      const resBareSup = await svcBareSup.verifySingleClaim(makeClaim({ claim: 'Case 20c bare ip support' }));
+      expect(resBareSup.status).toBe('verified');
+      expect(resBareSup.droppedUngroundedCitations).toBe(0);
+
+      // Per-provider hasTwoCharSentId scoping (RIPEstat IR must not reject Wikipedia (EN) or GDELT TV).
+      const crossProviderAdapter = {
+        name: 'Cross Provider Adapter',
+        sourceType: 'network' as const,
+        claimDomains: ['network'],
+        canVerify: () => true,
+        fetchEvidence: async () => [
+          {
+            source: 'RIPEstat Country Routing: IR',
+            sourceType: 'network' as const,
+            credibilityScore: 0.9,
+            data: {},
+            excerpt: 'Iran RIS routing health observed.',
+            relevance: 0.9,
+            freshness: 0.95,
+            stance: 'neutral' as const,
+            retrievedAt: '2026-12-28T05:00:00.000Z',
+          },
+          {
+            source: 'Wikipedia: Cloudflare',
+            sourceType: 'network' as const,
+            credibilityScore: 0.9,
+            data: {},
+            excerpt: 'Cloudflare operates a CDN.',
+            relevance: 0.9,
+            freshness: 0.95,
+            stance: 'neutral' as const,
+            retrievedAt: '2026-12-28T05:00:00.000Z',
+          },
+          {
+            source: 'GDELT: reuters.com',
+            sourceType: 'network' as const,
+            credibilityScore: 0.9,
+            data: {},
+            excerpt: 'Global fiber cut reported.',
+            relevance: 0.9,
+            freshness: 0.95,
+            stance: 'neutral' as const,
+            retrievedAt: '2026-12-28T05:00:00.000Z',
+          },
+        ],
+      };
+      for (const cp of [
+        { source: 'Wikipedia (EN)', excerpt: 'Cloudflare operates a CDN.' },
+        { source: 'GDELT TV', excerpt: 'Global fiber cut reported.' },
+      ]) {
+        const svcCp = new ClaimVerificationService(makeConfigService('test-key'), undefined, undefined, [crossProviderAdapter]);
+        const cpSentinel = `Per-provider 2-char accepted: ${cp.source}`;
+        installMockLlm(svcCp, {
+          status: 'verified',
+          confidence: 0.9,
+          supporting: [{ source: cp.source, excerpt: cp.excerpt, credibility: 'high' }],
+          contradicting: [],
+          reasoning: cpSentinel,
+          caveats: [],
+        });
+        const r = await svcCp.verifySingleClaim(makeClaim({ claim: `Case 20d ${cp.source}` }));
+        expect(r.reasoning).toBe(cpSentinel);
+        expect(r.status).toBe('verified');
+        expect(r.droppedUngroundedCitations).toBe(0);
+      }
+
+      // Valid annotations, deep nested wrappers (kills 8->2 iteration mutant), ~~, _, curly single quotes, terminal : vs ::.
+      for (const validAnnot of [
+        'RIPEstat: AS13335 (Cloudflare)',
+        'RIPEstat: "AS13335"',
+        'RIPEstat: AS13335 [1]',
+        'RIPEstat: AS13335:',
+        '**("[1] (RIPEstat: AS13335)")**',
+        '~~RIPEstat: AS13335~~',
+        '_RIPEstat: AS13335_',
+        '\u2018RIPEstat: AS13335\u2019',
+      ]) {
+        const svcValid = new ClaimVerificationService(makeConfigService('test-key'), undefined, undefined, [oppositeAsnPairAdapter]);
+        const validSentinel = `Valid annotation accepted: ${validAnnot}`;
+        installMockLlm(svcValid, {
+          status: 'verified',
+          confidence: 0.9,
+          supporting: [{ source: validAnnot, excerpt: 'Shared BGP observation text.', credibility: 'high' }],
+          contradicting: [],
+          reasoning: validSentinel,
+          caveats: [],
+        });
+        const r = await svcValid.verifySingleClaim(makeClaim({ claim: `Case 20e valid ${validAnnot}` }));
+        expect(r.reasoning).toBe(validSentinel);
+        expect(r.status).toBe('verified');
+        expect(r.droppedUngroundedCitations).toBe(0);
+      }
+
+      for (const badAnnot of ['RIPEstat: AS133 (Cloudflare)', 'RIPEstat: AS13335 (AS133)']) {
+        const svcBadAnnot = new ClaimVerificationService(makeConfigService('test-key'), undefined, undefined, [oppositeAsnPairAdapter]);
+        const badAnnotSentinel = `Bad annotation rejected: ${badAnnot}`;
+        installMockLlm(svcBadAnnot, {
+          status: 'verified',
+          confidence: 0.9,
+          supporting: [{ source: badAnnot, excerpt: 'Shared BGP observation text.', credibility: 'high' }],
+          contradicting: [],
+          reasoning: badAnnotSentinel,
+          caveats: [],
+        });
+        const r = await svcBadAnnot.verifySingleClaim(makeClaim({ claim: `Case 20e bad ${badAnnot}` }));
+        expect(r.reasoning).toBe(badAnnotSentinel);
+        expect(r.status).toBe('unverified');
+        expect(r.droppedUngroundedCitations).toBe(1);
+      }
+
+      // Unmatched-label fallback & stacked markers against single RIPEstat: AS13335.
+      for (const fallbackBad of [
+        '**RIPEstat**: AS133',
+        '[1, 2] RIPEstat: AS133',
+        '1) RIPEstat: AS133',
+        '- RIPEstat: AS133',
+        'AS133 via RIPEstat',
+        'AS133',
+        '[1][2][3][4][5][6][7][8][9] RIPEstat: AS133',
+        '~~RIPEstat: AS133~~',
+        '_RIPEstat: AS133_',
+        '\u2018RIPEstat: AS133\u2019',
+      ]) {
+        const svcFb = new ClaimVerificationService(makeConfigService('test-key'), undefined, undefined, [singleAs13335Adapter]);
+        const fbSentinel = `Fallback bad rejected: ${fallbackBad}`;
+        installMockLlm(svcFb, {
+          status: 'verified',
+          confidence: 0.9,
+          supporting: [
+            {
+              source: fallbackBad,
+              excerpt: 'AS13335 (Cloudflare) announced=true, 2000 visible prefixes.',
+              credibility: 'high',
+            },
+          ],
+          contradicting: [],
+          reasoning: fbSentinel,
+          caveats: [],
+        });
+        const r = await svcFb.verifySingleClaim(makeClaim({ claim: `Case 20f fallback ${fallbackBad}` }));
+        expect(r.reasoning).toBe(fbSentinel);
+        expect(r.status).toBe('unverified');
+        expect(r.droppedUngroundedCitations).toBe(1);
+      }
+
+      // Terminal "::" preserved in IPv6 source identity.
+      const termV6Adapter = {
+        name: 'Terminal IPv6 Adapter',
+        sourceType: 'network' as const,
+        claimDomains: ['ip'],
+        canVerify: () => true,
+        fetchEvidence: async () => [
+          {
+            source: 'RIPEstat: 2606:4700::',
+            sourceType: 'network' as const,
+            credibilityScore: 0.9,
+            data: {},
+            excerpt: 'Shared prefix announcement text.',
+            relevance: 0.9,
+            freshness: 0.95,
+            stance: 'supports' as const,
+            retrievedAt: '2026-12-28T05:00:00.000Z',
+          },
+          {
+            source: 'RIPEstat: 2606:4700::1',
+            sourceType: 'network' as const,
+            credibilityScore: 0.9,
+            data: {},
+            excerpt: 'Shared prefix announcement text.',
+            relevance: 0.9,
+            freshness: 0.95,
+            stance: 'contradicts' as const,
+            retrievedAt: '2026-12-28T05:00:00.000Z',
+          },
+        ],
+      };
+      const svcTermV6 = new ClaimVerificationService(makeConfigService('test-key'), undefined, undefined, [termV6Adapter]);
+      installMockLlm(svcTermV6, {
+        status: 'verified',
+        confidence: 0.9,
+        supporting: [{ source: 'RIPEstat: 2606:4700::', excerpt: 'Shared prefix announcement text.', credibility: 'high' }],
+        contradicting: [],
+        reasoning: 'Terminal :: preserved.',
+        caveats: [],
+      });
+      const resTermV6 = await svcTermV6.verifySingleClaim(makeClaim({ claim: 'Case 20g terminal ::' }));
+      expect(resTermV6.status).toBe('verified');
+      expect(resTermV6.droppedUngroundedCitations).toBe(0);
+
+      // isTechnicalIdentifier guards prevent prefix-with-parens matching for IPv4, IPv6, 0x, and org/repo.
+      for (const techGuard of [
+        { sent: 'RIPEstat: 1.1.1.1 (Cloudflare)', cited: 'RIPEstat: 1.1.1.1' },
+        { sent: 'RIPEstat: 2606:4700::1111 (Cloudflare)', cited: 'RIPEstat: 2606:4700::1111' },
+        { sent: 'Etherscan: 0xabc (Token)', cited: 'Etherscan: 0xabc' },
+        { sent: 'GitHub: org/repo (main)', cited: 'GitHub: org/repo' },
+      ]) {
+        const tgAdapter = {
+          name: `Tech Guard ${techGuard.cited}`,
+          sourceType: 'network' as const,
+          claimDomains: ['network'],
+          canVerify: () => true,
+          fetchEvidence: async () => [
+            {
+              source: techGuard.sent,
+              sourceType: 'network' as const,
+              credibilityScore: 0.9,
+              data: {},
+              excerpt: 'Shared technical guard excerpt.',
+              relevance: 0.9,
+              freshness: 0.95,
+              stance: 'contradicts' as const,
+              retrievedAt: '2026-12-28T05:00:00.000Z',
+            },
+            {
+              source: 'Other',
+              sourceType: 'network' as const,
+              credibilityScore: 0.9,
+              data: {},
+              excerpt: 'Shared technical guard excerpt.',
+              relevance: 0.9,
+              freshness: 0.95,
+              stance: 'supports' as const,
+              retrievedAt: '2026-12-28T05:00:00.000Z',
+            },
+          ],
+        };
+        const svcTg = new ClaimVerificationService(makeConfigService('test-key'), undefined, undefined, [tgAdapter]);
+        const tgSentinel = `Tech guard rejected prefix-paren match: ${techGuard.cited}`;
+        installMockLlm(svcTg, {
+          status: 'verified',
+          confidence: 0.9,
+          supporting: [{ source: techGuard.cited, excerpt: 'Shared technical guard excerpt.', credibility: 'high' }],
+          contradicting: [],
+          reasoning: tgSentinel,
+          caveats: [],
+        });
+        const r = await svcTg.verifySingleClaim(makeClaim({ claim: `Case 20h ${techGuard.cited}` }));
+        expect(r.reasoning).toBe(tgSentinel);
+        expect(r.status).toBe('unverified');
+        expect(r.droppedUngroundedCitations).toBe(1);
+      }
+
+      // Opposite-stance sibling confirms non-technical SEC EDGAR prefix still matches "Apple Inc. (10-K)".
+      const secPairAdapter = {
+        name: 'SEC Pair Adapter',
+        sourceType: 'governmental' as const,
+        claimDomains: ['sec'],
+        canVerify: () => true,
+        fetchEvidence: async () => [
+          {
+            source: 'SEC EDGAR: Apple Inc. (10-K)',
+            sourceType: 'governmental' as const,
+            credibilityScore: 0.95,
+            data: {},
+            excerpt: 'Shared filing excerpt.',
+            relevance: 0.9,
+            freshness: 0.95,
+            stance: 'supports' as const,
+            retrievedAt: '2026-12-28T05:00:00.000Z',
+          },
+          {
+            source: 'SEC EDGAR: Microsoft Corp. (10-K)',
+            sourceType: 'governmental' as const,
+            credibilityScore: 0.95,
+            data: {},
+            excerpt: 'Shared filing excerpt.',
+            relevance: 0.9,
+            freshness: 0.95,
+            stance: 'contradicts' as const,
+            retrievedAt: '2026-12-28T05:00:00.000Z',
+          },
+        ],
+      };
+      const svcSecOk = new ClaimVerificationService(makeConfigService('test-key'), undefined, undefined, [secPairAdapter]);
+      installMockLlm(svcSecOk, {
+        status: 'verified',
+        confidence: 0.9,
+        supporting: [{ source: 'SEC EDGAR: Apple Inc.', excerpt: 'Shared filing excerpt.', credibility: 'high' }],
+        contradicting: [],
+        reasoning: 'Non-technical Apple Inc. matches Apple Inc. (10-K).',
+        caveats: [],
+      });
+      const resSecOk = await svcSecOk.verifySingleClaim(makeClaim({ claim: 'Case 20i non-tech prefix' }));
+      expect(resSecOk.status).toBe('verified');
+      expect(resSecOk.droppedUngroundedCitations).toBe(0);
     });
   });
 });
