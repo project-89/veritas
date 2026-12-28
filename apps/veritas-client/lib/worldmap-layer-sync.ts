@@ -1,7 +1,10 @@
 import type { GlobeLayerDefinition } from '@veritas/shared/types';
 import {
   GLOBAL_MAX_OVERLAY_OBJECTS,
+  normalizeHeatCellLayerObjects,
   normalizePointLayerObjects,
+  normalizePolygonLayerObjects,
+  normalizePolylineLayerObjects,
   resolveLayerBudget,
 } from './globe-layer-registry';
 
@@ -84,16 +87,14 @@ export function applyFiltersToEventBackedLayer(
 }
 
 /**
- * Exclude base globe events whose IDs will actually be drawn by an active, available
- * overlay layer under the current FPS/global object budgets, so no marker renders twice
- * and budget-truncated overlay points fall back to the base globe layer instead of disappearing.
+ * Compute the exact set of object IDs per layer that will be rendered under the
+ * current FPS and global overlay object budgets, matching `EventGlobe.syncLayers`.
  */
-export function excludeOverlayOwnedEvents<T extends { id: string }>(
-  events: ReadonlyArray<T>,
+export function collectRenderedOverlayObjectIds(
   layers: ReadonlyArray<GlobeLayerDefinition>,
   fpsScale = 1,
-): T[] {
-  const ownedIds = new Set<string>();
+): Map<string, Set<string>> {
+  const rendered = new Map<string, Set<string>>();
   let globalRemaining = GLOBAL_MAX_OVERLAY_OBJECTS;
 
   for (const layer of layers) {
@@ -110,18 +111,59 @@ export function excludeOverlayOwnedEvents<T extends { id: string }>(
         layerMaxObjects,
         layer.accentColor,
       );
-      if (layer.id !== 'maritime-vessels') {
-        for (const item of items) {
-          ownedIds.add(item.id);
-        }
-      }
+      rendered.set(layer.id, new Set(items.map((item) => item.id)));
       globalRemaining -= items.length;
     } else if (layer.kind === 'polylines') {
-      globalRemaining -= Math.min((layer.polylines ?? []).length, layerMaxObjects);
+      const { items } = normalizePolylineLayerObjects(
+        layer.polylines ?? [],
+        layerMaxObjects,
+        budget.maxVertices,
+        layer.accentColor,
+      );
+      rendered.set(layer.id, new Set(items.map((item) => item.id)));
+      globalRemaining -= items.length;
     } else if (layer.kind === 'polygons') {
-      globalRemaining -= Math.min((layer.polygons ?? []).length, layerMaxObjects);
+      const { items } = normalizePolygonLayerObjects(
+        layer.polygons ?? [],
+        layerMaxObjects,
+        budget.maxVertices,
+        layer.accentColor,
+      );
+      rendered.set(layer.id, new Set(items.map((item) => item.id)));
+      globalRemaining -= items.length;
     } else if (layer.kind === 'heat-cells') {
-      globalRemaining -= Math.min((layer.heatCells ?? []).length, layerMaxObjects);
+      const { items } = normalizeHeatCellLayerObjects(
+        layer.heatCells ?? [],
+        layerMaxObjects,
+        layer.accentColor,
+      );
+      rendered.set(layer.id, new Set(items.map((item) => item.id)));
+      globalRemaining -= items.length;
+    }
+  }
+
+  return rendered;
+}
+
+/**
+ * Exclude base globe events whose IDs will actually be drawn by an active, available
+ * overlay layer under the current FPS/global object budgets, so no marker renders twice
+ * and budget-truncated overlay points fall back to the base globe layer instead of disappearing.
+ */
+export function excludeOverlayOwnedEvents<T extends { id: string }>(
+  events: ReadonlyArray<T>,
+  layers: ReadonlyArray<GlobeLayerDefinition>,
+  fpsScale = 1,
+): T[] {
+  const renderedByLayer = collectRenderedOverlayObjectIds(layers, fpsScale);
+  const ownedIds = new Set<string>();
+
+  for (const layer of layers) {
+    if (layer.kind !== 'points' || layer.id === 'maritime-vessels') continue;
+    const ids = renderedByLayer.get(layer.id);
+    if (!ids) continue;
+    for (const id of ids) {
+      ownedIds.add(id);
     }
   }
 

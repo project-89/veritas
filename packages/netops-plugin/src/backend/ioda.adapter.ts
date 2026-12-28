@@ -751,7 +751,7 @@ export class IodaSignalAdapter implements SignalAdapter {
     }
 
     const ingestedAt = new Date(nowMs).toISOString();
-    const maxEpochSec = Math.max(untilSec, Math.floor(nowMs / 1000));
+    const maxEpochSec = Math.floor(nowMs / 1000);
     const epochOpts = { maxEpochSec };
     const alerts: IodaAlert[] = [];
     let succeededRequests = 0;

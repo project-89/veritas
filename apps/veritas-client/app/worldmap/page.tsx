@@ -35,6 +35,7 @@ import { useEventStream } from '../../lib/use-event-stream';
 import { VESSEL_COLORS } from '../../lib/vessel-globe-math';
 import {
   applyFiltersToEventBackedLayer,
+  collectRenderedOverlayObjectIds,
   excludeOverlayOwnedEvents,
 } from '../../lib/worldmap-layer-sync';
 
@@ -449,6 +450,11 @@ export default function WorldMapPage() {
     vesselsUpdatedAt,
   ]);
 
+  const renderedOverlayIds = useMemo(
+    () => collectRenderedOverlayObjectIds(globeLayers, fpsInfo.scale),
+    [fpsInfo.scale, globeLayers],
+  );
+
   const baseGlobeEvents = useMemo(
     () => excludeOverlayOwnedEvents(filteredEvents, globeLayers, fpsInfo.scale),
     [filteredEvents, fpsInfo.scale, globeLayers],
@@ -456,18 +462,11 @@ export default function WorldMapPage() {
 
   useEffect(() => {
     if (!selectedObject) return;
-    const ownerLayer = globeLayers.find((l) => l.id === selectedObject.layerId);
-    if (!ownerLayer || !ownerLayer.enabled || ownerLayer.capability.status !== 'available') {
+    const visibleIds = renderedOverlayIds.get(selectedObject.layerId);
+    if (!visibleIds || !visibleIds.has(selectedObject.objectId)) {
       setSelectedObject(null);
-      return;
     }
-    if (ownerLayer.kind === 'points') {
-      const stillVisible = (ownerLayer.points ?? []).some((pt) => pt.id === selectedObject.objectId);
-      if (!stillVisible) {
-        setSelectedObject(null);
-      }
-    }
-  }, [globeLayers, selectedObject]);
+  }, [renderedOverlayIds, selectedObject]);
 
   const handleToggleLayer = useCallback(
     (layerId: string) => {

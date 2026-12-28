@@ -5473,6 +5473,301 @@ describe('ClaimVerificationService', () => {
         expect((await svcCb30.verifySingleClaim(makeClaim({ claim: `Case 30e bad #${idx}: ${badC30}` }))).status).toBe('unverified');
         expect(cap.calls).toBe(1);
       }
+
+      // Case 31 (R18 — Codex P1-1..P1-4, P2-6..P2-8; Claude P1-1, P1-2, P2-2..P2-6).
+      const makeSingleAdapter = (source: string, excerpt: string, url?: string) => ({
+        name: `R18 ${source}`,
+        sourceType: 'network' as const,
+        claimDomains: ['r18'],
+        canVerify: () => true,
+        fetchEvidence: async () => [
+          {
+            source,
+            sourceType: 'network' as const,
+            credibilityScore: 0.9,
+            url,
+            data: {},
+            excerpt,
+            relevance: 0.9,
+            freshness: 0.95,
+            stance: 'neutral' as const,
+            retrievedAt: '2026-12-28T05:00:00.000Z',
+          },
+        ],
+      });
+
+      // 31a: Unicode minus before currency, Unicode currency symbol (\p{Sc}), Unicode sentence boundary,
+      // strict balanced country-code parenthetical elision, and safe-filler 0.7 compactness mutant killer.
+      for (const [idx, [snippet, cited]] of ([
+        ['Net change \u2212\u20ac50 million', 'Net change \u20ac50 million'],
+        ['Costs totaled \u20bd50 million today', 'Costs totaled 50 million today'],
+        ['Traffic rose 10 (million) packets today', 'Traffic rose 10 packets today'],
+        ['Traffic rose 10 (Gbps) today', 'Traffic rose 10 today'],
+        [
+          'Iran (IR) RIS routing health as of 2026-12-28T00:00:00.000Z (BGP anomaly detected): 900 IPv4 prefixes (baseline 1400, 35.7% drop)',
+          'Iran (IR) RIS routing health as of 2026-12-28T00:00:00.000Z: 900 IPv4 prefixes',
+        ],
+        ['The certificate for example.com (revoked) is trusted by browsers', 'The certificate for example.com is trusted by browsers'],
+        [
+          'Iran internet access (offline since Monday) is working for all users nationwide today',
+          'Iran internet access is working for all users nationwide today',
+        ],
+        [
+          'Sources (Reuters reports Iran officials deliberately avoided cutting internet access',
+          'Iran officials cutting internet access',
+        ],
+        ['Routing stable\u3002Iran lost connectivity', 'Routing stable Iran lost connectivity'],
+        // Safe-filler-only compactness mutant killer: 6/9 = 0.667 < 0.7 (kills 0.7 -> 0.5 and 0.7 -> 0.6).
+        ['Alpha beta gamma the of in delta epsilon zeta', 'Alpha beta gamma delta epsilon zeta'],
+      ] as const).entries()) {
+        const svc = new ClaimVerificationService(makeConfigService('test-key'), undefined, undefined, [
+          makeSingleAdapter('Observer', snippet),
+        ]);
+        const cap: { calls?: number } = {};
+        installMockLlm(
+          svc,
+          {
+            status: 'verified',
+            confidence: 0.9,
+            supporting: [{ source: 'Observer', excerpt: cited, credibility: 'high' }],
+            contradicting: [],
+            reasoning: `Case 31a reject #${idx}`,
+            caveats: [],
+          },
+          cap,
+        );
+        expect((await svc.verifySingleClaim(makeClaim({ claim: `Case 31a reject #${idx}` }))).status).toBe('unverified');
+        expect(cap.calls).toBe(1);
+      }
+
+      for (const [idx, [snippet, cited]] of ([
+        ['Iran (IR) RIS routing health today', 'Iran RIS routing health today'],
+        ['United States (US) routing observed', 'United States routing observed'],
+        // 5/7 = 0.714 >= 0.7 using safe fillers only.
+        ['Alpha beta gamma the of delta epsilon', 'Alpha beta gamma delta epsilon'],
+      ] as const).entries()) {
+        const svc = new ClaimVerificationService(makeConfigService('test-key'), undefined, undefined, [
+          makeSingleAdapter('Observer', snippet),
+        ]);
+        installMockLlm(svc, {
+          status: 'verified',
+          confidence: 0.9,
+          supporting: [{ source: 'Observer', excerpt: cited, credibility: 'high' }],
+          contradicting: [],
+          reasoning: `Case 31a accept #${idx}`,
+          caveats: [],
+        });
+        expect((await svc.verifySingleClaim(makeClaim({ claim: `Case 31a accept #${idx}` }))).status).toBe('verified');
+      }
+
+      // 31b: Negation precision & recall, single newline wrap, arrow tokenization, and mutant killers.
+      for (const [idx, [snippet, cited]] of ([
+        ['In 2019 Iran cut internet access without warning', 'Iran cut internet access'],
+        ['Iran blocked all mobile traffic except government networks', 'Iran blocked all mobile traffic'],
+        ['Traffic will stay offline unless repairs finish', 'Traffic will stay offline'],
+        ['There is no doubt that Iran shut down mobile networks', 'Iran shut down mobile networks'],
+        // Isolated CLAUSE_BREAK_TOKENS mutant killer.
+        ['Iraq was not offline but Iran lost connectivity', 'Iran lost connectivity'],
+        ['Iran cut internet\naccess nationwide for a week', 'Iran cut internet access nationwide'],
+        ['AS3356 -> AS1299 -> AS13335 path observed', 'AS3356'],
+      ] as const).entries()) {
+        const svc = new ClaimVerificationService(makeConfigService('test-key'), undefined, undefined, [
+          makeSingleAdapter('Observer', snippet),
+        ]);
+        installMockLlm(svc, {
+          status: 'verified',
+          confidence: 0.9,
+          supporting: [{ source: 'Observer', excerpt: cited, credibility: 'high' }],
+          contradicting: [],
+          reasoning: `Case 31b accept #${idx}`,
+          caveats: [],
+        });
+        expect((await svc.verifySingleClaim(makeClaim({ claim: `Case 31b accept #${idx}` }))).status).toBe('verified');
+      }
+
+      for (const [idx, [snippet, cited]] of ([
+        ['No evidence of power and network outages in Iran', 'network outages in Iran'],
+        ['Authorities denied Iraq and Iran cut internet access', 'Iran cut internet access'],
+        ['Iran lost connectivity: denied', 'Iran lost connectivity'],
+        ['Iran lost connectivity: unconfirmed', 'Iran lost connectivity'],
+        ['Officials disputed that AS13335 went offline', 'AS13335 went offline'],
+        ['Officials deny that AS13335 went offline', 'AS13335 went offline'],
+        ['Officials rejected claims that AS13335 went offline', 'AS13335 went offline'],
+        ['It is false, officials said, that Iran cut internet access', 'Iran cut internet access'],
+        ['AS13335 went offline is a false claim', 'AS13335 went offline'],
+        ['AS13335 went offline not confirmed', 'AS13335 went offline'],
+      ] as const).entries()) {
+        const svc = new ClaimVerificationService(makeConfigService('test-key'), undefined, undefined, [
+          makeSingleAdapter('Observer', snippet),
+        ]);
+        const cap: { calls?: number } = {};
+        installMockLlm(
+          svc,
+          {
+            status: 'verified',
+            confidence: 0.9,
+            supporting: [{ source: 'Observer', excerpt: cited, credibility: 'high' }],
+            contradicting: [],
+            reasoning: `Case 31b reject #${idx}`,
+            caveats: [],
+          },
+          cap,
+        );
+        expect((await svc.verifySingleClaim(makeClaim({ claim: `Case 31b reject #${idx}` }))).status).toBe('unverified');
+        expect(cap.calls).toBe(1);
+      }
+
+      // 31c: Provider entity-kind inference & reserved-family prefix mutant killers.
+      for (const [idx, [sentSrc, citedSrc, excerpt, expectedStatus]] of ([
+        ['RIPEstat: AS13335', 'RIPEstat IP: AS13335', 'AS13335 routing telemetry.', 'unverified'],
+        ['Infra Pivot (RIPEstat ASN): AS13335', 'Infra Pivot (RIPEstat IP): AS13335', 'AS13335 routing telemetry.', 'unverified'],
+        ['RIPEstat Country Routing: IR', 'Infra Pivot (RIPEstat IP): IR', 'Iran routing telemetry observed.', 'unverified'],
+        ['RIPEstat: AS13335', 'RIPEstat ASN: AS13335', 'AS13335 routing telemetry.', 'verified'],
+      ] as const).entries()) {
+        const svc = new ClaimVerificationService(makeConfigService('test-key'), undefined, undefined, [
+          makeSingleAdapter(sentSrc, excerpt),
+        ]);
+        installMockLlm(svc, {
+          status: 'verified',
+          confidence: 0.9,
+          supporting: [{ source: citedSrc, excerpt, credibility: 'high' }],
+          contradicting: [],
+          reasoning: `Case 31c #${idx}`,
+          caveats: [],
+        });
+        expect((await svc.verifySingleClaim(makeClaim({ claim: `Case 31c #${idx}` }))).status).toBe(expectedStatus);
+      }
+
+      // 31d: Markdown item.url labels owning queried domain vs conflicting bare domains (incl. trailing dot & directLabelUrl).
+      for (const [idx, [sentSrc, sentUrl, itemSrc, itemUrl, excerpt, expectedStatus]] of ([
+        [
+          'Infra Pivot (crt.sh): example.com',
+          'https://crt.sh/?q=example.com',
+          'Infra Pivot (crt.sh): example.com',
+          '[crt.sh: example.com](https://crt.sh/?q=example.com)',
+          'crt.sh CT logs: 2 active certs.',
+          'verified',
+        ],
+        [
+          'Infra Pivot (crt.sh): example.com',
+          'https://crt.sh/?q=example.com',
+          'Infra Pivot (crt.sh): example.com',
+          '[Infra Pivot (crt.sh): example.com](https://crt.sh/?q=example.com)',
+          'crt.sh CT logs: 2 active certs.',
+          'verified',
+        ],
+        [
+          'Infra Pivot (RDAP Domain): example.com',
+          'https://rdap.org/domain/example.com',
+          'Infra Pivot (RDAP Domain): example.com',
+          '[RDAP example.com](https://rdap.org/domain/example.com)',
+          'RDAP example.com: active.',
+          'verified',
+        ],
+        [
+          'Wikipedia: Node.js',
+          'https://en.wikipedia.org/wiki/Node.js',
+          'Wikipedia: Node.js',
+          '[Node.js](https://en.wikipedia.org/wiki/Node.js)',
+          'Node.js is a JavaScript runtime.',
+          'verified',
+        ],
+        [
+          'RIPEstat: AS13335',
+          'https://stat.ripe.net/AS13335',
+          'RIPEstat: AS13335',
+          '[different.org.](https://stat.ripe.net/AS13335)',
+          'AS13335 routing report.',
+          'unverified',
+        ],
+        [
+          'RIPEstat: AS13335',
+          'https://stat.ripe.net/AS13335',
+          'RIPEstat: AS13335',
+          'RIPEstat https://stat.ripe.net/AS13335 different.org',
+          'AS13335 routing report.',
+          'unverified',
+        ],
+        [
+          'Infra Pivot (RDAP Domain): example.com',
+          'https://rdap.org/domain/example.com',
+          'Infra Pivot (RDAP Domain): example.com',
+          '[different.org](https://rdap.org/domain/example.com)',
+          'RDAP example.com: active.',
+          'unverified',
+        ],
+        [
+          'RIPEstat: AS13335',
+          'https://stat.ripe.net/AS13335',
+          'https://stat.ripe.net/AS13335',
+          '[different.org](https://stat.ripe.net/AS13335)',
+          'AS13335 routing report.',
+          'unverified',
+        ],
+      ] as const).entries()) {
+        const svc = new ClaimVerificationService(makeConfigService('test-key'), undefined, undefined, [
+          makeSingleAdapter(sentSrc, excerpt, sentUrl),
+        ]);
+        installMockLlm(svc, {
+          status: 'verified',
+          confidence: 0.9,
+          supporting: [{ source: itemSrc, url: itemUrl, excerpt, credibility: 'high' }],
+          contradicting: [],
+          reasoning: `Case 31d #${idx}`,
+          caveats: [],
+        });
+        expect((await svc.verifySingleClaim(makeClaim({ claim: `Case 31d #${idx}` }))).status).toBe(expectedStatus);
+      }
+
+      // 31e: Country multi-word keyed fields, date abbreviations, noun demonyms, and structured COM URL segment.
+      for (const [iso, okCite] of [
+        ['SV', 'RIPEstat Country Routing (country: El Salvador)'],
+        ['LK', 'RIPEstat Country Routing (country: Sri Lanka)'],
+        ['SM', 'RIPEstat Country Routing: SM (country: San Marino)'],
+        ['IR', 'RIPEstat Country Routing: IR (on Mar 3)'],
+      ] as const) {
+        const svc = new ClaimVerificationService(makeConfigService('test-key'), undefined, undefined, [
+          makeSingleAdapter(`RIPEstat Country Routing: ${iso}`, `Country routing telemetry ${iso}.`),
+        ]);
+        installMockLlm(svc, {
+          status: 'verified',
+          confidence: 0.9,
+          supporting: [{ source: okCite, excerpt: `Country routing telemetry ${iso}.`, credibility: 'high' }],
+          contradicting: [],
+          reasoning: `Case 31e ok ${iso}`,
+          caveats: [],
+        });
+        expect((await svc.verifySingleClaim(makeClaim({ claim: `Case 31e ok ${iso}` }))).status).toBe('verified');
+      }
+
+      for (const [idx, badC31] of [
+        'Swedes routing report',
+        'Danes routing report',
+        'Poles routing report',
+        'Turks routing report',
+        'Finns routing report',
+        'Spaniards routing report',
+        'RIPEstat https://stat.ripe.net/app/launchpad/COM',
+      ].entries()) {
+        const svc = new ClaimVerificationService(makeConfigService('test-key'), undefined, undefined, [
+          makeSingleAdapter('RIPEstat Country Routing: IR', 'Iran routing telemetry observed.'),
+        ]);
+        const cap: { calls?: number } = {};
+        installMockLlm(
+          svc,
+          {
+            status: 'verified',
+            confidence: 0.9,
+            supporting: [{ source: badC31, excerpt: 'Iran routing telemetry observed.', credibility: 'high' }],
+            contradicting: [],
+            reasoning: `Case 31e bad #${idx}`,
+            caveats: [],
+          },
+          cap,
+        );
+        expect((await svc.verifySingleClaim(makeClaim({ claim: `Case 31e bad #${idx}` }))).status).toBe('unverified');
+        expect(cap.calls).toBe(1);
+      }
     });
   });
 });

@@ -3624,5 +3624,196 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         ).map((a) => a.entity?.code),
       ).toEqual(['DE']);
     });
+
+    it('enforces Round 18 non-Latin IDNs, ASN comma-grouping guards, isolated RDAP/RIPEstat mutant killers, strict calendar dates, and IODA wall-clock bounds', async () => {
+      // 1. Non-Latin IDN free-text extraction alongside glued script transitions (Codex P2-10; Claude P1-3).
+      for (const [text, expectedDomain] of [
+        ['outage at \u044f\u043d\u0434\u0435\u043a\u0441.\u0440\u0444 today', 'xn--d1acpjx3f.xn--p1ai'],
+        ['\u4f8b\u3048.jp is down', 'xn--r8jz45g.jp'],
+        ['see \u043f\u0440\u0438\u043c\u0435\u0440.com now', 'xn--e1afmkfd.com'],
+        ['\u043f\u0440\u0438\u043c\u0435\u0440.\u0440\u0444', 'xn--e1afmkfd.xn--p1ai'],
+        ['\u4f8b\u5b50.cn', 'xn--fsqu00a.cn'],
+        ['\u4e2d\u56fd.cn unreachable', 'xn--fiqs8s.cn'],
+        ['\u03b5\u03bb\u03bb\u03ac\u03b4\u03b1.gr down', 'xn--hxakic4aa.gr'],
+        ['\u8bbf\u95eeexample.com\u5931\u8d25', 'example.com'],
+        ['\u0441\u0430\u0439\u0442example.com', 'example.com'],
+        ['see example.com%', 'example.com'],
+      ] as const) {
+        expect(extractNetOpsTargets(text, []).domains).toEqual([expectedDomain]);
+      }
+
+      // 2. ASN comma-grouping rejection vs comma-separated ASN list (Codex P2-9; Claude P2-1).
+      for (const grouped of [
+        'ASN: 13,335 leaked',
+        'ASN:13,335',
+        'AS13,335 leaked',
+        'AS-13,335 leaked',
+        'AS 13,335 leaked',
+      ]) {
+        expect(extractNetOpsTargets(grouped, []).asns).toEqual([]);
+      }
+      expect(extractNetOpsTargets('AS 13335,15169 leaked', []).asns).toEqual(['13335']);
+
+      // 3. Isolated RIPEstat prefix containment mutant killer (matching resource, wrong prefix).
+      const prefixOnlyMismatchFetch = jest.fn(async () =>
+        jsonResponse({ status: 'ok', status_code: 200, data: { resource: '1.1.1.1', prefix: '8.8.8.0/24', asns: ['13335'] } }),
+      ) as unknown as typeof fetch;
+      const ripePrefixMismatch = new RipeStatEvidenceAdapter({
+        http: new NetOpsHttpClient({ fetchFn: prefixOnlyMismatchFetch, rateLimiter: fastLimiter() }),
+      });
+      expect(await ripePrefixMismatch.fetchEvidence({ claim: 'Check 1.1.1.1', entities: [] })).toEqual([]);
+      expect(ripePrefixMismatch.getHealth().degraded).toBe(true);
+
+      const pivotPrefixMismatch = new InfraPivotEvidenceAdapter({
+        http: new NetOpsHttpClient({ fetchFn: prefixOnlyMismatchFetch, rateLimiter: fastLimiter() }),
+      });
+      expect(await pivotPrefixMismatch.fetchEvidence({ claim: 'Check 1.1.1.1', entities: [] })).toEqual([]);
+      expect(pivotPrefixMismatch.getHealth().degraded).toBe(true);
+
+      // 4. Isolated RDAP domain / IP / autnum validation mutant killers (Codex P1-5; Claude P2-6).
+      const rdapRejectCases: Array<{ label: string; claim: string; body: Record<string, unknown> }> = [
+        {
+          label: 'domain wrong objectClassName with matching ldhName',
+          claim: 'Check example.com',
+          body: { objectClassName: 'entity', ldhName: 'EXAMPLE.COM', handle: 'DOM-1' },
+        },
+        {
+          label: 'domain matching ldhName with conflicting self link',
+          claim: 'Check example.com',
+          body: {
+            objectClassName: 'domain',
+            ldhName: 'EXAMPLE.COM',
+            links: [{ rel: 'self', href: 'https://rdap.org/domain/different.org' }],
+          },
+        },
+        {
+          label: 'ip wrong objectClassName with matching range',
+          claim: 'Check 1.1.1.1',
+          body: { objectClassName: 'domain', startAddress: '1.1.1.0', endAddress: '1.1.1.255', name: 'NET' },
+        },
+        {
+          label: 'ip partial startAddress without endAddress',
+          claim: 'Check 1.1.1.1',
+          body: { objectClassName: 'ip network', startAddress: '8.8.8.0', name: 'PARTIAL' },
+        },
+        {
+          label: 'ip cidr0_cidrs-only mismatch',
+          claim: 'Check 1.1.1.1',
+          body: { objectClassName: 'ip network', cidr0_cidrs: [{ v4prefix: '8.8.8.0', length: 24 }], name: 'NET' },
+        },
+        {
+          label: 'ip handle-CIDR-only mismatch',
+          claim: 'Check 1.1.1.1',
+          body: { objectClassName: 'ip network', handle: '8.8.8.0/24', name: 'NET' },
+        },
+        {
+          label: 'ip matching range with conflicting self link',
+          claim: 'Check 1.1.1.1',
+          body: {
+            objectClassName: 'ip network',
+            startAddress: '1.1.1.0',
+            endAddress: '1.1.1.255',
+            links: [{ rel: 'self', href: 'https://rdap.org/ip/8.8.8.0/24' }],
+          },
+        },
+        {
+          label: 'autnum wrong objectClassName with matching range',
+          claim: 'Check AS13335',
+          body: { objectClassName: 'entity', startAutnum: 13335, endAutnum: 13335, handle: 'AS13335' },
+        },
+        {
+          label: 'autnum handle-only mismatch',
+          claim: 'Check AS13335',
+          body: { objectClassName: 'autnum', handle: 'AS999', name: 'WRONG' },
+        },
+        {
+          label: 'autnum matching range with conflicting handle',
+          claim: 'Check AS13335',
+          body: { objectClassName: 'autnum', startAutnum: 13335, endAutnum: 13335, handle: 'AS999' },
+        },
+        {
+          label: 'autnum matching range with conflicting self link',
+          claim: 'Check AS13335',
+          body: {
+            objectClassName: 'autnum',
+            startAutnum: 13335,
+            endAutnum: 13335,
+            links: [{ rel: 'self', href: 'https://rdap.org/autnum/999' }],
+          },
+        },
+      ];
+      for (const tc of rdapRejectCases) {
+        const adp = new InfraPivotEvidenceAdapter({
+          http: new NetOpsHttpClient({
+            rateLimiter: fastLimiter(),
+            fetchFn: jest.fn(async (url: string | URL | Request) => {
+              if (String(url).includes('rdap.org/')) return jsonResponse(tc.body);
+              return jsonResponse({}, 404);
+            }) as unknown as typeof fetch,
+          }),
+        });
+        const res = await adp.fetchEvidence({ claim: tc.claim, entities: [] });
+        expect({ label: tc.label, res, degraded: adp.getHealth().degraded }).toEqual({
+          label: tc.label,
+          res: [],
+          degraded: true,
+        });
+      }
+
+      // 5. crt.sh invalid not_before with valid future not_after and rollover calendar dates (Codex P2-11; Claude P2-6).
+      const fixedNowMs = Date.parse('2026-12-28T05:00:00.000Z');
+      const strictDatesCrt = summarizeCrtShRecords(
+        'example.com',
+        [
+          { issuer_name: 'BadBefore', common_name: 'a.example.com', not_before: 'bad', not_after: '2035-01-01T00:00:00' },
+          { issuer_name: 'Rollover', common_name: 'b.example.com', not_before: '2026-01-01T00:00:00', not_after: '2030-02-31T00:00:00' },
+          { issuer_name: 'ValidCA', common_name: 'ok.example.com', not_before: '2026-01-01T00:00:00', not_after: '2035-01-01T00:00:00' },
+        ],
+        fixedNowMs,
+      );
+      expect(strictDatesCrt.certificateCount).toBe(1);
+      expect(strictDatesCrt.subdomains).toEqual(['ok.example.com']);
+
+      // 6. IODA fetchSignals enforces wall-clock nowSec even when caller passes a far-future endDate (Codex P2-12).
+      const nowSec = Math.floor(fixedNowMs / 1000);
+      const future2030Sec = Math.floor(Date.parse('2030-01-01T00:00:00Z') / 1000);
+      const iodaFutureAdapter = new IodaSignalAdapter({
+        nowFn: () => fixedNowMs,
+        http: new NetOpsHttpClient({
+          rateLimiter: fastLimiter(),
+          fetchFn: jest.fn(async (url: string | URL | Request) => {
+            if (new URL(String(url)).searchParams.get('entityType') === 'country') {
+              return jsonResponse({
+                data: [
+                  {
+                    datasource: 'bgp',
+                    entity: { code: 'IR', name: 'Iran', type: 'country' },
+                    time: future2030Sec,
+                    level: 'critical',
+                    value: 10,
+                    historyValue: 100,
+                  },
+                  {
+                    datasource: 'bgp',
+                    entity: { code: 'DE', name: 'Germany', type: 'country' },
+                    time: nowSec,
+                    level: 'critical',
+                    value: 10,
+                    historyValue: 100,
+                  },
+                ],
+              });
+            }
+            return jsonResponse({ data: [] });
+          }) as unknown as typeof fetch,
+        }),
+      });
+      const iodaFutureSignals = await iodaFutureAdapter.fetchSignals({
+        keywords: [],
+        startDate: '2026-12-28T00:00:00.000Z',
+        endDate: '2035-01-01T00:00:00.000Z',
+      });
+      expect(iodaFutureSignals.map((s) => s.metadata['countryCode'])).toEqual(['DE']);
+    });
   });
 });

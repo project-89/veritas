@@ -9,7 +9,7 @@ import type { GlobeLayerDefinition, GlobeObjectSelection } from '@veritas/shared
 import WorldMapPage from '../app/worldmap/page';
 import type { SystemCapabilities } from '../lib/api';
 import type { GlobalEvent } from '../lib/global-event.types';
-import { derivePluginUnavailableLayers } from '../lib/globe-layer-registry';
+import { derivePluginUnavailableLayers, GLOBAL_MAX_OVERLAY_OBJECTS } from '../lib/globe-layer-registry';
 import {
   applyFiltersToEventBackedLayer,
   excludeOverlayOwnedEvents,
@@ -47,6 +47,7 @@ const mockGlobeCapture: {
   events: GlobalEvent[];
   layers: GlobeLayerDefinition[];
   onObjectClick?: (selection: GlobeObjectSelection) => void;
+  onFpsBudgetChange?: (info: { fps: number; scale: number }) => void;
 } = {
   events: [],
   layers: [],
@@ -57,10 +58,12 @@ jest.mock('next/dynamic', () => () => {
     events?: GlobalEvent[];
     layers?: GlobeLayerDefinition[];
     onObjectClick?: (selection: GlobeObjectSelection) => void;
+    onFpsBudgetChange?: (info: { fps: number; scale: number }) => void;
   }) {
     mockGlobeCapture.events = props.events ?? [];
     mockGlobeCapture.layers = props.layers ?? [];
     mockGlobeCapture.onObjectClick = props.onObjectClick;
+    mockGlobeCapture.onFpsBudgetChange = props.onFpsBudgetChange;
     return <div data-testid="mock-event-globe" />;
   };
 });
@@ -485,7 +488,7 @@ describe('VF-07 NetOpsGlobeLayer', () => {
     };
     expect(excludeOverlayOwnedEvents([mockNetworkStreamEvent], [disabledLayer])).toHaveLength(1);
 
-    // 2. FPS budget truncation falls overflow points back to base events (Claude P2-12).
+    // 2. FPS budget truncation falls overflow points back to base events (Claude P2-12) and global budgets subtract points/polylines.
     const manyEvents = Array.from({ length: 1_200 }, (_, i) => ({
       ...sampleNetEvent,
       id: `net-${i}`,
@@ -501,7 +504,55 @@ describe('VF-07 NetOpsGlobeLayer', () => {
       excludeOverlayOwnedEvents(manyEvents.slice(0, 200), [{ ...manyLayer, budget: { maxObjects: 300, minFps: 30 } }], 0.3),
     ).toHaveLength(110);
 
-    // 3. Periodic clock expires a 59m59s-old event under 1h window in BOTH base events and overlay (Codex P2-10).
+    const reservedCount = GLOBAL_MAX_OVERLAY_OBJECTS - 10;
+    const fillerPointsLayer: GlobeLayerDefinition = {
+      id: 'filler-points',
+      name: 'Filler Points',
+      shortLabel: 'FILL',
+      kind: 'points',
+      accentColor: '#00E5FF',
+      enabled: true,
+      capability: { status: 'available', source: 'Test', pluginId: 'test.filler' },
+      budget: { maxObjects: GLOBAL_MAX_OVERLAY_OBJECTS, minFps: 15 },
+      points: Array.from({ length: reservedCount }, (_, i) => ({
+        id: `fp-${i}`,
+        lat: 10,
+        lng: 20,
+        label: `fp-${i}`,
+      })),
+      itemCount: reservedCount,
+    };
+    const netBatch20 = manyEvents.slice(0, 20);
+    const netBatch20Layer: GlobeLayerDefinition = {
+      ...disabledLayer,
+      enabled: true,
+      points: mapNetworkEventsToGlobePoints(netBatch20),
+      itemCount: netBatch20.length,
+    };
+    expect(excludeOverlayOwnedEvents(netBatch20, [fillerPointsLayer, netBatch20Layer], 1)).toHaveLength(10);
+
+    const fillerPolylinesLayer: GlobeLayerDefinition = {
+      id: 'filler-polylines',
+      name: 'Filler Polylines',
+      shortLabel: 'LINE',
+      kind: 'polylines',
+      accentColor: '#00E5FF',
+      enabled: true,
+      capability: { status: 'available', source: 'Test', pluginId: 'test.filler' },
+      budget: { maxObjects: GLOBAL_MAX_OVERLAY_OBJECTS, maxVertices: GLOBAL_MAX_OVERLAY_OBJECTS * 2, minFps: 15 },
+      polylines: Array.from({ length: reservedCount }, (_, i) => ({
+        id: `pl-${i}`,
+        coordinates: [
+          [10, 20],
+          [11, 21],
+        ] as Array<[number, number]>,
+        label: `pl-${i}`,
+      })),
+      itemCount: reservedCount,
+    };
+    expect(excludeOverlayOwnedEvents(netBatch20, [fillerPolylinesLayer, netBatch20Layer], 1)).toHaveLength(10);
+
+    // 3. Periodic clock expires a 59m59s-old event under 1h window in BOTH base events and overlay within 30s (no overlay refetch).
     jest.useFakeTimers();
     const baseMs = Date.parse('2026-12-28T06:00:00.000Z');
     jest.setSystemTime(baseMs);
@@ -517,6 +568,73 @@ describe('VF-07 NetOpsGlobeLayer', () => {
       timestamp: almostExpiredIso,
     };
     mockStreamEvents = [expiringStreamEv];
+    let overlayFetchCount = 0;
+    global.fetch = jest.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes('/api/capabilities')) {
+        return {
+          ok: true,
+          status: 200,
+          headers: new Headers({ 'content-type': 'application/json' }),
+          text: async () => JSON.stringify({ maritime: { available: false, source: 'AISStream' }, plugins: {} }),
+          json: async () => ({ maritime: { available: false, source: 'AISStream' }, plugins: {} }),
+        };
+      }
+      overlayFetchCount += 1;
+      return {
+        ok: true,
+        status: 200,
+        headers: new Headers({ 'content-type': 'application/json' }),
+        text: async () => JSON.stringify([expiringOverlayEv]),
+        json: async () => [expiringOverlayEv],
+      };
+    }) as unknown as typeof fetch;
+
+    try {
+      const { unmount } = render(<WorldMapPage />);
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      fireEvent.click(screen.getByTestId('set-range-1h'));
+      fireEvent.click(screen.getByRole('button', { name: /LAYERS/i }));
+      const netopsRow = screen.getByText('Network Outages (24h)').closest('div.p-2\\.5')!;
+      await act(async () => {
+        fireEvent.click(netopsRow.querySelector('button')!);
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(overlayFetchCount).toBe(1);
+      expect(mockGlobeCapture.layers.find((l) => l.id === 'netops-outages')?.itemCount).toBe(1);
+
+      await act(async () => {
+        await jest.advanceTimersByTimeAsync(30_000);
+      });
+      expect(overlayFetchCount).toBe(1);
+      expect(mockGlobeCapture.layers.find((l) => l.id === 'netops-outages')?.itemCount).toBe(0);
+      expect(mockGlobeCapture.events).toHaveLength(0);
+      unmount();
+    } finally {
+      jest.useRealTimers();
+      mockStreamEvents = [mockNetworkStreamEvent, mockNonNetworkStreamEvent];
+    }
+  });
+
+  it('closes selectedObject flyout and falls truncated overlay points back to base events when FPS budget drops', async () => {
+    const freshIso = new Date().toISOString();
+    const fpsOverlayEvents: NetOpsGlobeEvent[] = Array.from({ length: 200 }, (_, i) => ({
+      ...sampleNetEvent,
+      id: `net-fps-${i}`,
+      title: `NetOps FPS Event #${i}`,
+      timestamp: freshIso,
+    }));
+    const fpsStreamEvents: GlobalEvent[] = fpsOverlayEvents.map((ev) => ({
+      ...mockNetworkStreamEvent,
+      id: ev.id,
+      title: ev.title,
+      timestamp: freshIso,
+    }));
+    mockStreamEvents = fpsStreamEvents;
     global.fetch = jest.fn(async (input: RequestInfo | URL) => {
       const url = String(input);
       if (url.includes('/api/capabilities')) {
@@ -532,32 +650,46 @@ describe('VF-07 NetOpsGlobeLayer', () => {
         ok: true,
         status: 200,
         headers: new Headers({ 'content-type': 'application/json' }),
-        text: async () => JSON.stringify([expiringOverlayEv]),
-        json: async () => [expiringOverlayEv],
+        text: async () => JSON.stringify(fpsOverlayEvents),
+        json: async () => fpsOverlayEvents,
       };
     }) as unknown as typeof fetch;
 
     try {
       render(<WorldMapPage />);
-      await act(async () => {
-        await Promise.resolve();
-        await Promise.resolve();
-      });
-      fireEvent.click(screen.getByTestId('set-range-1h'));
       fireEvent.click(screen.getByRole('button', { name: /LAYERS/i }));
       const netopsRow = screen.getByText('Network Outages (24h)').closest('div.p-2\\.5')!;
-      await act(async () => {
-        fireEvent.click(netopsRow.querySelector('button')!);
-        await Promise.resolve();
-        await Promise.resolve();
+      fireEvent.click(netopsRow.querySelector('button')!);
+      await waitFor(() => {
+        expect(mockGlobeCapture.layers.find((l) => l.id === 'netops-outages')?.itemCount).toBe(200);
+        expect(mockGlobeCapture.events).toHaveLength(0);
       });
-      expect(mockGlobeCapture.layers.find((l) => l.id === 'netops-outages')?.itemCount).toBe(1);
 
-      await act(async () => {
-        await jest.advanceTimersByTimeAsync(60_000);
+      const evictedEv = fpsOverlayEvents[199]!;
+      act(() => {
+        mockGlobeCapture.onObjectClick?.({
+          layerId: 'netops-outages',
+          layerName: 'Network Outages (24h)',
+          kind: 'points',
+          objectId: evictedEv.id,
+          label: evictedEv.title,
+          lat: 51.17,
+          lng: 10.45,
+          accentColor: '#FF1744',
+          data: evictedEv,
+        });
       });
-      expect(mockGlobeCapture.layers.find((l) => l.id === 'netops-outages')?.itemCount).toBe(0);
-      expect(mockGlobeCapture.events).toHaveLength(0);
+      expect(screen.getByText(evictedEv.title)).not.toBeNull();
+
+      act(() => {
+        mockGlobeCapture.onFpsBudgetChange?.({ fps: 18, scale: 0.3 });
+      });
+      await waitFor(() => {
+        // netops-outages declares budget.maxObjects=300; at scale 0.3 only 90 render, leaving 110 fallback base events.
+        expect(mockGlobeCapture.events).toHaveLength(110);
+        expect(mockGlobeCapture.events[0]?.id).toBe('net-fps-90');
+        expect(screen.queryByText(evictedEv.title)).toBeNull();
+      });
     } finally {
       mockStreamEvents = [mockNetworkStreamEvent, mockNonNetworkStreamEvent];
     }

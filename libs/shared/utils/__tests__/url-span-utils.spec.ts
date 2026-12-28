@@ -184,6 +184,22 @@ describe('url-span-utils and country-codes', () => {
       expect([...(resolveCountryIso2Candidates('Philippine', { includeDemonyms: true }) ?? [])]).toEqual(['ph']);
       expect([...(resolveCountryIso2Candidates('Turkmenistani', { includeDemonyms: true }) ?? [])]).toEqual(['tm']);
       expect([...(resolveCountryIso2Candidates('Iraqis', { includeDemonyms: true }) ?? [])]).toEqual(['iq']);
+      // R18 noun & variant demonyms (plural lookup supported automatically).
+      for (const [term, expected] of [
+        ['Swedes', ['se']],
+        ['Danes', ['dk']],
+        ['Poles', ['pl']],
+        ['Turks', ['tr']],
+        ['Finns', ['fi']],
+        ['Spaniards', ['es']],
+        ['Britons', ['gb']],
+        ['Icelanders', ['is']],
+        ['Koreans', ['kp', 'kr']],
+        ['Congolese', ['cd', 'cg']],
+      ] as const) {
+        expect([...(resolveCountryIso2Candidates(term, { includeDemonyms: true }) ?? [])].sort()).toEqual(expected);
+      }
+      expect(resolveCountryIso2Candidates('English', { includeDemonyms: true })).toBeNull();
     });
   });
 });

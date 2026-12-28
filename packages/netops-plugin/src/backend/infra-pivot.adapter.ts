@@ -5,6 +5,7 @@ import type { NetOpsAdapterHealth } from './ioda.adapter';
 import { isAbortError, NetOpsHttpClient, NetOpsHttpError } from './netops-http';
 import {
   assertSafeHttpsUrl,
+  canonicalizeIp,
   extractNetOpsTargets,
   extractRegistrableDomain,
   ipInCidr,
@@ -90,11 +91,58 @@ export interface RdapSummary {
   selfUrl: string | null;
 }
 
+const ISO_DATE_RE =
+  /^(\d{4})-(\d{2})-(\d{2})(?:[T\s](\d{2}):(\d{2})(?::(\d{2})(?:\.(\d+))?)?(?:(Z)|([+-])(\d{2}):?(\d{2}))?)?$/i;
+
 function normalizeDateIso(raw: unknown): string | null {
-  if (typeof raw !== 'string' || !raw.trim()) return null;
-  const normalized = /[Z+-]\d{2}:\d{2}$|Z$/i.test(raw) ? raw : `${raw}Z`;
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  const match = ISO_DATE_RE.exec(trimmed);
+  if (!match) return null;
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  if (month < 1 || month > 12 || day < 1 || day > 31) return null;
+  const calCheck = new Date(Date.UTC(year, month - 1, day));
+  if (
+    calCheck.getUTCFullYear() !== year ||
+    calCheck.getUTCMonth() + 1 !== month ||
+    calCheck.getUTCDate() !== day
+  ) {
+    return null;
+  }
+  if (match[4] !== undefined) {
+    const hour = Number(match[4]);
+    const min = Number(match[5]);
+    const sec = match[6] !== undefined ? Number(match[6]) : 0;
+    if (hour > 23 || min > 59 || sec > 59) return null;
+  }
+  if (match[10] !== undefined) {
+    const offHour = Number(match[10]);
+    const offMin = Number(match[11]);
+    if (offHour > 23 || offMin > 59) return null;
+  }
+  const hasZone = Boolean(match[8] || match[9]);
+  const isoBody = match[4] !== undefined ? trimmed.replace(' ', 'T') : `${trimmed}T00:00:00`;
+  const normalized = hasZone ? isoBody : `${isoBody}Z`;
   const ms = Date.parse(normalized);
   return Number.isFinite(ms) ? new Date(ms).toISOString() : null;
+}
+
+function extractSelfLinkUrl(record: RdapRecord): URL | null {
+  const rawSelf = Array.isArray(record.links)
+    ? record.links.find(
+        (l) => l && typeof l === 'object' && l.rel === 'self' && typeof l.href === 'string',
+      )?.href ?? null
+    : null;
+  const safe = safeHttpsSelfUrl(rawSelf);
+  if (!safe) return null;
+  try {
+    return new URL(safe);
+  } catch {
+    return null;
+  }
 }
 
 function isValidMatchingHostname(raw: string, baseDomain: string): boolean {
@@ -172,6 +220,7 @@ function validateRdapRecord(payload: unknown): void {
 function validateRdapDomainRecord(payload: unknown, expectedDomain: string): void {
   validateRdapRecord(payload);
   const r = payload as RdapRecord;
+  const expectedLower = expectedDomain.toLowerCase();
   if (typeof r.objectClassName === 'string' && r.objectClassName.trim().toLowerCase() !== 'domain') {
     throw new NetOpsHttpError(
       `RDAP objectClassName mismatch for domain ${expectedDomain}: got ${r.objectClassName}`,
@@ -181,12 +230,32 @@ function validateRdapDomainRecord(payload: unknown, expectedDomain: string): voi
   }
   if (r.ldhName !== undefined && r.ldhName !== null) {
     const got = typeof r.ldhName === 'string' ? trimTrailingDots(r.ldhName.trim().toLowerCase()) : '';
-    if (!got || got !== expectedDomain.toLowerCase()) {
+    if (!got || got !== expectedLower) {
       throw new NetOpsHttpError(
         `RDAP ldhName mismatch for ${expectedDomain}: got ${String(r.ldhName)}`,
         200,
         'rdap',
       );
+    }
+  }
+  const selfUrl = extractSelfLinkUrl(r);
+  if (selfUrl) {
+    const domMatch = /(?:^|\/)domain\/([^/?#]+)/i.exec(selfUrl.pathname);
+    if (domMatch && domMatch[1]) {
+      let seg = domMatch[1];
+      try {
+        seg = decodeURIComponent(seg);
+      } catch {
+        // leave raw segment
+      }
+      const normalizedSeg = trimTrailingDots(seg.trim().toLowerCase());
+      if (normalizedSeg && normalizedSeg !== expectedLower) {
+        throw new NetOpsHttpError(
+          `RDAP self URL domain mismatch for ${expectedDomain}: got ${normalizedSeg}`,
+          200,
+          'rdap',
+        );
+      }
     }
   }
 }
@@ -201,20 +270,20 @@ function validateRdapIpRecord(payload: unknown, expectedIp: string): void {
       'rdap',
     );
   }
-  if (
-    typeof r.startAddress === 'string' &&
-    r.startAddress.trim().length > 0 &&
-    typeof r.endAddress === 'string' &&
-    r.endAddress.trim().length > 0
-  ) {
-    if (!ipInRange(expectedIp, r.startAddress, r.endAddress)) {
+  if (r.startAddress !== undefined || r.endAddress !== undefined) {
+    if (
+      typeof r.startAddress !== 'string' ||
+      r.startAddress.trim().length === 0 ||
+      typeof r.endAddress !== 'string' ||
+      r.endAddress.trim().length === 0 ||
+      !ipInRange(expectedIp, r.startAddress, r.endAddress)
+    ) {
       throw new NetOpsHttpError(
-        `RDAP IP range mismatch for ${expectedIp}: ${r.startAddress} - ${r.endAddress}`,
+        `RDAP IP range mismatch for ${expectedIp}: ${String(r.startAddress)} - ${String(r.endAddress)}`,
         200,
         'rdap',
       );
     }
-    return;
   }
   if (Array.isArray(r.cidr0_cidrs) && r.cidr0_cidrs.length > 0) {
     const cidrs: string[] = [];
@@ -230,7 +299,6 @@ function validateRdapIpRecord(payload: unknown, expectedIp: string): void {
         'rdap',
       );
     }
-    return;
   }
   if (typeof r.handle === 'string' && r.handle.includes('/') && !ipInCidr(expectedIp, r.handle.trim())) {
     throw new NetOpsHttpError(
@@ -238,6 +306,32 @@ function validateRdapIpRecord(payload: unknown, expectedIp: string): void {
       200,
       'rdap',
     );
+  }
+  const selfUrl = extractSelfLinkUrl(r);
+  if (selfUrl) {
+    const ipMatch = /(?:^|\/)ip\/(.+)$/i.exec(selfUrl.pathname);
+    if (ipMatch && ipMatch[1]) {
+      let target = ipMatch[1];
+      try {
+        target = decodeURIComponent(target);
+      } catch {
+        // leave raw target
+      }
+      target = target.replace(/\/+$/, '').trim();
+      if (target) {
+        const expectedCanon = canonicalizeIp(expectedIp);
+        const selfMatches = target.includes('/')
+          ? ipInCidr(expectedIp, target)
+          : Boolean(expectedCanon && canonicalizeIp(target) === expectedCanon);
+        if (!selfMatches) {
+          throw new NetOpsHttpError(
+            `RDAP self URL IP mismatch for ${expectedIp}: got ${target}`,
+            200,
+            'rdap',
+          );
+        }
+      }
+    }
   }
 }
 
@@ -267,7 +361,6 @@ function validateRdapAutnumRecord(payload: unknown, expectedAsn: string): void {
         'rdap',
       );
     }
-    return;
   }
   if (typeof r.handle === 'string' && /^AS\d+$/i.test(r.handle.trim())) {
     if (normalizeAsn(r.handle) !== expectedAsn) {
@@ -276,6 +369,26 @@ function validateRdapAutnumRecord(payload: unknown, expectedAsn: string): void {
         200,
         'rdap',
       );
+    }
+  }
+  const selfUrl = extractSelfLinkUrl(r);
+  if (selfUrl) {
+    const asMatch = /(?:^|\/)autnum\/([^/?#]+)/i.exec(selfUrl.pathname);
+    if (asMatch && asMatch[1]) {
+      let seg = asMatch[1];
+      try {
+        seg = decodeURIComponent(seg);
+      } catch {
+        // leave raw segment
+      }
+      seg = seg.trim();
+      if (/^(?:AS)?\d+$/i.test(seg) && normalizeAsn(seg) !== expectedAsn) {
+        throw new NetOpsHttpError(
+          `RDAP self URL autnum mismatch for AS${expectedAsn}: got ${seg}`,
+          200,
+          'rdap',
+        );
+      }
     }
   }
 }
