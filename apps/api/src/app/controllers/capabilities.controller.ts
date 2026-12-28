@@ -26,11 +26,7 @@ function formatUnknownError(err: unknown): string {
   if (isError) {
     try {
       const msg: unknown = (err as Error).message;
-      if (typeof msg === 'string' && msg) {
-        return msg;
-      }
-      const name: unknown = (err as Error).name;
-      return typeof name === 'string' && name ? name : 'Error';
+      return typeof msg === 'string' && msg ? msg : 'Error';
     } catch {
       return 'Error';
     }

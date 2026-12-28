@@ -3475,6 +3475,14 @@ describe('VF-03 generalized plugin SDK', () => {
           return reads === 1 ? '' : 'second';
         },
       });
+      if (variant === 'empty') {
+        Object.defineProperty(err, 'name', {
+          configurable: true,
+          get() {
+            return this.message;
+          },
+        });
+      }
       return { err, getReads: () => reads };
     };
 
