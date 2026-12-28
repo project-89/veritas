@@ -1,14 +1,28 @@
 'use client';
 
+import type { GlobeLayerDefinition, GlobeObjectSelection } from '@veritas/shared/types';
 import dynamic from 'next/dynamic';
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { EventDetailFlyout } from '../../components/nerv/event-detail-flyout';
 import type { EventFilters } from '../../components/nerv/event-filter-panel';
 import { EventFilterPanel } from '../../components/nerv/event-filter-panel';
+import { GlobeLayerDrawer } from '../../components/nerv/globe-layer-drawer';
+import { GlobeObjectFlyout } from '../../components/nerv/globe-object-flyout';
 import { NervStatus } from '../../components/nerv/nerv-status';
 import { NervTicker } from '../../components/nerv/nerv-ticker';
 import { VesselDetailFlyout } from '../../components/nerv/vessel-detail-flyout';
-import { fetchCapabilities, fetchMaritimeVessels, type VesselRecord } from '../../lib/api';
+import {
+  fetchCapabilities,
+  fetchMaritimeVessels,
+  type SystemCapabilities,
+  type VesselRecord,
+} from '../../lib/api';
+import { GENERATED_GLOBE_LAYER_COMPONENTS } from '../../lib/generated-plugin-components';
+import {
+  buildDefaultObjectInspection,
+  createMaritimeVesselsLayerDefinition,
+  derivePluginUnavailableLayers,
+} from '../../lib/globe-layer-registry';
 import {
   CORE_EVENT_CATEGORIES,
   EVENT_COLORS,
@@ -67,6 +81,8 @@ export default function WorldMapPage() {
   const { events, connected, error } = useEventStream();
   const [selectedEvent, setSelectedEvent] = useState<GlobalEvent | null>(null);
   const [selectedVesselSnapshot, setSelectedVesselSnapshot] = useState<VesselRecord | null>(null);
+  const [selectedObject, setSelectedObject] = useState<GlobeObjectSelection | null>(null);
+  const [capabilitiesSnapshot, setCapabilitiesSnapshot] = useState<SystemCapabilities | null>(null);
   const [maritimeStatus, setMaritimeStatus] = useState<
     'loading' | 'available' | 'unavailable' | 'error'
   >('loading');
@@ -77,9 +93,13 @@ export default function WorldMapPage() {
   const [maritimeSource, setMaritimeSource] = useState('AISStream');
   const [showVessels, setShowVessels] = useState(false);
   const [vessels, setVessels] = useState<VesselRecord[]>([]);
+  const [vesselsUpdatedAt, setVesselsUpdatedAt] = useState<number | null>(null);
   const [vesselsCapped, setVesselsCapped] = useState(false);
   const [vesselsLoading, setVesselsLoading] = useState(false);
   const [vesselsError, setVesselsError] = useState<string | null>(null);
+  const [pluginLayers, setPluginLayers] = useState<Record<string, GlobeLayerDefinition>>({});
+  const [layerEnabledOverrides, setLayerEnabledOverrides] = useState<Record<string, boolean>>({});
+  const [fpsInfo, setFpsInfo] = useState<{ fps: number; scale: number }>({ fps: 60, scale: 1 });
   const [filters, setFilters] = useState<EventFilters>({
     categories: new Set(ALL_CATEGORIES),
     severities: new Set(ALL_SEVERITIES),
@@ -112,6 +132,7 @@ export default function WorldMapPage() {
       try {
         const caps = await fetchCapabilities({ signal: activeController.signal });
         if (cancelled || activeController.signal.aborted) return;
+        setCapabilitiesSnapshot(caps);
         const vesselCaps = caps.maritime?.vessels;
         if (vesselCaps?.source) {
           setMaritimeSource(vesselCaps.source);
@@ -146,6 +167,7 @@ export default function WorldMapPage() {
   useEffect(() => {
     if (!showVessels || maritimeStatus !== 'available') {
       setVessels([]);
+      setVesselsUpdatedAt(null);
       setVesselsCapped(false);
       setVesselsLoading(false);
       setVesselsError(null);
@@ -168,6 +190,7 @@ export default function WorldMapPage() {
           setMaritimeStatus('unavailable');
           setShowVessels(false);
           setVessels([]);
+          setVesselsUpdatedAt(null);
           setVesselsCapped(false);
           setSelectedVesselSnapshot(null);
           setVesselsError(null);
@@ -176,6 +199,7 @@ export default function WorldMapPage() {
           return;
         }
         setVessels(res.vessels);
+        setVesselsUpdatedAt(Date.now());
         setVesselsCapped(res.capped);
         setSelectedVesselSnapshot((prev) => {
           if (!prev) return null;
@@ -300,24 +324,117 @@ export default function WorldMapPage() {
 
   const handleEventClick = useCallback((event: GlobalEvent) => {
     setSelectedVesselSnapshot(null);
+    setSelectedObject(null);
     setSelectedEvent(event);
   }, []);
 
   const handleVesselClick = useCallback((vessel: VesselRecord) => {
     setSelectedEvent(null);
+    setSelectedObject(null);
     setSelectedVesselSnapshot(vessel);
   }, []);
+
+  const handleObjectClick = useCallback(
+    (selection: GlobeObjectSelection) => {
+      if (selection.layerId === 'maritime-vessels' && selection.data) {
+        handleVesselClick(selection.data as VesselRecord);
+        return;
+      }
+      setSelectedEvent(null);
+      setSelectedVesselSnapshot(null);
+      setSelectedObject(selection);
+    },
+    [handleVesselClick],
+  );
 
   const handleTickerClick = useCallback(
     (id: string) => {
       const ev = events.find((event) => event.id === id);
       if (ev) {
         setSelectedVesselSnapshot(null);
+        setSelectedObject(null);
         setSelectedEvent(ev);
       }
     },
     [events],
   );
+
+  const handleRegisterPluginLayer = useCallback((layer: GlobeLayerDefinition | null) => {
+    if (!layer) return;
+    setPluginLayers((prev) => {
+      if (prev[layer.id] === layer) return prev;
+      return { ...prev, [layer.id]: layer };
+    });
+  }, []);
+
+  const globeLayers = useMemo<GlobeLayerDefinition[]>(() => {
+    const maritimeLayer = createMaritimeVesselsLayerDefinition({
+      vessels: showVessels ? vessels : EMPTY_VESSELS,
+      maritimeStatus,
+      maritimeSource,
+      showVessels,
+      vesselsCapped,
+      vesselsLoading,
+      vesselsError,
+      updatedAt: vesselsUpdatedAt,
+    });
+    const combined: GlobeLayerDefinition[] = [maritimeLayer];
+    const seenIds = new Set<string>([maritimeLayer.id]);
+
+    for (const layer of Object.values(pluginLayers)) {
+      if (seenIds.has(layer.id)) continue;
+      seenIds.add(layer.id);
+      const override = layerEnabledOverrides[layer.id];
+      combined.push(override === undefined ? layer : { ...layer, enabled: override });
+    }
+
+    for (const layer of derivePluginUnavailableLayers(capabilitiesSnapshot)) {
+      if (seenIds.has(layer.id)) continue;
+      seenIds.add(layer.id);
+      combined.push(layer);
+    }
+
+    return combined;
+  }, [
+    capabilitiesSnapshot,
+    layerEnabledOverrides,
+    maritimeSource,
+    maritimeStatus,
+    pluginLayers,
+    showVessels,
+    vessels,
+    vesselsCapped,
+    vesselsError,
+    vesselsLoading,
+    vesselsUpdatedAt,
+  ]);
+
+  const handleToggleLayer = useCallback(
+    (layerId: string) => {
+      if (layerId === 'maritime-vessels') {
+        if (maritimeStatus === 'error') {
+          setMaritimeStatus('loading');
+          setCapabilityCheck((prev) => ({ tick: prev.tick + 1, delayMs: 0 }));
+          return;
+        }
+        setShowVessels((prev) => !prev);
+        return;
+      }
+      setLayerEnabledOverrides((prev) => {
+        const current = globeLayers.find((l) => l.id === layerId)?.enabled ?? false;
+        return { ...prev, [layerId]: !current };
+      });
+    },
+    [globeLayers, maritimeStatus],
+  );
+
+  const selectedObjectInspection = useMemo(() => {
+    if (!selectedObject) return null;
+    const ownerLayer = globeLayers.find((l) => l.id === selectedObject.layerId);
+    return buildDefaultObjectInspection(selectedObject, ownerLayer);
+  }, [globeLayers, selectedObject]);
+
+  const pluginGlobeLayerEntries = Object.entries(GENERATED_GLOBE_LAYER_COMPONENTS);
 
   return (
     <div className="flex flex-col h-[calc(100vh-49px)] bg-nerv-bg">
@@ -331,9 +448,34 @@ export default function WorldMapPage() {
           <EventGlobe
             events={filteredEvents}
             onEventClick={handleEventClick}
+            layers={globeLayers}
+            onObjectClick={handleObjectClick}
+            onFpsBudgetChange={setFpsInfo}
             vessels={showVessels ? vessels : EMPTY_VESSELS}
             onVesselClick={handleVesselClick}
             focusLocation={focus}
+          />
+          {pluginGlobeLayerEntries.length > 0 && (
+            <div className="hidden" aria-hidden="true">
+              {pluginGlobeLayerEntries.map(([slotKey, LayerComponent]) => (
+                <LayerComponent
+                  key={slotKey}
+                  capabilities={capabilitiesSnapshot?.plugins}
+                  active={layerEnabledOverrides[slotKey] ?? true}
+                  onSelectObject={(item) => {
+                    if (item && typeof item === 'object' && 'layerId' in item && 'objectId' in item) {
+                      handleObjectClick(item as GlobeObjectSelection);
+                    }
+                  }}
+                  onRegisterLayer={handleRegisterPluginLayer}
+                />
+              ))}
+            </div>
+          )}
+          <GlobeLayerDrawer
+            layers={globeLayers}
+            onToggleLayer={handleToggleLayer}
+            fpsInfo={fpsInfo}
           />
 
           {/* HUD overlay */}
@@ -534,6 +676,11 @@ export default function WorldMapPage() {
             vessel={selectedVessel}
             outsideCap={selectedVesselOutsideCap}
             onClose={() => setSelectedVesselSnapshot(null)}
+          />
+        ) : selectedObjectInspection ? (
+          <GlobeObjectFlyout
+            inspection={selectedObjectInspection}
+            onClose={() => setSelectedObject(null)}
           />
         ) : null}
       </div>

@@ -1,24 +1,38 @@
 'use client';
 
+import type {
+  GlobeLayerDefinition,
+  GlobeLayerGeometryKind,
+  GlobeObjectSelection,
+} from '@veritas/shared/types';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { VesselRecord } from '../../lib/api';
 import type { GlobalEvent } from '../../lib/global-event.types';
 import { EVENT_COLORS } from '../../lib/global-event.types';
 import {
+  createFpsBudgetController,
+  createMaritimeVesselsLayerDefinition,
+  GLOBAL_MAX_OVERLAY_OBJECTS,
+  normalizeHeatCellLayerObjects,
+  normalizePointLayerObjects,
+  normalizePolygonLayerObjects,
+  normalizePolylineLayerObjects,
+  pickNearestFrontFacingObject,
+  type ProjectedObjectCandidate,
+  resolveLayerBudget,
+} from '../../lib/globe-layer-registry';
+import {
   computeVesselMarkerScale,
   computeVesselOrientationBasis,
-  MAX_VESSEL_MARKERS,
-  normalizeVesselsForGlobe,
-  pickNearestFrontFacingVessel,
-  type ProjectedVesselCandidate,
-  VESSEL_ALTITUDE,
-  VESSEL_HEX_COLORS,
   VESSEL_PICK_RADIUS_PX,
 } from '../../lib/vessel-globe-math';
 
 export interface EventGlobeProps {
   events: GlobalEvent[];
   onEventClick?: (event: GlobalEvent) => void;
+  layers?: readonly GlobeLayerDefinition[];
+  onObjectClick?: (selection: GlobeObjectSelection) => void;
+  onFpsBudgetChange?: (info: { fps: number; scale: number }) => void;
   vessels?: VesselRecord[];
   onVesselClick?: (vessel: VesselRecord) => void;
   /** When set (a fresh object), the globe rotates to bring this point to front. */
@@ -83,6 +97,9 @@ interface GlobePointData {
 export function EventGlobe({
   events,
   onEventClick,
+  layers,
+  onObjectClick,
+  onFpsBudgetChange,
   vessels,
   onVesselClick,
   focusLocation,
@@ -105,13 +122,31 @@ export function EventGlobe({
   eventsRef.current = events;
   const onClickRef = useRef(onEventClick);
   onClickRef.current = onEventClick;
-  const vesselsRef = useRef(vessels);
-  vesselsRef.current = vessels;
+  const effectiveLayers = useMemo<GlobeLayerDefinition[]>(() => {
+    const out: GlobeLayerDefinition[] = layers ? [...layers] : [];
+    if (vessels !== undefined && !out.some((l) => l.id === 'maritime-vessels')) {
+      out.push(
+        createMaritimeVesselsLayerDefinition({
+          vessels,
+          maritimeStatus: 'available',
+          maritimeSource: 'AISStream',
+          showVessels: true,
+        }),
+      );
+    }
+    return out;
+  }, [layers, vessels]);
+
+  const effectiveLayersRef = useRef<GlobeLayerDefinition[]>(effectiveLayers);
+  effectiveLayersRef.current = effectiveLayers;
+  const onObjectClickRef = useRef(onObjectClick);
+  onObjectClickRef.current = onObjectClick;
   const onVesselClickRef = useRef(onVesselClick);
   onVesselClickRef.current = onVesselClick;
-  const vesselLayerRef = useRef<{
-    group: unknown;
-    syncVessels: (list: VesselRecord[]) => void;
+  const onFpsBudgetChangeRef = useRef(onFpsBudgetChange);
+  onFpsBudgetChangeRef.current = onFpsBudgetChange;
+  const layerManagerRef = useRef<{
+    syncLayers: (list: readonly GlobeLayerDefinition[], fpsScale?: number) => void;
   } | null>(null);
   const overlayNodesRef = useRef<Record<string, LabelOverlayNode>>({});
   // Sticky placement: each label owns a fixed side + vertical slot from the
@@ -293,61 +328,322 @@ export function EventGlobe({
       threeRef.current = { camera, globe, Vector3: THREE.Vector3 };
       resumeSchedulerRef.current = scheduleAutoRotateResume;
 
-      // Maritime vessels overlay group (shared geometry + materials disposed on cleanup)
-      const vesselGroup = new THREE.Group();
-      vesselGroup.name = 'maritime-vessels';
-      globe.add(vesselGroup);
+      // Declarative multi-layer overlay manager (shared geometry + cached materials disposed on cleanup)
+      const pointDirectionalGeom = new THREE.ConeGeometry(0.65, 1.85, 3);
+      pointDirectionalGeom.scale(1, 1, 0.45);
+      const pointDotGeom = new THREE.OctahedronGeometry(0.6, 0);
+      pointDotGeom.scale(1, 1, 0.45);
 
-      const vesselDirectionalGeom = new THREE.ConeGeometry(0.65, 1.85, 3);
-      vesselDirectionalGeom.scale(1, 1, 0.45);
-      const vesselDotGeom = new THREE.OctahedronGeometry(0.6, 0);
-      vesselDotGeom.scale(1, 1, 0.45);
-      const vesselMaterials = {
-        cargo: new THREE.MeshBasicMaterial({ color: VESSEL_HEX_COLORS.cargo }),
-        tanker: new THREE.MeshBasicMaterial({ color: VESSEL_HEX_COLORS.tanker }),
-        other: new THREE.MeshBasicMaterial({ color: VESSEL_HEX_COLORS.other }),
-      };
-      disposers.push(() => {
-        vesselGroup.clear();
-        globe.remove(vesselGroup);
-        vesselDirectionalGeom.dispose();
-        vesselDotGeom.dispose();
-        vesselMaterials.cargo.dispose();
-        vesselMaterials.tanker.dispose();
-        vesselMaterials.other.dispose();
-        if (vesselLayerRef.current?.group === vesselGroup) {
-          vesselLayerRef.current = null;
+      const meshMaterials = new Map<string, InstanceType<typeof THREE.MeshBasicMaterial>>();
+      const lineMaterials = new Map<string, InstanceType<typeof THREE.LineBasicMaterial>>();
+      const getMeshMaterial = (color: string, opacity = 1, doubleSide = false) => {
+        const key = `${color}|${opacity.toFixed(2)}|${doubleSide ? '2' : '1'}`;
+        let mat = meshMaterials.get(key);
+        if (!mat) {
+          mat = new THREE.MeshBasicMaterial({
+            color,
+            transparent: opacity < 0.999,
+            opacity,
+            side: doubleSide ? THREE.DoubleSide : THREE.FrontSide,
+          });
+          meshMaterials.set(key, mat);
         }
-      });
+        return mat;
+      };
+      const getLineMaterial = (color: string, opacity = 0.85) => {
+        const key = `${color}|${opacity.toFixed(2)}`;
+        let mat = lineMaterials.get(key);
+        if (!mat) {
+          mat = new THREE.LineBasicMaterial({
+            color,
+            transparent: opacity < 0.999,
+            opacity,
+          });
+          lineMaterials.set(key, mat);
+        }
+        return mat;
+      };
 
-      let lastVesselScale = computeVesselMarkerScale(camera.position.length());
+      interface ManagedLayerEntry {
+        group: InstanceType<typeof THREE.Group>;
+        disposables: Array<() => void>;
+        kind: GlobeLayerGeometryKind;
+      }
+      const managedLayers = new Map<string, ManagedLayerEntry>();
+      const clearManagedLayer = (entry: ManagedLayerEntry) => {
+        for (const dispose of entry.disposables) {
+          try {
+            dispose();
+          } catch {
+            /* ignore disposal errors */
+          }
+        }
+        entry.disposables.length = 0;
+        entry.group.clear();
+      };
+
+      let lastPointScale = computeVesselMarkerScale(camera.position.length());
+      let activeFpsScale = 1;
       const basisMatrix = new THREE.Matrix4();
       const rightVec = new THREE.Vector3();
       const forwardVec = new THREE.Vector3();
       const upVec = new THREE.Vector3();
-      const syncVessels = (nextVessels: VesselRecord[]) => {
-        vesselGroup.clear();
-        lastVesselScale = computeVesselMarkerScale(camera.position.length());
-        const normalized = normalizeVesselsForGlobe(nextVessels, MAX_VESSEL_MARKERS);
-        for (const item of normalized) {
-          const geom = item.hasHeading ? vesselDirectionalGeom : vesselDotGeom;
-          const mat = vesselMaterials[item.shipClass] ?? vesselMaterials.other;
-          const mesh = new THREE.Mesh(geom, mat);
-          const coords = globe.getCoords(item.lat, item.lng, VESSEL_ALTITUDE);
-          mesh.position.set(coords.x, coords.y, coords.z);
-          const basis = computeVesselOrientationBasis(item.lat, item.lng, item.cog);
-          rightVec.set(basis.right[0], basis.right[1], basis.right[2]);
-          forwardVec.set(basis.forward[0], basis.forward[1], basis.forward[2]);
-          upVec.set(basis.up[0], basis.up[1], basis.up[2]);
-          basisMatrix.makeBasis(rightVec, forwardVec, upVec);
-          mesh.quaternion.setFromRotationMatrix(basisMatrix);
-          mesh.scale.setScalar(lastVesselScale);
-          mesh.userData = { vessel: item.record };
-          vesselGroup.add(mesh);
+
+      const syncLayers = (nextLayers: readonly GlobeLayerDefinition[], fpsScale = activeFpsScale) => {
+        activeFpsScale = fpsScale;
+        lastPointScale = computeVesselMarkerScale(camera.position.length());
+        const activeIds = new Set<string>();
+        let globalRemaining = GLOBAL_MAX_OVERLAY_OBJECTS;
+
+        for (const layer of nextLayers) {
+          activeIds.add(layer.id);
+          let entry = managedLayers.get(layer.id);
+          if (!entry) {
+            const group = new THREE.Group();
+            group.name = layer.id;
+            globe.add(group);
+            entry = { group, disposables: [], kind: layer.kind };
+            managedLayers.set(layer.id, entry);
+          } else {
+            entry.kind = layer.kind;
+            clearManagedLayer(entry);
+          }
+
+          if (!layer.enabled || layer.capability.status !== 'available' || globalRemaining <= 0) {
+            continue;
+          }
+
+          const budget = resolveLayerBudget(layer.kind, layer.budget, fpsScale);
+          const layerMaxObjects = Math.max(0, Math.min(budget.maxObjects, globalRemaining));
+          if (layerMaxObjects <= 0) continue;
+
+          if (layer.kind === 'points') {
+            const { items } = normalizePointLayerObjects(
+              layer.points ?? [],
+              layerMaxObjects,
+              layer.accentColor,
+            );
+            for (const item of items) {
+              const geom = item.hasHeading ? pointDirectionalGeom : pointDotGeom;
+              const mat = getMeshMaterial(item.color, 1, false);
+              const mesh = new THREE.Mesh(geom, mat);
+              const coords = globe.getCoords(item.lat, item.lng, item.altitude);
+              mesh.position.set(coords.x, coords.y, coords.z);
+              const basis = computeVesselOrientationBasis(item.lat, item.lng, item.headingDeg);
+              rightVec.set(basis.right[0], basis.right[1], basis.right[2]);
+              forwardVec.set(basis.forward[0], basis.forward[1], basis.forward[2]);
+              upVec.set(basis.up[0], basis.up[1], basis.up[2]);
+              basisMatrix.makeBasis(rightVec, forwardVec, upVec);
+              mesh.quaternion.setFromRotationMatrix(basisMatrix);
+              mesh.scale.setScalar(lastPointScale * item.size);
+              const selection: GlobeObjectSelection = {
+                layerId: layer.id,
+                layerName: layer.name,
+                kind: layer.kind,
+                objectId: item.id,
+                label: item.label,
+                lat: item.lat,
+                lng: item.lng,
+                accentColor: item.color,
+                data: item.data,
+              };
+              mesh.userData = {
+                selection,
+                baseSize: item.size,
+                ...(layer.id === 'maritime-vessels' ? { vessel: item.data } : {}),
+              };
+              entry.group.add(mesh);
+            }
+            globalRemaining -= items.length;
+          } else if (layer.kind === 'polylines') {
+            const { items } = normalizePolylineLayerObjects(
+              layer.polylines ?? [],
+              layerMaxObjects,
+              budget.maxVertices,
+              layer.accentColor,
+            );
+            for (const item of items) {
+              const positions = new Float32Array(item.coordinates.length * 3);
+              for (let i = 0; i < item.coordinates.length; i += 1) {
+                const coord = item.coordinates[i]!;
+                const pt = globe.getCoords(coord[0], coord[1], item.altitude);
+                positions[i * 3] = pt.x;
+                positions[i * 3 + 1] = pt.y;
+                positions[i * 3 + 2] = pt.z;
+              }
+              const geom = new THREE.BufferGeometry();
+              geom.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+              entry.disposables.push(() => geom.dispose());
+              const line = new THREE.Line(geom, getLineMaterial(item.color, item.opacity));
+              const midPt = globe.getCoords(item.midLat, item.midLng, item.altitude);
+              const selection: GlobeObjectSelection = {
+                layerId: layer.id,
+                layerName: layer.name,
+                kind: layer.kind,
+                objectId: item.id,
+                label: item.label,
+                lat: item.midLat,
+                lng: item.midLng,
+                accentColor: item.color,
+                data: item.data,
+              };
+              line.userData = {
+                selection,
+                pickLocalPos: new THREE.Vector3(midPt.x, midPt.y, midPt.z),
+              };
+              entry.group.add(line);
+            }
+            globalRemaining -= items.length;
+          } else if (layer.kind === 'polygons') {
+            const { items } = normalizePolygonLayerObjects(
+              layer.polygons ?? [],
+              layerMaxObjects,
+              budget.maxVertices,
+              layer.accentColor,
+            );
+            for (const item of items) {
+              const ringPositions = new Float32Array(item.ring.length * 3);
+              const ringPts: Array<{ x: number; y: number; z: number }> = [];
+              for (let i = 0; i < item.ring.length; i += 1) {
+                const coord = item.ring[i]!;
+                const pt = globe.getCoords(coord[0], coord[1], item.altitude);
+                ringPts.push(pt);
+                ringPositions[i * 3] = pt.x;
+                ringPositions[i * 3 + 1] = pt.y;
+                ringPositions[i * 3 + 2] = pt.z;
+              }
+              const outlineGeom = new THREE.BufferGeometry();
+              outlineGeom.setAttribute('position', new THREE.BufferAttribute(ringPositions, 3));
+              entry.disposables.push(() => outlineGeom.dispose());
+              const outline = new THREE.LineLoop(
+                outlineGeom,
+                getLineMaterial(item.strokeColor, 0.9),
+              );
+              const centerPt = globe.getCoords(item.centerLat, item.centerLng, item.altitude);
+              const selection: GlobeObjectSelection = {
+                layerId: layer.id,
+                layerName: layer.name,
+                kind: layer.kind,
+                objectId: item.id,
+                label: item.label,
+                lat: item.centerLat,
+                lng: item.centerLng,
+                accentColor: item.strokeColor,
+                data: item.data,
+              };
+              outline.userData = {
+                selection,
+                pickLocalPos: new THREE.Vector3(centerPt.x, centerPt.y, centerPt.z),
+              };
+              entry.group.add(outline);
+
+              if (item.fillOpacity > 0 && ringPts.length >= 3) {
+                const fanPositions = new Float32Array(ringPts.length * 9);
+                for (let i = 0; i < ringPts.length; i += 1) {
+                  const a = ringPts[i]!;
+                  const b = ringPts[(i + 1) % ringPts.length]!;
+                  const offset = i * 9;
+                  fanPositions[offset] = centerPt.x;
+                  fanPositions[offset + 1] = centerPt.y;
+                  fanPositions[offset + 2] = centerPt.z;
+                  fanPositions[offset + 3] = a.x;
+                  fanPositions[offset + 4] = a.y;
+                  fanPositions[offset + 5] = a.z;
+                  fanPositions[offset + 6] = b.x;
+                  fanPositions[offset + 7] = b.y;
+                  fanPositions[offset + 8] = b.z;
+                }
+                const fillGeom = new THREE.BufferGeometry();
+                fillGeom.setAttribute('position', new THREE.BufferAttribute(fanPositions, 3));
+                entry.disposables.push(() => fillGeom.dispose());
+                const fillMesh = new THREE.Mesh(
+                  fillGeom,
+                  getMeshMaterial(item.fillColor, item.fillOpacity, true),
+                );
+                entry.group.add(fillMesh);
+              }
+            }
+            globalRemaining -= items.length;
+          } else if (layer.kind === 'heat-cells') {
+            const { items } = normalizeHeatCellLayerObjects(
+              layer.heatCells ?? [],
+              layerMaxObjects,
+              layer.accentColor,
+            );
+            for (const item of items) {
+              const half = item.cellDeg / 2;
+              const minLat = Math.max(-90, item.lat - half);
+              const maxLat = Math.min(90, item.lat + half);
+              const minLng = item.lng - half;
+              const maxLng = item.lng + half;
+              const c0 = globe.getCoords(minLat, minLng, item.altitude);
+              const c1 = globe.getCoords(minLat, maxLng, item.altitude);
+              const c2 = globe.getCoords(maxLat, maxLng, item.altitude);
+              const c3 = globe.getCoords(maxLat, minLng, item.altitude);
+              const positions = new Float32Array([
+                c0.x, c0.y, c0.z,
+                c1.x, c1.y, c1.z,
+                c2.x, c2.y, c2.z,
+                c0.x, c0.y, c0.z,
+                c2.x, c2.y, c2.z,
+                c3.x, c3.y, c3.z,
+              ]);
+              const geom = new THREE.BufferGeometry();
+              geom.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+              entry.disposables.push(() => geom.dispose());
+              const mesh = new THREE.Mesh(
+                geom,
+                getMeshMaterial(item.color, item.opacity, true),
+              );
+              const centerPt = globe.getCoords(item.lat, item.lng, item.altitude);
+              const selection: GlobeObjectSelection = {
+                layerId: layer.id,
+                layerName: layer.name,
+                kind: layer.kind,
+                objectId: item.id,
+                label: item.label,
+                lat: item.lat,
+                lng: item.lng,
+                accentColor: item.color,
+                data: item.data,
+              };
+              mesh.userData = {
+                selection,
+                pickLocalPos: new THREE.Vector3(centerPt.x, centerPt.y, centerPt.z),
+              };
+              entry.group.add(mesh);
+            }
+            globalRemaining -= items.length;
+          }
+        }
+
+        for (const [id, entry] of managedLayers) {
+          if (activeIds.has(id)) continue;
+          clearManagedLayer(entry);
+          globe.remove(entry.group);
+          managedLayers.delete(id);
         }
       };
-      syncVessels(vesselsRef.current ?? []);
-      vesselLayerRef.current = { group: vesselGroup, syncVessels };
+
+      const layerManager = { syncLayers };
+      disposers.push(() => {
+        for (const entry of managedLayers.values()) {
+          clearManagedLayer(entry);
+          globe.remove(entry.group);
+        }
+        managedLayers.clear();
+        pointDirectionalGeom.dispose();
+        pointDotGeom.dispose();
+        for (const mat of meshMaterials.values()) mat.dispose();
+        meshMaterials.clear();
+        for (const mat of lineMaterials.values()) mat.dispose();
+        lineMaterials.clear();
+        if (layerManagerRef.current === layerManager) {
+          layerManagerRef.current = null;
+        }
+      });
+      syncLayers(effectiveLayersRef.current, 1);
+      layerManagerRef.current = layerManager;
 
       // Lights
       scene.add(new THREE.AmbientLight(0x444466, 1.2));
@@ -432,8 +728,8 @@ export function EventGlobe({
           e.button !== 0 ||
           !downPos ||
           dragDist >= 6 ||
-          vesselGroup.children.length === 0 ||
-          !onVesselClickRef.current
+          managedLayers.size === 0 ||
+          (!onObjectClickRef.current && !onVesselClickRef.current)
         ) {
           return;
         }
@@ -444,24 +740,35 @@ export function EventGlobe({
         camera.updateMatrixWorld();
         globe.updateMatrixWorld(true);
         globe.getWorldPosition(pickGlobeCenter);
-        const candidates: ProjectedVesselCandidate[] = [];
-        for (const child of vesselGroup.children) {
-          const v = child.userData?.['vessel'] as VesselRecord | undefined;
-          if (!v) continue;
-          child.getWorldPosition(pickWorldPos);
-          pickToCamera.copy(camera.position).sub(pickWorldPos);
-          pickNormal.copy(pickWorldPos).sub(pickGlobeCenter);
-          const facingDot = pickToCamera.dot(pickNormal);
-          pickProjected.copy(pickWorldPos).project(camera);
-          candidates.push({
-            vessel: v,
-            sx: (pickProjected.x * 0.5 + 0.5) * rect.width,
-            sy: (-pickProjected.y * 0.5 + 0.5) * rect.height,
-            ndcZ: pickProjected.z,
-            facingDot,
-          });
+        const candidates: ProjectedObjectCandidate[] = [];
+        for (const entry of managedLayers.values()) {
+          for (const child of entry.group.children) {
+            const sel = child.userData?.['selection'] as GlobeObjectSelection | undefined;
+            if (!sel) continue;
+            const pickLocalPos = child.userData?.['pickLocalPos'] as
+              | InstanceType<typeof THREE.Vector3>
+              | undefined;
+            if (pickLocalPos) {
+              pickWorldPos.copy(pickLocalPos);
+              globe.localToWorld(pickWorldPos);
+            } else {
+              child.getWorldPosition(pickWorldPos);
+            }
+            pickToCamera.copy(camera.position).sub(pickWorldPos);
+            pickNormal.copy(pickWorldPos).sub(pickGlobeCenter);
+            const facingDot = pickToCamera.dot(pickNormal);
+            pickProjected.copy(pickWorldPos).project(camera);
+            candidates.push({
+              selection: sel,
+              sx: (pickProjected.x * 0.5 + 0.5) * rect.width,
+              sy: (-pickProjected.y * 0.5 + 0.5) * rect.height,
+              ndcZ: pickProjected.z,
+              facingDot,
+            });
+          }
         }
-        const picked = pickNearestFrontFacingVessel(
+        if (candidates.length === 0) return;
+        const picked = pickNearestFrontFacingObject(
           candidates,
           clickX,
           clickY,
@@ -472,7 +779,10 @@ export function EventGlobe({
         targetRotationX.current = null;
         targetRotationY.current = null;
         scheduleAutoRotateResume(10000);
-        onVesselClickRef.current(picked);
+        onObjectClickRef.current?.(picked);
+        if (picked.layerId === 'maritime-vessels') {
+          onVesselClickRef.current?.(picked.data as VesselRecord);
+        }
       };
       renderer.domElement.addEventListener('mousedown', handleMouseDown);
       renderer.domElement.addEventListener('mousemove', handleMouseMove);
@@ -635,9 +945,21 @@ export function EventGlobe({
         return created;
       };
 
+      const fpsController = createFpsBudgetController(30);
+      let lastFrameAt = performance.now();
+
       const animate = () => {
         if (localDisposed || signal.aborted) return;
         localFrameId = requestAnimationFrame(animate);
+
+        const frameNow = performance.now();
+        const deltaMs = frameNow - lastFrameAt;
+        lastFrameAt = frameNow;
+        const fpsTick = fpsController.recordFrame(deltaMs);
+        if (fpsTick.changed) {
+          syncLayers(effectiveLayersRef.current, fpsTick.scale);
+          onFpsBudgetChangeRef.current?.({ fps: fpsTick.fps, scale: fpsTick.scale });
+        }
 
         // Globe rotation
         if (targetRotationX.current !== null || targetRotationY.current !== null) {
@@ -666,12 +988,17 @@ export function EventGlobe({
         }
 
         controls.update();
-        if (vesselGroup.children.length > 0) {
-          const nextVesselScale = computeVesselMarkerScale(camera.position.length());
-          if (Math.abs(nextVesselScale - lastVesselScale) > 0.002) {
-            lastVesselScale = nextVesselScale;
-            for (const child of vesselGroup.children) {
-              child.scale.setScalar(nextVesselScale);
+        const nextPointScale = computeVesselMarkerScale(camera.position.length());
+        if (Math.abs(nextPointScale - lastPointScale) > 0.002) {
+          lastPointScale = nextPointScale;
+          for (const entry of managedLayers.values()) {
+            if (entry.kind !== 'points') continue;
+            for (const child of entry.group.children) {
+              const baseSize =
+                typeof child.userData?.['baseSize'] === 'number'
+                  ? (child.userData['baseSize'] as number)
+                  : 1;
+              child.scale.setScalar(nextPointScale * baseSize);
             }
           }
         }
@@ -984,11 +1311,11 @@ export function EventGlobe({
     globe.pointsData(points);
   }, [points, loaded]);
 
-  // Sync maritime vessel markers when vessels change
+  // Sync declarative overlay layers when layers change
   useEffect(() => {
     if (!loaded) return;
-    vesselLayerRef.current?.syncVessels(vessels ?? []);
-  }, [vessels, loaded]);
+    layerManagerRef.current?.syncLayers(effectiveLayers);
+  }, [effectiveLayers, loaded]);
 
   // Fly-to: rotate the globe to bring a searched location to the front, then
   // hand control back to auto-rotate after a pause.

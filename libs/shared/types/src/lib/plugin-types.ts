@@ -1,3 +1,4 @@
+import type { GlobeLayerDefinition } from './globe-layer-types';
 import {
   BASE_RATE_ARCHIVE_CATEGORIES,
   CORE_EVENT_CATEGORIES,
@@ -125,6 +126,7 @@ export interface VeritasPluginGlobeLayerSlotProps {
   capabilities?: Record<string, unknown>;
   active?: boolean;
   onSelectObject?: (item: unknown) => void;
+  onRegisterLayer?: (layer: GlobeLayerDefinition | null) => void;
 }
 
 export interface VeritasPluginResultsTabSlotProps {
