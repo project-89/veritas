@@ -10,6 +10,7 @@ import {
 } from '@veritas/analysis';
 import { IngestionService, WebSearchService } from '@veritas/ingestion';
 import {
+  ISO_COUNTRY_CENTROIDS,
   analyzeCountryRoutingHealth,
   assertSafeHttpsUrl,
   buildNetOpsCapabilities,
@@ -46,7 +47,7 @@ import {
   PLUGIN_EVIDENCE_ADAPTERS,
   validateTelemetryProvenance,
 } from '@veritas/shared/types';
-import { RateLimitCooldownError, SourceRateLimiter } from '@veritas/shared/utils';
+import { RateLimitCooldownError, resolveCountryIso2, SourceRateLimiter } from '@veritas/shared/utils';
 import mongoose from 'mongoose';
 import { netopsPluginManifest } from '../../../../packages/netops-plugin/src/manifest';
 import { GlobalEventModel } from '../../../../libs/ingestion/src/lib/schemas/global-event.schema';
@@ -598,6 +599,69 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         ).countryCodes,
       ).toEqual([]);
       expect(Date.now() - dollarStart).toBeLessThan(100);
+
+      // Full round-trip over all 249 ISO_COUNTRY_CENTROIDS entries (Claude P1-1).
+      for (const [code, entry] of Object.entries(ISO_COUNTRY_CENTROIDS)) {
+        expect(resolveCountryCentroid(entry.name)?.code).toBe(code);
+        expect(resolveCountryIso2(entry.name)).toBe(code.toLowerCase());
+      }
+
+      // CJK/Unicode/symbol URL authority delimiters (Claude P2-2).
+      for (const delimitedUrl of [
+        'https://example.com\uff0c\u7136\u540e',
+        'https://example.com\uff09',
+        'https://example.com\u300d',
+        'https://example.com\uff1a8443',
+        'https://example.com\u00bb',
+        'https://example.com\u2192down',
+        'https://example.com\u2022',
+        'https://example.com$BTC',
+        'https://example.com&foo',
+        'https://example.com=down',
+        'https://example.com%2Fpath',
+      ]) {
+        expect(extractNetOpsTargets(delimitedUrl, []).domains).toEqual(['example.com']);
+      }
+      expect(
+        extractNetOpsTargets('https://example.com\u3001https://cloudflare.com', []).domains,
+      ).toEqual(['example.com', 'cloudflare.com']);
+
+      // Userinfo before bracketed IPv6, bracketed IPv6 URL paths, multi-suffix IPv6 masking, and ASN variants.
+      const userinfoV6 = extractNetOpsTargets('https://user@[2606:4700::1]/$IT', []);
+      expect(userinfoV6.ips).toEqual(['2606:4700::1']);
+      expect(userinfoV6.countryCodes).toEqual([]);
+
+      for (const bracketPath of [
+        'https://example.com/[2606:4700::1]/AS133',
+        'https://example.com/%5B2606:4700::1%5D/AS133',
+      ]) {
+        const bp = extractNetOpsTargets(bracketPath, []);
+        expect(bp.ips).toEqual(['2606:4700::1']);
+        expect(bp.asns).toEqual(['133']);
+      }
+      expect(extractNetOpsTargets('[2606:4700::1111]:443/x', []).ips).toEqual(['2606:4700::1111']);
+      for (const multiSuffixV6 of [
+        '::ffff:8.8.8.8:443:foo',
+        '::ffff:8.8.8.8:443:443',
+        '::ffff:8.8.8.8%',
+      ]) {
+        expect(extractNetOpsTargets(multiSuffixV6, []).ips).toEqual([]);
+      }
+      for (const asnVariant of ['AS 13335', 'ASN13335', 'ASN 13335']) {
+        expect(extractNetOpsTargets(asnVariant, []).asns).toEqual(['13335']);
+      }
+      expect(extractNetOpsTargets('reported as 2024 data', []).asns).toEqual([]);
+
+      // Substring-budget exhaustion fails closed (Codex P2-10, Claude P2-5, P2-8).
+      expect(extractNetOpsTargets(`${'$ITx '.repeat(2048)}$IT`, ['IT']).countryCodes).toEqual([]);
+      const exhaustStart = Date.now();
+      expect(
+        extractNetOpsTargets(
+          '$a'.repeat(32_768),
+          [...Array.from({ length: 99 }, (_, i) => `a${i}${'a'.repeat(200)}`), 'Iran'],
+        ).countryCodes,
+      ).toEqual([]);
+      expect(Date.now() - exhaustStart).toBeLessThan(100);
 
       expect(() => assertSafeHttpsUrl('http://rdap.org/ip/1.1.1.1')).toThrow(/HTTPS/);
       expect(() => assertSafeHttpsUrl('https://127.0.0.1/secret')).toThrow(/IPv4/);

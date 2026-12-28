@@ -1,3 +1,5 @@
+import { resolveCountryIso2 } from '@veritas/shared/utils';
+
 export interface CountryCentroid {
   code: string;
   name: string;
@@ -364,6 +366,14 @@ export function resolveCountryCentroid(input: string | null | undefined): Countr
     const entry = ISO_COUNTRY_CENTROIDS[aliasCode];
     if (entry) {
       return { code: aliasCode, name: entry.name, lat: entry.lat, lng: entry.lng };
+    }
+  }
+
+  const sharedCode = resolveCountryIso2(trimmed)?.toUpperCase();
+  if (sharedCode) {
+    const entry = ISO_COUNTRY_CENTROIDS[sharedCode];
+    if (entry) {
+      return { code: sharedCode, name: entry.name, lat: entry.lat, lng: entry.lng };
     }
   }
 
