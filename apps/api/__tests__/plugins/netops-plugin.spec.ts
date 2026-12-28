@@ -5351,6 +5351,30 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         expect(d5.prefixDropPct).toBe(0);
         expect(d5.isAnomaly).toBe(false);
       }
+
+      // Round 31: disjoint compressed spans never subtract each other regardless of input order (Codex P1-1).
+      const disjointA = [
+        { v4_prefixes_ris: 1000, asns_ris: 100, timeline: [{ starttime: new Date(baseMs).toISOString(), endtime: new Date(baseMs + 60 * 60_000).toISOString() }] },
+        { v4_prefixes_ris: 100, asns_ris: 10, timeline: [{ starttime: new Date(baseMs + 61 * 60_000).toISOString(), endtime: new Date(baseMs + 181 * 60_000).toISOString() }] },
+      ];
+      const disjointB = [disjointA[1]!, disjointA[0]!];
+      const disjointExpanded = ([
+        [0, 1000],
+        [60, 1000],
+        [61, 100],
+        [121, 100],
+        [181, 100],
+      ] as const).map(([m, v4]) => ({
+        v4_prefixes_ris: v4,
+        asns_ris: Math.round(v4 / 10),
+        timeline: [{ starttime: new Date(baseMs + m * 60_000).toISOString(), endtime: new Date(baseMs + m * 60_000).toISOString() }],
+      }));
+      for (const arr of [disjointA, disjointB, disjointExpanded]) {
+        const dh = analyzeCountryRoutingHealth('IR', arr, { resolution: '1h' })!;
+        expect(dh.baselineV4Prefixes).toBe(550);
+        expect(dh.prefixDropPct).toBe(81.8);
+        expect(dh.isAnomaly).toBe(true);
+      }
     });
   });
 });

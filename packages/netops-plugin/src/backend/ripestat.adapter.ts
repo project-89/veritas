@@ -582,7 +582,8 @@ export function analyzeCountryRoutingHealth(
     // Last-write-wins overlap subtraction so overlapping intervals never double-count grid samples.
     const nextSegments: GridSegment[] = [];
     for (const ex of activeSegments) {
-      const pairTol = ex.fromSpan && seg.fromSpan ? jitterTol : 0;
+      const intervalsOverlap = ex.startMs <= seg.endMs && seg.startMs <= ex.endMs;
+      const pairTol = ex.fromSpan && seg.fromSpan && intervalsOverlap ? jitterTol : 0;
       const phaseOffset =
         (((ex.startMs - seg.startMs) % sampleStepMs) + sampleStepMs) % sampleStepMs;
       const phaseDist = Math.min(phaseOffset, sampleStepMs - phaseOffset);

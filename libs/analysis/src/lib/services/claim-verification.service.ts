@@ -282,9 +282,34 @@ const KNOWN_PROVIDER_DOMAINS: ReadonlyArray<{ match: RegExp; domains: ReadonlyAr
 ];
 
 const GROUNDING_TOKEN_RE =
-  /<->|-+>|=>|<-(?!\p{Sc}?(?:\p{Nd}|\.\p{Nd}))|[\u2190-\u2194\u21d0-\u21d4\u27f5-\u27fa]|!=|<=|>=|<>|\u2260|\u2264|\u2265|<|>|=|\d{4}-\d{2}-\d{2}(?:t\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:z|[+-]\d{2}:?\d{2})?)?|0x[0-9a-f]+|(?:(?:[0-9a-f]{1,4}:){2,}(?:[0-9a-f:.]*[0-9a-f]|:)?|[0-9a-f]{1,4}::(?:[0-9a-f:.]*[0-9a-f])?|::(?:[0-9a-f:.]*[0-9a-f])?)(?:\/\d{1,3})?|(?:\d{1,3}\.){3}\d{1,3}(?:\/\d{1,2})?|(?:(?<=^|[\s([,:";=<>!/'{^\u2013\u2014\u201c\u201d])[-+])?(?:(?:[a-z]{1,3})?\p{Sc})?(?:\p{Nd}+(?:,\p{Nd}{3})*(?:\.\p{Nd}+)?|\.\p{Nd}+)(?:(?:e|\^)[+-]?\p{Nd}+)?(?:%|[\p{L}]+)?|[%\p{Sc}]|[\p{L}][\p{L}\p{N}\p{M}]*(?:['./-][\p{L}\p{N}\p{M}]+)*/giu;
+  /<->|-+>|=>|<-(?!\p{Sc}?(?:\p{Nd}|\.\p{Nd}))|[\u2190-\u2194\u21d0-\u21d4\u27f5-\u27fa]|!=|<=|>=|<>|\u2260|\u2264|\u2265|<|>|=|\d{4}-\d{2}-\d{2}(?:t\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:z|[+-]\d{2}:?\d{2})?)?|0x[0-9a-f]+|(?:(?:[0-9a-f]{1,4}:){2,}(?:[0-9a-f:.]*[0-9a-f]|:)?|[0-9a-f]{1,4}::(?:[0-9a-f:.]*[0-9a-f])?|::(?:[0-9a-f:.]*[0-9a-f])?)(?:\/\d{1,3})?|(?:\d{1,3}\.){3}\d{1,3}(?:\/\d{1,2})?|(?:(?<=^|[\s([,:";=<>!/'{^\u2013\u2014\u201c\u201d\uff08\uff0c\uff1a\uff1b\uff01\uff0f\uff3b\u3001\u300c\u300e\u3010])[-+])?(?:(?:[a-z]{1,3})?\p{Sc})?(?:\p{Nd}+(?:,\p{Nd}{3})*(?:\.\p{Nd}+)?|\.\p{Nd}+)(?:(?:e|\^)[+-]?\p{Nd}+|x10\^[+-]?\p{Nd}+)?(?:%|[\p{L}]+)?|[%\p{Sc}]|[\p{L}][\p{L}\p{N}\p{M}]*(?:['./-][\p{L}\p{N}\p{M}]+)*/giu;
 
 const COMPARISON_OPERATOR_TOKENS = new Set(['=', '!=', '<', '>', '<=', '>=', '<>']);
+
+const LEFT_ASSIGNMENT_ARROW_TOKENS = new Set(['<-', '\u2190', '\u21d0', '\u27f5', '\u27f8']);
+
+const TRAILING_ARROW_TOKENS = new Set([
+  '<-',
+  '->',
+  '=>',
+  '<->',
+  '\u2190',
+  '\u2191',
+  '\u2192',
+  '\u2193',
+  '\u2194',
+  '\u21d0',
+  '\u21d1',
+  '\u21d2',
+  '\u21d3',
+  '\u21d4',
+  '\u27f5',
+  '\u27f6',
+  '\u27f7',
+  '\u27f8',
+  '\u27f9',
+  '\u27fa',
+]);
 
 const NON_SENTENCE_END_ABBREVIATIONS = new Set([
   'mr',
@@ -329,135 +354,7 @@ const DATE_ABBR_RE =
 const BARE_DOMAIN_IN_ITEM_URL_RE =
   /(?<![\p{L}\p{N}\p{M}_.-])((?:[\p{L}\p{N}](?:[\p{L}\p{N}\p{M}-]*[\p{L}\p{N}\p{M}])?[.\u3002\uff0e\uff61])+(?:xn--[a-z0-9-]{2,}|[\p{L}][\p{L}\p{M}]{1,23}))(?=\.{2,}|(?:[.\u3002\uff0e\uff61](?![\p{L}\p{N}\p{M}_.-]))?(?![\p{L}\p{N}\p{M}_.-]))/giu;
 
-const KNOWN_PUBLIC_TLDS: ReadonlySet<string> = new Set([
-  'com',
-  'net',
-  'org',
-  'edu',
-  'gov',
-  'mil',
-  'int',
-  'info',
-  'biz',
-  'name',
-  'pro',
-  'mobi',
-  'tel',
-  'jobs',
-  'travel',
-  'aero',
-  'coop',
-  'museum',
-  'asia',
-  'cat',
-  'post',
-  'xxx',
-  'app',
-  'dev',
-  'page',
-  'new',
-  'day',
-  'how',
-  'run',
-  'pub',
-  'news',
-  'media',
-  'press',
-  'blog',
-  'site',
-  'online',
-  'store',
-  'shop',
-  'tech',
-  'cloud',
-  'digital',
-  'network',
-  'systems',
-  'io',
-  'ai',
-  'co',
-  'me',
-  'tv',
-  'cc',
-  'gg',
-  'sh',
-  'xyz',
-  'top',
-  'vip',
-  'icu',
-  'club',
-  'live',
-  'world',
-  'today',
-  'life',
-  'work',
-  'space',
-  'link',
-  'click',
-  'wiki',
-  'docs',
-  'chat',
-  'email',
-  'social',
-  'global',
-  'center',
-  'agency',
-  'report',
-  'security',
-  'finance',
-  'capital',
-  'group',
-  'team',
-  'studio',
-  'design',
-  'video',
-  'music',
-  'games',
-  'zone',
-  'plus',
-  'one',
-  'fun',
-  'art',
-  'law',
-  'tax',
-  'vet',
-  'bio',
-  'eco',
-  'earth',
-  'uk',
-  'eu',
-  'su',
-  'ac',
-  'ly',
-  'to',
-  'fm',
-  'ws',
-  'nu',
-  'tk',
-  'pw',
-  'im',
-  'je',
-  'gl',
-  'la',
-  'ms',
-  'vc',
-  'vg',
-  'tc',
-  'sx',
-  'ag',
-  'bz',
-  'lc',
-  'sc',
-  'so',
-  'st',
-  'tl',
-  'tm',
-  'mu',
-  'mn',
-  'md',
-  'li',
-  'onion',
-  'arpa',
+const KNOWN_IDN_TLDS: ReadonlySet<string> = new Set([
   'xn--p1ai',
   'xn--fiqs8s',
   'xn--fiqz9s',
@@ -519,6 +416,57 @@ const KNOWN_PUBLIC_TLDS: ReadonlySet<string> = new Set([
   'xn--xkc2al3hye2a',
   'xn--clchc0ea0b2g2a9gcd',
   'xn--mgbx4cd0ab',
+]);
+
+const ONE_LETTER_DOMAIN_OVERRIDE_TLDS: ReadonlySet<string> = new Set([
+  'com',
+  'net',
+  'org',
+  'edu',
+  'gov',
+  'mil',
+  'int',
+  'co',
+  'io',
+  'ai',
+  'app',
+  'dev',
+  'xyz',
+  'info',
+  'biz',
+  'tech',
+  'cloud',
+  'online',
+  'site',
+  'uk',
+  'de',
+  'ru',
+  'fr',
+  'jp',
+  'cn',
+  'nl',
+  'eu',
+  'tv',
+  'cc',
+  'gg',
+  'sh',
+  'me',
+  'ch',
+  'es',
+  'it',
+  'pl',
+  'ua',
+  'ir',
+  'il',
+  'kr',
+  'tw',
+  'hk',
+  'sg',
+  'mx',
+  'za',
+  'nz',
+  'br',
+  'us',
 ]);
 
 const SAFE_ELISION_FILLER_TOKENS = new Set([
@@ -1799,43 +1747,51 @@ Rules:
       skippableCountryCodeParen: boolean;
     }>;
   } {
+    const mapSuperscriptExp = (raw: string): string =>
+      raw
+        .replace(/[ \t]+/g, '')
+        .replace(/\u207a/g, '+')
+        .replace(/\u207b/g, '-')
+        .replace(/\u2070/g, '0')
+        .replace(/\u00b9/g, '1')
+        .replace(/\u00b2/g, '2')
+        .replace(/\u00b3/g, '3')
+        .replace(/[\u2074-\u2079]/g, (ch) => String(ch.charCodeAt(0) - 0x2070));
     const normalized = text
       .replace(/<(https?:\/\/[^\s<>]+)>/gi, ' $1 ')
       .replace(/\u2260/g, '!=')
+      .replace(/\u2262/g, '!=')
       .replace(/[\u2264\u2266\u2a7d]/g, '<=')
       .replace(/[\u2265\u2267\u2a7e]/g, '>=')
       .replace(/\uff1c/g, '<')
       .replace(/\uff1e/g, '>')
       .replace(/\uff1d/g, '=')
+      .replace(/\u2254/g, ':=')
+      .replace(/\u2255/g, ':=')
       .replace(/\u2212\s*(?=(?:[a-z]{1,3})?\p{Sc}?\s*(?:\p{Nd}|\.\p{Nd}))/giu, '-')
       .replace(/\u2212/g, '-')
       .replace(/\u2013(?=(?:[a-z]{1,3})?\p{Sc}?\s*(?:\p{Nd}|\.\p{Nd}))/giu, '-')
       .replace(
-        /(?<=\p{Nd})(?:\^([+-]?[\u207a\u207b]?\s*[\u2070\u00b9\u00b2\u00b3\u2074-\u2079]+)|([\u207a\u207b]?\s*[\u2070\u00b9\u00b2\u00b3\u2074-\u2079]+))/gu,
-        (_m, withCaret?: string, bare?: string) => {
-          const exp = (withCaret ?? bare ?? '')
-            .replace(/\s+/g, '')
-            .replace(/\u207a/g, '+')
-            .replace(/\u207b/g, '-')
-            .replace(/\u2070/g, '0')
-            .replace(/\u00b9/g, '1')
-            .replace(/\u00b2/g, '2')
-            .replace(/\u00b3/g, '3')
-            .replace(/[\u2074-\u2079]/g, (ch) => String(ch.charCodeAt(0) - 0x2070));
-          return `^${exp}`;
-        },
+        /(?<=\p{Nd})(?:[ \t]*\^[ \t]*([+-]?[\u207a\u207b]?[ \t]*[\u2070\u00b9\u00b2\u00b3\u2074-\u2079]+)|[ \t]+([\u207a\u207b][ \t]*[\u2070\u00b9\u00b2\u00b3\u2074-\u2079]+)|((?:[\u207a\u207b][ \t]*)?[\u2070\u00b9\u00b2\u00b3\u2074-\u2079]+))/gu,
+        (_m, withCaret?: string, spacedSigned?: string, immediate?: string) =>
+          `^${mapSuperscriptExp(withCaret ?? spacedSigned ?? immediate ?? '')}`,
       )
-      .replace(/(?<=\p{Nd})\^\s+(?=[+-]?\p{Nd})/gu, '^')
       .replace(
-        /(?<=^|[\s([,:";=<>!/'{^\u2013\u2014\u201c\u201d])((?:[a-z]{1,3})?\p{Sc})\s*([-+])\s*(?=\p{Nd}|\.\p{Nd})/giu,
+        /(?<=\p{Nd})[ \t]*\^[ \t]*(?:\([ \t]*([+-]?[ \t]*\p{Nd}+)[ \t]*\)|\{[ \t]*([+-]?[ \t]*\p{Nd}+)[ \t]*\}|([+-]?[ \t]*\p{Nd}+))/gu,
+        (_m, paren?: string, brace?: string, plain?: string) =>
+          `^${(paren ?? brace ?? plain ?? '').replace(/[ \t]+/g, '')}`,
+      )
+      .replace(/(?<=\p{Nd})[ \t]*[\u00d7\u00b7\u22c5x][ \t]*(?=10\^[+-]?\p{Nd}+)/giu, 'x')
+      .replace(
+        /(?<=^|[\s([,:";=<>!/'{^\u2013\u2014\u201c\u201d\uff08\uff0c\uff1a\uff1b\uff01\uff0f\uff3b\u3001\u300c\u300e\u3010])((?:[a-z]{1,3})?\p{Sc})\s*([-+])\s*(?=\p{Nd}|\.\p{Nd})/giu,
         '$2$1',
       )
       .replace(
-        /(?<=^|[\s([,:";=<>!/'{^\u2014\u201c\u201d])-\s+(?=(?:[a-z]{1,3})?\p{Sc}\s*(?:\p{Nd}|\.\p{Nd}))/giu,
+        /(?<=^|[\s([,:";=<>!/'{^\u2014\u201c\u201d\uff08\uff0c\uff1a\uff1b\uff01\uff0f\uff3b\u3001\u300c\u300e\u3010])-\s+(?=(?:[a-z]{1,3})?\p{Sc}\s*(?:\p{Nd}|\.\p{Nd}))/giu,
         '-',
       )
       .replace(
-        /(?<=[:=(,[<>^][ \t]*|\b(?:was|were|is|are|be|been|equals?|at|by|of|to|from|minus)[ \t]+)-\s+(?!\d{4}-\d{2}-\d{2})(?=\p{Nd}|\.\p{Nd})/giu,
+        /(?<=[:=(,[<>^\uff1a\uff08\uff0c\uff3b][ \t]*|\b(?:was|were|is|are|be|been|equals?|at|by|of|to|from|minus)[ \t]+)-\s+(?!\d{4}-\d{2}-\d{2})(?=\p{Nd}|\.\p{Nd})/giu,
         '-',
       )
       .replace(/((?:[a-z]{1,3})?\p{Sc})\s+(?=\p{Nd}|\.\p{Nd})/giu, '$1')
@@ -1885,15 +1841,37 @@ Rules:
             const prefixNum = Number(prefix);
             return prefixNum >= 0 && prefixNum <= 128 ? tok.slice(0, slashIdx) : tok;
           };
-          const isStructuredLabelPrefix = (rawLine: string): boolean => {
+          const noMatch = {
+            matched: false,
+            isMultiWordLower: false,
+            isPortCandidate: false,
+            endsUnfinished: false,
+          };
+          const checkEndsUnfinished = (val: string): boolean => {
+            const trimmedVal = val.trim();
+            return (
+              !trimmedVal ||
+              /\b(?:in|on|at|of|to|for|from|by|with|into|onto|over|under|through|between|among|across|against|about|near|the|a|an|and|or|but|that|which|who|where|when|while|is|are|was|were|be|been|have|has|had|this|these|those|our|its|their)\s*$/i.test(
+                trimmedVal,
+              )
+            );
+          };
+          const parseLabelLine = (
+            rawLine: string,
+          ): {
+            matched: boolean;
+            isMultiWordLower: boolean;
+            isPortCandidate: boolean;
+            endsUnfinished: boolean;
+          } => {
             const line = rawLine.trimStart().replace(/^(?:\*\*|__|~~|`)+/, '');
             if (!line || /^https?:\/\//i.test(line)) {
-              return false;
+              return noMatch;
             }
             const bracketIpv6 =
               /^\[([0-9a-f:.]+)\](?::\d{1,5})?(?=\s|$|[/?#.,;)])/i.exec(line);
             if (bracketIpv6 && bracketIpv6[1] && this.canonicalizeIpv6Literal(bracketIpv6[1]) !== null) {
-              return false;
+              return noMatch;
             }
             const firstTokMatch = /^\S+/.exec(line);
             if (firstTokMatch) {
@@ -1905,7 +1883,7 @@ Rules:
                 !cleanFirst.endsWith(':::') &&
                 this.canonicalizeIpv6Literal(stripCidrSuffix(cleanFirst)) !== null
               ) {
-                return false;
+                return noMatch;
               }
             }
             const ipv6Label =
@@ -1918,42 +1896,73 @@ Rules:
               ipv6Label[1].includes(':') &&
               this.canonicalizeIpv6Literal(stripCidrSuffix(ipv6Label[1])) !== null
             ) {
-              return true;
+              return {
+                matched: true,
+                isMultiWordLower: false,
+                isPortCandidate: false,
+                endsUnfinished: checkEndsUnfinished(line.slice(ipv6Label[0].length)),
+              };
             }
             const labelMatch =
               /^([^\n!?;:]{1,60}?)(?:\*\*|__|~~|`)*:(?:\*\*|__|~~|`)*(?=\s|$|[\p{L}\p{N}"'([{+-])/u.exec(
                 line,
               );
             if (!labelMatch || !labelMatch[1]) {
-              return false;
+              return noMatch;
             }
             const key = labelMatch[1].trim();
             const afterColon = line.slice(labelMatch[0].length);
             if (!key || /^\d{1,2}$/.test(key)) {
-              return false;
+              return noMatch;
             }
-            if (
-              /(?:^|[\sT])\d{1,2}$/i.test(key) &&
-              /^\d{2}(?::\d{2})?(?:\.\d+)?(?:z|am|pm)?\b/i.test(afterColon)
-            ) {
-              return false;
+            const isTimestampAfter = /^[0-5]\d(?::[0-5]\d)?(?:\.\d+)?(?:z|am|pm)?\b/i.test(
+              afterColon,
+            );
+            const isTimestampKey =
+              /^(?:[01]?\d|2[0-3])$/.test(key) ||
+              /\b\d{4}[-/]\d{1,2}[-/]\d{1,2}[ T](?:[01]?\d|2[0-3])$/i.test(key) ||
+              /\b(?:jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)[a-z]*\.?\s+\d{1,2}(?:,?\s+\d{4})?\s+(?:[01]?\d|2[0-3])$/i.test(
+                key,
+              ) ||
+              /\b\d{1,2}\s+(?:jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)[a-z]*\.?(?:,?\s+\d{4})?\s+(?:[01]?\d|2[0-3])$/i.test(
+                key,
+              );
+            if (isTimestampAfter && isTimestampKey) {
+              return noMatch;
             }
-            if (
-              /^\d{1,5}(?=\s|$|[/?#.,;)\]])/.test(afterColon) &&
-              (/^(?:\d{1,3}\.){3}\d{1,3}$/.test(key) ||
-                /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)+$/i.test(key) ||
-                /^localhost$/i.test(key))
-            ) {
-              return false;
-            }
-            if (/^\p{Ll}/u.test(key) && /\s/.test(key)) {
-              return false;
-            }
-            return true;
+            const portMatch = /^([1-9]\d{0,4})(?=\s|$|[/?#.,;)\]])/.exec(afterColon);
+            const isValidPort =
+              portMatch !== null &&
+              Number(portMatch[1]) >= 1 &&
+              Number(portMatch[1]) <= 65535;
+            const isHostKey =
+              /^(?:\d{1,3}\.){3}\d{1,3}$/.test(key) ||
+              /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)+$/i.test(key) ||
+              /^localhost$/i.test(key);
+            const isPortCandidate = isValidPort && isHostKey;
+            const isMultiWordLower = /^\p{Ll}/u.test(key) && /\s/.test(key);
+            return {
+              matched: true,
+              isMultiWordLower,
+              isPortCandidate,
+              endsUnfinished: checkEndsUnfinished(afterColon),
+            };
           };
           const curLineStart = normalized.lastIndexOf('\n', Math.max(0, start - 1)) + 1;
           const curLine = normalized.slice(curLineStart).split(/\r?\n/, 1)[0] ?? '';
-          isStructuredLabelLine = isStructuredLabelPrefix(curLine);
+          const curLabel = parseLabelLine(curLine);
+          if (curLabel.matched) {
+            if (!curLabel.isMultiWordLower && !curLabel.isPortCandidate) {
+              isStructuredLabelLine = true;
+            } else {
+              const prevTok = tokens[tokens.length - 1]!;
+              const prevLineStart = normalized.lastIndexOf('\n', Math.max(0, prevTok.start - 1)) + 1;
+              const prevLine = normalized.slice(prevLineStart).split(/\r?\n/, 1)[0] ?? '';
+              const prevLabel = parseLabelLine(prevLine);
+              isStructuredLabelLine =
+                prevLabel.matched && !prevLabel.isPortCandidate && !prevLabel.endsUnfinished;
+            }
+          }
         }
         const isLineBreakBoundary =
           /\r?\n/.test(between) &&
@@ -2011,7 +2020,10 @@ Rules:
       after &&
         after.sentenceIdx === last.sentenceIdx &&
         (COMPARISON_OPERATOR_TOKENS.has(after.value) ||
-          COMPARISON_OPERATOR_TOKENS.has(last.value)),
+          COMPARISON_OPERATOR_TOKENS.has(last.value) ||
+          LEFT_ASSIGNMENT_ARROW_TOKENS.has(after.value) ||
+          TRAILING_ARROW_TOKENS.has(last.value) ||
+          /^-+>$/.test(last.value)),
     );
   }
 
@@ -2368,27 +2380,6 @@ Rules:
         if (/^\.\d/.test(after)) continue;
         if (digits.length <= 3 && /^(?:,\d{3})+(?!,?\d)/.test(after)) continue;
         const num = Number(digits);
-        if (
-          /^\s*(?:%|percent\b|million\b|billion\b|thousand\b|hundred\b|k\b|m\b|people\b|users\b|customers\b|citizens\b|subscribers\b|residents\b|victims\b|provinces?\b|regions?\b|districts?\b|countries\b|nations?\b|states\b|cities\b|homes\b|sites\b|companies\b|firms\b|banks\b|workers\b|troops\b|soldiers\b|ships\b|planes\b|vessels\b|protesters\b|officials\b|dead\b|died\b|killed\b|injured\b|arrested\b|cables?\b|operators?\b|links?\b|fibers?\b|lines?\b|towers?\b|servers?\b|nodes?\b|routers?\b|carriers?\b|providers?\b|isps?\b|stations?\b|plants?\b|ports?\b|airports?\b|hospitals?\b|schools?\b|bridges?\b|roads?\b|buildings?\b|bases?\b|drones?\b|missiles?\b|rockets?\b|tanks?\b|boats?\b|satellites?\b|hours\b|days\b|weeks\b|months\b|years\b|minutes\b|seconds\b|points\b|shares\b|tons\b|miles\b|km\b|gb\b|tb\b|mb\b)/i.test(
-            after,
-          )
-        ) {
-          continue;
-        }
-        if (
-          num >= 1900 &&
-          num <= 2100 &&
-          /^\s*(?:ends?|begins?|starts?|approaches?|nears?|closes?|draws?|comes?|wraps?|opens?|looms?|rolls?|hits?|marks?|saw|sees?|brought|brings?|data\b|elections?\b|budget\b|season\b|report\b)/i.test(
-            after,
-          )
-        ) {
-          continue;
-        }
-        const isProseFollowing =
-          /^\s+[a-z]{2,}\b/i.test(after) &&
-          !/^\s+(?:outages?|routing|routes?|bgp|rpki|prefix(?:es)?|peering|peers?|transit|network|isp|hijack(?:ed|ing|s)?|leak(?:ed|ing|s)?|down|offline|online|degraded|disrupted|unreachable|telemetry|report|data|overview|status|info|lookup|health|alerts?|originat(?:es?|ed|ing)|announc(?:es?|ed|ing)|unannounced|advertis(?:es?|ed|ing)|withdr(?:ew|awn|aw(?:s|ing)?)|drop(?:s|ped|ping)?|lost|blocked|filtered|went|goes|became|remains?|is|was)\b/i.test(
-            after,
-          );
         let clauseStart = matchStart;
         while (clauseStart > 0 && !/[\n.!?;|\u2013\u2014]/.test(before[clauseStart - 1]!)) {
           clauseStart--;
@@ -2412,24 +2403,24 @@ Rules:
         const beforeDelimHead = beforeDelimMatch ? beforeDelimMatch[1]!.trim().toLowerCase() : '';
         const hasStructuredIdBeforeDelim =
           Boolean(beforeDelimHead) &&
-          (/\b(?:asn?\s*\d{1,10}(?:\s+(?:prefixes?|routes?))?|(?:\d{1,3}\.){3}\d{1,3})\s*$/i.test(
+          (/\b(?:asn?\s*\d{1,10}(?:\s*\([^()]{1,40}\)|\s+[a-z0-9][a-z0-9.&-]{0,24}){0,2}|(?:\d{1,3}\.){3}\d{1,3})\s*$/i.test(
             beforeDelimHead,
           ) ||
             knownProviders.some((kp) => kp && beforeDelimHead.endsWith(kp.toLowerCase())) ||
             RESERVED_PROVIDER_PHRASES.some((rp) => beforeDelimHead.endsWith(rp)));
-        const priorAsnIdx = before.search(/\basn?\s*\d{1,10}\b/i);
-        const hasPriorAsnInBefore =
-          priorAsnIdx !== -1 &&
-          [...ids].some((id) => /^as\d+$/.test(id)) &&
-          !/\b(?:goes|went|cut|offline|dark|down|loses|lost|hit|faces|reacts|withdrawn|vanish)\b/i.test(
-            before.slice(priorAsnIdx),
+        const hasNetOpsHeaderBefore =
+          /^\s*(?:(?:ripestat|ioda|cloudflare\s+radar|rdap|crt\.sh|bgp|rpki|asn?|internet|global|ris)\s*[:/\-\u2013\u2014]?\s*)*(?:bgp|routing|prefixes?|routes?|peering)\s*$/i.test(
+            localClauseBefore,
+          ) ||
+          /(?:^|[,;|&+\-\u2013\u2014:([/]\s*)bgp(?:\s+(?:routing|prefixes?|routes?|peering))?\s*$/i.test(
+            before,
           );
         const hasStrictAsnContextBefore =
           (assumeStructuredIdentifier && /^\s*$/.test(before)) ||
           hasStructuredIdBeforeDelim ||
-          hasPriorAsnInBefore ||
+          hasNetOpsHeaderBefore ||
           /[:([/]\s*$/.test(before) ||
-          /\b(?:bgp|rpki|asn|autonomous\s+system|routing|prefixes?|routes?|peering|lookup|origin|overview|upstream|downstream|provider|owner|holder|announced|unannounced)\s*$/i.test(
+          /\b(?:rpki|asn|autonomous\s+system|lookup|origin|overview|upstream|downstream|provider|owner|holder|announced|unannounced)\s*$/i.test(
             before,
           ) ||
           (hasProviderInClause && /\boutages?\s*$/i.test(before)) ||
@@ -2437,6 +2428,35 @@ Rules:
           RESERVED_PROVIDER_PHRASES.some((rp) => beforeTrimmed.endsWith(rp)) ||
           (hasClauseNetOpsCue &&
             /\b(?:for|on|of|from|by|via|at|to|in|with|about|regarding)\s*$/i.test(before));
+        if (
+          /^\s*(?:%|percent\b|million\b|billion\b|thousand\b|hundred\b|k\b|m\b|hours\b|days\b|weeks\b|months\b|years\b|minutes\b|seconds\b|tons\b|miles\b|km\b|gb\b|tb\b|mb\b)/i.test(
+            after,
+          )
+        ) {
+          continue;
+        }
+        if (
+          !hasStrictAsnContextBefore &&
+          /^\s*(?:people\b|users\b|customers\b|citizens\b|subscribers\b|residents\b|victims\b|provinces?\b|regions?\b|districts?\b|countries\b|nations?\b|states\b|cities\b|homes\b|sites\b|companies\b|firms\b|banks\b|workers\b|troops\b|soldiers\b|ships\b|planes\b|vessels\b|protesters\b|officials\b|dead\b|died\b|killed\b|injured\b|arrested\b|cables?\b|operators?\b|links?\b|fibers?\b|lines?\b|towers?\b|servers?\b|nodes?\b|routers?\b|networks?\b|carriers?\b|providers?\b|isps?\b|stations?\b|plants?\b|ports?\b|airports?\b|hospitals?\b|schools?\b|bridges?\b|roads?\b|buildings?\b|bases?\b|drones?\b|missiles?\b|rockets?\b|tanks?\b|boats?\b|satellites?\b|points\b|shares\b)/i.test(
+            after,
+          )
+        ) {
+          continue;
+        }
+        if (
+          num >= 1900 &&
+          num <= 2100 &&
+          /^\s*(?:ends?|begins?|starts?|approaches?|nears?|closes?|draws?|comes?|wraps?|opens?|looms?|rolls?|hits?|marks?|saw|sees?|brought|brings?|data\b|elections?\b|budget\b|season\b|report\b)/i.test(
+            after,
+          )
+        ) {
+          continue;
+        }
+        const isProseFollowing =
+          /^\s+[a-z]{2,}\b/i.test(after) &&
+          !/^\s+(?:outages?|routing|routes?|bgp|rpki|prefix(?:es)?|peering|peers?|transit|network|isp|hijack(?:ed|ing|s)?|leak(?:ed|ing|s)?|down|offline|online|degraded|disrupted|unreachable|telemetry|report|data|overview|status|info|lookup|health|alerts?|originat(?:es?|ed|ing)|announc(?:es?|ed|ing)|unannounced|advertis(?:es?|ed|ing)|withdr(?:ew|awn|aw(?:s|ing)?)|drop(?:s|ped|ping)?|lost|blocked|filtered|went|goes|became|remains?|is|was)\b/i.test(
+            after,
+          );
         if (
           !/^AS\s/.test(fullTok) &&
           /^\s*(?:prefixes?|routes?)\b/i.test(after) &&
@@ -2580,14 +2600,6 @@ Rules:
     );
   }
 
-  private isKnownPublicTld(asciiLastLabel: string): boolean {
-    return (
-      KNOWN_PUBLIC_TLDS.has(asciiLastLabel) ||
-      (/^[a-z]{2}$/.test(asciiLastLabel) &&
-        Boolean(resolveCountryIso2(asciiLastLabel, { allowTwoLetterCode: true })))
-    );
-  }
-
   private canonicalizeDomainCandidate(raw: string): string | null {
     const strippedTrailingStop = raw.trim().replace(/[.\u3002\uff0e\uff61]$/, '');
     const usesIdeographicStop = /[\u3002\uff61]/.test(strippedTrailingStop);
@@ -2607,13 +2619,19 @@ Rules:
     if (!host || !host.includes('.') || /^(?:\d{1,3}\.){3}\d{1,3}$/.test(host)) return null;
     const lastLabel = host.slice(host.lastIndexOf('.') + 1);
     if (!/^(?:xn--[a-z0-9-]{2,}|[a-z]{2,24})$/.test(lastLabel)) return null;
-    if (usesIdeographicStop && !this.isKnownPublicTld(lastLabel)) return null;
+    if (
+      usesIdeographicStop &&
+      !/^[a-z]{2,24}$/.test(lastLabel) &&
+      !KNOWN_IDN_TLDS.has(lastLabel)
+    ) {
+      return null;
+    }
     const labels = trimmed.split('.');
     if (
       labels.length === 2 &&
       /^\p{Lu}$/u.test(labels[0]!) &&
       /^\p{Lu}\p{Ll}+$/u.test(labels[1]!) &&
-      !this.isKnownPublicTld(lastLabel)
+      !ONE_LETTER_DOMAIN_OVERRIDE_TLDS.has(lastLabel)
     ) {
       return null;
     }
