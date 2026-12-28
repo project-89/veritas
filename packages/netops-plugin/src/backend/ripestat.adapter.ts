@@ -389,31 +389,24 @@ export function analyzeCountryRoutingHealth(
       sampleStepMs = explicitResMs;
     } else {
       const rawDurs: number[] = [];
-      const interSpanGaps: number[] = [];
+      const interGapInfos: Array<{ gap: number; prevDur: number; currDur: number }> = [];
       let minObservedGap = Number.POSITIVE_INFINITY;
       for (let i = 0; i < chrono.length; i++) {
         const rawDur = chrono[i]!.rawEndMs - chrono[i]!.rawStartMs;
         if (rawDur > 0) rawDurs.push(rawDur);
         if (i > 0) {
           const interGap = chrono[i]!.rawStartMs - chrono[i - 1]!.rawEndMs;
-          if (interGap > 0) interSpanGaps.push(interGap);
+          if (interGap > 0) {
+            interGapInfos.push({
+              gap: interGap,
+              prevDur: chrono[i - 1]!.rawEndMs - chrono[i - 1]!.rawStartMs,
+              currDur: rawDur,
+            });
+          }
           const obsGap = chrono[i]!.observedMs - chrono[i - 1]!.observedMs;
           if (obsGap > 0 && obsGap < minObservedGap) minObservedGap = obsGap;
         }
       }
-      const isTinyBoundaryOffsetSeries =
-        rawDurs.length > 0 &&
-        rawDurs.every((d) => d >= 30 * 60_000) &&
-        (interSpanGaps.some((g) => g >= 30 * 60_000) ||
-          (interSpanGaps.length === 1 && rawDurs.length >= 2));
-      const significantInterGaps = isTinyBoundaryOffsetSeries
-        ? interSpanGaps.filter((g) => g > 2 * 60_000)
-        : interSpanGaps;
-      const sortedInterGaps = [...significantInterGaps].sort((a, b) => a - b);
-      const medianInterGap =
-        sortedInterGaps.length > 0
-          ? sortedInterGaps[Math.floor((sortedInterGaps.length - 1) / 2)]!
-          : null;
       const gcdMinutes = (arr: number[]): number | null => {
         if (arr.length === 0 || !arr.every((d) => d % 60_000 === 0)) return null;
         const gcd = (a: number, b: number): number => {
@@ -432,6 +425,107 @@ export function analyzeCountryRoutingHealth(
         }
         return stepMinutes * 60_000;
       };
+      const coarseGaps = interGapInfos.filter((x) => x.gap >= 30 * 60_000).map((x) => x.gap);
+      const smallGapInfos = interGapInfos.filter((x) => x.gap < 15 * 60_000);
+      const tinyGapInfos = interGapInfos.filter((x) => x.gap <= 2 * 60_000);
+      const allRawDursAtLeast30m = rawDurs.length > 0 && rawDurs.every((d) => d >= 30 * 60_000);
+      const hasCoarseRawDur =
+        rawDurs.some((d) => d >= 30 * 60_000) && rawDurs.every((d) => d >= 15 * 60_000);
+      const rawDurGcd = gcdMinutes(rawDurs);
+      const coarseGridCandidates = new Set<number>(coarseGaps);
+      const coarseGapsGcd = gcdMinutes(coarseGaps);
+      if (coarseGapsGcd !== null && coarseGapsGcd >= 30 * 60_000) {
+        coarseGridCandidates.add(coarseGapsGcd);
+      }
+      if (
+        coarseGaps.some(
+          (g) => g >= 50 * 60_000 && Math.abs(g - Math.round(g / 3_600_000) * 3_600_000) <= 10 * 60_000,
+        )
+      ) {
+        coarseGridCandidates.add(3_600_000);
+      }
+      const landsOnCoarseGrid = (info: { gap: number; prevDur: number; currDur: number }): boolean => {
+        for (const step of coarseGridCandidates) {
+          if (info.gap > step / 4) continue;
+          if (info.prevDur > 0 && (info.prevDur + info.gap) % step === 0 && info.prevDur % step !== 0) {
+            return true;
+          }
+          if (info.currDur > 0 && (info.gap + info.currDur) % step === 0 && info.currDur % step !== 0) {
+            return true;
+          }
+        }
+        return false;
+      };
+      const nonGridSmallInfos = smallGapInfos.filter((s) => !landsOnCoarseGrid(s));
+      const isBoundaryOffsetGap = (info: { gap: number; prevDur: number; currDur: number }): boolean => {
+        if (info.gap >= 15 * 60_000) return false;
+        if (info.gap <= 2 * 60_000) {
+          if (!allRawDursAtLeast30m) return false;
+          if (coarseGaps.length > 0) {
+            return (
+              tinyGapInfos.length <= coarseGaps.length ||
+              tinyGapInfos.every((t) => t.prevDur >= 30 * 60_000 || t.currDur >= 30 * 60_000)
+            );
+          }
+          return tinyGapInfos.every((t) => t.prevDur >= 30 * 60_000 && t.currDur >= 30 * 60_000);
+        }
+        if (coarseGaps.length > 0 && rawDurs.some((d) => d >= 15 * 60_000)) {
+          if (landsOnCoarseGrid(info)) return true;
+          const sameNonGridSmallCount = nonGridSmallInfos.filter(
+            (s) => Math.abs(s.gap - info.gap) <= 60_000,
+          ).length;
+          if (
+            sameNonGridSmallCount === 1 &&
+            coarseGaps.some((cg) => info.gap <= cg / 4) &&
+            (hasCoarseRawDur || info.prevDur >= 30 * 60_000 || info.currDur >= 30 * 60_000)
+          ) {
+            return true;
+          }
+          if (
+            allRawDursAtLeast30m &&
+            rawDurGcd !== null &&
+            rawDurGcd >= 30 * 60_000 &&
+            coarseGaps.some((cg) => info.gap <= cg / 4 && cg % rawDurGcd === 0) &&
+            nonGridSmallInfos.every((s) => s.prevDur >= 30 * 60_000 && s.currDur >= 30 * 60_000)
+          ) {
+            return true;
+          }
+        }
+        if (coarseGaps.length === 0 && rawDurs.length >= 2 && allRawDursAtLeast30m) {
+          if (
+            info.gap % (5 * 60_000) !== 0 &&
+            rawDurGcd !== null &&
+            rawDurGcd >= 30 * 60_000 &&
+            info.gap <= rawDurGcd / 4 &&
+            smallGapInfos.every((s) => s.prevDur >= 30 * 60_000 && s.currDur >= 30 * 60_000)
+          ) {
+            return true;
+          }
+          if (smallGapInfos.length === 1 && (rawDurGcd === null || rawDurGcd < 30 * 60_000)) {
+            const tryMerge = (dur: number): boolean => {
+              if (dur <= 0) return false;
+              const idx = rawDurs.indexOf(dur);
+              if (idx === -1) return false;
+              const merged = rawDurs.map((d, k) => (k === idx ? d + info.gap : d));
+              const g = gcdMinutes(merged);
+              return g !== null && g >= 30 * 60_000 && info.gap <= g / 4;
+            };
+            if (tryMerge(info.prevDur) || tryMerge(info.currDur)) {
+              return true;
+            }
+          }
+        }
+        return false;
+      };
+      const significantInterGaps = interGapInfos
+        .filter((info) => !isBoundaryOffsetGap(info))
+        .map((info) => info.gap);
+      const droppedAnyOffsetGap = significantInterGaps.length < interGapInfos.length;
+      const sortedInterGaps = [...significantInterGaps].sort((a, b) => a - b);
+      const medianInterGap =
+        sortedInterGaps.length > 0
+          ? sortedInterGaps[Math.floor((sortedInterGaps.length - 1) / 2)]!
+          : null;
       const significantRawDurs =
         medianInterGap !== null &&
         medianInterGap >= 30 * 60_000 &&
@@ -473,7 +567,7 @@ export function analyzeCountryRoutingHealth(
           : null;
       const isTrustableGcd = (gcdMs: number | null): gcdMs is number => {
         if (gcdMs === null) return false;
-        if (medianInterGap === null) return gcdMs >= 60_000;
+        if (medianInterGap === null) return gcdMs >= (droppedAnyOffsetGap ? 15 * 60_000 : 60_000);
         if (gcdMs >= medianInterGap / 3) return true;
         if (!medianDividesSpans && gcdMs >= 15 * 60_000) return true;
         return false;

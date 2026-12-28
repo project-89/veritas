@@ -117,10 +117,37 @@ export function mapCloudflareOutages(
       continue;
     }
 
-    const firstAsnDetail = Array.isArray(item.asnsDetails) ? item.asnsDetails[0] : undefined;
-    const firstAsnRaw = firstAsnDetail?.asn ?? (Array.isArray(item.asns) ? item.asns[0] : undefined);
-    const asn = normalizeAsn(firstAsnRaw);
-    const asnLoc = resolveAsnLocation(firstAsnDetail);
+    const parsedAsns: Array<{
+      asn: string;
+      name?: string;
+      centroid: { code: string; name: string; lat: number; lng: number } | null;
+    }> = [];
+    const seenAsns = new Set<string>();
+    if (Array.isArray(item.asnsDetails)) {
+      for (const detail of item.asnsDetails) {
+        if (!detail || typeof detail !== 'object') continue;
+        const normalized = normalizeAsn(detail.asn);
+        if (!normalized || seenAsns.has(normalized)) continue;
+        seenAsns.add(normalized);
+        const loc = resolveAsnLocation(detail);
+        const locCentroid =
+          resolveCountryCentroid(loc.code) ??
+          resolveCountryCentroid(loc.name) ??
+          resolveCountryCentroid(WELL_KNOWN_ASN_COUNTRIES[normalized]);
+        const name =
+          typeof detail.name === 'string' && detail.name.trim() ? detail.name.trim() : undefined;
+        parsedAsns.push({ asn: normalized, name, centroid: locCentroid });
+      }
+    }
+    if (Array.isArray(item.asns)) {
+      for (const rawAsn of item.asns) {
+        const normalized = normalizeAsn(rawAsn);
+        if (!normalized || seenAsns.has(normalized)) continue;
+        seenAsns.add(normalized);
+        const locCentroid = resolveCountryCentroid(WELL_KNOWN_ASN_COUNTRIES[normalized]);
+        parsedAsns.push({ asn: normalized, centroid: locCentroid });
+      }
+    }
 
     const targets = new Map<string, { code: string; name: string; lat: number; lng: number }>();
 
@@ -145,12 +172,11 @@ export function mapCloudflareOutages(
     }
 
     if (targets.size === 0) {
-      const asnCentroid =
-        resolveCountryCentroid(asnLoc.code) ??
-        resolveCountryCentroid(asnLoc.name) ??
-        (asn ? resolveCountryCentroid(WELL_KNOWN_ASN_COUNTRIES[asn]) : null);
-      if (asnCentroid) {
-        targets.set(asnCentroid.code, asnCentroid);
+      for (const entry of parsedAsns) {
+        if (entry.centroid && !targets.has(entry.centroid.code)) {
+          targets.set(entry.centroid.code, entry.centroid);
+        }
+        if (targets.size >= MAX_OUTAGE_COUNTRIES) break;
       }
     }
 
@@ -164,19 +190,22 @@ export function mapCloudflareOutages(
       typeof outageObj?.outageCause === 'string' && outageObj.outageCause.trim()
         ? outageObj.outageCause.trim()
         : undefined;
-    const asnName =
-      typeof firstAsnDetail?.name === 'string' && firstAsnDetail.name.trim()
-        ? firstAsnDetail.name.trim()
-        : undefined;
     const rawId =
       typeof item.id === 'string' || typeof item.id === 'number' ? String(item.id).trim() : '';
     const parsedEndDate = item.endDate ? parseStrictIsoDate(item.endDate) : null;
     const multiCountry = targets.size > 1;
 
     for (const centroid of targets.values()) {
-      const baseId = rawId || `${centroid.code}-${asn ?? 'region'}-${observedAt}`;
+      const matchedAsn = parsedAsns.find((entry) => entry.centroid?.code === centroid.code);
+      const selectedAsn = matchedAsn ?? (multiCountry ? undefined : parsedAsns[0]);
+      const countryAsn = selectedAsn?.asn;
+      const countryAsnName = selectedAsn?.name;
+      const baseId = rawId || `${centroid.code}-${countryAsn ?? 'region'}-${observedAt}`;
       const id = multiCountry ? `cf-outage-${baseId}-${centroid.code}` : `cf-outage-${baseId}`;
-      const place = asn && asnName ? `${asnName} (AS${asn}, ${centroid.name})` : centroid.name;
+      const place =
+        countryAsn && countryAsnName
+          ? `${countryAsnName} (AS${countryAsn}, ${centroid.name})`
+          : centroid.name;
       const description =
         (typeof item.description === 'string' && item.description.trim()) ||
         `Cloudflare Radar reported a ${outageType} event affecting ${place}${cause ? ` (cause: ${cause})` : ''}.`;
@@ -204,7 +233,7 @@ export function mapCloudflareOutages(
           coordinates: { latitude: centroid.lat, longitude: centroid.lng },
           place,
           countryCode: centroid.code,
-          ...(asn ? { asn } : {}),
+          ...(countryAsn ? { asn: countryAsn } : {}),
           outageType,
           ...(cause ? { outageCause: cause } : {}),
           ...(parsedEndDate ? { endDate: parsedEndDate } : {}),

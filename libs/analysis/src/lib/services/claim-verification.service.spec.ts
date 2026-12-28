@@ -7663,6 +7663,155 @@ describe('ClaimVerificationService', () => {
         expect((await svc.verifySingleClaim(makeClaim({ claim: 'Case 46b reject quoted host initial' }))).status).toBe('unverified');
         expect(cap.calls).toBe(1);
       }
+
+      // Case 47 (R34 — nested/mixed Markdown emphasis & tilde signs, negated/decomposed inequalities & ≈/≉,
+      // all-caps ASN label rejects across source/URL/list positions, and plural-noun + predicate prose accepts).
+      for (const [idx, [snippet, cited]] of ([
+        ['**Traffic change:** - 5%', 'Traffic change: 5%'],
+        ['**Traffic change:**-5%', 'Traffic change: 5%'],
+        ['Traffic change: ***-5%***', 'Traffic change: 5%'],
+        ['Traffic change: **`-5%`**', 'Traffic change: 5%'],
+        ['Traffic change: **_-5%_**', 'Traffic change: 5%'],
+        ['Traffic change: **-5% in _Iran_**', 'Traffic change: 5% in Iran'],
+        ['Traffic change: **-5%\nin _Iran_**', 'Traffic change: 5% in Iran'],
+        ['Traffic change ~-5%', 'Traffic change ~5%'],
+        ['***-$5 million*** net', '$5 million net'],
+        ['Traffic change: ~~-5%~~', 'Traffic change: 5%'],
+        ['Latency ~~10~~-20 ms', '-20 ms'],
+        ['Traffic change \u226e-5%', 'Traffic change \u226e5%'],
+        ['Traffic change \u2270\u22125%', 'Traffic change \u22705%'],
+        ['Loss \uff1c\u0338 5%', 'Loss < 5%'],
+        ['Loss \u2267\u0338 5%', 'Loss >= 5%'],
+        ['Loss \u2249 5%', 'Loss \u2248 5%'],
+        ['Loss \u2249 5%', 'Loss'],
+        ['Loss \u2248\u0338 5%', 'Loss \u2248 5%'],
+        ['Loss \u2248 -5%', 'Loss \u2248 5%'],
+      ] as const).entries()) {
+        const svc = new ClaimVerificationService(makeConfigService('test-key'), undefined, undefined, [
+          makeSingleAdapter('Observer', snippet),
+        ]);
+        const cap: { calls?: number } = {};
+        installMockLlm(
+          svc,
+          {
+            status: 'verified',
+            confidence: 0.9,
+            supporting: [{ source: 'Observer', excerpt: cited, credibility: 'high' }],
+            contradicting: [],
+            reasoning: `Case 47a reject #${idx}`,
+            caveats: [],
+          },
+          cap,
+        );
+        expect((await svc.verifySingleClaim(makeClaim({ claim: `Case 47a reject #${idx}` }))).status).toBe('unverified');
+        expect(cap.calls).toBe(1);
+      }
+
+      for (const [idx, [snippet, cited]] of ([
+        ['**Traffic change:** - 5%', 'Traffic change: -5%'],
+        ['**Traffic change:**-5%', 'Traffic change: -5%'],
+        ['Traffic change: ***-5%***', 'Traffic change: -5%'],
+        ['Traffic change: **`-5%`**', 'Traffic change: -5%'],
+        ['Traffic change: **_-5%_**', 'Traffic change: -5%'],
+        ['Traffic change: **-5% in _Iran_**', 'Traffic change: -5% in Iran'],
+        ['Traffic change: **-5%\nin _Iran_**', 'Traffic change: -5% in Iran'],
+        ['Traffic change ~-5%', 'Traffic change ~-5%'],
+        ['***-$5 million*** net', '-$5 million net'],
+        ['Traffic change: ~~-5%~~', 'Traffic change: -5%'],
+        ['Latency ~~10~~-20 ms', '10-20 ms'],
+        ['Traffic change \u226e-5%', 'Traffic change \u226e-5%'],
+        ['Traffic change \u2270\u22125%', 'Traffic change \u2270-5%'],
+        ['Loss \uff1c\u0338 5%', 'Loss \u226e 5%'],
+        ['Loss \u2267\u0338 5%', 'Loss \u2271 5%'],
+        ['Loss \u2249 5%', 'Loss \u2249 5%'],
+        ['Loss \u2248\u0338 5%', 'Loss \u2249 5%'],
+        ['Loss \u2248 -5%', 'Loss \u2248 -5%'],
+      ] as const).entries()) {
+        const svc = new ClaimVerificationService(makeConfigService('test-key'), undefined, undefined, [
+          makeSingleAdapter('Observer', snippet),
+        ]);
+        installMockLlm(svc, {
+          status: 'verified',
+          confidence: 0.9,
+          supporting: [{ source: 'Observer', excerpt: cited, credibility: 'high' }],
+          contradicting: [],
+          reasoning: `Case 47a accept #${idx}`,
+          caveats: [],
+        });
+        expect((await svc.verifySingleClaim(makeClaim({ claim: `Case 47a accept #${idx}` }))).status).toBe('verified');
+      }
+
+      const allCapsWrongAsnRejects: Array<{ source: string; url?: string }> = [
+        { source: 'RIPEstat: AS13335', url: '[GOOGLE AS 15169 NETWORK OVERVIEW](https://stat.ripe.net/AS13335)' },
+        { source: 'RIPEstat: AS13335', url: '[ASN: AS 15169 CUSTOMERS](https://stat.ripe.net/AS13335)' },
+      ];
+      for (const label of [
+        'AS 15169 GOOGLE LLC',
+        'WHOIS AS 15169 GOOGLE LLC',
+        'GOOGLE AS 15169 NETWORK',
+        'GOOGLE LLC AS 15169 PREFIXES',
+      ]) {
+        allCapsWrongAsnRejects.push(
+          { source: 'RIPEstat: AS13335', url: `[${label}](https://stat.ripe.net/AS13335)` },
+          { source: label },
+          { source: `RIPESTAT: AS13335; ${label}` },
+        );
+      }
+      for (const [idx, citation] of allCapsWrongAsnRejects.entries()) {
+        const svc = new ClaimVerificationService(makeConfigService('test-key'), undefined, undefined, [
+          makeSingleAdapter('RIPEstat: AS13335', '300 visible originating prefixes in RIPE RIS', 'https://stat.ripe.net/AS13335'),
+        ]);
+        const cap: { calls?: number } = {};
+        installMockLlm(
+          svc,
+          {
+            status: 'verified',
+            confidence: 0.9,
+            supporting: [
+              {
+                source: citation.source,
+                ...(citation.url ? { url: citation.url } : {}),
+                excerpt: '300 visible originating prefixes in RIPE RIS',
+                credibility: 'high',
+              },
+            ],
+            contradicting: [],
+            reasoning: `Case 47b reject all-caps ASN #${idx}`,
+            caveats: [],
+          },
+          cap,
+        );
+        expect((await svc.verifySingleClaim(makeClaim({ claim: `Case 47b reject all-caps ASN #${idx}` }))).status).toBe('unverified');
+        expect(cap.calls).toBe(1);
+      }
+
+      for (const [idx, [snippet, label]] of ([
+        ['Global outage coverage report.', 'INTERNET OUTAGE AS 40 COUNTRIES GO DARK'],
+        ['Global outage coverage report for AS13335.', 'AS13335 TRAFFIC COLLAPSES, AS 40 NETWORKS GO DARK'],
+        ['Global outage coverage report for AS13335.', 'AS13335 traffic collapses, as 40 networks go dark'],
+        ['Global outage coverage report for AS13335.', 'AS13335 BGP leak, as 20 providers affected'],
+        ['Global outage coverage report for AS13335.', 'AS13335 traffic plunges, as 3 cables cut'],
+      ] as const).entries()) {
+        const svc = new ClaimVerificationService(makeConfigService('test-key'), undefined, undefined, [
+          makeSingleAdapter('GDELT: reuters.com', snippet, 'https://reuters.com/a'),
+        ]);
+        installMockLlm(svc, {
+          status: 'verified',
+          confidence: 0.9,
+          supporting: [
+            {
+              source: 'GDELT: reuters.com',
+              url: `[${label}](https://reuters.com/a)`,
+              excerpt: snippet,
+              credibility: 'high',
+            },
+          ],
+          contradicting: [],
+          reasoning: `Case 47b accept prose control #${idx}`,
+          caveats: [],
+        });
+        expect((await svc.verifySingleClaim(makeClaim({ claim: `Case 47b accept prose control #${idx}` }))).status).toBe('verified');
+      }
     });
   });
 });

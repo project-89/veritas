@@ -2190,6 +2190,61 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
       expect(anomalies[0]?.metadata['countryCode']).toBe('AE');
       expect(anomalies[0]?.metadata['asn']).toBe('5384');
       expect(validateTelemetryProvenance(anomalies[0]?.metadata['provenance']).ok).toBe(true);
+
+      // Round 34: multi-country outages attribute ASNs per matching country rather than copying the first ASN (Codex P2-7).
+      const multiPerCountry = mapCloudflareOutages(
+        [
+          {
+            id: 'multi-asn-match',
+            startDate: '2026-01-01T00:00:00.000Z',
+            locations: ['US', 'DE'],
+            asnsDetails: [
+              { asn: 13335, name: 'Cloudflare', location: { code: 'US' } },
+              { asn: 3320, name: 'DTAG', location: { code: 'DE' } },
+            ],
+          },
+          {
+            id: 'multi-asn-partial',
+            startDate: '2026-01-01T00:00:00.000Z',
+            locations: ['US', 'DE'],
+            asnsDetails: [{ asn: 13335, name: 'Cloudflare', location: { code: 'US' } }],
+          },
+          {
+            id: 'multi-asn-unattributed',
+            startDate: '2026-01-01T00:00:00.000Z',
+            locations: ['US', 'DE'],
+            asnsDetails: [{ asn: 64512, name: 'Unlocated Net' }],
+          },
+          {
+            id: 'single-country-unlocated',
+            startDate: '2026-01-01T00:00:00.000Z',
+            locations: ['DE'],
+            asnsDetails: [{ asn: 3320, name: 'DTAG' }],
+          },
+        ],
+        '2026-01-01T00:10:00.000Z',
+      );
+      const matchUs = multiPerCountry.find((s) => s.id === 'cf-outage-multi-asn-match-US')!;
+      const matchDe = multiPerCountry.find((s) => s.id === 'cf-outage-multi-asn-match-DE')!;
+      expect(matchUs.metadata['asn']).toBe('13335');
+      expect(matchUs.metadata['place']).toContain('Cloudflare (AS13335');
+      expect(matchDe.metadata['asn']).toBe('3320');
+      expect(matchDe.metadata['place']).toContain('DTAG (AS3320');
+
+      const partialUs = multiPerCountry.find((s) => s.id === 'cf-outage-multi-asn-partial-US')!;
+      const partialDe = multiPerCountry.find((s) => s.id === 'cf-outage-multi-asn-partial-DE')!;
+      expect(partialUs.metadata['asn']).toBe('13335');
+      expect(partialDe.metadata['asn']).toBeUndefined();
+      expect(partialDe.metadata['place']).toBe('Germany');
+
+      const unattrUs = multiPerCountry.find((s) => s.id === 'cf-outage-multi-asn-unattributed-US')!;
+      const unattrDe = multiPerCountry.find((s) => s.id === 'cf-outage-multi-asn-unattributed-DE')!;
+      expect(unattrUs.metadata['asn']).toBeUndefined();
+      expect(unattrDe.metadata['asn']).toBeUndefined();
+
+      const singleDe = multiPerCountry.find((s) => s.id === 'cf-outage-single-country-unlocated')!;
+      expect(singleDe.metadata['asn']).toBe('3320');
+      expect(singleDe.metadata['place']).toContain('DTAG (AS3320');
     });
 
     it('sends bearer auth and redacts token in Logger warnings', async () => {
@@ -5433,6 +5488,77 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         expect(h10.prefixDropPct).toBe(0);
         expect(h10.isAnomaly).toBe(false);
       }
+
+      // Round 34: consecutive 1m boundary offsets (Codex P1-1) and 3-10m boundary offsets (Claude P2-2).
+      const consec1mBase = Date.parse('2026-01-01T00:00:00Z');
+      const consec1mStats = [
+        { v4_prefixes_ris: 1000, asns_ris: 100, timeline: [{ starttime: new Date(consec1mBase).toISOString(), endtime: new Date(consec1mBase + 60 * 60_000).toISOString() }] },
+        { v4_prefixes_ris: 900, asns_ris: 90, timeline: [{ starttime: new Date(consec1mBase + 61 * 60_000).toISOString(), endtime: new Date(consec1mBase + 121 * 60_000).toISOString() }] },
+        { v4_prefixes_ris: 100, asns_ris: 10, timeline: [{ starttime: new Date(consec1mBase + 122 * 60_000).toISOString(), endtime: new Date(consec1mBase + 302 * 60_000).toISOString() }] },
+      ];
+      const consec1mExp = ([
+        [0, 1000],
+        [60, 1000],
+        [61, 900],
+        [121, 900],
+        [122, 100],
+        [182, 100],
+        [242, 100],
+        [302, 100],
+      ] as const).map(([m, v4]) => ({
+        v4_prefixes_ris: v4,
+        asns_ris: Math.round(v4 / 10),
+        timeline: [{ starttime: new Date(consec1mBase + m * 60_000).toISOString(), endtime: new Date(consec1mBase + m * 60_000).toISOString() }],
+      }));
+      for (const [arr, opts] of [
+        [consec1mStats, {}],
+        [consec1mStats, { resolution: '1h' }],
+        [consec1mExp, { resolution: '1h' }],
+      ] as const) {
+        const ch = analyzeCountryRoutingHealth('IR', arr, opts)!;
+        expect(ch.baselineV4Prefixes).toBe(900);
+        expect(ch.prefixDropPct).toBe(88.9);
+        expect(ch.isAnomaly).toBe(true);
+      }
+
+      for (const endMin of [117, 115, 110] as const) {
+        const offsetStats = [
+          { v4_prefixes_ris: 500, asns_ris: 50, timeline: [{ starttime: new Date(consec1mBase).toISOString(), endtime: new Date(consec1mBase + endMin * 60_000).toISOString() }] },
+          { v4_prefixes_ris: 1000, asns_ris: 100, timeline: [{ starttime: new Date(consec1mBase + 120 * 60_000).toISOString(), endtime: new Date(consec1mBase + 180 * 60_000).toISOString() }] },
+          { v4_prefixes_ris: 500, asns_ris: 50, timeline: [{ starttime: new Date(consec1mBase + 240 * 60_000).toISOString(), endtime: new Date(consec1mBase + 240 * 60_000).toISOString() }] },
+        ];
+        const inferred = analyzeCountryRoutingHealth('IR', offsetStats, {})!;
+        const explicit = analyzeCountryRoutingHealth('IR', offsetStats, { resolution: '60m' })!;
+        expect(inferred.baselineV4Prefixes).toBe(750);
+        expect(inferred.isAnomaly).toBe(true);
+        expect(inferred.baselineV4Prefixes).toBe(explicit.baselineV4Prefixes);
+        expect(inferred.prefixDropPct).toBe(explicit.prefixDropPct);
+        expect(inferred.isAnomaly).toBe(explicit.isAnomaly);
+      }
+
+      const offset8hStats = [
+        { v4_prefixes_ris: 1000, asns_ris: 100, timeline: [{ starttime: new Date(consec1mBase).toISOString(), endtime: new Date(consec1mBase + 470 * 60_000).toISOString() }] },
+        { v4_prefixes_ris: 500, asns_ris: 50, timeline: [{ starttime: new Date(consec1mBase + 480 * 60_000).toISOString(), endtime: new Date(consec1mBase + 960 * 60_000).toISOString() }] },
+        { v4_prefixes_ris: 100, asns_ris: 10, timeline: [{ starttime: new Date(consec1mBase + 1440 * 60_000).toISOString(), endtime: new Date(consec1mBase + 1440 * 60_000).toISOString() }] },
+      ];
+      const inf8h = analyzeCountryRoutingHealth('IR', offset8hStats, {})!;
+      const exp8h = analyzeCountryRoutingHealth('IR', offset8hStats, { resolution: '8h' })!;
+      expect(inf8h.baselineV4Prefixes).toBe(exp8h.baselineV4Prefixes);
+      expect(inf8h.prefixDropPct).toBe(exp8h.prefixDropPct);
+      expect(inf8h.isAnomaly).toBe(exp8h.isAnomaly);
+
+      const shifted5mStats = [
+        { v4_prefixes_ris: 1000, asns_ris: 100, timeline: [{ starttime: new Date(consec1mBase).toISOString(), endtime: new Date(consec1mBase + 60 * 60_000).toISOString() }] },
+        { v4_prefixes_ris: 900, asns_ris: 90, timeline: [{ starttime: new Date(consec1mBase + 65 * 60_000).toISOString(), endtime: new Date(consec1mBase + 125 * 60_000).toISOString() }] },
+        { v4_prefixes_ris: 100, asns_ris: 10, timeline: [{ starttime: new Date(consec1mBase + 185 * 60_000).toISOString(), endtime: new Date(consec1mBase + 185 * 60_000).toISOString() }] },
+      ];
+      const infShifted = analyzeCountryRoutingHealth('IR', shifted5mStats, {})!;
+      const expShifted = analyzeCountryRoutingHealth('IR', shifted5mStats, { resolution: '1h' })!;
+      expect(infShifted.baselineV4Prefixes).toBe(950);
+      expect(infShifted.isAnomaly).toBe(true);
+      expect(infShifted.baselineV4Prefixes).toBe(expShifted.baselineV4Prefixes);
+      expect(infShifted.prefixDropPct).toBe(expShifted.prefixDropPct);
+      expect(infShifted.isAnomaly).toBe(expShifted.isAnomaly);
     });
   });
 });

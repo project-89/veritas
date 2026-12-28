@@ -283,7 +283,7 @@ const KNOWN_PROVIDER_DOMAINS: ReadonlyArray<{ match: RegExp; domains: ReadonlyAr
 ];
 
 const GROUNDING_TOKEN_RE =
-  /<->|-+>|=>|<-(?!\p{Sc}?(?:\p{Nd}|\.\p{Nd}))|[\u2190-\u2194\u21d0-\u21d4\u27f5-\u27fa]|!=|<=|>=|<>|\u2260|\u2264|\u2265|[\u226e-\u2271]|<|>|=|\d{4}-\d{2}-\d{2}(?:t\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:z|[+-]\d{2}:?\d{2})?)?|0x[0-9a-f]+|(?:(?:[0-9a-f]{1,4}:){2,}(?:[0-9a-f:.]*[0-9a-f]|:)?|[0-9a-f]{1,4}::(?:[0-9a-f:.]*[0-9a-f])?|::(?:[0-9a-f:.]*[0-9a-f])?)(?:\/\d{1,3})?|(?:\d{1,3}\.){3}\d{1,3}(?:\/\d{1,2})?|(?:(?<=^|[\s([,:";=<>!/'{^\u2013\u2014\u201c\u201d\u2190-\u2194\u21d0-\u21d4\u27f5-\u27fa\uff08\uff0c\uff1a\uff1b\uff01\uff0f\uff3b\u3001\u300c\u300e\u3010])[-+])?(?:(?:[a-z]{1,3})?\p{Sc})?(?:\p{Nd}+(?:,\p{Nd}{3})*(?:\.\p{Nd}+)?|\.\p{Nd}+)(?:(?:e|\^)[+-]?\p{Nd}+|x10\^[+-]?\p{Nd}+)?(?:%|[\p{L}]+)?|[%\p{Sc}]|[\p{L}][\p{L}\p{N}\p{M}]*(?:['./-][\p{L}\p{N}\p{M}]+)*/giu;
+  /<->|-+>|=>|<-(?!\p{Sc}?(?:\p{Nd}|\.\p{Nd}))|[\u2190-\u2194\u21d0-\u21d4\u27f5-\u27fa]|!=|<=|>=|<>|\u2260|\u2264|\u2265|[\u2248\u2249\u226e-\u2271]|<|>|=|\d{4}-\d{2}-\d{2}(?:t\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:z|[+-]\d{2}:?\d{2})?)?|0x[0-9a-f]+|(?:(?:[0-9a-f]{1,4}:){2,}(?:[0-9a-f:.]*[0-9a-f]|:)?|[0-9a-f]{1,4}::(?:[0-9a-f:.]*[0-9a-f])?|::(?:[0-9a-f:.]*[0-9a-f])?)(?:\/\d{1,3})?|(?:\d{1,3}\.){3}\d{1,3}(?:\/\d{1,2})?|(?:(?<=^|[\s([,:";=<>!/'{^~\u2013\u2014\u201c\u201d\u2190-\u2194\u21d0-\u21d4\u27f5-\u27fa\u2248\u2249\u226e-\u2271\uff08\uff0c\uff1a\uff1b\uff01\uff0f\uff3b\u3001\u300c\u300e\u3010])[-+])?(?:(?:[a-z]{1,3})?\p{Sc})?(?:\p{Nd}+(?:,\p{Nd}{3})*(?:\.\p{Nd}+)?|\.\p{Nd}+)(?:(?:e|\^)[+-]?\p{Nd}+|x10\^[+-]?\p{Nd}+)?(?:%|[\p{L}]+)?|[%\p{Sc}]|[\p{L}][\p{L}\p{N}\p{M}]*(?:['./-][\p{L}\p{N}\p{M}]+)*/giu;
 
 const COMPARISON_OPERATOR_TOKENS = new Set([
   '=',
@@ -293,10 +293,426 @@ const COMPARISON_OPERATOR_TOKENS = new Set([
   '<=',
   '>=',
   '<>',
+  '\u2248',
+  '\u2249',
   '\u226e',
   '\u226f',
   '\u2270',
   '\u2271',
+]);
+
+const ASN_STATIC_LABEL_NOUNS = new Set([
+  'overview',
+  'summary',
+  'report',
+  'reports',
+  'data',
+  'stats',
+  'statistics',
+  'info',
+  'status',
+  'health',
+  'lookup',
+  'list',
+  'lists',
+  'table',
+  'map',
+  'graph',
+  'chart',
+  'telemetry',
+  'analysis',
+  'details',
+  'metrics',
+  'count',
+  'counts',
+  'history',
+  'log',
+  'logs',
+  'feed',
+  'records',
+  'alert',
+  'alerts',
+  'monitor',
+  'monitoring',
+  'routing',
+  'peering',
+  'originating',
+  'bgp',
+  'rpki',
+  'ris',
+  'whois',
+  'rdap',
+  'llc',
+  'inc',
+  'corp',
+  'ltd',
+  'gmbh',
+  'plc',
+  'sa',
+  'bv',
+  'ag',
+  'and',
+  'or',
+  'vs',
+  'versus',
+  'for',
+  'with',
+  'from',
+  'via',
+  'by',
+  'of',
+  'in',
+  'on',
+  'at',
+  'to',
+]);
+
+const ASN_CLAUSE_PREDICATE_WORDS = new Set([
+  'are',
+  'were',
+  'have',
+  'had',
+  'will',
+  'would',
+  'can',
+  'could',
+  'may',
+  'might',
+  'must',
+  'shall',
+  'should',
+  'do',
+  'did',
+  'get',
+  'got',
+  'go',
+  'goes',
+  'went',
+  'gone',
+  'fall',
+  'fell',
+  'fallen',
+  'drop',
+  'drops',
+  'plunge',
+  'plunges',
+  'crash',
+  'crashes',
+  'fail',
+  'fails',
+  'vanish',
+  'vanishes',
+  'disappear',
+  'disappears',
+  'leave',
+  'leaves',
+  'left',
+  'lose',
+  'loses',
+  'lost',
+  'cut',
+  'hit',
+  'struck',
+  'shut',
+  'down',
+  'offline',
+  'dark',
+  'out',
+  'silent',
+  'remain',
+  'remains',
+  'stay',
+  'stays',
+  'become',
+  'becomes',
+  'became',
+  'seem',
+  'seems',
+  'appear',
+  'appears',
+  'continue',
+  'continues',
+  'begin',
+  'began',
+  'start',
+  'starts',
+  'stop',
+  'stops',
+  'keep',
+  'kept',
+  'face',
+  'faces',
+  'see',
+  'saw',
+  'suffer',
+  'suffers',
+  'experience',
+  'experiences',
+  'recover',
+  'recovers',
+  'restore',
+  'restores',
+  'return',
+  'returns',
+  'surge',
+  'surges',
+  'spike',
+  'spikes',
+  'rise',
+  'rises',
+  'rose',
+  'soar',
+  'soars',
+  'shrink',
+  'shrinks',
+  'shrank',
+  'grow',
+  'grew',
+  'sink',
+  'sank',
+  'sunk',
+  'halt',
+  'halts',
+  'stall',
+  'stalls',
+  'freeze',
+  'freezes',
+  'froze',
+  'expire',
+  'expires',
+  'die',
+  'dies',
+  'dead',
+  'burn',
+  'burns',
+  'flood',
+  'floods',
+  'collapse',
+  'collapses',
+  'tumble',
+  'tumbles',
+  'slump',
+  'slumps',
+  'struggle',
+  'struggles',
+  'rebound',
+  'rebounds',
+  'switch',
+  'switches',
+  'reroute',
+  'reroutes',
+  'disconnect',
+  'disconnects',
+  'isolate',
+  'isolates',
+  'block',
+  'blocks',
+  'filter',
+  'filters',
+  'throttle',
+  'throttles',
+  'disrupt',
+  'disrupts',
+  'degrade',
+  'degrades',
+  'affect',
+  'affects',
+  'impact',
+  'impacts',
+  'withdraw',
+  'withdraws',
+  'withdrew',
+  'retract',
+  'retracts',
+  'hijack',
+  'hijacks',
+  'leak',
+  'leaks',
+  'close',
+  'closes',
+  'open',
+  'opens',
+  'vote',
+  'votes',
+  'protest',
+  'protests',
+  'rally',
+  'rallies',
+  'strike',
+  'strikes',
+  'warn',
+  'warns',
+  'fear',
+  'fears',
+  'claim',
+  'claims',
+  'say',
+  'says',
+  'said',
+  'tell',
+  'tells',
+  'told',
+  'seek',
+  'seeks',
+  'hold',
+  'holds',
+  'held',
+  'run',
+  'runs',
+  'ran',
+  'stand',
+  'stands',
+  'stood',
+  'wait',
+  'waits',
+  'turn',
+  'turns',
+  'move',
+  'moves',
+  'shift',
+  'shifts',
+  'push',
+  'pushes',
+  'pull',
+  'pulls',
+  'break',
+  'breaks',
+  'broke',
+  'broken',
+  'take',
+  'takes',
+  'took',
+  'taken',
+  'make',
+  'makes',
+  'made',
+  'give',
+  'gives',
+  'gave',
+  'given',
+  'come',
+  'comes',
+  'came',
+  'show',
+  'shows',
+  'shown',
+  'find',
+  'finds',
+  'found',
+  'set',
+  'put',
+  'let',
+  'pay',
+  'pays',
+  'paid',
+  'meet',
+  'meets',
+  'met',
+  'lead',
+  'leads',
+  'led',
+  'build',
+  'builds',
+  'built',
+  'send',
+  'sends',
+  'sent',
+  'spend',
+  'spends',
+  'spent',
+  'win',
+  'wins',
+  'won',
+  'bring',
+  'brings',
+  'brought',
+  'buy',
+  'buys',
+  'bought',
+  'catch',
+  'catches',
+  'caught',
+  'fight',
+  'fights',
+  'fought',
+  'teach',
+  'taught',
+  'think',
+  'thought',
+  'bear',
+  'bore',
+  'born',
+  'wear',
+  'wore',
+  'worn',
+  'tear',
+  'tore',
+  'torn',
+  'draw',
+  'drew',
+  'drawn',
+  'fly',
+  'flew',
+  'flown',
+  'know',
+  'knew',
+  'known',
+  'throw',
+  'threw',
+  'thrown',
+  'blow',
+  'blew',
+  'blown',
+  'choose',
+  'chose',
+  'chosen',
+  'speak',
+  'spoke',
+  'spoken',
+  'steal',
+  'stole',
+  'stolen',
+  'wake',
+  'woke',
+  'woken',
+  'drive',
+  'drove',
+  'driven',
+  'ride',
+  'rode',
+  'ridden',
+  'write',
+  'wrote',
+  'written',
+  'bite',
+  'bit',
+  'bitten',
+  'hide',
+  'hid',
+  'hidden',
+  'beat',
+  'beaten',
+  'eat',
+  'ate',
+  'eaten',
+  'shake',
+  'shook',
+  'shaken',
+  'drink',
+  'drank',
+  'drunk',
+  'ring',
+  'rang',
+  'rung',
+  'sing',
+  'sang',
+  'sung',
+  'spring',
+  'sprang',
+  'sprung',
+  'swim',
+  'swam',
+  'swum',
 ]);
 
 const LEFT_ASSIGNMENT_ARROW_TOKENS = new Set(['<-', '\u2190', '\u21d0', '\u27f5', '\u27f8']);
@@ -1687,6 +2103,138 @@ Rules:
     );
   }
 
+  /** Strictly O(n) Markdown emphasis/code-span stripper handling nested/mixed runs while keeping unpaired `~`. */
+  private stripMarkdownEmphasis(text: string): string {
+    const parts = text.split(/(\r?\n[ \t]*\r?\n)/);
+    const isWs = (ch: string): boolean => !ch || /\s/u.test(ch);
+    const isPunct = (ch: string): boolean => Boolean(ch) && /[\p{P}\p{S}]/u.test(ch);
+    const isDigit = (ch: string): boolean => Boolean(ch) && /\p{Nd}/u.test(ch);
+    const urlRe = /https?:\/\/[^\s<>()[\]"'`]+/iy;
+
+    const stripParagraph = (para: string): string => {
+      if (!/[*_~`]/.test(para)) return para;
+      const n = para.length;
+      const remove = new Uint8Array(n);
+      const btPositions = new Map<number, number[]>();
+      for (let i = 0; i < n; ) {
+        if (para[i] === '`') {
+          let j = i;
+          while (j < n && para[j] === '`') j++;
+          const len = j - i;
+          let arr = btPositions.get(len);
+          if (!arr) {
+            arr = [];
+            btPositions.set(len, arr);
+          }
+          arr.push(i);
+          i = j;
+        } else {
+          i++;
+        }
+      }
+      const btCursor = new Map<number, number>();
+      const stack: Array<{ ch: '*' | '_' | '~'; start: number; remaining: number }> = [];
+      const openerCount: Record<'*' | '_' | '~', number> = { '*': 0, _: 0, '~': 0 };
+
+      for (let i = 0; i < n; ) {
+        const ch = para[i]!;
+        if (ch === '`') {
+          let j = i;
+          while (j < n && para[j] === '`') j++;
+          const len = j - i;
+          const arr = btPositions.get(len);
+          let cur = btCursor.get(len) ?? 0;
+          while (arr && cur < arr.length && arr[cur]! <= i) cur++;
+          btCursor.set(len, cur);
+          if (arr && cur < arr.length) {
+            const closePos = arr[cur]!;
+            btCursor.set(len, cur + 1);
+            for (let k = i; k < j; k++) remove[k] = 1;
+            for (let k = closePos; k < closePos + len; k++) remove[k] = 1;
+            i = closePos + len;
+            continue;
+          }
+          i = j;
+          continue;
+        }
+        if ((ch === 'h' || ch === 'H') && (i === 0 || !/[a-z0-9]/i.test(para[i - 1]!))) {
+          urlRe.lastIndex = i;
+          const urlMatch = urlRe.exec(para);
+          if (urlMatch) {
+            i += urlMatch[0].length;
+            continue;
+          }
+        }
+        if (ch === '*' || ch === '_' || ch === '~') {
+          let j = i;
+          while (j < n && para[j] === ch) j++;
+          const len = j - i;
+          if (ch === '~' && len !== 2) {
+            i = j;
+            continue;
+          }
+          const before = i > 0 ? para[i - 1]! : '';
+          const after = j < n ? para[j]! : '';
+          if (ch === '*' && len === 1 && isDigit(before) && isDigit(after)) {
+            i = j;
+            continue;
+          }
+          const leftFlanking = !isWs(after) && (!isPunct(after) || isWs(before) || isPunct(before));
+          const rightFlanking =
+            !isWs(before) && (!isPunct(before) || isWs(after) || isPunct(after));
+          const canOpen =
+            ch === '_' ? leftFlanking && (!rightFlanking || isPunct(before)) : leftFlanking;
+          const canClose =
+            ch === '_' ? rightFlanking && (!leftFlanking || isPunct(after)) : rightFlanking;
+          let rem = len;
+          let closeStart = i;
+          if (canClose && openerCount[ch] > 0) {
+            while (rem > 0 && openerCount[ch] > 0) {
+              let matchIdx = -1;
+              for (let s = stack.length - 1; s >= 0; s--) {
+                if (stack[s]!.ch === ch && stack[s]!.remaining > 0) {
+                  matchIdx = s;
+                  break;
+                }
+              }
+              if (matchIdx === -1) break;
+              const opener = stack[matchIdx]!;
+              const use = ch === '~' ? 2 : opener.remaining >= 2 && rem >= 2 ? 2 : 1;
+              const openEnd = opener.start + opener.remaining;
+              for (let k = openEnd - use; k < openEnd; k++) remove[k] = 1;
+              for (let k = closeStart; k < closeStart + use; k++) remove[k] = 1;
+              opener.remaining -= use;
+              rem -= use;
+              closeStart += use;
+              for (let d = stack.length - 1; d > matchIdx; d--) {
+                openerCount[stack[d]!.ch]--;
+                stack.pop();
+              }
+              if (opener.remaining === 0) {
+                openerCount[ch]--;
+                stack.pop();
+              }
+            }
+          }
+          if (rem > 0 && canOpen && (ch !== '~' || rem === 2)) {
+            stack.push({ ch, start: closeStart, remaining: rem });
+            openerCount[ch]++;
+          }
+          i = j;
+          continue;
+        }
+        i++;
+      }
+      let out = '';
+      for (let i = 0; i < n; i++) {
+        if (!remove[i]) out += para[i]!;
+      }
+      return out;
+    };
+
+    return parts.map((p, idx) => (idx % 2 === 1 ? p : stripParagraph(p))).join('');
+  }
+
   private tokenizeForGrounding(text: string): {
     normalized: string;
     tokens: Array<{
@@ -1707,28 +2255,24 @@ Rules:
         .replace(/\u00b2/g, '2')
         .replace(/\u00b3/g, '3')
         .replace(/[\u2074-\u2079]/g, (ch) => String(ch.charCodeAt(0) - 0x2070));
-    const normalized = text
-      .normalize('NFC')
+    const preNormalized = text
       .replace(/<(https?:\/\/[^\s<>]+)>/gi, ' $1 ')
-      .replace(/\uff01[=\uff1d]/g, '!=')
-      .replace(/\uff1d\u0338/g, '!=')
-      .replace(/\u2260/g, '!=')
-      .replace(/\u2262/g, '!=')
-      .replace(/[\u2264\u2266\u2a7d]/g, '<=')
-      .replace(/[\u2265\u2267\u2a7e]/g, '>=')
       .replace(/\uff1c/g, '<')
       .replace(/\uff1e/g, '>')
       .replace(/\uff1d/g, '=')
+      .replace(/[\u2266\u2a7d]/g, '\u2264')
+      .replace(/[\u2267\u2a7e]/g, '\u2265')
+      .normalize('NFC');
+    const normalized = this.stripMarkdownEmphasis(preNormalized)
+      .replace(/\uff01=/g, '!=')
+      .replace(/[\u2260\u2262]/g, '!=')
+      .replace(/\u2264/g, '<=')
+      .replace(/\u2265/g, '>=')
       .replace(/\u2261/g, '=')
-      .replace(/\u2254/g, ':=')
-      .replace(/\u2255/g, ':=')
+      .replace(/[\u2254\u2255]/g, ':=')
       .replace(/[\u2212\uff0d\ufe63][\t\p{Zs}]*(?=(?:[a-z]{1,3})?\p{Sc}?[\t\p{Zs}]*(?:\p{Nd}|\.\p{Nd}))/giu, '-')
       .replace(/[\u2212\uff0d\ufe63]/g, '-')
       .replace(/[\u2013\u2011](?=(?:[a-z]{1,3})?\p{Sc}?[\t\p{Zs}]*(?:\p{Nd}|\.\p{Nd}))/giu, '-')
-      .replace(
-        /(?<=^|[\s([,:";=<>!/'{\u2013\u2014\u201c\u201d\u2190-\u2194\u21d0-\u21d4\u27f5-\u27fa\uff08\uff0c\uff1a\uff1b\uff01\uff0f\uff3b\u3001\u300c\u300e\u3010])(\*\*|__|~~|\*|_|`)(?=[\t\p{Zs}]*[-+](?:(?:[a-z]{1,3})?\p{Sc})?[\t\p{Zs}]*(?:\p{Nd}|\.\p{Nd})|[\t\p{Zs}]*(?:[a-z]{1,3})?\p{Sc}[\t\p{Zs}]*[-+][\t\p{Zs}]*(?:\p{Nd}|\.\p{Nd}))([^*\n_`~]+?)\1/giu,
-        ' $2 ',
-      )
       .replace(
         /(?<=\p{Nd})(?:[\t\p{Zs}]*\^[\t\p{Zs}]*([+-]?[\u207a\u207b]?[\t\p{Zs}]*[\u2070\u00b9\u00b2\u00b3\u2074-\u2079]+)|[\t\p{Zs}]+([\u207a\u207b][\t\p{Zs}]*[\u2070\u00b9\u00b2\u00b3\u2074-\u2079]+)|((?:[\u207a\u207b][\t\p{Zs}]*)?[\u2070\u00b9\u00b2\u00b3\u2074-\u2079]+))/gu,
         (_m, withCaret?: string, spacedSigned?: string, immediate?: string) =>
@@ -1741,15 +2285,15 @@ Rules:
       )
       .replace(/(?<=\p{Nd})[\t\p{Zs}]*[\u00d7\u00b7\u22c5x][\t\p{Zs}]*(?=10\^[+-]?\p{Nd}+)/giu, 'x')
       .replace(
-        /(?<=^|[\s([,:";=<>!/'{^\u2013\u2014\u201c\u201d\u2190-\u2194\u21d0-\u21d4\u27f5-\u27fa\uff08\uff0c\uff1a\uff1b\uff01\uff0f\uff3b\u3001\u300c\u300e\u3010])((?:[a-z]{1,3})?\p{Sc})\s*([-+])\s*(?=\p{Nd}|\.\p{Nd})/giu,
+        /(?<=^|[\s([,:";=<>!/'{^~\u2013\u2014\u201c\u201d\u2190-\u2194\u21d0-\u21d4\u27f5-\u27fa\u2248\u2249\u226e-\u2271\uff08\uff0c\uff1a\uff1b\uff01\uff0f\uff3b\u3001\u300c\u300e\u3010])((?:[a-z]{1,3})?\p{Sc})\s*([-+])\s*(?=\p{Nd}|\.\p{Nd})/giu,
         '$2$1',
       )
       .replace(
-        /(?<=^|[\s([,:";=<>!/'{^\u2014\u201c\u201d\u2190-\u2194\u21d0-\u21d4\u27f5-\u27fa\uff08\uff0c\uff1a\uff1b\uff01\uff0f\uff3b\u3001\u300c\u300e\u3010])-\s+(?=(?:[a-z]{1,3})?\p{Sc}\s*(?:\p{Nd}|\.\p{Nd}))/giu,
+        /(?<=^|[\s([,:";=<>!/'{^~\u2014\u201c\u201d\u2190-\u2194\u21d0-\u21d4\u27f5-\u27fa\u2248\u2249\u226e-\u2271\uff08\uff0c\uff1a\uff1b\uff01\uff0f\uff3b\u3001\u300c\u300e\u3010])-\s+(?=(?:[a-z]{1,3})?\p{Sc}\s*(?:\p{Nd}|\.\p{Nd}))/giu,
         '-',
       )
       .replace(
-        /(?<=[:=(,[<>^\u2190-\u2194\u21d0-\u21d4\u27f5-\u27fa\uff1a\uff08\uff0c\uff3b][\t\p{Zs}]*|\b(?:was|were|is|are|be|been|equals?|at|by|of|to|from|minus)[\t\p{Zs}]+)-\s+(?!\d{4}-\d{2}-\d{2})(?=\p{Nd}|\.\p{Nd})/giu,
+        /(?<=[:=(,[<>^~\u2190-\u2194\u21d0-\u21d4\u27f5-\u27fa\u2248\u2249\u226e-\u2271\uff1a\uff08\uff0c\uff3b][\t\p{Zs}]*|\b(?:was|were|is|are|be|been|equals?|at|by|of|to|from|minus)[\t\p{Zs}]+)-\s+(?!\d{4}-\d{2}-\d{2})(?=\p{Nd}|\.\p{Nd})/giu,
         '-',
       )
       .replace(/((?:[a-z]{1,3})?\p{Sc})\s+(?=\p{Nd}|\.\p{Nd})/giu, '$1')
@@ -2355,7 +2899,7 @@ Rules:
       if (/^as\s+\d/i.test(fullTok)) {
         const matchStart = match.index ?? 0;
         const before = text.slice(0, matchStart);
-        const after = text.slice(matchStart + fullTok.length, matchStart + fullTok.length + 32);
+        const after = text.slice(matchStart + fullTok.length, matchStart + fullTok.length + 64);
         if (/^\.\d/.test(after)) continue;
         if (digits.length <= 3 && /^(?:,\d{3})+(?!,?\d)/.test(after)) continue;
         const num = Number(digits);
@@ -2374,7 +2918,7 @@ Rules:
           knownProviders.some((kp) => hasBoundedMatch(localClauseBefore, kp.toLowerCase())) ||
           RESERVED_PROVIDER_PHRASES.some((rp) => hasBoundedMatch(localClauseBefore, rp));
         const hasClauseNetOpsCue =
-          /\b(?:ripestat|ioda|cloudflare\s+radar|rdap|crt\.sh|bgp|rpki|asn|autonomous\s+system|peering|transit|routing|prefixes?|network|isp)\b/i.test(
+          /\b(?:ripestat|ioda|cloudflare\s+radar|rdap|crt\.sh|bgp|rpki|whois|asn|autonomous\s+system|peering|transit|routing|prefixes?|network|isp)\b/i.test(
             localClauseBefore,
           ) || hasProviderInClause;
         const beforeDelimMatch =
@@ -2382,8 +2926,12 @@ Rules:
             before,
           );
         const beforeDelimHead = beforeDelimMatch ? beforeDelimMatch[1]!.trim().toLowerCase() : '';
+        const isUpperAs = /^AS\s/.test(fullTok);
         const isAllCapsText = /[A-Z]/.test(text) && !/[a-z]/.test(text);
-        const isExplicitUpperAsn = /^AS\s/.test(fullTok) && !isAllCapsText;
+        const isExplicitUpperAsn = isUpperAs && !isAllCapsText;
+        const hasExplicitAsnPrefixBefore = /\b(?:asn|autonomous\s+system|whois|rpki)\s*[:(#=-]?\s*$/i.test(
+          before,
+        );
         const beforeDelimAsnMatch =
           /\basn?\s*\d{1,10}(?:\s*\([^()]{1,40}\)|((?:\s+[a-z0-9][a-z0-9.&-]{0,24}){1,2}))?\s*$/i.exec(
             beforeDelimHead,
@@ -2393,7 +2941,7 @@ Rules:
           .split(/\s+/)
           .filter(Boolean);
         const hasStatusEventWord = beforeDelimAsnWords.some((w) =>
-          /^(?:outages?|offline|online|down|up|fails?|failed|falling|fell|drops?|dropped|shrinks?|grows?|vanish(?:es|ed)?|disrupt(?:ed|ion)?|degraded|unreachable|blackout|goes|went|cut|dark|loses|lost|hit|faces|reacts)$/i.test(
+          /^(?:outages?|offline|online|down|up|fails?|failed|falling|fell|drops?|dropped|shrinks?|grows?|vanish(?:es|ed)?|disrupt(?:ed|ion)?|degraded|unreachable|blackout|goes|went|cut|dark|loses|lost|hit|faces|reacts|leak(?:s|ed|ing)?|hijack(?:s|ed|ing)?|collaps(?:es?|ed|ing)|plung(?:es?|ed|ing)|surg(?:es?|ed|ing)|spik(?:es?|ed|ing)|crash(?:es|ed|ing)?|slump(?:s|ed|ing)?|tumbl(?:es?|ed|ing)|sever(?:s|ed|ing)?|affect(?:s|ed|ing)?|impact(?:s|ed|ing)?)$/i.test(
             w,
           ),
         );
@@ -2415,7 +2963,7 @@ Rules:
           hasStructuredIdBeforeDelim ||
           hasNetOpsHeaderBefore ||
           /[:([/]\s*$/.test(before) ||
-          /\b(?:rpki|asn|autonomous\s+system|lookup|origin|overview|upstream|downstream|provider|owner|holder|announced|unannounced)\s*$/i.test(
+          /\b(?:rpki|whois|asn|autonomous\s+system|lookup|origin|overview|upstream|downstream|provider|owner|holder|announced|unannounced)\s*$/i.test(
             before,
           ) ||
           (hasProviderInClause && /\boutages?\s*$/i.test(before)) ||
@@ -2430,8 +2978,28 @@ Rules:
         ) {
           continue;
         }
+        const pluralPredMatch =
+          /^\s*(?:people|users|customers|citizens|subscribers|residents|victims|provinces|regions|districts|countries|nations|states|cities|homes|sites|companies|firms|banks|workers|troops|soldiers|ships|planes|vessels|protesters|officials|stations|plants|ports|airports|hospitals|schools|bridges|roads|buildings|bases|drones|missiles|rockets|tanks|boats|satellites|points|shares|cables|operators|links|fibers|lines|towers|servers|nodes|routers|networks|carriers|providers|isps|prefixes|routes|domains|hosts|endpoints|peers|circuits|datacenters|systems|services|zones)\s+(?:(?:in|across|of|on|at|near|from|to)\s+[a-z][a-z0-9'-]{1,20}\s+)?([a-z]{2,})\b/i.exec(
+            after,
+          );
+        const predWord = pluralPredMatch?.[1]?.toLowerCase() ?? '';
+        const isPluralNounPredicateAfter =
+          Boolean(predWord) &&
+          !ASN_STATIC_LABEL_NOUNS.has(predWord) &&
+          (ASN_CLAUSE_PREDICATE_WORDS.has(predWord) || /^[a-z]{3,}(?:ed|ing)$/.test(predWord));
+        if (!isExplicitUpperAsn && !hasExplicitAsnPrefixBefore && isPluralNounPredicateAfter) {
+          continue;
+        }
         if (
-          !isExplicitUpperAsn &&
+          isUpperAs &&
+          isAllCapsText &&
+          !hasStrictAsnContextBefore &&
+          /^\s*(?:dead|died|killed|injured|arrested)\b/i.test(after)
+        ) {
+          continue;
+        }
+        if (
+          !isUpperAs &&
           /^\s*(?:people\b|users\b|customers\b|citizens\b|subscribers\b|residents\b|victims\b|provinces?\b|regions?\b|districts?\b|countries\b|nations?\b|states\b|cities\b|homes\b|sites\b|companies\b|firms\b|banks\b|workers\b|troops\b|soldiers\b|ships\b|planes\b|vessels\b|protesters\b|officials\b|dead\b|died\b|killed\b|injured\b|arrested\b|stations?\b|plants?\b|ports?\b|airports?\b|hospitals?\b|schools?\b|bridges?\b|roads?\b|buildings?\b|bases?\b|drones?\b|missiles?\b|rockets?\b|tanks?\b|boats?\b|satellites?\b|points\b|shares\b)/i.test(
             after,
           )
@@ -2439,7 +3007,7 @@ Rules:
           continue;
         }
         if (
-          !isExplicitUpperAsn &&
+          !isUpperAs &&
           !hasStrictAsnContextBefore &&
           /^\s*(?:cables?\b|operators?\b|links?\b|fibers?\b|lines?\b|towers?\b|servers?\b|nodes?\b|routers?\b|networks?\b|carriers?\b|providers?\b|isps?\b)/i.test(
             after,
@@ -2462,13 +3030,13 @@ Rules:
             after,
           );
         if (
-          !isExplicitUpperAsn &&
+          !isUpperAs &&
           /^\s*(?:prefixes?|routes?)\b/i.test(after) &&
           !hasStrictAsnContextBefore
         ) {
           continue;
         }
-        if (!isExplicitUpperAsn && isProseFollowing && !hasStrictAsnContextBefore) {
+        if (!isUpperAs && isProseFollowing && !hasStrictAsnContextBefore) {
           continue;
         }
       }
