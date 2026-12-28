@@ -15,6 +15,8 @@ const ALLOWED_CLIENT_KEYS = new Set([
   'evidenceRenderers',
   'sitrepSections',
 ]);
+const ALLOWED_ROUTE_ITEM_KEYS = new Set(['path', 'entry', 'symbol']);
+const ALLOWED_SLOT_ITEM_KEYS = new Set(['id', 'capability', 'key', 'entry', 'symbol']);
 const ALLOWED_BACKEND_KEYS = new Set([
   'entry',
   'controllersSymbol',
@@ -253,6 +255,11 @@ function buildClientOutput(plugins) {
       if (!isPlainObject(item)) {
         throw new Error(`Expected object for ${ctx}`);
       }
+      assertAllowedKeys(
+        item,
+        isRoute ? ALLOWED_ROUTE_ITEM_KEYS : ALLOWED_SLOT_ITEM_KEYS,
+        ctx,
+      );
       const symbol = assertValidIdentifier(item.symbol, `${ctx}.symbol`);
       const rawKey = keyFn(item);
       if (!rawKey || typeof rawKey !== 'string' || !rawKey.trim()) {
