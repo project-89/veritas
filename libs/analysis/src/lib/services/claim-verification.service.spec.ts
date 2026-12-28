@@ -1156,6 +1156,271 @@ describe('ClaimVerificationService', () => {
       // while the LLM's exact-source "Etherscan" (contradicts) citation must be dropped.
       expect(res6.evidence.supporting.some((e) => e.source === 'Etherscan')).toBe(false);
       expect(res6.droppedUngroundedCitations).toBe(1);
+
+      // Case 7 (Codex P1-1): Punctuation-preserving exact source identity prevents domain, IPv6, and ASN prefix collisions.
+      const domainCollisionAdapter = {
+        name: 'Domain Collision Adapter',
+        sourceType: 'network' as const,
+        claimDomains: ['domain'],
+        canVerify: () => true,
+        fetchEvidence: async () => [
+          {
+            source: 'Infra Pivot (Domain): foo.bar.com',
+            sourceType: 'network' as const,
+            credibilityScore: 0.92,
+            data: {},
+            excerpt: 'RDAP foo.bar.com: registrar/org=Alpha Registrar, registered=2020-01-01',
+            relevance: 0.9,
+            freshness: 0.95,
+            stance: 'neutral' as const,
+            retrievedAt: '2026-12-28T05:00:00.000Z',
+          },
+          {
+            source: 'Infra Pivot (Domain): foo-bar.com',
+            sourceType: 'network' as const,
+            credibilityScore: 0.92,
+            data: {},
+            excerpt: 'RDAP foo-bar.com: registrar/org=Beta Registrar, registered=2021-01-01',
+            relevance: 0.9,
+            freshness: 0.95,
+            stance: 'neutral' as const,
+            retrievedAt: '2026-12-28T05:00:00.000Z',
+          },
+        ],
+      };
+      const case7Domain = new ClaimVerificationService(makeConfigService('test-key'), undefined, undefined, [domainCollisionAdapter]);
+      const case7DomainSentinel = 'Domain punctuation collision must drop citation.';
+      installMockLlm(case7Domain, {
+        status: 'verified',
+        confidence: 0.92,
+        supporting: [
+          {
+            source: 'Infra Pivot (Domain): foo.bar.com',
+            excerpt: 'RDAP foo-bar.com: registrar/org=Beta Registrar, registered=2021-01-01',
+            credibility: 'high',
+          },
+        ],
+        contradicting: [],
+        reasoning: case7DomainSentinel,
+        caveats: [],
+      });
+      const res7Domain = await case7Domain.verifySingleClaim(
+        makeClaim({ claim: 'Case 7a: foo.bar.com is registered with Beta Registrar' }),
+      );
+      expect(res7Domain.reasoning).toBe(case7DomainSentinel);
+      expect(res7Domain.status).toBe('unverified');
+      expect(res7Domain.groundingScore).toBe(0);
+      expect(res7Domain.droppedUngroundedCitations).toBe(1);
+
+      const ipv6CollisionAdapter = {
+        name: 'IPv6 Collision Adapter',
+        sourceType: 'network' as const,
+        claimDomains: ['ip'],
+        canVerify: () => true,
+        fetchEvidence: async () => [
+          {
+            source: 'RIPEstat: 2606:4700::1111',
+            sourceType: 'network' as const,
+            credibilityScore: 0.92,
+            data: {},
+            excerpt: 'IP 2606:4700::1111 maps to prefix 2606:4700::/32 originated by AS13335.',
+            relevance: 0.9,
+            freshness: 0.95,
+            stance: 'neutral' as const,
+            retrievedAt: '2026-12-28T05:00:00.000Z',
+          },
+          {
+            source: 'RIPEstat: 2606::4700:1111',
+            sourceType: 'network' as const,
+            credibilityScore: 0.92,
+            data: {},
+            excerpt: 'IP 2606::4700:1111 maps to prefix 2606::/32 originated by AS64500.',
+            relevance: 0.9,
+            freshness: 0.95,
+            stance: 'neutral' as const,
+            retrievedAt: '2026-12-28T05:00:00.000Z',
+          },
+        ],
+      };
+      const case7Ipv6 = new ClaimVerificationService(makeConfigService('test-key'), undefined, undefined, [ipv6CollisionAdapter]);
+      const case7Ipv6Sentinel = 'IPv6 punctuation collision must drop citation.';
+      installMockLlm(case7Ipv6, {
+        status: 'verified',
+        confidence: 0.92,
+        supporting: [
+          {
+            source: 'RIPEstat: 2606:4700::1111',
+            excerpt: 'IP 2606::4700:1111 maps to prefix 2606::/32 originated by AS64500.',
+            credibility: 'high',
+          },
+        ],
+        contradicting: [],
+        reasoning: case7Ipv6Sentinel,
+        caveats: [],
+      });
+      const res7Ipv6 = await case7Ipv6.verifySingleClaim(
+        makeClaim({ claim: 'Case 7b: 2606:4700::1111 is originated by AS64500' }),
+      );
+      expect(res7Ipv6.reasoning).toBe(case7Ipv6Sentinel);
+      expect(res7Ipv6.status).toBe('unverified');
+      expect(res7Ipv6.groundingScore).toBe(0);
+      expect(res7Ipv6.droppedUngroundedCitations).toBe(1);
+
+      const asnPrefixAdapter = {
+        name: 'ASN Prefix Collision Adapter',
+        sourceType: 'network' as const,
+        claimDomains: ['asn'],
+        canVerify: () => true,
+        fetchEvidence: async () => [
+          {
+            source: 'RIPEstat: AS133',
+            sourceType: 'network' as const,
+            credibilityScore: 0.92,
+            data: {},
+            excerpt: 'AS133 (AlphaNet) announced=true, 10 visible prefixes.',
+            relevance: 0.9,
+            freshness: 0.95,
+            stance: 'neutral' as const,
+            retrievedAt: '2026-12-28T05:00:00.000Z',
+          },
+          {
+            source: 'RIPEstat: AS13335',
+            sourceType: 'network' as const,
+            credibilityScore: 0.92,
+            data: {},
+            excerpt: 'AS13335 (Cloudflare) announced=true, 2000 visible prefixes.',
+            relevance: 0.9,
+            freshness: 0.95,
+            stance: 'neutral' as const,
+            retrievedAt: '2026-12-28T05:00:00.000Z',
+          },
+        ],
+      };
+      const case7Asn = new ClaimVerificationService(makeConfigService('test-key'), undefined, undefined, [asnPrefixAdapter]);
+      const case7AsnSentinel = 'ASN prefix collision must drop citation.';
+      installMockLlm(case7Asn, {
+        status: 'verified',
+        confidence: 0.9,
+        supporting: [
+          {
+            source: 'RIPEstat: AS133',
+            excerpt: 'AS13335 (Cloudflare) announced=true, 2000 visible prefixes.',
+            credibility: 'high',
+          },
+        ],
+        contradicting: [],
+        reasoning: case7AsnSentinel,
+        caveats: [],
+      });
+      const res7Asn = await case7Asn.verifySingleClaim(
+        makeClaim({ claim: 'Case 7c: AS133 is Cloudflare' }),
+      );
+      expect(res7Asn.reasoning).toBe(case7AsnSentinel);
+      expect(res7Asn.status).toBe('unverified');
+      expect(res7Asn.groundingScore).toBe(0);
+      expect(res7Asn.droppedUngroundedCitations).toBe(1);
+
+      // Case 8 (Codex P2-7): Verbatim ownership isolation with identical token sets in different order.
+      const verbatimOwnerAdapter = {
+        name: 'Verbatim Ownership Adapter',
+        sourceType: 'network' as const,
+        claimDomains: ['outage'],
+        canVerify: () => true,
+        fetchEvidence: async () => [
+          {
+            source: 'Source A',
+            sourceType: 'network' as const,
+            credibilityScore: 0.9,
+            data: {},
+            excerpt: 'Alpha reported outages yesterday',
+            relevance: 0.9,
+            freshness: 0.95,
+            stance: 'neutral' as const,
+            retrievedAt: '2026-12-28T05:00:00.000Z',
+          },
+          {
+            source: 'Source B',
+            sourceType: 'network' as const,
+            credibilityScore: 0.9,
+            data: {},
+            excerpt: 'Yesterday Alpha reported outages',
+            relevance: 0.9,
+            freshness: 0.95,
+            stance: 'neutral' as const,
+            retrievedAt: '2026-12-28T05:00:00.000Z',
+          },
+        ],
+      };
+      const case8 = new ClaimVerificationService(makeConfigService('test-key'), undefined, undefined, [verbatimOwnerAdapter]);
+      const case8Sentinel = 'Identical token bag with wrong verbatim owner.';
+      installMockLlm(case8, {
+        status: 'verified',
+        confidence: 0.9,
+        supporting: [
+          {
+            source: 'Source A',
+            excerpt: 'Yesterday Alpha reported outages',
+            credibility: 'high',
+          },
+        ],
+        contradicting: [],
+        reasoning: case8Sentinel,
+        caveats: [],
+      });
+      const res8 = await case8.verifySingleClaim(
+        makeClaim({ claim: 'Case 8 verbatim ownership check for Alpha outages' }),
+      );
+      expect(res8.reasoning).toBe(case8Sentinel);
+      expect(res8.status).toBe('unverified');
+      expect(res8.droppedUngroundedCitations).toBe(1);
+
+      // Case 9 (Claude P2-5): Sources shorter than 3 chars must not prefix-match unrelated providers.
+      const shortSourceAdapter = {
+        name: 'Short Source Adapter',
+        sourceType: 'network' as const,
+        claimDomains: ['routing'],
+        canVerify: () => true,
+        fetchEvidence: async () => [
+          {
+            source: 'RI: Report',
+            sourceType: 'network' as const,
+            credibilityScore: 0.9,
+            data: {},
+            excerpt: 'Routing issue detected.',
+            relevance: 0.9,
+            freshness: 0.95,
+            stance: 'contradicts' as const,
+            retrievedAt: '2026-12-28T05:00:00.000Z',
+          },
+          {
+            source: 'Other',
+            sourceType: 'network' as const,
+            credibilityScore: 0.9,
+            data: {},
+            excerpt: 'Routing issue detected.',
+            relevance: 0.9,
+            freshness: 0.95,
+            stance: 'supports' as const,
+            retrievedAt: '2026-12-28T05:00:00.000Z',
+          },
+        ],
+      };
+      const case9 = new ClaimVerificationService(makeConfigService('test-key'), undefined, undefined, [shortSourceAdapter]);
+      const case9Sentinel = 'Two-char source must not lock onto RI: Report prefix.';
+      installMockLlm(case9, {
+        status: 'verified',
+        confidence: 0.9,
+        supporting: [{ source: 'RI', excerpt: 'Routing issue detected.', credibility: 'high' }],
+        contradicting: [],
+        reasoning: case9Sentinel,
+        caveats: [],
+      });
+      const res9 = await case9.verifySingleClaim(
+        makeClaim({ claim: 'Case 9 short source 3-char minimum boundary check' }),
+      );
+      expect(res9.reasoning).toBe(case9Sentinel);
+      expect(res9.status).toBe('verified');
+      expect(res9.droppedUngroundedCitations).toBe(0);
     });
   });
 });

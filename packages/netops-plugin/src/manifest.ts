@@ -19,7 +19,7 @@ export const netopsPluginManifest: VeritasPluginManifest = {
   },
   backend: {
     signalAdapters: ['IODA Outages', 'Cloudflare Radar', 'RIPEstat Country Routing'],
-    evidenceAdapters: ['RIPEstat BGP Health', 'NetOps Infrastructure Pivot (RIPEstat + crt.sh + RDAP)'],
+    evidenceAdapters: ['RIPEstat BGP Health', 'NetOps Infrastructure Pivot'],
     capabilityProviders: ['netops-capabilities'],
   },
 };

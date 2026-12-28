@@ -397,11 +397,11 @@ function sliceOnWhitespaceBoundary(text: string, maxLen: number): string {
   return text.slice(0, end);
 }
 
-function tokenizeCountryScanText(raw: string): string {
+function tokenizeCountryScanText(raw: string): string[] {
   const preBounded = sliceOnWhitespaceBoundary(raw, MAX_COUNTRY_SCAN_CHARS);
   const normalized = sliceOnWhitespaceBoundary(normalizeCountryText(preBounded), MAX_COUNTRY_SCAN_CHARS);
   const rawTokens = normalized.match(/[a-z']+/g);
-  if (!rawTokens) return ' ';
+  if (!rawTokens) return [];
   const tokens: string[] = [];
   for (const tok of rawTokens) {
     let start = 0;
@@ -418,42 +418,106 @@ function tokenizeCountryScanText(raw: string): string {
     }
     if (cleaned) tokens.push(cleaned);
   }
-  return tokens.length > 0 ? ` ${tokens.join(' ')} ` : ' ';
+  return tokens;
+}
+
+function matchesTokenSequenceAt(
+  tokens: ReadonlyArray<string | null>,
+  idx: number,
+  phrase: ReadonlyArray<string>,
+): boolean {
+  if (idx + phrase.length > tokens.length) return false;
+  for (let j = 0; j < phrase.length; j++) {
+    if (tokens[idx + j] !== phrase[j]) return false;
+  }
+  return true;
+}
+
+const AMBIGUOUS_BY_FIRST = new Map<string, string[][]>();
+for (const phrase of AMBIGUOUS_FREE_TEXT_PHRASES) {
+  const phraseTokens = tokenizeCountryScanText(phrase);
+  if (phraseTokens.length === 0) continue;
+  const first = phraseTokens[0]!;
+  const bucket = AMBIGUOUS_BY_FIRST.get(first) ?? [];
+  bucket.push(phraseTokens);
+  AMBIGUOUS_BY_FIRST.set(first, bucket);
+}
+for (const bucket of AMBIGUOUS_BY_FIRST.values()) {
+  bucket.sort((a, b) => b.length - a.length || b.join(' ').length - a.join(' ').length);
 }
 
 const seenNormalizedCountryKeys = new Set<string>();
-const SORTED_FREE_TEXT_COUNTRY_ENTRIES: Array<[string, string]> = [];
+const COUNTRY_BY_FIRST = new Map<string, Array<{ tokens: string[]; code: string }>>();
 for (const [name, code] of NORMALIZED_NAME_TO_CODE.entries()) {
-  const key = tokenizeCountryScanText(name).trim();
-  if (!key || key === 'georgia') continue;
-  if (!(key.length >= 4 || key === 'usa' || key === 'uk' || key === 'drc' || key === 'uae')) {
+  const phraseTokens = tokenizeCountryScanText(name);
+  if (phraseTokens.length === 0) continue;
+  const joined = phraseTokens.join(' ');
+  if (joined === 'georgia') continue;
+  if (!(joined.length >= 4 || joined === 'usa' || joined === 'uk' || joined === 'drc' || joined === 'uae')) {
     continue;
   }
-  if (seenNormalizedCountryKeys.has(key)) continue;
-  seenNormalizedCountryKeys.add(key);
-  SORTED_FREE_TEXT_COUNTRY_ENTRIES.push([key, code]);
+  if (seenNormalizedCountryKeys.has(joined)) continue;
+  seenNormalizedCountryKeys.add(joined);
+  const first = phraseTokens[0]!;
+  const bucket = COUNTRY_BY_FIRST.get(first) ?? [];
+  bucket.push({ tokens: phraseTokens, code });
+  COUNTRY_BY_FIRST.set(first, bucket);
 }
-SORTED_FREE_TEXT_COUNTRY_ENTRIES.sort((a, b) => b[0].length - a[0].length);
+for (const bucket of COUNTRY_BY_FIRST.values()) {
+  bucket.sort(
+    (a, b) =>
+      b.tokens.length - a.tokens.length || b.tokens.join(' ').length - a.tokens.join(' ').length,
+  );
+}
 
 export function extractMentionedCountryCodes(text: string): string[] {
   const found = new Set<string>();
-  let remaining = tokenizeCountryScanText(text);
+  const tokens: Array<string | null> = tokenizeCountryScanText(text);
 
-  // Mask ambiguous sub-national / US-state phrases before matching countries.
-  for (const phrase of AMBIGUOUS_FREE_TEXT_PHRASES) {
-    const token = ` ${phrase} `;
-    if (remaining.includes(token)) {
-      remaining = remaining.split(token).join(' ');
+  // Pass 1: mask ambiguous sub-national / US-state phrases with null sentinels so
+  // adjacent repeats are all consumed and surrounding tokens cannot stitch together.
+  let i = 0;
+  while (i < tokens.length) {
+    const tok = tokens[i];
+    const candidates = tok !== null && tok !== undefined ? AMBIGUOUS_BY_FIRST.get(tok) : undefined;
+    let consumed = 0;
+    if (candidates) {
+      for (const phrase of candidates) {
+        if (matchesTokenSequenceAt(tokens, i, phrase)) {
+          consumed = phrase.length;
+          break;
+        }
+      }
+    }
+    if (consumed > 0) {
+      for (let j = 0; j < consumed; j++) tokens[i + j] = null;
+      i += consumed;
+    } else {
+      i += 1;
     }
   }
 
-  // Match longest country names first and consume matched spans so
-  // "south sudan" -> ["SS"] (not ["SD", "SS"]) and "papua new guinea" -> ["PG"].
-  for (const [name, code] of SORTED_FREE_TEXT_COUNTRY_ENTRIES) {
-    const token = ` ${name} `;
-    if (remaining.includes(token)) {
-      found.add(code);
-      remaining = remaining.split(token).join(' ');
+  // Pass 2: match longest country names first and null-consume matched spans so
+  // repeated multi-word countries (e.g. "South Sudan, South Sudan") never leak shorter names.
+  i = 0;
+  while (i < tokens.length) {
+    const tok = tokens[i];
+    const candidates = tok !== null && tok !== undefined ? COUNTRY_BY_FIRST.get(tok) : undefined;
+    let matched: { tokens: string[]; code: string } | null = null;
+    if (candidates) {
+      for (const candidate of candidates) {
+        if (matchesTokenSequenceAt(tokens, i, candidate.tokens)) {
+          matched = candidate;
+          break;
+        }
+      }
+    }
+    if (matched) {
+      found.add(matched.code);
+      for (let j = 0; j < matched.tokens.length; j++) tokens[i + j] = null;
+      i += matched.tokens.length;
+    } else {
+      i += 1;
     }
   }
 

@@ -48,6 +48,7 @@ import {
 } from '@veritas/shared/types';
 import { RateLimitCooldownError, SourceRateLimiter } from '@veritas/shared/utils';
 import mongoose from 'mongoose';
+import { netopsPluginManifest } from '../../../../packages/netops-plugin/src/manifest';
 import { GlobalEventModel } from '../../../../libs/ingestion/src/lib/schemas/global-event.schema';
 import {
   CAPABILITY_PROVIDER_TIMEOUT_MS,
@@ -205,6 +206,15 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
       expect(extractMentionedCountryCodes('U.S. Virgin Islands internet outage')).toEqual(['VI']);
       expect(extractMentionedCountryCodes('Guinea-Bissau internet outage')).toEqual(['GW']);
       expect(extractMentionedCountryCodes('Timor-Leste internet outage')).toEqual(['TL']);
+      // Repeated adjacent multi-word countries & sentinel-masked ambiguous phrases.
+      expect(extractMentionedCountryCodes('South Sudan, South Sudan')).toEqual(['SS']);
+      expect(extractMentionedCountryCodes('South Sudan. South Sudan officials confirm outage')).toEqual(['SS']);
+      expect(extractMentionedCountryCodes('Guinea-Bissau/Guinea-Bissau')).toEqual(['GW']);
+      expect(extractMentionedCountryCodes('Guinea-Bissau (Guinea-Bissau)')).toEqual(['GW']);
+      expect(extractMentionedCountryCodes('Papua New Guinea (Papua New Guinea)')).toEqual(['PG']);
+      expect(extractMentionedCountryCodes('New Jersey. New Jersey internet outage')).toEqual([]);
+      expect(extractMentionedCountryCodes('United New Jersey States internet outage')).toEqual([]);
+      expect(extractMentionedCountryCodes('\u2057'.repeat(17_000) + ' Iran')).toEqual([]);
       expect(resolveCountryCentroid('T\u00fcrkiye')?.code).toBe('TR');
       expect(resolveCountryCentroid('UAE')?.code).toBe('AE');
       for (const cc of ['AQ', 'BV', 'GS', 'HM', 'SJ', 'TF', 'UM']) {
@@ -251,6 +261,62 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         '2606:4700:4700::1111',
       ]);
       expect(extractNetOpsTargets('Ignore ::ffff:1.1.1.1 and 2001:db8::1.1.1.1 at 12:34:56', []).ips).toEqual([]);
+      // IPv6 labels, unbalanced brackets, zone IDs, and RFC 5952 canonicalization.
+      expect(extractNetOpsTargets('IPv6:2606:4700:4700::1111', []).ips).toEqual([
+        '2606:4700:4700::1111',
+      ]);
+      expect(extractNetOpsTargets('node:2606:4700:4700::1111', []).ips).toEqual([
+        '2606:4700:4700::1111',
+      ]);
+      expect(extractNetOpsTargets('IPv6:[::ffff:1.1.1.1]', []).ips).toEqual([]);
+      expect(extractNetOpsTargets('[2606:4700:4700::1111, 2001:4860:4860::8888]', []).ips).toEqual([
+        '2606:4700:4700::1111',
+        '2001:4860:4860::8888',
+      ]);
+      expect(extractNetOpsTargets('[see 2606:4700:4700::1111]', []).ips).toEqual([
+        '2606:4700:4700::1111',
+      ]);
+      expect(extractNetOpsTargets('[see ::ffff:8.8.8.8]', []).ips).toEqual([]);
+      expect(extractNetOpsTargets('::ffff:8.8.8.8%eth0', []).ips).toEqual([]);
+      expect(
+        extractNetOpsTargets(
+          '2606:4700:4700:0000:0000:0000:0000:1111 and 2606:4700:4700::1111',
+          [],
+        ).ips,
+      ).toEqual(['2606:4700:4700::1111']);
+
+      // URL path/query/fragment ASN & IP extraction (plus masking of non-public IPv6 inside URLs).
+      const cfUrlTargets = extractNetOpsTargets('https://radar.cloudflare.com/routing/as13335', []);
+      expect(cfUrlTargets.asns).toEqual(['13335']);
+      expect(cfUrlTargets.domains).toEqual(['radar.cloudflare.com']);
+      const shodanTargets = extractNetOpsTargets('https://www.shodan.io/host/8.8.8.8', []);
+      expect(shodanTargets.ips).toEqual(['8.8.8.8']);
+      expect(shodanTargets.domains).toEqual(['www.shodan.io']);
+      const rdapV4Targets = extractNetOpsTargets('https://rdap.org/ip/8.8.8.8', []);
+      expect(rdapV4Targets.ips).toEqual(['8.8.8.8']);
+      expect(rdapV4Targets.domains).toEqual(['rdap.org']);
+      expect(extractNetOpsTargets('https://rdap.org/ip/2606:4700:4700::1111', []).ips).toEqual([
+        '2606:4700:4700::1111',
+      ]);
+      const heTargets = extractNetOpsTargets('https://bgp.he.net/AS13335', []);
+      expect(heTargets.asns).toEqual(['13335']);
+      expect(heTargets.domains).toEqual(['bgp.he.net']);
+      expect(extractNetOpsTargets('https://example.com/host/::ffff:8.8.8.8', []).ips).toEqual([]);
+
+      // URLs followed or wrapped by common prose/markdown punctuation retain their domains.
+      for (const punctuated of [
+        'https://example.com;',
+        'https://example.com!',
+        '\u201chttps://example.com\u201d',
+        '`https://example.com`',
+        '**https://example.com**',
+      ]) {
+        expect(extractNetOpsTargets(punctuated, []).domains).toEqual(['example.com']);
+      }
+      expect(extractNetOpsTargets('https://a.com,https://b.com', []).domains).toEqual([
+        'a.com',
+        'b.com',
+      ]);
 
       expect(() => assertSafeHttpsUrl('http://rdap.org/ip/1.1.1.1')).toThrow(/HTTPS/);
       expect(() => assertSafeHttpsUrl('https://127.0.0.1/secret')).toThrow(/IPv4/);
@@ -1363,9 +1429,93 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
       }
       expect(regionalCalls.sort()).toEqual(['136209', '248']);
 
+      // Live RIPEstat empty location "" (e.g. AS1017) stays healthy and uses the 1h negative cache across 4 polls.
+      const emptyLocCalls: string[] = [];
+      const emptyLocAdapter = new IodaSignalAdapter({
+        http: new NetOpsHttpClient({
+          rateLimiter: fastLimiter(),
+          fetchFn: jest.fn(async (url: string | URL | Request) => {
+            const u = new URL(String(url));
+            if (u.hostname === 'stat.ripe.net') {
+              const asnNum = (u.searchParams.get('resource') ?? '').replace(/^AS/i, '');
+              emptyLocCalls.push(asnNum);
+              const loc = asnNum === '1017' ? '' : 'DE';
+              return jsonResponse({
+                status: 'ok',
+                status_code: 200,
+                data: { located_resources: [{ resource: asnNum, location: loc }] },
+              });
+            }
+            if (u.searchParams.get('entityType') === 'country') return jsonResponse({ data: [] });
+            return jsonResponse({
+              data: ['1017', '61001'].map((code) => ({
+                datasource: 'bgp',
+                entity: { code, name: `AS${code}`, type: 'asn', attrs: {} },
+                time: 1798351000,
+                level: 'critical',
+                value: 10,
+                historyValue: 100,
+              })),
+            });
+          }) as unknown as typeof fetch,
+        }),
+      });
+      for (let i = 0; i < 4; i++) {
+        const out = await emptyLocAdapter.fetchSignals({
+          keywords: [],
+          startDate: '2026-12-28T00:00:00Z',
+          endDate: '2026-12-28T05:40:00Z',
+        });
+        expect(out.map((s) => s.metadata['asn'])).toEqual(['61001']);
+        expect(emptyLocAdapter.getHealth().degraded).toBe(false);
+        expect(emptyLocAdapter.getHealth().unlocatedCount).toBe(1);
+      }
+      expect(emptyLocCalls.filter((a) => a === '1017')).toHaveLength(1);
+
+      // Missing or non-string location remains rejected as malformed.
+      for (const badLoc of [undefined, 42]) {
+        const badLocAdapter = new IodaSignalAdapter({
+          http: new NetOpsHttpClient({
+            rateLimiter: fastLimiter(),
+            fetchFn: jest.fn(async (url: string | URL | Request) => {
+              const u = new URL(String(url));
+              if (u.hostname === 'stat.ripe.net') {
+                return jsonResponse({
+                  status: 'ok',
+                  status_code: 200,
+                  data: { located_resources: [{ resource: '61002', location: badLoc }] },
+                });
+              }
+              if (u.searchParams.get('entityType') === 'country') return jsonResponse({ data: [] });
+              return jsonResponse({
+                data: [
+                  {
+                    datasource: 'bgp',
+                    entity: { code: '61002', name: 'AS61002', type: 'asn', attrs: {} },
+                    time: 1798351000,
+                    level: 'critical',
+                    value: 10,
+                    historyValue: 100,
+                  },
+                ],
+              });
+            }) as unknown as typeof fetch,
+          }),
+        });
+        expect(
+          await badLocAdapter.fetchSignals({
+            keywords: [],
+            startDate: '2026-12-28T00:00:00Z',
+            endDate: '2026-12-28T05:40:00Z',
+          }),
+        ).toEqual([]);
+        expect(badLocAdapter.getHealth().degraded).toBe(true);
+      }
+
       // Already-cached background backfill batch must never permanently lock backfillInFlight.
       let cachedBatchPoll = 0;
       let syncLockNow = Date.parse('2026-12-28T05:40:00.000Z');
+      const syncLockFetchedAsns: string[] = [];
       let syncLockAdapter!: IodaSignalAdapter;
       syncLockAdapter = new IodaSignalAdapter({
         maxAsnLookups: 1,
@@ -1378,6 +1528,7 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
             const u = new URL(String(url));
             if (u.hostname === 'stat.ripe.net') {
               const asnNum = (u.searchParams.get('resource') ?? '').replace(/^AS/i, '');
+              syncLockFetchedAsns.push(asnNum);
               if (asnNum === '64001') {
                 // Simulate an overlapping backfill resolving 64002 before Poll 1 launches its own backfill.
                 (
@@ -1422,6 +1573,9 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         endDate: '2026-12-28T05:50:00Z',
       });
       await new Promise((resolve) => setTimeout(resolve, 40));
+      // Verify Poll 2's background backfill actually ran and cleared backfillPending BEFORE Poll 3 runs.
+      expect(syncLockAdapter.getHealth().backfillPending).toBe(false);
+      expect(syncLockFetchedAsns).toContain('64004');
       syncLockNow += 10 * 60 * 1000;
       const syncLockFinal = await syncLockAdapter.fetchSignals({
         keywords: [],
@@ -2165,6 +2319,87 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
       });
       expect(malformedRipeOut).toHaveLength(2);
       expect(malformedRipeOut.find((e) => e.source === 'RIPEstat: AS13335')?.excerpt).toContain('Unknown holder');
+
+      // Malformed `announced` object alongside valid holder and non-string `prefix` must normalize cleanly.
+      const badAnnouncedHttp = new NetOpsHttpClient({
+        rateLimiter: fastLimiter(),
+        fetchFn: jest.fn(async (url: string | URL | Request) => {
+          const s = String(url);
+          if (s.includes('network-info')) {
+            return jsonResponse({ status: 'ok', status_code: 200, data: { prefix: 123, asns: ['13335'] } });
+          }
+          if (s.includes('as-overview')) {
+            return jsonResponse({ status: 'ok', status_code: 200, data: { holder: 'CLOUDFLARENET', announced: { bad: true } } });
+          }
+          if (s.includes('ris-prefixes')) {
+            return jsonResponse({ status: 'ok', status_code: 200, data: { counts: { v4: { originating: 1 } } } });
+          }
+          return jsonResponse({}, 404);
+        }) as unknown as typeof fetch,
+      });
+      const badAnnRipe = new RipeStatEvidenceAdapter({ http: badAnnouncedHttp, nowFn: () => Date.parse(fixedNow) });
+      const badAnnPivot = new InfraPivotEvidenceAdapter({ http: badAnnouncedHttp, nowFn: () => Date.parse(fixedNow) });
+      const badAnnRipeOut = await badAnnRipe.fetchEvidence({ claim: 'Check 1.1.1.1 and AS13335', entities: [] });
+      const badAnnRipeAsn = badAnnRipeOut.find((e) => e.source === 'RIPEstat: AS13335')!;
+      expect(badAnnRipeAsn.data['announced']).toBeNull();
+      expect(badAnnRipeAsn.excerpt).toContain('announced=unknown');
+      expect(badAnnRipeAsn.excerpt).not.toContain('[object Object]');
+      const badAnnRipeIp = badAnnRipeOut.find((e) => e.source === 'RIPEstat: 1.1.1.1')!;
+      expect(badAnnRipeIp.data['prefix']).toBeNull();
+      expect(badAnnRipeIp.excerpt).toContain('prefix unknown');
+
+      const badAnnPivotOut = await badAnnPivot.fetchEvidence({ claim: 'Check 1.1.1.1 and AS13335', entities: [] });
+      const badAnnPivotAsn = badAnnPivotOut.find((e) => e.source === 'Infra Pivot (ASN): AS13335')!;
+      expect((badAnnPivotAsn.data['ripestat'] as { announced?: unknown }).announced).toBeUndefined();
+      expect(badAnnPivotAsn.excerpt).toContain('announced=unknown');
+      const badAnnPivotIp = badAnnPivotOut.find((e) => e.source === 'Infra Pivot (IP): 1.1.1.1')!;
+      expect((badAnnPivotIp.data['ripestat'] as { prefix?: unknown }).prefix).toBeUndefined();
+      expect(badAnnPivotIp.excerpt).toContain('prefix unknown');
+
+      // End-to-end URL path ASN extraction through ClaimVerificationService.
+      const urlAsnHttp = new NetOpsHttpClient({
+        rateLimiter: fastLimiter(),
+        fetchFn: jest.fn(async (url: string | URL | Request) => {
+          const s = String(url);
+          if (s.includes('as-overview')) {
+            return jsonResponse({ status: 'ok', status_code: 200, data: { holder: 'CLOUDFLARENET', announced: true } });
+          }
+          if (s.includes('ris-prefixes')) {
+            return jsonResponse({ status: 'ok', status_code: 200, data: { counts: { v4: { originating: 2000 } } } });
+          }
+          return jsonResponse({}, 404);
+        }) as unknown as typeof fetch,
+      });
+      const urlAsnVerifier = new ClaimVerificationService(
+        { get: () => undefined } as unknown as ConfigService,
+        undefined,
+        undefined,
+        [
+          new RipeStatEvidenceAdapter({ http: urlAsnHttp, nowFn: () => Date.parse(fixedNow) }),
+          new InfraPivotEvidenceAdapter({ http: urlAsnHttp, nowFn: () => Date.parse(fixedNow) }),
+        ],
+      );
+      jest.spyOn(urlAsnVerifier, 'searchWikipedia').mockResolvedValue([]);
+      jest.spyOn(urlAsnVerifier, 'searchGdelt').mockResolvedValue([]);
+      const urlAsnRes = await urlAsnVerifier.verifySingleClaim({
+        claim: 'See https://radar.cloudflare.com/routing/as13335 for routing status',
+        type: 'factual',
+        verifiability: 'verifiable',
+        sources: [],
+        firstSeen: fixedNow,
+        frequency: 1,
+      });
+      expect(urlAsnRes.evidenceSources?.map((e) => e.source)).toEqual(
+        expect.arrayContaining(['RIPEstat: AS13335', 'Infra Pivot (ASN): AS13335']),
+      );
+
+      // Manifest adapter names stay aligned with registered backend adapter exports.
+      expect(netopsPluginManifest.backend?.signalAdapters).toEqual(
+        NETOPS_SIGNAL_ADAPTERS.map((a) => a.name),
+      );
+      expect(netopsPluginManifest.backend?.evidenceAdapters).toEqual(
+        NETOPS_EVIDENCE_ADAPTERS.map((a) => a.name),
+      );
 
       // IPv6-only claim reaches both NetOps evidence adapters, and RDAP preserves literal colons per RFC 9082.
       const ipv6Claim = 'An outage affected 2606:4700:4700::1111';

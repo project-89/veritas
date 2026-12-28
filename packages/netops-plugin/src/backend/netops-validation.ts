@@ -13,9 +13,10 @@ const MAX_URL_TOKEN_CHARS = 2_048;
 const MAX_ENTITIES = 100;
 const MAX_ENTITY_CHARS = 512;
 const IPV4_TOKEN_RE = /\b(?:\d{1,3}\.){3}\d{1,3}\b/g;
-const IPV6_CANDIDATE_RE = /[0-9a-fA-F:.\[\]%]+/g;
+const FREE_TEXT_TOKEN_RE = /[^\s"'`<>(),;\u2018\u2019\u201C\u201D]+/g;
 const TOKEN_RUN_RE = /[a-zA-Z0-9._-]+/g;
-const URL_TOKEN_RE = /https?:\/\/(?:\[[0-9a-fA-F:.]+\][^\s"'<>)\]]*|[^\s"'<>)\]\[][^\s"'<>)\]]*)/gi;
+const URL_TOKEN_RE =
+  /https?:\/\/(?:\[[0-9a-fA-F:.]+\][^\s"'`<>)\],\u2018\u2019\u201C\u201D]*|[^\s"'`<>)\][,\u2018\u2019\u201C\u201D][^\s"'`<>)\],\u2018\u2019\u201C\u201D]*)/gi;
 
 function sliceOnWhitespaceBoundary(text: string, maxLen: number): string {
   if (text.length <= maxLen) return text;
@@ -212,13 +213,7 @@ function expandIpv6(raw: string): number[] | null {
   return out.length === 8 ? out : null;
 }
 
-/**
- * Strict Global Unicast allowlist (2000::/3) minus special-purpose ranges
- * (docs 2001:db8::/32 & 3fff::/20, 6to4, Teredo, benchmarking, ORCHID/ORCHIDv2).
- */
-export function isPublicIpv6(raw: string): boolean {
-  const g = expandIpv6(raw);
-  if (!g) return false;
+function isPublicIpv6Groups(g: number[]): boolean {
   const [g0, g1] = g as [number, number];
 
   if ((g0 & 0xe000) !== 0x2000) return false;
@@ -230,6 +225,46 @@ export function isPublicIpv6(raw: string): boolean {
   if (g0 === 0x2001 && (g1 & 0xfff0) === 0x0010) return false; // ORCHID 2001:10::/28
   if (g0 === 0x2001 && (g1 & 0xfff0) === 0x0020) return false; // ORCHIDv2 2001:20::/28
   return true;
+}
+
+function canonicalizeIpv6(g: number[]): string {
+  let bestStart = -1;
+  let bestLen = 0;
+  let curStart = -1;
+  let curLen = 0;
+  for (let i = 0; i < g.length; i++) {
+    if (g[i] === 0) {
+      if (curStart === -1) {
+        curStart = i;
+        curLen = 1;
+      } else {
+        curLen += 1;
+      }
+      if (curLen > bestLen) {
+        bestStart = curStart;
+        bestLen = curLen;
+      }
+    } else {
+      curStart = -1;
+      curLen = 0;
+    }
+  }
+  if (bestLen < 2) {
+    return g.map((v) => v.toString(16)).join(':');
+  }
+  const left = g.slice(0, bestStart).map((v) => v.toString(16)).join(':');
+  const right = g.slice(bestStart + bestLen).map((v) => v.toString(16)).join(':');
+  return `${left}::${right}`;
+}
+
+/**
+ * Strict Global Unicast allowlist (2000::/3) minus special-purpose ranges
+ * (docs 2001:db8::/32 & 3fff::/20, 6to4, Teredo, benchmarking, ORCHID/ORCHIDv2).
+ */
+export function isPublicIpv6(raw: string): boolean {
+  const g = expandIpv6(raw);
+  if (!g) return false;
+  return isPublicIpv6Groups(g);
 }
 
 export function isPublicIp(raw: string): boolean {
@@ -298,50 +333,151 @@ export interface NetOpsTargets {
   countryCodes: string[];
 }
 
-function parseIpv6Token(rawToken: string): { ip: string; isPublic: boolean } | null {
-  if (!rawToken.includes(':') || rawToken.length > 64) return null;
-  let tok = trimTrailingChars(rawToken, '.');
+function parseIpv6Token(
+  rawToken: string,
+): { ip: string; isPublic: boolean; labelPrefix: string } | null {
+  if (!rawToken.includes(':') || rawToken.length > 96) return null;
+  let tok = trimTrailingChars(rawToken, '.!?*');
   if (!tok.includes(':')) return null;
+
+  let labelPrefix = '';
+  const openBracketIdx = tok.indexOf('[');
+  if (openBracketIdx > 0) {
+    const prev = tok[openBracketIdx - 1];
+    if (prev !== ':' && prev !== '=') return null;
+    labelPrefix = tok.slice(0, openBracketIdx);
+    tok = tok.slice(openBracketIdx);
+  } else if (openBracketIdx === -1) {
+    const eqIdx = tok.indexOf('=');
+    if (eqIdx > 0) {
+      labelPrefix = tok.slice(0, eqIdx + 1);
+      tok = tok.slice(eqIdx + 1);
+    } else {
+      const firstColon = tok.indexOf(':');
+      if (firstColon > 0) {
+        const firstSeg = tok.slice(0, firstColon);
+        if (!/^[0-9a-fA-F]{1,4}$/.test(firstSeg)) {
+          if (!/^[a-zA-Z][a-zA-Z0-9_-]*$/.test(firstSeg)) return null;
+          labelPrefix = tok.slice(0, firstColon + 1);
+          tok = tok.slice(firstColon + 1);
+        }
+      }
+    }
+  }
 
   let candidate: string;
   if (tok.startsWith('[')) {
     const closeIdx = tok.indexOf(']');
-    if (closeIdx === -1) return null;
-    const rest = tok.slice(closeIdx + 1);
-    if (rest !== '' && rest !== ':' && !/^:\d{1,5}$/.test(rest)) return null;
-    candidate = tok.slice(1, closeIdx);
+    if (closeIdx !== -1) {
+      const rest = tok.slice(closeIdx + 1);
+      if (rest !== '' && rest !== ':' && !/^:\d{1,5}$/.test(rest)) return null;
+      candidate = tok.slice(1, closeIdx);
+    } else {
+      candidate = tok.slice(1);
+    }
+  } else if (tok.endsWith(']')) {
+    if (tok.includes('[') || tok.indexOf(']') !== tok.length - 1) return null;
+    candidate = tok.slice(0, -1);
   } else {
     if (tok.includes('[') || tok.includes(']')) return null;
-    if (tok.startsWith(':') && !tok.startsWith('::')) tok = tok.slice(1);
-    if (tok.endsWith(':') && !tok.endsWith('::')) tok = tok.slice(0, -1);
     candidate = tok;
   }
 
+  if (candidate.startsWith(':') && !candidate.startsWith('::')) candidate = candidate.slice(1);
+  if (candidate.endsWith(':') && !candidate.endsWith('::')) candidate = candidate.slice(0, -1);
+
+  const slashIdx = candidate.indexOf('/');
+  if (slashIdx !== -1) {
+    const prefix = candidate.slice(slashIdx + 1);
+    if (!/^\d{1,3}$/.test(prefix) || Number(prefix) > 128) return null;
+    candidate = candidate.slice(0, slashIdx);
+  }
+
+  let hasZone = false;
+  const percentIdx = candidate.indexOf('%');
+  if (percentIdx !== -1) {
+    const zone = candidate.slice(percentIdx + 1);
+    if (!/^[a-zA-Z0-9._-]+$/.test(zone)) return null;
+    hasZone = true;
+    candidate = candidate.slice(0, percentIdx);
+  }
+
   if (!candidate || candidate.length > 45 || !candidate.includes(':')) return null;
-  if (!expandIpv6(candidate)) return null;
-  return { ip: candidate.toLowerCase(), isPublic: isPublicIpv6(candidate) };
+  const groups = expandIpv6(candidate);
+  if (!groups) return null;
+  return {
+    ip: canonicalizeIpv6(groups),
+    isPublic: !hasZone && isPublicIpv6Groups(groups),
+    labelPrefix,
+  };
 }
 
-function extractUrlTarget(rawUrl: string, domains: Set<string>, ips: Set<string>): void {
+function maskAndExtractIpv6(text: string, ips: Set<string>): string {
+  return text.replace(FREE_TEXT_TOKEN_RE, (tok) => {
+    if (!tok.includes(':')) return tok;
+    const parsed = parseIpv6Token(tok);
+    if (parsed) {
+      if (parsed.isPublic) ips.add(parsed.ip);
+      return `${parsed.labelPrefix} `;
+    }
+    if (tok.includes('/')) {
+      let anyMatched = false;
+      const replaced = tok.split('/').map((seg) => {
+        if (!seg.includes(':')) return seg;
+        const segParsed = parseIpv6Token(seg);
+        if (!segParsed) return seg;
+        anyMatched = true;
+        if (segParsed.isPublic) ips.add(segParsed.ip);
+        return `${segParsed.labelPrefix} `;
+      });
+      if (anyMatched) return replaced.join('/');
+    }
+    return tok;
+  });
+}
+
+function extractUrlTarget(
+  rawUrl: string,
+  domains: Set<string>,
+  ips: Set<string>,
+  asns: Set<string>,
+): void {
   if (rawUrl.length > MAX_URL_TOKEN_CHARS) return;
-  const cleaned = trimTrailingChars(rawUrl, '.,)');
+  const cleaned = trimTrailingChars(rawUrl, '.,;:!?*)]}\'"`');
+  let parsed: URL;
   try {
-    const parsed = new URL(cleaned);
-    const hostname = parsed.hostname.toLowerCase();
-    if ((hostname.startsWith('[') && hostname.endsWith(']')) || hostname.includes(':')) {
-      const host = hostname.replace(/^\[|\]$/g, '');
-      if (isPublicIpv6(host)) ips.add(host);
-      return;
-    }
-    if (isPublicIpv4(hostname)) {
-      ips.add(hostname);
-      return;
-    }
+    parsed = new URL(cleaned);
   } catch {
     return;
   }
-  const normalized = normalizeDomain(cleaned, { fromUrl: true });
-  if (normalized) domains.add(normalized);
+
+  const hostname = parsed.hostname.toLowerCase();
+  if ((hostname.startsWith('[') && hostname.endsWith(']')) || hostname.includes(':')) {
+    const host = hostname.replace(/^\[|\]$/g, '');
+    const groups = expandIpv6(host);
+    if (groups && isPublicIpv6Groups(groups)) {
+      ips.add(canonicalizeIpv6(groups));
+    }
+  } else if (isPublicIpv4(hostname)) {
+    ips.add(hostname);
+  } else {
+    const normalized = normalizeDomain(cleaned, { fromUrl: true });
+    if (normalized) domains.add(normalized);
+  }
+
+  // Extract ASNs and public IPs from URL path, query, and fragment while masking non-public IPv6 literals.
+  const suffix = `${parsed.pathname} ${parsed.search} ${parsed.hash}`
+    .replace(/%3a/gi, ':')
+    .replace(/[/?&#=]/g, ' ');
+  for (const match of suffix.matchAll(ASN_TOKEN_RE)) {
+    const asn = normalizeAsn(match[1]);
+    if (asn) asns.add(asn);
+  }
+  const suffixWithoutIpv6 = maskAndExtractIpv6(suffix, ips);
+  for (const match of suffixWithoutIpv6.matchAll(IPV4_TOKEN_RE)) {
+    const ip = match[0];
+    if (isPublicIpv4(ip)) ips.add(ip);
+  }
 }
 
 export function extractNetOpsTargets(
@@ -367,7 +503,7 @@ export function extractNetOpsTargets(
     const lower = trimmed.toLowerCase();
     const isUrl = lower.startsWith('http://') || lower.startsWith('https://');
     if (isUrl) {
-      extractUrlTarget(trimmed, domains, ips);
+      extractUrlTarget(trimmed, domains, ips, asns);
       continue;
     }
     if (trimmed.length > MAX_ENTITY_CHARS) continue;
@@ -407,9 +543,9 @@ export function extractNetOpsTargets(
     haystack += `${sep}${phrase}`;
   }
 
-  // Mask explicit URLs in one linear pass so URL hostnames keep fromUrl: true and URL IP literals are handled directly.
+  // Mask explicit URLs in one linear pass so hostnames keep fromUrl: true and path/query ASNs & IPs are extracted.
   const withoutUrls = haystack.replace(URL_TOKEN_RE, (rawUrl) => {
-    extractUrlTarget(rawUrl, domains, ips);
+    extractUrlTarget(rawUrl, domains, ips, asns);
     return ' ';
   });
 
@@ -418,13 +554,9 @@ export function extractNetOpsTargets(
     if (asn) asns.add(asn);
   }
 
-  // Extract public IPv6 literals from free text and mask all IPv6 literals (including ::ffff:1.1.1.1) before IPv4 scanning.
-  const withoutIpv6 = withoutUrls.replace(IPV6_CANDIDATE_RE, (tok) => {
-    const parsed = parseIpv6Token(tok);
-    if (!parsed) return tok;
-    if (parsed.isPublic) ips.add(parsed.ip);
-    return ' ';
-  });
+  // Extract canonical public IPv6 literals from free text and mask all IPv6 literals (including labels,
+  // unmatched brackets, and zone IDs) before IPv4 scanning.
+  const withoutIpv6 = maskAndExtractIpv6(withoutUrls, ips);
 
   for (const match of withoutIpv6.matchAll(IPV4_TOKEN_RE)) {
     const ip = match[0];

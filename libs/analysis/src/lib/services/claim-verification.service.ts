@@ -835,16 +835,26 @@ Rules:
     return side === 'supporting' ? stance === 'contradicts' : stance === 'supports';
   }
 
+  /** Lowercase and collapse whitespace while preserving identifier punctuation (., -, :, /). */
+  private normalizeSourceId(source: string): string {
+    return source.toLowerCase().replace(/\s+/g, ' ').trim();
+  }
+
   private sourcesMatch(citedSource: string, snippetSource: string): boolean {
-    const a = this.normalizeForGrounding(citedSource);
-    const b = this.normalizeForGrounding(snippetSource);
+    const a = this.normalizeSourceId(citedSource);
+    const b = this.normalizeSourceId(snippetSource);
     if (!a || !b) return false;
     if (a === b) return true;
-    return (
-      a.length >= 3 &&
-      b.length >= 3 &&
-      (b.startsWith(a) || a.startsWith(b) || b.includes(a) || a.includes(b))
-    );
+    if (a.length < 3 || b.length < 3) return false;
+    const isDelimiterPrefix = (prefix: string, full: string): boolean => {
+      if (!full.startsWith(prefix)) return false;
+      const next = full[prefix.length];
+      return next === ':' || next === ' ' || next === '(';
+    };
+    if (isDelimiterPrefix(a, b) || isDelimiterPrefix(b, a)) return true;
+    const colonIdx = b.indexOf(': ');
+    if (colonIdx > 0 && b.slice(colonIdx + 2) === a) return true;
+    return false;
   }
 
   private checkAndLogGrounding(
@@ -859,10 +869,10 @@ Rules:
     }
 
     const excerptTokens = new Set(this.tokenize(item.excerpt));
-    const citedNormSource = this.normalizeForGrounding(item.source);
+    const citedNormSource = this.normalizeSourceId(item.source);
     const hasExactSourceInSent = Boolean(
       citedNormSource &&
-        sentSnippets.some((s) => this.normalizeForGrounding(s.source) === citedNormSource),
+        sentSnippets.some((s) => this.normalizeSourceId(s.source) === citedNormSource),
     );
     const hasAnySourceInSent =
       hasExactSourceInSent || sentSnippets.some((s) => this.sourcesMatch(item.source, s.source));
@@ -887,7 +897,7 @@ Rules:
         overlap = shared / excerptTokens.size;
       }
       if (verbatim || (excerptTokens.size > 0 && overlap >= GROUNDING_OVERLAP_THRESHOLD)) {
-        const snippetNormSource = this.normalizeForGrounding(snippet.source);
+        const snippetNormSource = this.normalizeSourceId(snippet.source);
         matches.push({
           snippet,
           verbatim,

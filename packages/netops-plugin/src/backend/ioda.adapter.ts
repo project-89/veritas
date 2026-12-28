@@ -449,17 +449,24 @@ export class IodaSignalAdapter implements SignalAdapter {
           );
         }
         for (const entry of p.data.located_resources) {
-          const loc =
-            entry && typeof entry === 'object' && typeof entry.location === 'string'
-              ? entry.location.trim().toUpperCase()
-              : '';
           if (
             !entry ||
             typeof entry !== 'object' ||
             typeof entry.resource !== 'string' ||
-            loc.length === 0 ||
-            normalizeAsn(entry.resource) !== asn ||
-            (resolveCountryCentroid(loc) === null && !VALID_RIR_REGIONAL_CODES.has(loc))
+            typeof entry.location !== 'string' ||
+            normalizeAsn(entry.resource) !== asn
+          ) {
+            throw new NetOpsHttpError(
+              'ripestat rir-stats-country returned malformed, mismatched, or unresolvable located_resources entry',
+              200,
+              'ripestat',
+            );
+          }
+          const loc = entry.location.trim().toUpperCase();
+          if (
+            loc.length > 0 &&
+            resolveCountryCentroid(loc) === null &&
+            !VALID_RIR_REGIONAL_CODES.has(loc)
           ) {
             throw new NetOpsHttpError(
               'ripestat rir-stats-country returned malformed, mismatched, or unresolvable located_resources entry',
@@ -536,8 +543,6 @@ export class IodaSignalAdapter implements SignalAdapter {
     // Detach from poll lifecycle without risking unhandled rejections.
     task = run().catch(() => undefined);
     this.backfillInFlight = task;
-    const yieldTimer = setTimeout(() => undefined, 0);
-    yieldTimer.unref?.();
   }
 
   private async resolveMissingAsnCountries(

@@ -564,7 +564,7 @@ export class RipeStatEvidenceAdapter implements EvidenceAdapter {
         typeof overview?.holder === 'string' && overview.holder.trim()
           ? overview.holder.trim()
           : 'Unknown holder';
-      const announced = overview?.announced;
+      const announced = typeof overview?.announced === 'boolean' ? overview.announced : null;
       const degradedMode = overviewFailed || countsFailed;
       const prefixClause =
         totalPrefixCount !== null
