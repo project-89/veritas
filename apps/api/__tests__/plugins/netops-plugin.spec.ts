@@ -13,7 +13,6 @@ import {
   analyzeCountryRoutingHealth,
   assertSafeHttpsUrl,
   buildNetOpsCapabilities,
-  classifyCountryRoutingStance,
   CloudflareRadarSignalAdapter,
   extractMentionedCountryCodes,
   extractNetOpsTargets,
@@ -205,10 +204,14 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         expect(resolveCountryCentroid(cc)).not.toBeNull();
       }
 
-      // Linear-time host candidate extraction on adversarial dot-separated and uninterrupted 50k inputs.
+      // Linear-time host candidate extraction on adversarial dot-separated, URL, and oversized entity inputs.
       const advStart = Date.now();
       const advTargets = extractNetOpsTargets(`${'a.'.repeat(16_000)}com`, []);
       expect(extractNetOpsTargets('x'.repeat(50_000), []).domains).toEqual([]);
+      expect(extractNetOpsTargets(`a${'.'.repeat(65_000)}a`, []).domains).toEqual([]);
+      expect(extractNetOpsTargets(`a${'.'.repeat(40_000)}com`, []).domains).toEqual([]);
+      expect(extractNetOpsTargets(`http://a${'.'.repeat(65_000)}a`, []).domains).toEqual([]);
+      expect(extractNetOpsTargets('check', [`x/a${'.'.repeat(150_000)}a`]).domains).toEqual([]);
       expect(Date.now() - advStart).toBeLessThan(100);
       expect(advTargets.domains).toEqual([]);
       expect(extractNetOpsTargets('Report from bbc.co.uk about outages', []).countryCodes).toEqual([]);
@@ -950,24 +953,29 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
       await exactNegAdapter.fetchSignals({ keywords: [], startDate: '2026-12-28T03:00:00Z', endDate: '2026-12-28T09:00:00Z' });
       expect(exactCalls).toBe(2);
 
-      // Malformed located_resources entries ([null], mismatched ASN, missing status_code) fail validation & degrade health.
+      // Malformed located_resources entries ([null], mismatched ASN, bogus country code, missing status_code) fail validation without caching.
       for (const badPayload of [
         { status: 'ok', status_code: 200, data: { located_resources: [null] } },
         { status: 'ok', status_code: 200, data: { located_resources: [{ resource: 'AS99999', location: 'US' }] } },
+        { status: 'ok', status_code: 200, data: { located_resources: [{ resource: 'AS61001', location: 'bogus' }] } },
         { status: 'ok', data: { located_resources: [] } },
       ]) {
+        let badCalls = 0;
         const badAsnAdapter = new IodaSignalAdapter({
           http: new NetOpsHttpClient({
             rateLimiter: fastLimiter(),
             fetchFn: jest.fn(async (url: string | URL | Request) => {
               const u = new URL(String(url));
-              if (u.hostname === 'stat.ripe.net') return jsonResponse(badPayload);
+              if (u.hostname === 'stat.ripe.net') {
+                badCalls += 1;
+                return jsonResponse(badPayload);
+              }
               if (u.searchParams.get('entityType') === 'country') return jsonResponse({ data: [] });
               return jsonResponse({
                 data: [
                   {
                     datasource: 'bgp',
-                    entity: { code: '23456', name: 'AS23456', type: 'asn', attrs: {} },
+                    entity: { code: '61001', name: 'AS61001', type: 'asn', attrs: {} },
                     time: 1798351000,
                     level: 'critical',
                     value: 10,
@@ -985,7 +993,52 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         });
         expect(out).toEqual([]);
         expect(badAsnAdapter.getHealth().degraded).toBe(true);
+        // Second poll retries because invalid response was not cached.
+        await badAsnAdapter.fetchSignals({
+          keywords: [],
+          startDate: '2026-12-28T00:00:00Z',
+          endDate: '2026-12-28T05:40:00Z',
+        });
+        expect(badCalls).toBe(2);
       }
+
+      // Persistently failing ASNs are deprioritized so fresh ASNs still get resolved.
+      const deprioCalls: string[] = [];
+      const deprioAdapter = new IodaSignalAdapter({
+        maxAsnLookups: 1,
+        http: new NetOpsHttpClient({
+          rateLimiter: fastLimiter(),
+          fetchFn: jest.fn(async (url: string | URL | Request) => {
+            const u = new URL(String(url));
+            if (u.hostname === 'stat.ripe.net') {
+              const asnNum = (u.searchParams.get('resource') ?? '').replace(/^AS/i, '');
+              deprioCalls.push(asnNum);
+              if (asnNum === '62001') return jsonResponse({ status: 'error', status_code: 500, data: {} });
+              return jsonResponse({
+                status: 'ok',
+                status_code: 200,
+                data: { located_resources: [{ resource: asnNum, location: 'DE' }] },
+              });
+            }
+            if (u.searchParams.get('entityType') === 'country') return jsonResponse({ data: [] });
+            return jsonResponse({
+              data: ['62001', '62002'].map((code) => ({
+                datasource: 'bgp',
+                entity: { code, name: `AS${code}`, type: 'asn', attrs: {} },
+                time: 1798351000,
+                level: 'critical',
+                value: 10,
+                historyValue: 100,
+              })),
+            });
+          }) as unknown as typeof fetch,
+        }),
+      });
+      await deprioAdapter.fetchSignals({ keywords: [], startDate: '2026-12-28T00:00:00Z', endDate: '2026-12-28T05:40:00Z' });
+      const deprioSecond = await deprioAdapter.fetchSignals({ keywords: [], startDate: '2026-12-28T00:00:00Z', endDate: '2026-12-28T05:40:00Z' });
+      expect(deprioCalls).toEqual(['62001', '62002']);
+      expect(deprioSecond).toHaveLength(1);
+      expect(deprioSecond[0]?.metadata['asn']).toBe('62002');
 
       // pollBudgetMs bounds slow alert pagination and preserves already-fetched country alerts.
       const slowPageAdapter = new IodaSignalAdapter({
@@ -1056,6 +1109,9 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
       expect(backfillAdapter.getHealth().degraded).toBe(false);
       expect(backfillAdapter.getHealth().backfillPending).toBe(true);
       await new Promise((resolve) => setTimeout(resolve, 40));
+      // backfillPending clears automatically once background work finishes (before next poll).
+      expect(backfillAdapter.getHealth().backfillPending).toBe(false);
+      expect(backfillAdapter.getHealth().degraded).toBe(false);
       const bfSecond = await backfillAdapter.fetchSignals({
         keywords: [],
         startDate: '2026-12-28T00:00:00Z',
@@ -1064,6 +1120,48 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
       backfillAdapter.stopBackgroundBackfill();
       expect(bfSecond).toHaveLength(3);
       expect(backfillAdapter.getHealth().backfillPending).toBe(false);
+
+      // Background backfill failure marks degraded=true, sets lastError, and clears backfillPending.
+      const bfFailAdapter = new IodaSignalAdapter({
+        maxAsnLookups: 1,
+        backgroundBackfill: true,
+        http: new NetOpsHttpClient({
+          rateLimiter: fastLimiter(),
+          fetchFn: jest.fn(async (url: string | URL | Request) => {
+            const u = new URL(String(url));
+            if (u.hostname === 'stat.ripe.net') {
+              const asnNum = (u.searchParams.get('resource') ?? '').replace(/^AS/i, '');
+              if (asnNum === '61012') return jsonResponse({}, 503);
+              return jsonResponse({
+                status: 'ok',
+                status_code: 200,
+                data: { located_resources: [{ resource: asnNum, location: 'DE' }] },
+              });
+            }
+            if (u.searchParams.get('entityType') === 'country') return jsonResponse({ data: [] });
+            return jsonResponse({
+              data: ['61011', '61012'].map((code) => ({
+                datasource: 'bgp',
+                entity: { code, name: `AS${code}`, type: 'asn', attrs: {} },
+                time: 1798351000,
+                level: 'critical',
+                value: 10,
+                historyValue: 100,
+              })),
+            });
+          }) as unknown as typeof fetch,
+        }),
+      });
+      await bfFailAdapter.fetchSignals({
+        keywords: [],
+        startDate: '2026-12-28T00:00:00Z',
+        endDate: '2026-12-28T05:40:00Z',
+      });
+      await new Promise((resolve) => setTimeout(resolve, 40));
+      bfFailAdapter.stopBackgroundBackfill();
+      expect(bfFailAdapter.getHealth().backfillPending).toBe(false);
+      expect(bfFailAdapter.getHealth().degraded).toBe(true);
+      expect(bfFailAdapter.getHealth().lastError).toMatch(/503/);
 
       // Parent abort during ASN enrichment preserves already-located country alerts and marks health degraded.
       const enrichAbortController = new AbortController();
@@ -1312,11 +1410,10 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
       return stats;
     };
 
-    it('detects BGP prefix drops, rejects error envelopes, and classifies stance conservatively', () => {
+    it('detects BGP prefix drops, rejects error envelopes, and emits factual neutral telemetry', async () => {
       expect(isRipeStatOk({ status: 'error', data: {} })).toBe(false);
       expect(isRipeStatOk({ status: 'ok', status_code: 200, data: { stats: [] } })).toBe(true);
 
-      const nowMs = Date.parse('2026-12-28T05:40:00.000Z');
       const dropHealth = analyzeCountryRoutingHealth('IR', makeStats(6000, 420))!;
       expect(dropHealth.isAnomaly).toBe(true);
       expect(dropHealth.prefixDropPct).toBe(25);
@@ -1324,89 +1421,35 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
       expect(signal?.metadata['category']).toBe('network');
       expect(validateTelemetryProvenance(signal?.metadata['provenance']).ok).toBe(true);
 
-      // Affirmative current country-bound outage + BGP drop -> supports
-      expect(classifyCountryRoutingStance('Iran has an internet outage', dropHealth, nowMs, false)).toBe(
-        'supports',
-      );
-      expect(
-        classifyCountryRoutingStance("Iran's nationwide internet shutdown continues", dropHealth, nowMs, false),
-      ).toBe('supports');
-      expect(
-        classifyCountryRoutingStance('Iran is experiencing widespread internet outages', dropHealth, nowMs, false),
-      ).toBe('supports');
-      expect(
-        classifyCountryRoutingStance("'Iran is under internet blackout'", dropHealth, nowMs, false),
-      ).toBe('supports');
-      expect(
-        classifyCountryRoutingStance('An Iran-wide internet shutdown is ongoing', dropHealth, nowMs, false),
-      ).toBe('supports');
-      const byDrop = analyzeCountryRoutingHealth('BY', makeStats(6000, 420))!;
-      expect(
-        classifyCountryRoutingStance("Belarus' nationwide internet shutdown is ongoing", byDrop, nowMs, false),
-      ).toBe('supports');
-      const hnDrop = analyzeCountryRoutingHealth('HN', makeStats(6000, 420))!;
-      expect(
-        classifyCountryRoutingStance('Honduras\u2019 internet outage continues', hnDrop, nowMs, false),
-      ).toBe('supports');
-      // Cross-country attribution: IR anomaly must NOT support a claim about Ukraine or Iraq.
-      expect(
-        classifyCountryRoutingStance('Iran says Ukraine is experiencing an internet outage', dropHealth, nowMs, false),
-      ).toBe('neutral');
-      expect(
-        classifyCountryRoutingStance(
-          'Iran is experiencing a nationwide internet shutdown while neighbouring Iraq stays online',
-          dropHealth,
-          nowMs,
-          false,
-        ),
-      ).toBe('supports');
-      const iqDrop = analyzeCountryRoutingHealth('IQ', makeStats(6000, 420))!;
-      expect(
-        classifyCountryRoutingStance(
-          'Iran is experiencing a nationwide internet shutdown while neighbouring Iraq stays online',
-          iqDrop,
-          nowMs,
-          false,
-        ),
-      ).toBe('neutral');
-      // Negated / informal contraction / speculative / past-tense / reported / unrelated claims -> neutral
-      for (const nonAffirmative of [
-        'There is no internet outage in Iran',
-        "There isn't an internet outage in Iran",
-        'Iran isn\u2019t experiencing an internet outage',
-        'Iran isnt experiencing an internet outage',
-        "Iran hasn't imposed an internet shutdown",
-        'Iran has ruled out an internet outage.',
-        'Iran is preparing for an internet outage.',
-        'Iran reported an internet outage.',
-        'Reports of an internet blackout in Iran are untrue',
-        'Reports of an internet blackout in Iran are a myth',
-        'The internet outage in Iran has been fixed',
-        'The internet outage in Iran has stopped',
-        'Iran is rejecting claims of a nationwide internet shutdown',
-        'There was an internet outage in Iran',
-        'Iran faces a potential internet shutdown',
-        'Internet outage in Iran',
-        'Iran could impose a nationwide internet shutdown next week',
-        'Iran might have an internet outage tomorrow',
-        'Will Iran order an internet shutdown?',
-        'Did Iran experience an internet outage last week?',
-        'Rumors of an internet blackout in Iran are fake',
-        'The internet blackout in Iran is over',
-        'Iran suffered an internet blackout last month',
-        'Iran had an internet outage last month',
-        'Iran suffered a nationwide internet shutdown in November 2019',
-      ]) {
-        expect(classifyCountryRoutingStance(nonAffirmative, dropHealth, nowMs, false)).toBe('neutral');
-      }
-
-      // Stable BGP -> ALWAYS neutral (never contradicts)
       const stableHealth = analyzeCountryRoutingHealth('IR', makeStats(7990, 500))!;
       expect(stableHealth.isAnomaly).toBe(false);
       expect(mapRipeStatCountryAnomaly(stableHealth)).toBeNull();
-      expect(
-        classifyCountryRoutingStance('Iran has an internet outage', stableHealth, nowMs, false),
-      ).toBe('neutral');
+
+      // Evidence adapter always emits stance: 'neutral' with explicit anomaly status in excerpt,
+      // regardless of affirmative, denial, reported, or multi-country claim phrasing.
+      const telemetryAdapter = new RipeStatEvidenceAdapter({
+        http: new NetOpsHttpClient({
+          rateLimiter: fastLimiter(),
+          fetchFn: jest.fn(async () =>
+            jsonResponse({ status: 'ok', status_code: 200, data: { stats: makeStats(5000, 350) } }),
+          ) as unknown as typeof fetch,
+        }),
+      });
+      for (const claim of [
+        'Iran has an internet outage',
+        'Claims that Iran is experiencing an internet outage are incorrect',
+        'Officials refuted reports that Iran is experiencing an internet outage',
+        'Internet outage reported in Iran',
+        'South Sudan is experiencing an internet blackout, neighbouring Sudan stays online',
+      ]) {
+        const res = await telemetryAdapter.fetchEvidence({ claim, entities: [] });
+        expect(res.length).toBeGreaterThan(0);
+        for (const item of res) {
+          expect(item.stance).toBe('neutral');
+          expect(item.data['isAnomaly']).toBe(true);
+          expect(item.excerpt).toContain('BGP anomaly detected');
+        }
+      }
     });
 
     it('uses ris-prefixes counts, marks failed prefix lookups unavailable instead of 0, and stops loops on abort', async () => {
@@ -1474,8 +1517,14 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
       expect(starlinkEv.excerpt).toContain('3461 visible originating prefixes');
       expect((starlinkEv.data['provenance'] as { degradedMode: boolean }).degradedMode).toBe(false);
 
-      expect(ev.find((e) => e.source === 'RIPEstat Country Routing: IR')?.stance).toBe('supports');
-      expect(ev.find((e) => e.source === 'RIPEstat Country Routing: DE')?.stance).toBe('neutral');
+      const irEv = ev.find((e) => e.source === 'RIPEstat Country Routing: IR')!;
+      expect(irEv.stance).toBe('neutral');
+      expect(irEv.data['isAnomaly']).toBe(true);
+      expect(irEv.excerpt).toContain('BGP anomaly detected');
+      const deEv = ev.find((e) => e.source === 'RIPEstat Country Routing: DE')!;
+      expect(deEv.stance).toBe('neutral');
+      expect(deEv.data['isAnomaly']).toBe(false);
+      expect(deEv.excerpt).toContain('within baseline');
 
       // Failed prefix lookup (503) uses a fresh limiter so it does not trip IR/DE assertions above.
       const degradedEvAdapter = new RipeStatEvidenceAdapter({
@@ -1740,6 +1789,55 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
       expect(badRdapRes[0]?.data['rdap']).toBeNull();
       expect((badRdapRes[0]?.data['provenance'] as { degradedMode: boolean }).degradedMode).toBe(true);
       expect(badRdapPivot.getHealth().degraded).toBe(true);
+
+      // Unallocated ASN ({ holder: '', announced: false } + RDAP 404) produces non-empty excerpt and healthy status.
+      const unallocPivot = new InfraPivotEvidenceAdapter({
+        nowFn: () => Date.parse(fixedNow),
+        http: new NetOpsHttpClient({
+          rateLimiter: fastLimiter(),
+          fetchFn: jest.fn(async (url: string | URL | Request) => {
+            if (String(url).includes('as-overview')) {
+              return jsonResponse({ status: 'ok', status_code: 200, data: { holder: '', announced: false } });
+            }
+            return jsonResponse({}, 404);
+          }) as unknown as typeof fetch,
+        }),
+      });
+      const unallocRes = await unallocPivot.fetchEvidence({ claim: 'Check AS64512', entities: [] });
+      expect(unallocRes).toHaveLength(1);
+      expect(unallocRes[0]?.excerpt).toContain('unassigned/unknown holder');
+      expect(unallocRes[0]?.excerpt).toContain('announced=false');
+      expect(unallocPivot.getHealth().degraded).toBe(false);
+
+      // RDAP HTTP 200 {} fails validation & degrades health; { errorCode: 404 } maps to rdapNotFound without degrading.
+      const emptyObjRdap = new InfraPivotEvidenceAdapter({
+        nowFn: () => Date.parse(fixedNow),
+        http: new NetOpsHttpClient({
+          rateLimiter: fastLimiter(),
+          fetchFn: jest.fn(async (url: string | URL | Request) => {
+            if (String(url).includes('rdap.org')) return jsonResponse({});
+            return jsonResponse({ status: 'ok', status_code: 200, data: { holder: 'TEST', announced: true } });
+          }) as unknown as typeof fetch,
+        }),
+      });
+      const emptyObjRes = await emptyObjRdap.fetchEvidence({ claim: 'Check AS12345', entities: [] });
+      expect(emptyObjRes[0]?.data['rdap']).toBeNull();
+      expect(emptyObjRdap.getHealth().degraded).toBe(true);
+
+      const err404Rdap = new InfraPivotEvidenceAdapter({
+        nowFn: () => Date.parse(fixedNow),
+        http: new NetOpsHttpClient({
+          rateLimiter: fastLimiter(),
+          fetchFn: jest.fn(async (url: string | URL | Request) => {
+            if (String(url).includes('rdap.org')) return jsonResponse({ errorCode: 404, title: 'Not Found' });
+            return jsonResponse({ status: 'ok', status_code: 200, data: { holder: 'TEST', announced: true } });
+          }) as unknown as typeof fetch,
+        }),
+      });
+      const err404Res = await err404Rdap.fetchEvidence({ claim: 'Check AS12345', entities: [] });
+      expect(err404Res[0]?.data['rdap']).toBeNull();
+      expect(err404Res[0]?.data['rdapNotFound']).toBe(true);
+      expect(err404Rdap.getHealth().degraded).toBe(false);
 
       // buildNetOpsCapabilities surfaces degraded evidence-adapter health.
       const ripeHealthSpy = jest

@@ -924,6 +924,76 @@ describe('ClaimVerificationService', () => {
       expect(res2.status).toBe('unverified');
       expect(res2.evidence.contradicting).toHaveLength(0);
       expect(res2.droppedUngroundedCitations).toBe(1);
+
+      // Case 3: Misattributed fuzzy quote attributed to neutral IQ when stronger match (100% overlap) is supporting IR.
+      installMockLlm(case2, {
+        status: 'false',
+        confidence: 0.9,
+        supporting: [],
+        contradicting: [
+          {
+            source: 'RIPEstat Country Routing: IQ',
+            excerpt: 'Iran RIS routing health as of 2026-12-28T05:00:00.000Z: 4000 IPv4 prefixes (baseline 8000, 50% drop)',
+            credibility: 'high',
+          },
+        ],
+        reasoning: 'Misattributed fuzzy quote.',
+        caveats: [],
+      });
+      const res3 = await case2.verifySingleClaim(
+        makeClaim({
+          claim: 'Iran is experiencing a nationwide internet shutdown while neighbouring Iraq stays online',
+        }),
+      );
+      expect(res3.status).toBe('unverified');
+      expect(res3.evidence.contradicting).toHaveLength(0);
+      expect(res3.droppedUngroundedCitations).toBe(1);
+
+      // Case 4: Generic source ("Etherscan") citing verbatim text present in both supports and contradicts snippets stays grounded.
+      const sharedText = 'Transfer of 100 ETH occurred at block 123456.';
+      const genericAdapter = {
+        name: 'Generic Source Adapter',
+        sourceType: 'on-chain' as const,
+        claimDomains: ['eth'],
+        canVerify: () => true,
+        fetchEvidence: async () => [
+          {
+            source: 'Etherscan: A',
+            sourceType: 'on-chain' as const,
+            credibilityScore: 0.95,
+            data: {},
+            excerpt: sharedText,
+            relevance: 0.9,
+            freshness: 0.95,
+            stance: 'supports' as const,
+            retrievedAt: '2026-12-28T05:00:00.000Z',
+          },
+          {
+            source: 'Etherscan: B',
+            sourceType: 'on-chain' as const,
+            credibilityScore: 0.95,
+            data: {},
+            excerpt: sharedText,
+            relevance: 0.9,
+            freshness: 0.95,
+            stance: 'contradicts' as const,
+            retrievedAt: '2026-12-28T05:00:00.000Z',
+          },
+        ],
+      };
+      const case4 = new ClaimVerificationService(makeConfigService('test-key'), undefined, undefined, [genericAdapter]);
+      installMockLlm(case4, {
+        status: 'verified',
+        confidence: 0.9,
+        supporting: [{ source: 'Etherscan', excerpt: sharedText, credibility: 'high' }],
+        contradicting: [],
+        reasoning: 'Matches Etherscan: A verbatim.',
+        caveats: [],
+      });
+      const res4 = await case4.verifySingleClaim(makeClaim({ claim: '100 ETH transfer occurred' }));
+      expect(res4.status).toBe('verified');
+      expect(res4.evidence.supporting.length).toBeGreaterThanOrEqual(1);
+      expect(res4.droppedUngroundedCitations).toBe(0);
     });
   });
 });

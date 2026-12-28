@@ -9,9 +9,26 @@ const DOMAIN_LABEL_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
 const IPV4_RE = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/;
 const ASN_TOKEN_RE = /\bAS(\d{1,10})\b/gi;
 const MAX_EXTRACT_CHARS = 65_536;
+const MAX_URL_TOKEN_CHARS = 2_048;
+const MAX_ENTITIES = 100;
+const MAX_ENTITY_CHARS = 512;
 const IPV4_TOKEN_RE = /\b(?:\d{1,3}\.){3}\d{1,3}\b/g;
 const TOKEN_RUN_RE = /[a-zA-Z0-9._-]+/g;
 const URL_TOKEN_RE = /https?:\/\/[^\s"'<>)\]]+/gi;
+
+function trimEdgeChars(str: string, chars: string): string {
+  let start = 0;
+  let end = str.length;
+  while (start < end && chars.includes(str[start]!)) start++;
+  while (end > start && chars.includes(str[end - 1]!)) end--;
+  return start === 0 && end === str.length ? str : str.slice(start, end);
+}
+
+function trimTrailingChars(str: string, chars: string): string {
+  let end = str.length;
+  while (end > 0 && chars.includes(str[end - 1]!)) end--;
+  return end === str.length ? str : str.slice(0, end);
+}
 
 /**
  * File-extension denylist applied ONLY to bare-text tokens (never explicit URLs
@@ -215,7 +232,7 @@ export function normalizeDomain(
   raw: string,
   options: { fromUrl?: boolean } = {},
 ): string | null {
-  if (typeof raw !== 'string') return null;
+  if (typeof raw !== 'string' || raw.length > MAX_URL_TOKEN_CHARS) return null;
   const trimmed = raw.trim();
   if (!trimmed) return null;
 
@@ -230,7 +247,7 @@ export function normalizeDomain(
       return null;
     }
   }
-  candidate = candidate.replace(/\.+$/, '');
+  candidate = trimTrailingChars(candidate, '.');
   if (!candidate || candidate.length > 253) return null;
   if (candidate.startsWith('[') || IPV4_RE.test(candidate)) return null;
   if (RESERVED_HOSTNAMES.has(candidate)) return null;
@@ -255,7 +272,7 @@ export function normalizeDomain(
 }
 
 export function extractRegistrableDomain(domain: string): string {
-  const normalized = domain.trim().toLowerCase().replace(/\.+$/, '');
+  const normalized = trimTrailingChars(domain.trim().toLowerCase(), '.');
   const parsed = parseDomain(normalized, { allowIcannDomains: true, allowPrivateDomains: false });
   if (parsed.isIcann && parsed.domain) {
     return parsed.domain;
@@ -280,7 +297,19 @@ export function extractNetOpsTargets(
   const domains = new Set<string>();
   const countryCodes = new Set<string>();
 
-  const parts = [claim, ...entities].filter((s): s is string => typeof s === 'string' && s.trim().length > 0);
+  const boundedClaim =
+    typeof claim === 'string'
+      ? claim.length > MAX_EXTRACT_CHARS
+        ? claim.slice(0, MAX_EXTRACT_CHARS)
+        : claim
+      : '';
+  const boundedEntities = entities
+    .slice(0, MAX_ENTITIES)
+    .filter((s): s is string => typeof s === 'string' && s.length > 0);
+  const parts = [
+    boundedClaim,
+    ...boundedEntities.map((s) => (s.length > MAX_ENTITY_CHARS ? s.slice(0, MAX_ENTITY_CHARS) : s)),
+  ].filter((s) => s.trim().length > 0);
   const rawHaystack = parts.join(' ');
   const haystack = rawHaystack.length > MAX_EXTRACT_CHARS ? rawHaystack.slice(0, MAX_EXTRACT_CHARS) : rawHaystack;
 
@@ -294,10 +323,13 @@ export function extractNetOpsTargets(
     if (isPublicIpv4(ip)) ips.add(ip);
   }
 
-  for (const entity of entities) {
-    if (typeof entity !== 'string') continue;
+  for (const entity of boundedEntities) {
+    if (entity.length > MAX_URL_TOKEN_CHARS) continue;
     const trimmed = entity.trim();
-    if (trimmed.includes(':') && isPublicIpv6(trimmed)) {
+    if (!trimmed) continue;
+    const isUrl = trimmed.startsWith('http://') || trimmed.startsWith('https://');
+    if (!isUrl && trimmed.length > 253) continue;
+    if (!isUrl && trimmed.includes(':') && isPublicIpv6(trimmed)) {
       ips.add(trimmed.replace(/^\[|\]$/g, '').toLowerCase());
       continue;
     }
@@ -317,16 +349,17 @@ export function extractNetOpsTargets(
 
   // Mask explicit URLs in one linear pass so URL hostnames keep fromUrl: true.
   const withoutUrls = haystack.replace(URL_TOKEN_RE, (rawUrl) => {
-    const cleaned = rawUrl.replace(/[.,)]+$/, '');
+    if (rawUrl.length > MAX_URL_TOKEN_CHARS) return ' ';
+    const cleaned = trimTrailingChars(rawUrl, '.,)');
     const normalized = normalizeDomain(cleaned, { fromUrl: true });
     if (normalized) domains.add(normalized);
     return ' ';
   });
 
-  // Consume each candidate token run once (O(n), zero backtracking) and strip valid domains
+  // Consume each candidate token run once (O(n) with index-loop edge trimming) and strip valid domains
   // before free-text country scanning (so e.g. bbc.co.uk does not inject GB).
   const withoutDomains = withoutUrls.replace(TOKEN_RUN_RE, (rawRun) => {
-    const trimmedRun = rawRun.replace(/^\.+|\.+$/g, '');
+    const trimmedRun = trimEdgeChars(rawRun, '.');
     if (!trimmedRun || trimmedRun.length > 253 || !trimmedRun.includes('.') || trimmedRun.includes('_')) {
       return rawRun;
     }
@@ -372,7 +405,7 @@ export function assertSafeHttpsUrl(rawUrl: string): URL {
   if (parsed.username || parsed.password) {
     throw new Error('Blocked URL containing embedded credentials');
   }
-  const host = parsed.hostname.toLowerCase().replace(/\.+$/, '');
+  const host = trimTrailingChars(parsed.hostname.toLowerCase(), '.');
   if (!host || RESERVED_HOSTNAMES.has(host)) {
     throw new Error(`Blocked reserved host: ${host || '(empty)'}`);
   }

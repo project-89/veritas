@@ -392,21 +392,6 @@ const SORTED_FREE_TEXT_COUNTRY_ENTRIES = [...NORMALIZED_NAME_TO_CODE.entries()]
   )
   .sort((a, b) => b[0].length - a[0].length);
 
-const CODE_TO_FREE_TEXT_NAMES = new Map<string, string[]>();
-for (const [name, code] of SORTED_FREE_TEXT_COUNTRY_ENTRIES) {
-  const existing = CODE_TO_FREE_TEXT_NAMES.get(code);
-  if (existing) {
-    existing.push(name);
-  } else {
-    CODE_TO_FREE_TEXT_NAMES.set(code, [name]);
-  }
-}
-
-export function getCountryNamesForCode(countryCode: string): string[] {
-  const upper = countryCode.trim().toUpperCase();
-  return [...(CODE_TO_FREE_TEXT_NAMES.get(upper) ?? [])];
-}
-
 export function extractMentionedCountryCodes(text: string): string[] {
   const found = new Set<string>();
   const bounded = text.length > MAX_COUNTRY_SCAN_CHARS ? text.slice(0, MAX_COUNTRY_SCAN_CHARS) : text;

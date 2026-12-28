@@ -324,6 +324,7 @@ export class IodaSignalAdapter implements SignalAdapter {
   private readonly backgroundBackfill: boolean;
   private readonly maxBackgroundBackfill: number;
   private readonly resolvedAsnCountries = new Map<string, { cc: string | null; expiresAt: number }>();
+  private readonly recentlyFailedAsns = new Set<string>();
   private backfillInFlight: Promise<void> | null = null;
   private backfillAbort: AbortController | null = null;
   private health: NetOpsAdapterHealth = {
@@ -366,6 +367,16 @@ export class IodaSignalAdapter implements SignalAdapter {
     this.resolvedAsnCountries.delete(asn);
     this.resolvedAsnCountries.set(asn, entry);
     return { hit: true, cc: entry.cc };
+  }
+
+  private markAsnFailed(asn: string): void {
+    this.recentlyFailedAsns.delete(asn);
+    while (this.recentlyFailedAsns.size >= MAX_ASN_CACHE_ENTRIES) {
+      const oldest = this.recentlyFailedAsns.values().next().value;
+      if (oldest === undefined) break;
+      this.recentlyFailedAsns.delete(oldest);
+    }
+    this.recentlyFailedAsns.add(asn);
   }
 
   private rememberAsnCountry(asn: string, cc: string | null, resolvedAtMs: number): void {
@@ -437,10 +448,11 @@ export class IodaSignalAdapter implements SignalAdapter {
             typeof entry.resource !== 'string' ||
             typeof entry.location !== 'string' ||
             entry.location.trim().length === 0 ||
-            normalizeAsn(entry.resource) !== asn
+            normalizeAsn(entry.resource) !== asn ||
+            resolveCountryCentroid(entry.location) === null
           ) {
             throw new NetOpsHttpError(
-              'ripestat rir-stats-country returned malformed or mismatched located_resources entry',
+              'ripestat rir-stats-country returned malformed, mismatched, or unresolvable located_resources entry',
               200,
               'ripestat',
             );
@@ -451,6 +463,7 @@ export class IodaSignalAdapter implements SignalAdapter {
     const cc = payload.data!.located_resources![0]?.location;
     const validCc =
       typeof cc === 'string' && resolveCountryCentroid(cc) ? cc.trim().toUpperCase() : null;
+    this.recentlyFailedAsns.delete(asn);
     this.rememberAsnCountry(asn, validCc, this.nowFn());
     return validCc;
   }
@@ -462,6 +475,8 @@ export class IodaSignalAdapter implements SignalAdapter {
     this.backfillAbort = controller;
 
     const run = async () => {
+      let bgFailed = 0;
+      let bgLastError: string | null = null;
       try {
         for (const asn of batch) {
           if (controller.signal.aborted) break;
@@ -470,9 +485,13 @@ export class IodaSignalAdapter implements SignalAdapter {
             await this.lookupSingleAsnCountry(asn, controller.signal, 3_000);
           } catch (err) {
             if (isAbortError(err) || controller.signal.aborted) break;
-            this.logger.debug(
-              `IODA background ASN backfill failed for AS${asn}: ${err instanceof Error ? err.message : String(err)}`,
-            );
+            bgFailed += 1;
+            const errMsg = err instanceof Error ? err.message : String(err);
+            if (!bgLastError || (err instanceof Error && err.name !== 'RateLimitCooldownError')) {
+              bgLastError = errMsg;
+            }
+            this.markAsnFailed(asn);
+            this.logger.debug(`IODA background ASN backfill failed for AS${asn}: ${errMsg}`);
           }
         }
       } finally {
@@ -480,6 +499,18 @@ export class IodaSignalAdapter implements SignalAdapter {
           this.backfillAbort = null;
         }
         this.backfillInFlight = null;
+        if (!controller.signal.aborted) {
+          const degraded = this.health.degraded || bgFailed > 0;
+          const lastError =
+            this.health.lastError ??
+            (bgFailed > 0 ? (bgLastError ?? 'IODA background ASN backfill failed') : null);
+          this.health = {
+            ...this.health,
+            degraded,
+            lastError,
+            backfillPending: false,
+          };
+        }
       }
     };
 
@@ -524,6 +555,9 @@ export class IodaSignalAdapter implements SignalAdapter {
         allUnresolved.push(asn);
       }
     }
+
+    // Order fresh ASNs ahead of recently failed ones so persistent failures never starve backfill.
+    allUnresolved.sort((a, b) => Number(this.recentlyFailedAsns.has(a)) - Number(this.recentlyFailedAsns.has(b)));
 
     const inlineUnresolved = allUnresolved.slice(0, this.maxAsnLookups);
     const overflowUnresolved = allUnresolved.slice(this.maxAsnLookups);
@@ -596,6 +630,7 @@ export class IodaSignalAdapter implements SignalAdapter {
             break;
           }
           enrichmentFailures += 1;
+          this.markAsnFailed(asn);
           const errMsg = err instanceof Error ? err.message : String(err);
           if (!lastEnrichmentError || (err instanceof Error && err.name !== 'RateLimitCooldownError')) {
             lastEnrichmentError = errMsg;
@@ -859,7 +894,13 @@ export class IodaSignalAdapter implements SignalAdapter {
       backfillPending,
     };
 
-    if (this.backgroundBackfill && remainingUnresolved.length > 0 && !degraded) {
+    if (
+      this.backgroundBackfill &&
+      remainingUnresolved.length > 0 &&
+      !pollAborted &&
+      failedRequests === 0 &&
+      !enrichmentStalled
+    ) {
       this.startBackgroundBackfill(remainingUnresolved);
     }
 

@@ -127,11 +127,45 @@ function assertRipeStatOk(payload: RipeStatEnvelope<unknown>, label: string): vo
   }
 }
 
+function trimTrailingDots(value: string): string {
+  let end = value.length;
+  while (end > 0 && value[end - 1] === '.') end--;
+  return end === value.length ? value : value.slice(0, end);
+}
+
+function validateRdapRecord(payload: unknown): void {
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+    throw new NetOpsHttpError('RDAP returned non-object JSON payload', 200, 'rdap');
+  }
+  const r = payload as Record<string, unknown>;
+  if (typeof r['errorCode'] === 'number') {
+    throw new NetOpsHttpError(`RDAP returned errorCode ${r['errorCode']}`, r['errorCode'], 'rdap');
+  }
+  const hasNonEmptyString = (key: string) =>
+    typeof r[key] === 'string' && (r[key] as string).trim().length > 0;
+  const hasNonEmptyArray = (key: string) => Array.isArray(r[key]) && (r[key] as unknown[]).length > 0;
+  const hasIdentity =
+    hasNonEmptyString('objectClassName') ||
+    hasNonEmptyString('handle') ||
+    hasNonEmptyString('ldhName') ||
+    hasNonEmptyString('name') ||
+    hasNonEmptyString('startAddress') ||
+    hasNonEmptyString('endAddress') ||
+    typeof r['startAutnum'] === 'number' ||
+    hasNonEmptyArray('entities') ||
+    hasNonEmptyArray('events') ||
+    hasNonEmptyArray('nameservers') ||
+    hasNonEmptyArray('links');
+  if (!hasIdentity) {
+    throw new NetOpsHttpError('RDAP returned empty or unrecognized JSON payload', 200, 'rdap');
+  }
+}
+
 export function summarizeCrtShRecords(
   domain: string,
   records: ReadonlyArray<CrtShRecord>,
 ): CrtShSummary {
-  const baseDomain = domain.trim().toLowerCase().replace(/\.+$/, '');
+  const baseDomain = trimTrailingDots(domain.trim().toLowerCase());
   const hostnames = new Set<string>();
   const issuers = new Set<string>();
   let earliestMs = Number.POSITIVE_INFINITY;
@@ -148,7 +182,9 @@ export function summarizeCrtShRecords(
     if (typeof rec.common_name === 'string') candidates.push(rec.common_name);
     if (typeof rec.name_value === 'string') candidates.push(...rec.name_value.split(/\r?\n/));
     for (const rawName of candidates) {
-      const cleaned = rawName.trim().toLowerCase().replace(/^\*\./, '').replace(/\.+$/, '');
+      const lowered = rawName.trim().toLowerCase();
+      const withoutWildcard = lowered.startsWith('*.') ? lowered.slice(2) : lowered;
+      const cleaned = trimTrailingDots(withoutWildcard);
       if (isValidMatchingHostname(cleaned, baseDomain)) {
         hostnames.add(cleaned);
       }
@@ -429,11 +465,7 @@ export class InfraPivotEvidenceAdapter implements EvidenceAdapter {
         cacheTtlMs: PIVOT_CACHE_TTL_MS,
         maxRedirects: 3,
         signal,
-        validate: (p) => {
-          if (!p || typeof p !== 'object' || Array.isArray(p)) {
-            throw new NetOpsHttpError('RDAP returned non-object JSON payload', 200, 'rdap');
-          }
-        },
+        validate: validateRdapRecord,
       }),
     ]);
 
@@ -479,6 +511,9 @@ export class InfraPivotEvidenceAdapter implements EvidenceAdapter {
       excerptParts.push(
         `crt.sh CT logs: ${crtSummary.certificateCount} active certs, ${crtSummary.uniqueHostnameCount} unique hostnames`,
       );
+    }
+    if (excerptParts.length === 0) {
+      return { evidence: null, degraded: degradedMode, error, isCooldown };
     }
 
     const provenance: TelemetryProvenance = {
@@ -541,11 +576,7 @@ export class InfraPivotEvidenceAdapter implements EvidenceAdapter {
         cacheTtlMs: PIVOT_CACHE_TTL_MS,
         maxRedirects: 3,
         signal,
-        validate: (p) => {
-          if (!p || typeof p !== 'object' || Array.isArray(p)) {
-            throw new NetOpsHttpError('RDAP returned non-object JSON payload', 200, 'rdap');
-          }
-        },
+        validate: validateRdapRecord,
       }),
     ]);
 
@@ -586,9 +617,9 @@ export class InfraPivotEvidenceAdapter implements EvidenceAdapter {
 
     const refUrl = rdapSummary?.selfUrl ?? `https://stat.ripe.net/${encodeURIComponent(ip)}`;
     const excerptParts: string[] = [];
-    if (ripeData?.prefix) {
+    if (ripeData) {
       excerptParts.push(
-        `RIPEstat: prefix ${ripeData.prefix}, ASNs ${ripeData.asns?.map((a) => `AS${a}`).join(', ') || 'none'}`,
+        `RIPEstat: prefix ${ripeData.prefix ?? 'unknown'}, ASNs ${ripeData.asns?.map((a) => `AS${a}`).join(', ') || 'none'}`,
       );
     }
     if (rdapSummary) {
@@ -597,6 +628,9 @@ export class InfraPivotEvidenceAdapter implements EvidenceAdapter {
           (rdapSummary.country ? ` (${rdapSummary.country})` : '') +
           (rdapSummary.range ? ` [${rdapSummary.range}]` : ''),
       );
+    }
+    if (excerptParts.length === 0) {
+      return { evidence: null, degraded: degradedMode, error, isCooldown };
     }
 
     const provenance: TelemetryProvenance = {
@@ -658,11 +692,7 @@ export class InfraPivotEvidenceAdapter implements EvidenceAdapter {
         cacheTtlMs: PIVOT_CACHE_TTL_MS,
         maxRedirects: 3,
         signal,
-        validate: (p) => {
-          if (!p || typeof p !== 'object' || Array.isArray(p)) {
-            throw new NetOpsHttpError('RDAP returned non-object JSON payload', 200, 'rdap');
-          }
-        },
+        validate: validateRdapRecord,
       }),
     ]);
 
@@ -702,14 +732,19 @@ export class InfraPivotEvidenceAdapter implements EvidenceAdapter {
 
     const refUrl = rdapSummary?.selfUrl ?? `https://stat.ripe.net/AS${asn}`;
     const excerptParts: string[] = [];
-    if (ripeData?.holder) {
-      excerptParts.push(`RIPEstat: AS${asn} ${ripeData.holder} (announced=${ripeData.announced ?? 'unknown'})`);
+    if (ripeData) {
+      excerptParts.push(
+        `RIPEstat: AS${asn} ${ripeData.holder?.trim() || 'unassigned/unknown holder'} (announced=${ripeData.announced ?? 'unknown'})`,
+      );
     }
     if (rdapSummary) {
       excerptParts.push(
         `RDAP: ${rdapSummary.name ?? rdapSummary.handle ?? `AS${asn}`}` +
           (rdapSummary.registrarOrOrg ? ` — ${rdapSummary.registrarOrOrg}` : ''),
       );
+    }
+    if (excerptParts.length === 0) {
+      return { evidence: null, degraded: degradedMode, error, isCooldown };
     }
 
     const provenance: TelemetryProvenance = {

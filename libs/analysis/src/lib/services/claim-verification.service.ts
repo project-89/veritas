@@ -854,11 +854,13 @@ Rules:
     }
 
     const excerptTokens = new Set(this.tokenize(item.excerpt));
+    const citedNormSource = this.normalizeForGrounding(item.source);
     const matches: Array<{
       snippet: RetrievedSnippet;
       verbatim: boolean;
       overlap: number;
       sourceMatches: boolean;
+      exactSourceMatches: boolean;
     }> = [];
 
     for (const snippet of sentSnippets) {
@@ -873,11 +875,13 @@ Rules:
         overlap = shared / excerptTokens.size;
       }
       if (verbatim || (excerptTokens.size > 0 && overlap >= GROUNDING_OVERLAP_THRESHOLD)) {
+        const snippetNormSource = this.normalizeForGrounding(snippet.source);
         matches.push({
           snippet,
           verbatim,
           overlap,
           sourceMatches: this.sourcesMatch(item.source, snippet.source),
+          exactSourceMatches: Boolean(citedNormSource) && citedNormSource === snippetNormSource,
         });
       }
     }
@@ -889,14 +893,20 @@ Rules:
       return false;
     }
 
-    // Match against ALL snippets first (verbatim precedence, then source attribution,
-    // then highest lexical overlap) so an opposite-stance quote cannot slip through via
-    // fuzzy overlap with a neutral sibling snippet.
+    // Match against ALL snippets first (verbatim precedence, then exact/prefix source
+    // attribution, then lexical overlap) so opposite-stance quotes cannot slip through
+    // via a weaker or neutral sibling snippet, without over-blocking generic sources.
     const verbatimMatches = matches.filter((m) => m.verbatim);
     if (verbatimMatches.length > 0) {
-      const sourceVerbatim = verbatimMatches.filter((m) => m.sourceMatches);
-      const best = sourceVerbatim.length > 0 ? sourceVerbatim : verbatimMatches;
-      if (best.some((m) => this.isOppositeStance(side, m.snippet.stance))) {
+      const exactSourceVerbatim = verbatimMatches.filter((m) => m.exactSourceMatches);
+      const prefixSourceVerbatim = verbatimMatches.filter((m) => m.sourceMatches);
+      const best =
+        exactSourceVerbatim.length > 0
+          ? exactSourceVerbatim
+          : prefixSourceVerbatim.length > 0
+            ? prefixSourceVerbatim
+            : verbatimMatches;
+      if (!best.some((m) => !this.isOppositeStance(side, m.snippet.stance))) {
         this.logger.debug(
           `Dropping opposite-stance ${side} citation from "${item.source}": matched snippet contradicts requested side`,
         );
@@ -905,11 +915,21 @@ Rules:
       return true;
     }
 
+    const oppositeMatches = matches.filter((m) => this.isOppositeStance(side, m.snippet.stance));
+    const maxOppositeOverlap =
+      oppositeMatches.length > 0 ? Math.max(...oppositeMatches.map((m) => m.overlap)) : 0;
+
     const sourceMatches = matches.filter((m) => m.sourceMatches);
     if (sourceMatches.length > 0) {
-      const bestOverlap = Math.max(...sourceMatches.map((m) => m.overlap));
-      const best = sourceMatches.filter((m) => m.overlap >= bestOverlap - 1e-9);
-      if (best.some((m) => this.isOppositeStance(side, m.snippet.stance))) {
+      const bestSourceOverlap = Math.max(...sourceMatches.map((m) => m.overlap));
+      if (maxOppositeOverlap > bestSourceOverlap + 1e-9) {
+        this.logger.debug(
+          `Dropping misattributed opposite-stance ${side} citation from "${item.source}": stronger opposite-stance match exists`,
+        );
+        return false;
+      }
+      const bestSource = sourceMatches.filter((m) => m.overlap >= bestSourceOverlap - 1e-9);
+      if (bestSource.some((m) => this.isOppositeStance(side, m.snippet.stance))) {
         this.logger.debug(
           `Dropping opposite-stance ${side} citation from "${item.source}": attributed snippet contradicts requested side`,
         );

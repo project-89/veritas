@@ -6,7 +6,7 @@ import type {
   SignalAdapter,
 } from '@veritas/analysis';
 import type { TelemetryProvenance } from '@veritas/shared/types';
-import { getCountryNamesForCode, resolveCountryCentroid } from './country-centroids';
+import { resolveCountryCentroid } from './country-centroids';
 import type { NetOpsAdapterHealth } from './ioda.adapter';
 import { isAbortError, NetOpsHttpClient, NetOpsHttpError } from './netops-http';
 import { extractNetOpsTargets } from './netops-validation';
@@ -23,38 +23,6 @@ const RIPESTAT_POLL_BUDGET_MS = 38_000;
 
 const COUNTRY_OUTAGE_CLAIM_RE =
   /\b(internet\s+(?:outages?|blackouts?|shutdowns?|disruptions?|cut\s*off)|bgp\s+(?:drops?|outages?|withdrawals?|route\s+leaks?|hijacks?)|routing\s+(?:drops?|outages?|disruptions?)|network\s+(?:outages?|blackouts?|shutdowns?)|connectivity\s+(?:outages?|blackouts?|drops?|losses?)|country[- ]wide\s+(?:outages?|blackouts?|shutdowns?)|nationwide\s+(?:outages?|blackouts?|shutdowns?))\b/i;
-
-const NEGATION_RE =
-  /\b(?:\w+n't|isnt|arent|wasnt|werent|hasnt|havent|hadnt|doesnt|dont|didnt|wont|wouldnt|couldnt|cant|shouldnt|mustnt|no|none|nothing|neither|nor|not|without|never|deny|denied|denies|refutes?|reject(?:s|ed|ing)?|dismiss(?:es|ed|ing)?|disput(?:e|es|ed|ing)|ruled\s+out|rules?\s+out|false(?:\s+alarm)?|untrue|fake|hoax|myth|rumou?rs?|rumou?red|debunked|unconfirmed|resolved|restored|recovered|recovery|fixed|stopped|ended|ends|over|lifted|back\s+(?:online|up)|averted|avoided|prevented|unlikely|cannot|no\s+evidence\s+of)\b/i;
-
-const QUESTION_RE =
-  /\?|^\s*(?:is|are|was|were|did|do|does|has|have|had|will|would|could|can|may|might|whether)\b/i;
-
-const SPECULATIVE_RE =
-  /\b(?:might|may|could|would|will|should|potential(?:ly)?|risk(?:s|ing)?|threat(?:s|en(?:s|ed|ing)?)?|warn(?:s|ed|ing)?|fear(?:s|ed|ing)?|imminent|looming|planned|plan(?:s|ned|ning)?|propos(?:e|es|ed|ing)|consider(?:s|ed|ing)|mull(?:s|ed|ing)|weigh(?:s|ed|ing)|prepar(?:e|es|ed|ing)(?:\s+(?:to|for))?|about\s+to|whether|hypothetical(?:ly)?|speculat(?:ion|ing|ed|es)|alleged(?:ly)?|likely|possible|possibly|expected|tomorrow|next\s+(?:week|month|year)|upcoming|soon|if)\b/i;
-
-const PAST_TENSE_RE =
-  /\b(?:last\s+(?:week|month|year|night|monday|tuesday|wednesday|thursday|friday|saturday|sunday)|yesterday|ago|previously|formerly|earlier\s+(?:this|last)\s+(?:week|month|year)|in\s+(?:january|february|march|april|may|june|july|august|september|october|november|december)\s+(?:199\d|20[012]\d)|was|were|had|did|occurred|happened|suffered|experienced|endured|faced|imposed|ordered|struck|hit|lasted|ended|went\s+(?:down|offline|dark))\b/i;
-
-const OUTAGE_NOUN_PAT =
-  '(?:(?:major|widespread|massive|severe|total|complete|ongoing|current|nationwide|country[- ]wide)\\s+)*(?:internet\\s+(?:outages?|blackouts?|shutdowns?)|bgp\\s+(?:drops?|outages?|withdrawals?)|network\\s+(?:outages?|blackouts?|shutdowns?)|(?:nationwide|country[- ]wide)\\s+(?:outages?|blackouts?|shutdowns?))';
-
-const HISTORICAL_YEAR_RE = /\b(199\d|20[01]\d|202\d)\b/g;
-
-function escapeRegExp(value: string): string {
-  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-}
-
-function normalizeClaimForStance(claim: string): string {
-  return claim
-    .normalize('NFKD')
-    .replace(/[\u0300-\u036f]/g, '')
-    .replace(/[\u2018\u2019\u201A\u201B\u02BC\u2032`]/g, "'")
-    .toLowerCase()
-    .replace(/(?:^|\s)'+|'+(?=\s|$)/g, ' ')
-    .replace(/\s+/g, ' ')
-    .trim();
-}
 
 export interface RipeStatEnvelope<T> {
   status?: string;
@@ -145,91 +113,6 @@ function resolveStatTimestamp(entry: RipeStatCountryStatEntry): string | null {
   const normalized = /[Z+-]\d{2}:\d{2}$|Z$/i.test(candidate) ? candidate : `${candidate}Z`;
   const ms = Date.parse(normalized);
   return Number.isFinite(ms) ? new Date(ms).toISOString() : null;
-}
-
-function referencesHistoricalYear(claim: string, nowMs: number): boolean {
-  const currentYear = new Date(nowMs).getUTCFullYear();
-  for (const match of claim.matchAll(HISTORICAL_YEAR_RE)) {
-    const year = Number(match[1]);
-    if (Number.isInteger(year) && year < currentYear) {
-      return true;
-    }
-  }
-  return false;
-}
-
-/**
- * Conservative stance classifier:
- * - Never emits `contradicts` from stable BGP alone.
- * - Emits `supports` only for an affirmative, non-speculative, non-interrogative,
- *   present-tense country-wide routing outage claim matching a real BGP anomaly.
- */
-export function classifyCountryRoutingStance(
-  claim: string,
-  health: CountryRoutingHealth,
-  nowMs: number,
-  hasExplicitTimeRange: boolean,
-): EvidenceSource['stance'] {
-  if (!health.isAnomaly) return 'neutral';
-  const normalized = normalizeClaimForStance(claim);
-  if (!normalized) return 'neutral';
-  if (QUESTION_RE.test(normalized)) return 'neutral';
-  if (NEGATION_RE.test(normalized)) return 'neutral';
-  if (SPECULATIVE_RE.test(normalized)) return 'neutral';
-  if (!hasExplicitTimeRange && (referencesHistoricalYear(normalized, nowMs) || PAST_TENSE_RE.test(normalized))) {
-    return 'neutral';
-  }
-
-  const countryNames = getCountryNamesForCode(health.countryCode);
-  if (countryNames.length === 0) return 'neutral';
-  const countryPat = countryNames.map(escapeRegExp).join('|');
-
-  const presentCountrySubjectRe = new RegExp(
-    `\\b(?:${countryPat})\\s+(?:is\\s+(?:currently\\s+)?(?:experiencing|suffering(?:\\s+from)?|undergoing|facing|under)|has|faces)(?:\\s+(?:an?|the))?\\s+${OUTAGE_NOUN_PAT}\\b`,
-    'i',
-  );
-  const presentPossessiveRe = new RegExp(
-    `\\b(?:${countryPat})(?:'s|-wide)?\\s+${OUTAGE_NOUN_PAT}\\s+(?:continues|is\\s+(?:currently\\s+)?(?:ongoing|underway|active|continuing|worsening))\\b`,
-    'i',
-  );
-  const presentThereIsRe = new RegExp(
-    `(?:^|[.;,]\\s*)there\\s+is\\s+(?:currently\\s+)?(?:an?\\s+)?${OUTAGE_NOUN_PAT}\\s+(?:in|across)\\s+(?:${countryPat})\\b`,
-    'i',
-  );
-  const presentLocatedOutageRe = new RegExp(
-    `(?:^|[.;,]\\s*)(?:an?\\s+|the\\s+)?${OUTAGE_NOUN_PAT}\\s+(?:(?:is\\s+(?:currently\\s+)?(?:ongoing|underway|occurring|happening|active|affecting)|has\\s+been\\s+(?:confirmed|detected|observed|reported)|(?:reported|confirmed|detected|observed))\\s+(?:in|across)\\s+(?:${countryPat})|(?:in|across)\\s+(?:${countryPat})\\s+(?:is\\s+(?:currently\\s+)?(?:ongoing|underway|active|continuing)|continues))\\b`,
-    'i',
-  );
-  const presentHitsCountryRe = new RegExp(
-    `\\b${OUTAGE_NOUN_PAT}\\s+(?:hits|strikes|affects|disrupts|cuts?\\s+off)\\s+(?:${countryPat})\\b`,
-    'i',
-  );
-
-  if (
-    presentCountrySubjectRe.test(normalized) ||
-    presentPossessiveRe.test(normalized) ||
-    presentThereIsRe.test(normalized) ||
-    presentLocatedOutageRe.test(normalized) ||
-    presentHitsCountryRe.test(normalized)
-  ) {
-    return 'supports';
-  }
-
-  if (hasExplicitTimeRange) {
-    const pastCountrySubjectRe = new RegExp(
-      `\\b(?:${countryPat})\\s+(?:experienced|suffered|had|endured|was\\s+(?:under|experiencing))\\s+(?:an?\\s+|the\\s+)?${OUTAGE_NOUN_PAT}\\b`,
-      'i',
-    );
-    const pastThereWasRe = new RegExp(
-      `(?:^|[.;,]\\s*)there\\s+was\\s+(?:an?\\s+)?${OUTAGE_NOUN_PAT}\\s+(?:in|across)\\s+(?:${countryPat})\\b`,
-      'i',
-    );
-    if (pastCountrySubjectRe.test(normalized) || pastThereWasRe.test(normalized)) {
-      return 'supports';
-    }
-  }
-
-  return 'neutral';
 }
 
 export function analyzeCountryRoutingHealth(
@@ -576,7 +459,6 @@ export class RipeStatEvidenceAdapter implements EvidenceAdapter {
         attempted += 1;
         record(
           await this.fetchCountryEvidence(
-            params.claim,
             cc,
             params.timeRange,
             nowMs,
@@ -803,7 +685,6 @@ export class RipeStatEvidenceAdapter implements EvidenceAdapter {
   }
 
   private async fetchCountryEvidence(
-    claim: string,
     countryCode: string,
     timeRange: { start: string; end: string } | undefined,
     nowMs: number,
@@ -812,7 +693,6 @@ export class RipeStatEvidenceAdapter implements EvidenceAdapter {
   ): Promise<LookupOutcome> {
     const startMs = timeRange?.start ? Date.parse(timeRange.start) : Number.NaN;
     const endMs = timeRange?.end ? Date.parse(timeRange.end) : Number.NaN;
-    const hasExplicitTimeRange = Number.isFinite(startMs) || Number.isFinite(endMs);
     const effectiveStartMs = Number.isFinite(startMs) ? startMs : nowMs - 7 * 24 * 60 * 60 * 1000;
     const startIso = new Date(effectiveStartMs).toISOString().slice(0, 19);
 
@@ -843,8 +723,6 @@ export class RipeStatEvidenceAdapter implements EvidenceAdapter {
         return { evidence: null, degraded: false, error: null };
       }
 
-      const stance = classifyCountryRoutingStance(claim, health, nowMs, hasExplicitTimeRange);
-
       const refUrl = `https://stat.ripe.net/app/launchpad/${health.countryCode}`;
       const provenance: TelemetryProvenance = {
         sourceTier: 'tier-1',
@@ -856,6 +734,8 @@ export class RipeStatEvidenceAdapter implements EvidenceAdapter {
         privacyScope: 'shareable',
       };
 
+      // Always emit factual neutral telemetry (consistent with SEC EDGAR, Etherscan, Wayback,
+      // and InfraPivot): RIPEstat measures BGP state without guessing English claim polarity.
       return {
         evidence: {
           source: `RIPEstat Country Routing: ${health.countryCode}`,
@@ -864,12 +744,13 @@ export class RipeStatEvidenceAdapter implements EvidenceAdapter {
           url: refUrl,
           data: { ...health, provenance },
           excerpt:
-            `${health.countryName} (${health.countryCode}) RIS routing health as of ${health.latestObservedAt}: ` +
+            `${health.countryName} (${health.countryCode}) RIS routing health as of ${health.latestObservedAt} ` +
+            `(${health.isAnomaly ? 'BGP anomaly detected' : 'within baseline'}): ` +
             `${health.latestV4Prefixes} IPv4 prefixes (baseline ${health.baselineV4Prefixes}, ${health.prefixDropPct}% drop), ` +
             `${health.latestAsns} ASNs (baseline ${health.baselineAsns}, ${health.asnDropPct}% drop).`,
           relevance: 0.85,
           freshness: 0.92,
-          stance,
+          stance: 'neutral',
           retrievedAt,
         },
         degraded: false,
