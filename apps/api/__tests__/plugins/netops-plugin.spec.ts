@@ -2599,6 +2599,30 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
       const r41Tehran = round41Anomalies.find((x) => x.id === 'cf-anomaly-anom-loc-ir-tehran')!;
       expect(r41Tehran.metadata['countryCode']).toBe('IR');
       expect(r41Tehran.metadata['place']).toBe('Tehran');
+
+      // Round 42: UUID-less anomalies sharing country, ASN, and timestamp keep distinct fallback IDs across types (Codex P2-6).
+      const round42FallbackIds = mapCloudflareAnomalies(
+        [
+          {
+            type: 'AS',
+            status: 'VERIFIED',
+            startDate: '2026-01-01T00:00:00Z',
+            locationDetails: { code: 'DE' },
+            asnDetails: { asn: 13335, location: { code: 'US' } },
+          },
+          {
+            type: 'LOCATION',
+            status: 'VERIFIED',
+            startDate: '2026-01-01T00:00:00Z',
+            locationDetails: { code: 'DE' },
+            asnDetails: { asn: 13335 },
+          },
+        ],
+        '2026-01-01T00:10:00.000Z',
+      );
+      expect(round42FallbackIds).toHaveLength(2);
+      expect(round42FallbackIds[0]?.id).toBe('cf-anomaly-as-DE-13335-2026-01-01T00:00:00.000Z');
+      expect(round42FallbackIds[1]?.id).toBe('cf-anomaly-location-DE-13335-2026-01-01T00:00:00.000Z');
     });
 
     it('sends bearer auth and redacts token in Logger warnings', async () => {
@@ -6258,6 +6282,52 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         expect(inf.prefixDropPct).toBe(77.8);
         expect(inf.isAnomaly).toBe(true);
         expect(inf).toEqual(exp);
+      }
+
+      // Round 42: collapse isolated exact-midpoint samples (Codex P1-1) without collapsing on-grid
+      // multi-cadence series (Claude P2-2).
+      for (const [scale, stepM, res] of [
+        [1, 60, '1h'],
+        [2, 120, '2h'],
+        [4, 240, '4h'],
+        [8, 480, '8h'],
+        [24, 1440, '1d'],
+      ] as const) {
+        const midpointRows: ReadonlyArray<readonly [number, number, number]> = [
+          [0, 120 * scale, 1000],
+          [180 * scale, 180 * scale, 100],
+          [210 * scale, 210 * scale, 100],
+          [240 * scale, 240 * scale, 100],
+          [300 * scale, 300 * scale, 100],
+          [360 * scale, 360 * scale, 100],
+          [420 * scale, 420 * scale, 100],
+        ];
+        const inf = analyzeCountryRoutingHealth('IR', spanSeries(midpointRows), {})!;
+        const exp = analyzeCountryRoutingHealth('IR', spanSeries(midpointRows), { resolution: res })!;
+        const pts = analyzeCountryRoutingHealth('IR', expandRange(midpointRows, stepM), {})!;
+        expect(inf.baselineV4Prefixes).toBe(100);
+        expect(inf.prefixDropPct).toBe(0);
+        expect(inf.isAnomaly).toBe(false);
+        expect(inf).toEqual(exp);
+        expect(inf.baselineV4Prefixes).toBe(pts.baselineV4Prefixes);
+        expect(inf.prefixDropPct).toBe(pts.prefixDropPct);
+        expect(inf.isAnomaly).toBe(pts.isAnomaly);
+      }
+      for (const [rows, stepM, res, baseline, dropPct, isAnomaly] of [
+        [[[0, 120, 1000], [240, 240, 100], [300, 300, 100], [480, 480, 100], [600, 600, 100]], 60, '1h', 550, 81.8, true],
+        [[[0, 60, 1000], [150, 150, 100], [180, 180, 100], [240, 240, 100], [300, 300, 100]], 30, '30m', 550, 81.8, true],
+        [[[0, 0, 1000], [30, 30, 1000], [90, 90, 500], [180, 270, 500]], 30, '30m', 500, 0, false],
+      ] as const) {
+        const inf = analyzeCountryRoutingHealth('IR', spanSeries(rows), {})!;
+        const exp = analyzeCountryRoutingHealth('IR', spanSeries(rows), { resolution: res })!;
+        const pts = analyzeCountryRoutingHealth('IR', expandRange(rows, stepM), {})!;
+        expect(inf.baselineV4Prefixes).toBe(baseline);
+        expect(inf.prefixDropPct).toBe(dropPct);
+        expect(inf.isAnomaly).toBe(isAnomaly);
+        expect(inf).toEqual(exp);
+        expect(inf.baselineV4Prefixes).toBe(pts.baselineV4Prefixes);
+        expect(inf.prefixDropPct).toBe(pts.prefixDropPct);
+        expect(inf.isAnomaly).toBe(pts.isAnomaly);
       }
     });
   });

@@ -388,7 +388,9 @@ export function mapCloudflareAnomalies(
 
     const rawUuid =
       typeof item.uuid === 'string' || typeof item.uuid === 'number' ? String(item.uuid).trim() : '';
-    const id = `cf-anomaly-${rawUuid || `${centroid.code}-${effectiveAsn ?? 'loc'}-${observedAt}`}`;
+    const anomalyTypeSlug =
+      anomalyType.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || 'anomaly';
+    const id = `cf-anomaly-${rawUuid || `${anomalyTypeSlug}-${centroid.code}-${effectiveAsn ?? 'loc'}-${observedAt}`}`;
     const rawLocName =
       typeof item.locationDetails?.name === 'string' && item.locationDetails.name.trim()
         ? item.locationDetails.name.trim()

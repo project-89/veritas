@@ -564,38 +564,30 @@ export function analyzeCountryRoutingHealth(
           const g2 = keptSnappedGaps[i + 1]!;
           const mergedGap = g1 + g2;
           const otherSnappedGaps = keptSnappedGaps.filter((_, idx) => idx !== i && idx !== i + 1);
-          let isOffGridSingletonSplit = false;
-          if (
-            g1 !== g2 &&
+          const exactMergedInOther = otherSnappedGaps.filter((g) => g === mergedGap).length;
+          const divisibleOtherCount = otherSnappedGaps.filter((g) =>
+            dividesWithinTol(g, mergedGap),
+          ).length;
+          const baseValid =
+            mergedGap >= 60 * 60_000 &&
+            mergedGap % 3_600_000 === 0 &&
             otherSnappedGaps.length >= 1 &&
             snappedRawDurs.length > 0 &&
+            snappedRawDurs.every((d) => dividesWithinTol(d, mergedGap)) &&
             !otherSnappedGaps.includes(g1) &&
-            !otherSnappedGaps.includes(g2)
-          ) {
-            const pairCandidateSteps = new Set<number>();
-            for (const g of otherSnappedGaps) {
-              if (g >= 60 * 60_000) pairCandidateSteps.add(g);
-            }
-            const otherGcd = gcdMinutes(otherSnappedGaps);
-            if (otherGcd !== null && otherGcd >= 60 * 60_000) pairCandidateSteps.add(otherGcd);
-            if (rawDurGcd !== null && rawDurGcd >= 60 * 60_000) pairCandidateSteps.add(rawDurGcd);
-            if (mergedGap >= 60 * 60_000) pairCandidateSteps.add(mergedGap);
-            for (const step of pairCandidateSteps) {
-              if (
-                mergedGap % step === 0 &&
-                g1 % step !== 0 &&
-                snappedRawDurs.every((d) => dividesWithinTol(d, step)) &&
-                otherSnappedGaps.filter((g) => dividesWithinTol(g, step)).length >=
-                  Math.max(1, Math.ceil(otherSnappedGaps.length / 2)) &&
-                (otherSnappedGaps.includes(step) ||
-                  (snappedRawDurs.includes(step) &&
-                    otherSnappedGaps.every((g) => dividesWithinTol(g, step))))
-              ) {
-                isOffGridSingletonSplit = true;
-                break;
-              }
-            }
-          }
+            !otherSnappedGaps.includes(g2) &&
+            exactMergedInOther >= 1 &&
+            divisibleOtherCount >= Math.max(1, Math.ceil(otherSnappedGaps.length / 2));
+          const isOffGridSingletonSplit =
+            baseValid &&
+            (otherSnappedGaps.length >= 2
+              ? g1 !== g2 ||
+                exactMergedInOther >= 2 ||
+                (otherSnappedGaps.length >= 3 && divisibleOtherCount === otherSnappedGaps.length)
+              : g1 !== g2 &&
+                cur.prevDur > 0 &&
+                nxt.currDur > 0 &&
+                Math.min(g1, g2) <= mergedGap / 4);
           if (isOffGridSingletonSplit) {
             collapsedInterGapInfos.push({
               gap: cur.gap + nxt.gap,
