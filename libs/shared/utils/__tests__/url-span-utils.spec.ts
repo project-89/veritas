@@ -178,6 +178,12 @@ describe('url-span-utils and country-codes', () => {
       ] as const) {
         expect(scanMentionedCountries(territory)).toEqual({ codes: [iso], unmatchedTokens: [] });
       }
+      // R17 demonyms & plural demonyms (Claude P2-5).
+      expect([...(resolveCountryIso2Candidates('Dominican', { includeDemonyms: true }) ?? [])].sort()).toEqual(['dm', 'do']);
+      expect([...(resolveCountryIso2Candidates('Papua New Guinean', { includeDemonyms: true }) ?? [])]).toEqual(['pg']);
+      expect([...(resolveCountryIso2Candidates('Philippine', { includeDemonyms: true }) ?? [])]).toEqual(['ph']);
+      expect([...(resolveCountryIso2Candidates('Turkmenistani', { includeDemonyms: true }) ?? [])]).toEqual(['tm']);
+      expect([...(resolveCountryIso2Candidates('Iraqis', { includeDemonyms: true }) ?? [])]).toEqual(['iq']);
     });
   });
 });

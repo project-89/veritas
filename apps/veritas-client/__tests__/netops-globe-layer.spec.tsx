@@ -42,9 +42,11 @@ const mockNonNetworkStreamEvent: GlobalEvent = {
   location: { lat: 35.68, lng: 139.69, label: 'Tokyo', region: 'apac' },
   metadata: {},
 };
+let mockStreamEvents: GlobalEvent[] = [mockNetworkStreamEvent, mockNonNetworkStreamEvent];
 const mockGlobeCapture: {
   events: GlobalEvent[];
   layers: GlobeLayerDefinition[];
+  onObjectClick?: (selection: GlobeObjectSelection) => void;
 } = {
   events: [],
   layers: [],
@@ -54,23 +56,38 @@ jest.mock('next/dynamic', () => () => {
   return function MockEventGlobe(props: {
     events?: GlobalEvent[];
     layers?: GlobeLayerDefinition[];
+    onObjectClick?: (selection: GlobeObjectSelection) => void;
   }) {
     mockGlobeCapture.events = props.events ?? [];
     mockGlobeCapture.layers = props.layers ?? [];
+    mockGlobeCapture.onObjectClick = props.onObjectClick;
     return <div data-testid="mock-event-globe" />;
   };
 });
 
 jest.mock('../lib/use-event-stream', () => ({
   useEventStream: () => ({
-    events: [mockNetworkStreamEvent, mockNonNetworkStreamEvent],
+    events: mockStreamEvents,
     connected: true,
     error: null,
   }),
 }));
 
 jest.mock('../components/nerv/event-filter-panel', () => ({
-  EventFilterPanel: () => <div data-testid="filter-panel" />,
+  EventFilterPanel: (props: {
+    filters: { categories: Set<string>; severities: Set<string>; timeRange: string };
+    onFilterChange: (next: { categories: Set<string>; severities: Set<string>; timeRange: string }) => void;
+  }) => (
+    <div data-testid="filter-panel">
+      <button
+        type="button"
+        data-testid="set-range-1h"
+        onClick={() => props.onFilterChange({ ...props.filters, timeRange: '1h' })}
+      >
+        1h
+      </button>
+    </div>
+  ),
 }));
 
 jest.mock('../components/nerv/nerv-ticker', () => ({
@@ -425,5 +442,124 @@ describe('VF-07 NetOpsGlobeLayer', () => {
       expect(layer?.itemCount).toBe(0);
       expect(mockGlobeCapture.events.map((e) => e.id)).toEqual(['ev-env-1']);
     });
+
+    // Clear search, select the overlay object, then disable NET -> stale selectedObject flyout closes (Claude P2-13).
+    fireEvent.change(screen.getByPlaceholderText(/search a place or keyword/i), {
+      target: { value: '' },
+    });
+    await waitFor(() => {
+      expect(mockGlobeCapture.layers.find((l) => l.id === 'netops-outages')?.itemCount).toBe(1);
+    });
+    act(() => {
+      mockGlobeCapture.onObjectClick?.({
+        layerId: 'netops-outages',
+        layerName: 'Network Outages (24h)',
+        kind: 'points',
+        objectId: freshNetEvent.id,
+        label: freshNetEvent.title,
+        lat: 51.17,
+        lng: 10.45,
+        accentColor: '#FF1744',
+        data: freshNetEvent,
+      });
+    });
+    expect(screen.getByText(freshNetEvent.title)).not.toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: /^NET\b/i }));
+    await waitFor(() => {
+      expect(screen.queryByText(freshNetEvent.title)).toBeNull();
+    });
+  });
+
+  it('respects overlay enabled state and FPS budgets during deduplication and expires old events on periodic clock ticks', async () => {
+    // 1. Disabled overlay never suppresses base events.
+    const disabledLayer: GlobeLayerDefinition = {
+      id: 'netops-outages',
+      name: 'Network Outages (24h)',
+      shortLabel: 'NETOPS',
+      kind: 'points',
+      accentColor: '#B388FF',
+      enabled: false,
+      capability: { status: 'available', source: 'IODA', pluginId: 'veritas.plugin.netops' },
+      points: mapNetworkEventsToGlobePoints([sampleNetEvent]),
+      itemCount: 1,
+    };
+    expect(excludeOverlayOwnedEvents([mockNetworkStreamEvent], [disabledLayer])).toHaveLength(1);
+
+    // 2. FPS budget truncation falls overflow points back to base events (Claude P2-12).
+    const manyEvents = Array.from({ length: 1_200 }, (_, i) => ({
+      ...sampleNetEvent,
+      id: `net-${i}`,
+    }));
+    const manyLayer: GlobeLayerDefinition = {
+      ...disabledLayer,
+      enabled: true,
+      points: mapNetworkEventsToGlobePoints(manyEvents),
+      itemCount: manyEvents.length,
+    };
+    expect(excludeOverlayOwnedEvents(manyEvents, [manyLayer], 1)).toHaveLength(700);
+    expect(
+      excludeOverlayOwnedEvents(manyEvents.slice(0, 200), [{ ...manyLayer, budget: { maxObjects: 300, minFps: 30 } }], 0.3),
+    ).toHaveLength(110);
+
+    // 3. Periodic clock expires a 59m59s-old event under 1h window in BOTH base events and overlay (Codex P2-10).
+    jest.useFakeTimers();
+    const baseMs = Date.parse('2026-12-28T06:00:00.000Z');
+    jest.setSystemTime(baseMs);
+    const almostExpiredIso = new Date(baseMs - (59 * 60 + 59) * 1000).toISOString();
+    const expiringStreamEv: GlobalEvent = {
+      ...mockNetworkStreamEvent,
+      id: 'exp-net-1',
+      timestamp: almostExpiredIso,
+    };
+    const expiringOverlayEv: NetOpsGlobeEvent = {
+      ...sampleNetEvent,
+      id: 'exp-net-1',
+      timestamp: almostExpiredIso,
+    };
+    mockStreamEvents = [expiringStreamEv];
+    global.fetch = jest.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes('/api/capabilities')) {
+        return {
+          ok: true,
+          status: 200,
+          headers: new Headers({ 'content-type': 'application/json' }),
+          text: async () => JSON.stringify({ maritime: { available: false, source: 'AISStream' }, plugins: {} }),
+          json: async () => ({ maritime: { available: false, source: 'AISStream' }, plugins: {} }),
+        };
+      }
+      return {
+        ok: true,
+        status: 200,
+        headers: new Headers({ 'content-type': 'application/json' }),
+        text: async () => JSON.stringify([expiringOverlayEv]),
+        json: async () => [expiringOverlayEv],
+      };
+    }) as unknown as typeof fetch;
+
+    try {
+      render(<WorldMapPage />);
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      fireEvent.click(screen.getByTestId('set-range-1h'));
+      fireEvent.click(screen.getByRole('button', { name: /LAYERS/i }));
+      const netopsRow = screen.getByText('Network Outages (24h)').closest('div.p-2\\.5')!;
+      await act(async () => {
+        fireEvent.click(netopsRow.querySelector('button')!);
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(mockGlobeCapture.layers.find((l) => l.id === 'netops-outages')?.itemCount).toBe(1);
+
+      await act(async () => {
+        await jest.advanceTimersByTimeAsync(60_000);
+      });
+      expect(mockGlobeCapture.layers.find((l) => l.id === 'netops-outages')?.itemCount).toBe(0);
+      expect(mockGlobeCapture.events).toHaveLength(0);
+    } finally {
+      mockStreamEvents = [mockNetworkStreamEvent, mockNonNetworkStreamEvent];
+    }
   });
 });

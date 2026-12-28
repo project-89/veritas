@@ -7,9 +7,13 @@ import {
   assertSafeHttpsUrl,
   extractNetOpsTargets,
   extractRegistrableDomain,
+  ipInCidr,
+  ipInRange,
+  normalizeAsn,
 } from './netops-validation';
 import {
   assertRipeStatAsnResourceMatch,
+  assertRipeStatIpResourceMatch,
   isRipeStatOk,
   type RipeStatAsOverviewData,
   type RipeStatEnvelope,
@@ -61,6 +65,7 @@ export interface RdapRecord {
   country?: string;
   startAddress?: string;
   endAddress?: string;
+  cidr0_cidrs?: Array<{ v4prefix?: string; v6prefix?: string; length?: number } | null>;
   startAutnum?: number;
   endAutnum?: number;
   status?: unknown[];
@@ -164,6 +169,117 @@ function validateRdapRecord(payload: unknown): void {
   }
 }
 
+function validateRdapDomainRecord(payload: unknown, expectedDomain: string): void {
+  validateRdapRecord(payload);
+  const r = payload as RdapRecord;
+  if (typeof r.objectClassName === 'string' && r.objectClassName.trim().toLowerCase() !== 'domain') {
+    throw new NetOpsHttpError(
+      `RDAP objectClassName mismatch for domain ${expectedDomain}: got ${r.objectClassName}`,
+      200,
+      'rdap',
+    );
+  }
+  if (r.ldhName !== undefined && r.ldhName !== null) {
+    const got = typeof r.ldhName === 'string' ? trimTrailingDots(r.ldhName.trim().toLowerCase()) : '';
+    if (!got || got !== expectedDomain.toLowerCase()) {
+      throw new NetOpsHttpError(
+        `RDAP ldhName mismatch for ${expectedDomain}: got ${String(r.ldhName)}`,
+        200,
+        'rdap',
+      );
+    }
+  }
+}
+
+function validateRdapIpRecord(payload: unknown, expectedIp: string): void {
+  validateRdapRecord(payload);
+  const r = payload as RdapRecord;
+  if (typeof r.objectClassName === 'string' && r.objectClassName.trim().toLowerCase() !== 'ip network') {
+    throw new NetOpsHttpError(
+      `RDAP objectClassName mismatch for IP ${expectedIp}: got ${r.objectClassName}`,
+      200,
+      'rdap',
+    );
+  }
+  if (
+    typeof r.startAddress === 'string' &&
+    r.startAddress.trim().length > 0 &&
+    typeof r.endAddress === 'string' &&
+    r.endAddress.trim().length > 0
+  ) {
+    if (!ipInRange(expectedIp, r.startAddress, r.endAddress)) {
+      throw new NetOpsHttpError(
+        `RDAP IP range mismatch for ${expectedIp}: ${r.startAddress} - ${r.endAddress}`,
+        200,
+        'rdap',
+      );
+    }
+    return;
+  }
+  if (Array.isArray(r.cidr0_cidrs) && r.cidr0_cidrs.length > 0) {
+    const cidrs: string[] = [];
+    for (const c of r.cidr0_cidrs) {
+      if (!c || typeof c !== 'object' || typeof c.length !== 'number') continue;
+      const prefix = typeof c.v4prefix === 'string' ? c.v4prefix : typeof c.v6prefix === 'string' ? c.v6prefix : '';
+      if (prefix) cidrs.push(`${prefix}/${c.length}`);
+    }
+    if (cidrs.length > 0 && !cidrs.some((cidr) => ipInCidr(expectedIp, cidr))) {
+      throw new NetOpsHttpError(
+        `RDAP cidr0_cidrs mismatch for ${expectedIp}: ${cidrs.join(', ')}`,
+        200,
+        'rdap',
+      );
+    }
+    return;
+  }
+  if (typeof r.handle === 'string' && r.handle.includes('/') && !ipInCidr(expectedIp, r.handle.trim())) {
+    throw new NetOpsHttpError(
+      `RDAP handle CIDR mismatch for ${expectedIp}: ${r.handle}`,
+      200,
+      'rdap',
+    );
+  }
+}
+
+function validateRdapAutnumRecord(payload: unknown, expectedAsn: string): void {
+  validateRdapRecord(payload);
+  const r = payload as RdapRecord;
+  if (typeof r.objectClassName === 'string' && r.objectClassName.trim().toLowerCase() !== 'autnum') {
+    throw new NetOpsHttpError(
+      `RDAP objectClassName mismatch for AS${expectedAsn}: got ${r.objectClassName}`,
+      200,
+      'rdap',
+    );
+  }
+  const asnNum = Number(expectedAsn);
+  if (r.startAutnum !== undefined || r.endAutnum !== undefined) {
+    if (
+      typeof r.startAutnum !== 'number' ||
+      typeof r.endAutnum !== 'number' ||
+      !Number.isInteger(r.startAutnum) ||
+      !Number.isInteger(r.endAutnum) ||
+      r.startAutnum > asnNum ||
+      asnNum > r.endAutnum
+    ) {
+      throw new NetOpsHttpError(
+        `RDAP autnum range mismatch for AS${expectedAsn}: ${String(r.startAutnum)} - ${String(r.endAutnum)}`,
+        200,
+        'rdap',
+      );
+    }
+    return;
+  }
+  if (typeof r.handle === 'string' && /^AS\d+$/i.test(r.handle.trim())) {
+    if (normalizeAsn(r.handle) !== expectedAsn) {
+      throw new NetOpsHttpError(
+        `RDAP autnum handle mismatch for AS${expectedAsn}: got ${r.handle}`,
+        200,
+        'rdap',
+      );
+    }
+  }
+}
+
 export function summarizeCrtShRecords(
   domain: string,
   records: ReadonlyArray<CrtShRecord>,
@@ -198,8 +314,11 @@ export function summarizeCrtShRecords(
     const naIso = normalizeDateIso(rec.not_after);
     const nbMs = nbIso ? Date.parse(nbIso) : Number.NaN;
     const naMs = naIso ? Date.parse(naIso) : Number.NaN;
-    if (Number.isFinite(naMs) && naMs < nowMs) continue;
-    if (Number.isFinite(nbMs) && nbMs > nowMs) continue;
+    // Active certificates require a valid, non-expired not_after bound and valid not_before when supplied.
+    if (!naIso || !Number.isFinite(naMs) || naMs < nowMs) continue;
+    if (rec.not_before !== undefined && rec.not_before !== null && rec.not_before !== '') {
+      if (!nbIso || !Number.isFinite(nbMs) || nbMs > nowMs) continue;
+    }
 
     certificateCount += 1;
     for (const name of matchedNames) hostnames.add(name);
@@ -495,7 +614,7 @@ export class InfraPivotEvidenceAdapter implements EvidenceAdapter {
         cacheTtlMs: PIVOT_CACHE_TTL_MS,
         maxRedirects: 3,
         signal,
-        validate: validateRdapRecord,
+        validate: (p) => validateRdapDomainRecord(p, registrableDomain),
       }),
     ]);
 
@@ -619,7 +738,10 @@ export class InfraPivotEvidenceAdapter implements EvidenceAdapter {
         cacheKey: `ripestat:network-info:${ip}`,
         cacheTtlMs: PIVOT_CACHE_TTL_MS,
         signal,
-        validate: (p) => assertRipeStatOk(p, `network-info:${ip}`),
+        validate: (p) => {
+          assertRipeStatOk(p, `network-info:${ip}`);
+          assertRipeStatIpResourceMatch(p.data, ip, `network-info:${ip}`);
+        },
       }),
       this.http.getJson<RdapRecord>({
         platform: 'rdap',
@@ -628,7 +750,7 @@ export class InfraPivotEvidenceAdapter implements EvidenceAdapter {
         cacheTtlMs: PIVOT_CACHE_TTL_MS,
         maxRedirects: 3,
         signal,
-        validate: validateRdapRecord,
+        validate: (p) => validateRdapIpRecord(p, ip),
       }),
     ]);
 
@@ -775,7 +897,7 @@ export class InfraPivotEvidenceAdapter implements EvidenceAdapter {
         cacheTtlMs: PIVOT_CACHE_TTL_MS,
         maxRedirects: 3,
         signal,
-        validate: validateRdapRecord,
+        validate: (p) => validateRdapAutnumRecord(p, asn),
       }),
     ]);
 

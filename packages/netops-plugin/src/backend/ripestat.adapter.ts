@@ -9,7 +9,7 @@ import type { TelemetryProvenance } from '@veritas/shared/types';
 import { resolveCountryCentroid } from './country-centroids';
 import type { NetOpsAdapterHealth } from './ioda.adapter';
 import { isAbortError, NetOpsHttpClient, NetOpsHttpError } from './netops-http';
-import { extractNetOpsTargets, normalizeAsn } from './netops-validation';
+import { canonicalizeIp, extractNetOpsTargets, ipInCidr, normalizeAsn } from './netops-validation';
 
 const RIPESTAT_BASE = 'https://stat.ripe.net/data';
 const SOURCE_APP = 'veritas-osint';
@@ -40,7 +40,7 @@ export interface RipeStatCountryStatEntry {
 }
 
 export interface RipeStatCountryRoutingData {
-  resource?: string;
+  resource?: unknown;
   query_starttime?: string;
   query_endtime?: string;
   stats?: RipeStatCountryStatEntry[];
@@ -62,6 +62,7 @@ export interface RipeStatRisPrefixesData {
 }
 
 export interface RipeStatNetworkInfoData {
+  resource?: unknown;
   asns?: string[];
   prefix?: string;
 }
@@ -105,6 +106,49 @@ export function assertRipeStatAsnResourceMatch(
       200,
       'ripestat',
     );
+  }
+}
+
+export function assertRipeStatCountryResourceMatch(
+  resource: unknown,
+  expectedCc: string,
+  label: string,
+): void {
+  if (resource === undefined || resource === null) return;
+  if (typeof resource !== 'string' || resource.trim().toUpperCase() !== expectedCc.toUpperCase()) {
+    throw new NetOpsHttpError(
+      `RIPEstat resource mismatch for ${label}: expected ${expectedCc.toUpperCase()}, got ${String(resource)}`,
+      200,
+      'ripestat',
+    );
+  }
+}
+
+export function assertRipeStatIpResourceMatch(
+  data: RipeStatNetworkInfoData | undefined,
+  expectedIp: string,
+  label: string,
+): void {
+  if (!data) return;
+  if (data.resource !== undefined && data.resource !== null) {
+    const expectedCanon = canonicalizeIp(expectedIp);
+    const gotCanon = typeof data.resource === 'string' ? canonicalizeIp(data.resource) : null;
+    if (!expectedCanon || !gotCanon || gotCanon !== expectedCanon) {
+      throw new NetOpsHttpError(
+        `RIPEstat resource mismatch for ${label}: expected ${expectedIp}, got ${String(data.resource)}`,
+        200,
+        'ripestat',
+      );
+    }
+  }
+  if (typeof data.prefix === 'string' && data.prefix.trim().length > 0) {
+    if (!ipInCidr(expectedIp, data.prefix.trim())) {
+      throw new NetOpsHttpError(
+        `RIPEstat prefix mismatch for ${label}: ${data.prefix.trim()} does not contain ${expectedIp}`,
+        200,
+        'ripestat',
+      );
+    }
   }
 }
 
@@ -354,18 +398,13 @@ export class RipeStatSignalAdapter implements SignalAdapter {
             cacheTtlMs: COUNTRY_STATS_CACHE_TTL_MS,
             signal: pollController.signal,
             validate: (p) => {
-          assertRipeStatOk(p, `country-routing-stats:${countryCode}`);
-          if (
-            typeof p.data?.resource === 'string' &&
-            p.data.resource.trim().toUpperCase() !== countryCode.toUpperCase()
-          ) {
-            throw new NetOpsHttpError(
-              `RIPEstat resource mismatch for country-routing-stats:${countryCode}: got ${p.data.resource}`,
-              200,
-              'ripestat',
-            );
-          }
-        },
+              assertRipeStatOk(p, `country-routing-stats:${countryCode}`);
+              assertRipeStatCountryResourceMatch(
+                p.data?.resource,
+                countryCode,
+                `country-routing-stats:${countryCode}`,
+              );
+            },
           });
           succeeded += 1;
           const stats = payload.data?.stats;
@@ -624,7 +663,9 @@ export class RipeStatEvidenceAdapter implements EvidenceAdapter {
             ? `${v4Count} visible originating IPv4 prefixes in RIPE RIS (v4=${v4Count}, v6=unknown)`
             : v6Count !== null
               ? `${v6Count} visible originating IPv6 prefixes in RIPE RIS (v4=unknown, v6=${v6Count})`
-              : 'prefix count unavailable (lookup degraded)';
+              : degradedMode
+                ? 'prefix count unavailable (lookup degraded)'
+                : 'prefix count not reported';
 
       const provenance: TelemetryProvenance = {
         sourceTier: 'tier-1',
@@ -691,7 +732,10 @@ export class RipeStatEvidenceAdapter implements EvidenceAdapter {
         cacheKey: `ripestat:network-info:${ip}`,
         cacheTtlMs: ENTITY_LOOKUP_CACHE_TTL_MS,
         signal,
-        validate: (p) => assertRipeStatOk(p, `network-info:${ip}`),
+        validate: (p) => {
+          assertRipeStatOk(p, `network-info:${ip}`);
+          assertRipeStatIpResourceMatch(p.data, ip, `network-info:${ip}`);
+        },
       });
       const data = payload.data;
       const prefix =
@@ -782,16 +826,11 @@ export class RipeStatEvidenceAdapter implements EvidenceAdapter {
         signal,
         validate: (p) => {
           assertRipeStatOk(p, `country-routing-stats:${countryCode}`);
-          if (
-            typeof p.data?.resource === 'string' &&
-            p.data.resource.trim().toUpperCase() !== countryCode.toUpperCase()
-          ) {
-            throw new NetOpsHttpError(
-              `RIPEstat resource mismatch for country-routing-stats:${countryCode}: got ${p.data.resource}`,
-              200,
-              'ripestat',
-            );
-          }
+          assertRipeStatCountryResourceMatch(
+            p.data?.resource,
+            countryCode,
+            `country-routing-stats:${countryCode}`,
+          );
         },
       });
       const stats = payload.data?.stats;

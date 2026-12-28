@@ -172,6 +172,12 @@ const GENERIC_PROVIDER_SUFFIXES = new Set([
   'bgp routing',
   'country',
   'country code',
+  'ct log',
+  'ct logs',
+  'certificate transparency',
+  'certificate transparency logs',
+  'certificates',
+  'certs',
   'data',
   'database',
   'en',
@@ -219,6 +225,8 @@ const ITEM_URL_PLACEHOLDERS = new Set([
   'nil',
   'unknown',
   'not available',
+  'not applicable',
+  'not specified',
   'unavailable',
   'not provided',
   'no url',
@@ -226,10 +234,12 @@ const ITEM_URL_PLACEHOLDERS = new Set([
   '-',
   '--',
   '\u2014',
+  '#',
   'tbd',
   'undefined',
   'unspecified',
   'url not available',
+  'url if available',
 ]);
 
 const RESERVED_PROVIDER_NAMES = new Set([
@@ -272,9 +282,11 @@ const KNOWN_PROVIDER_DOMAINS: ReadonlyArray<{ match: RegExp; domains: ReadonlyAr
 ];
 
 const GROUNDING_TOKEN_RE =
-  /!=|<=|>=|=|\d{4}-\d{2}-\d{2}(?:t\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:z|[+-]\d{2}:?\d{2})?)?|0x[0-9a-f]+|(?:[0-9a-f]{1,4}:){2,}[0-9a-f:.]*(?:\/\d{1,3})?|::[0-9a-f:.]*(?:\/\d{1,3})?|(?:\d{1,3}\.){3}\d{1,3}(?:\/\d{1,2})?|(?:(?<=^|[\s([,:";=<>!/'{\u2013\u2014\u201c\u201d])[-+])?\d+(?:,\d{3})*(?:\.\d+)?(?:%|[\p{L}]+)?|[\p{L}][\p{L}\p{N}\p{M}]*(?:['./-][\p{L}\p{N}\p{M}]+)*/gu;
+  /!=|<=|>=|<>|\u2260|\u2264|\u2265|<|>|=|\d{4}-\d{2}-\d{2}(?:t\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:z|[+-]\d{2}:?\d{2})?)?|0x[0-9a-f]+|(?:[0-9a-f]{1,4}:){2,}[0-9a-f:.]*(?:\/\d{1,3})?|::[0-9a-f:.]*(?:\/\d{1,3})?|(?:\d{1,3}\.){3}\d{1,3}(?:\/\d{1,2})?|(?:(?<=^|[\s([,:";=<>!/'{\u2013\u2014\u201c\u201d])[-+])?(?:[$€£¥₹₿])?(?:\p{Nd}+(?:,\p{Nd}{3})*(?:\.\p{Nd}+)?|\.\p{Nd}+)(?:%|[\p{L}]+)?|[%$€£¥₹₿]|[\p{L}][\p{L}\p{N}\p{M}]*(?:['./-][\p{L}\p{N}\p{M}]+)*/gu;
 
-const LEADING_NEGATION_TOKENS = new Set([
+const COMPARISON_OPERATOR_TOKENS = new Set(['=', '!=', '<', '>', '<=', '>=', '<>']);
+
+const TRUE_NEGATION_TOKENS = new Set([
   'not',
   'no',
   'never',
@@ -306,57 +318,79 @@ const LEADING_NEGATION_TOKENS = new Set([
   'hardly',
   'barely',
   'scarcely',
-  'false',
-  'unannounced',
-  'inactive',
-  'offline',
   'denied',
+  'denies',
   'refuted',
-  'disputed',
+  'refutes',
+  'falsely',
+  'false',
+  'unlikely',
   'unverified',
   'unconfirmed',
+  'except',
+  'excluding',
+  'unless',
   '!=',
 ]);
 
-const GAP_BLOCKED_TOKENS = new Set([
-  ...LEADING_NEGATION_TOKENS,
+const CLAUSE_BREAK_TOKENS = new Set([
+  'and',
   'but',
+  'while',
+  'whereas',
   'however',
   'although',
   'though',
-  'while',
-  'whereas',
   'yet',
-  'except',
-  'unless',
-  'instead',
-  'rather',
-  'unlike',
-  'despite',
-  'contrary',
-  'versus',
-  'vs',
-  'online',
-  'active',
-  'true',
-  'announced',
-  'healthy',
-  'degraded',
-  'anomaly',
-  'baseline',
-  'valid',
-  'invalid',
-  'expired',
-  'revoked',
-  'dropped',
-  'increased',
-  'decreased',
-  'confirmed',
-  'verified',
-  '=',
-  '<=',
-  '>=',
 ]);
+
+const TRAILING_DENIAL_VALUES = new Set([
+  'false',
+  'no',
+  'none',
+  'not',
+  '0',
+  'unknown',
+  'null',
+  'unlikely',
+]);
+
+const SAFE_ELISION_FILLER_TOKENS = new Set([
+  'a',
+  'an',
+  'the',
+  'of',
+  'in',
+  'on',
+  'at',
+  'to',
+  'for',
+  'by',
+  'with',
+  'from',
+  'as',
+  'that',
+  'which',
+  'who',
+  'this',
+  'these',
+  'those',
+  'its',
+  'their',
+  'our',
+  'his',
+  'her',
+  'been',
+  'being',
+  'also',
+  'currently',
+  'reportedly',
+  'approximately',
+  'about',
+  'around',
+]);
+
+const NON_SKIPPABLE_VALUE_RE = /[\p{Nd}=<>!%$€£¥₹₿]/u;
 
 const MD_FOOTNOTE_MARKER_RE = /\[\s*\d{1,2}(?:\s*[,;\-–]\s*\d{1,2})?\s*\]/y;
 const MD_ACCESS_DATE_PAREN_RE =
@@ -391,6 +425,32 @@ const LOWERCASE_ENGLISH_SHORT_WORDS = new Set([
   'ie',
   'pm',
   'bc',
+  'ai',
+  'io',
+  'cc',
+  'cd',
+  'cv',
+  'dj',
+  'dm',
+  'fm',
+  'hr',
+  'im',
+  'kg',
+  'km',
+  'sh',
+  'va',
+]);
+
+const STRUCTURED_COUNTRY_URL_PARENTS = new Set([
+  'launchpad',
+  'country',
+  'countries',
+  'resource',
+  'cc',
+  'iso',
+  'location',
+  'locations',
+  'entity',
 ]);
 
 const GENERIC_URL_PATH_TOKENS = new Set([
@@ -1566,27 +1626,44 @@ Rules:
 
   private tokenizeForGrounding(
     text: string,
-  ): Array<{ value: string; start: number; end: number; sentenceIdx: number }> {
+  ): Array<{ value: string; start: number; end: number; sentenceIdx: number; inParens: boolean }> {
     const normalized = text
       .toLowerCase()
-      .replace(/\u2212/g, '-')
+      .replace(/[\u2212\u2013](?=\p{Nd}|\.\p{Nd})/gu, '-')
       .replace(/[\u2018\u2019]/g, "'");
-    const tokens: Array<{ value: string; start: number; end: number; sentenceIdx: number }> = [];
+    const tokens: Array<{
+      value: string;
+      start: number;
+      end: number;
+      sentenceIdx: number;
+      inParens: boolean;
+    }> = [];
     GROUNDING_TOKEN_RE.lastIndex = 0;
     let sentenceIdx = 0;
     let prevEnd = 0;
+    let parenDepth = 0;
+    let parenCursor = 0;
     let match: RegExpExecArray | null;
     while ((match = GROUNDING_TOKEN_RE.exec(normalized)) !== null) {
-      const value = match[0]!;
+      let value = match[0]!;
+      if (value === '\u2260') value = '!=';
+      else if (value === '\u2264') value = '<=';
+      else if (value === '\u2265') value = '>=';
       const start = match.index;
-      const end = start + value.length;
+      const end = start + match[0]!.length;
+      while (parenCursor < start) {
+        const ch = normalized[parenCursor]!;
+        if (ch === '(') parenDepth += 1;
+        else if (ch === ')' && parenDepth > 0) parenDepth -= 1;
+        parenCursor += 1;
+      }
       if (tokens.length > 0) {
         const between = normalized.slice(prevEnd, start).replace(/\.{3,}|\u2026/g, ' ');
         if (/[.!?;|\n]/.test(between)) {
           sentenceIdx += 1;
         }
       }
-      tokens.push({ value, start, end, sentenceIdx });
+      tokens.push({ value, start, end, sentenceIdx, inParens: parenDepth > 0 });
       prevEnd = end;
     }
     return tokens;
@@ -1598,16 +1675,40 @@ Rules:
     startIdx: number,
   ): boolean {
     const target = snippetTokens[startIdx]!;
-    for (let dist = 1; dist <= 2; dist++) {
+    let nextTok = target;
+    for (let dist = 1; dist <= 8; dist++) {
       const p = startIdx - dist;
       if (p < 0) break;
       const prev = snippetTokens[p]!;
       if (prev.sentenceIdx !== target.sentenceIdx) break;
-      const between = snippetText.slice(prev.end, target.start);
-      if (/[,:;\u2013\u2014]/.test(between)) break;
-      if (LEADING_NEGATION_TOKENS.has(prev.value)) return true;
+      const between = snippetText.slice(prev.end, nextTok.start);
+      if (/[,:;\u2014]/.test(between)) break;
+      if (CLAUSE_BREAK_TOKENS.has(prev.value)) break;
+      if (TRUE_NEGATION_TOKENS.has(prev.value)) return true;
+      nextTok = prev;
     }
     return false;
+  }
+
+  private hasTrailingTruncation(
+    snippetText: string,
+    snippetTokens: ReadonlyArray<{ value: string; start: number; end: number; sentenceIdx: number }>,
+    endIdx: number,
+  ): boolean {
+    const last = snippetTokens[endIdx]!;
+    const after = snippetTokens[endIdx + 1];
+    if (!after || after.sentenceIdx !== last.sentenceIdx) return false;
+    if (COMPARISON_OPERATOR_TOKENS.has(after.value)) return true;
+    const between = snippetText.slice(last.end, after.start);
+    if (between.includes(':') && TRAILING_DENIAL_VALUES.has(after.value)) return true;
+    if (!/[,:;\u2014]/.test(between) && TRUE_NEGATION_TOKENS.has(after.value)) return true;
+    return false;
+  }
+
+  private isSafeSkippableToken(tok: { value: string; inParens: boolean }): boolean {
+    if (TRUE_NEGATION_TOKENS.has(tok.value)) return false;
+    if (NON_SKIPPABLE_VALUE_RE.test(tok.value)) return false;
+    return SAFE_ELISION_FILLER_TOKENS.has(tok.value) || tok.inParens;
   }
 
   private matchExcerptToSnippet(
@@ -1620,7 +1721,7 @@ Rules:
       return null;
     }
 
-    // Pass 1: exact contiguous token-sequence match preserving signs, decimals, %, units, and operators.
+    // Pass 1: exact contiguous token-sequence match preserving sentence boundaries, operators, signs, currencies, and digits.
     const maxStart = snippetTokens.length - citedTokens.length;
     for (let s = 0; s <= maxStart; s++) {
       let allMatch = true;
@@ -1629,13 +1730,25 @@ Rules:
           allMatch = false;
           break;
         }
+        if (
+          j > 0 &&
+          (snippetTokens[s + j]!.sentenceIdx === snippetTokens[s + j - 1]!.sentenceIdx) !==
+            (citedTokens[j]!.sentenceIdx === citedTokens[j - 1]!.sentenceIdx)
+        ) {
+          allMatch = false;
+          break;
+        }
       }
-      if (allMatch && !this.hasLeadingNegation(snippetText, snippetTokens, s)) {
+      if (
+        allMatch &&
+        !this.hasLeadingNegation(snippetText, snippetTokens, s) &&
+        !this.hasTrailingTruncation(snippetText, snippetTokens, s + citedTokens.length - 1)
+      ) {
         return { verbatim: true, overlap: 1 };
       }
     }
 
-    // Pass 2: ordered intra-sentence subsequence match blocking negation/contrast/polarity words in skipped gaps.
+    // Pass 2: ordered intra-sentence subsequence match permitting only safe filler or non-numeric parenthetical tokens.
     if (citedTokens.length < 2) return null;
     let bestCompactness = 0;
     for (let s = 0; s <= maxStart; s++) {
@@ -1645,16 +1758,22 @@ Rules:
       let matched = true;
       for (let j = 1; j < citedTokens.length; j++) {
         const want = citedTokens[j]!.value;
-        const sent = snippetTokens[cur]!.sentenceIdx;
+        const citedSameSentence = citedTokens[j]!.sentenceIdx === citedTokens[j - 1]!.sentenceIdx;
+        const curSent = snippetTokens[cur]!.sentenceIdx;
         let found = -1;
         for (let p = cur + 1; p < snippetTokens.length; p++) {
           const tok = snippetTokens[p]!;
-          if (tok.sentenceIdx !== sent) break;
+          const snipSameSentence = tok.sentenceIdx === curSent;
+          if (p === cur + 1) {
+            if (snipSameSentence !== citedSameSentence) break;
+          } else if (!snipSameSentence || !citedSameSentence) {
+            break;
+          }
           if (tok.value === want) {
             found = p;
             break;
           }
-          if (GAP_BLOCKED_TOKENS.has(tok.value)) break;
+          if (!this.isSafeSkippableToken(tok)) break;
         }
         if (found === -1) {
           matched = false;
@@ -1662,7 +1781,7 @@ Rules:
         }
         cur = found;
       }
-      if (matched) {
+      if (matched && !this.hasTrailingTruncation(snippetText, snippetTokens, cur)) {
         const spanLen = cur - s + 1;
         const compactness = citedTokens.length / spanLen;
         if (compactness > bestCompactness) bestCompactness = compactness;
@@ -1680,16 +1799,34 @@ Rules:
     if (scan.codes.some((iso) => iso !== expectedIso)) return true;
 
     const unmatched = scan.unmatchedTokens;
+    const used = new Array<boolean>(unmatched.length).fill(false);
     for (let win = 3; win >= 2; win--) {
       for (let i = 0; i <= unmatched.length - win; i++) {
+        let alreadyUsed = false;
+        for (let k = 0; k < win; k++) {
+          if (used[i + k]) {
+            alreadyUsed = true;
+            break;
+          }
+        }
+        if (alreadyUsed) continue;
         const phrase = unmatched.slice(i, i + win).join(' ');
         const cand = resolveCountryIso2Candidates(phrase, { includeDemonyms: true });
-        if (cand && !cand.has(expectedIso)) return true;
+        if (cand) {
+          if (!cand.has(expectedIso)) return true;
+          for (let k = 0; k < win; k++) used[i + k] = true;
+        }
       }
     }
-    for (const tok of unmatched) {
+    for (let i = 0; i < unmatched.length; i++) {
+      if (used[i]) continue;
+      const tok = unmatched[i]!;
       const cand = resolveCountryIso2Candidates(tok, { includeDemonyms: true });
       if (cand && !cand.has(expectedIso)) return true;
+      if (/^[a-z]{2}$/.test(tok) && !LOWERCASE_ENGLISH_SHORT_WORDS.has(tok)) {
+        const isoCand = resolveCountryIso2Candidates(tok, { allowTwoLetterCode: true });
+        if (isoCand && !isoCand.has(expectedIso)) return true;
+      }
     }
 
     for (const codeMatch of text.matchAll(/\b([A-Z]{2,3})\b/g)) {
@@ -1706,22 +1843,28 @@ Rules:
       if (codeCandidates && !codeCandidates.has(expectedIso)) return true;
     }
 
-    const trimmed = text.trim();
-    if (/^[a-z]{2,3}$/.test(trimmed) && !LOWERCASE_ENGLISH_SHORT_WORDS.has(trimmed)) {
-      const bareCand = resolveCountryIso2Candidates(trimmed, {
+    // 1. Strict keyed fields (country=Iq, country:ZZ, cc=de, iso=US, region=fr).
+    for (const keyedMatch of text.matchAll(/\b(?:country|cc|iso|region)\s*[:=]\s*([a-z]{2,3})\b/gi)) {
+      const rawCode = keyedMatch[1]!;
+      const keyedCand = resolveCountryIso2Candidates(rawCode, {
         allowTwoLetterCode: true,
         allowThreeLetterCode: true,
       });
-      if (bareCand && !bareCand.has(expectedIso)) return true;
+      if (keyedCand) {
+        if (!keyedCand.has(expectedIso)) return true;
+      } else if (
+        rawCode.length === 2 ||
+        (rawCode.length === 3 && !LOWERCASE_ENGLISH_SHORT_WORDS.has(rawCode.toLowerCase()))
+      ) {
+        return true;
+      }
     }
-    for (const ctxMatch of text.matchAll(
-      /(?:\b(for|in|country|cc|iso|region|from)\s*[:=]?\s*|[:\/|]\s*)([a-z]{2,3})\b/gi,
-    )) {
-      const lead = (ctxMatch[1] ?? '').toLowerCase();
-      const rawCode = ctxMatch[2]!;
-      if (rawCode !== rawCode.toLowerCase()) continue;
-      const isKeyed = lead === 'country' || lead === 'cc' || lead === 'iso';
-      if (LOWERCASE_ENGLISH_SHORT_WORDS.has(rawCode) && !isKeyed) continue;
+
+    // 2. Preposition / delimiter context (Report on iq, Report for Iq, IR / IQ).
+    for (const ctxMatch of text.matchAll(/(?:\b(?:for|in|on|from|about)\s+|[:\/|]\s*)([a-z]{2,3})\b/gi)) {
+      const rawCode = ctxMatch[1]!;
+      const rawLower = rawCode.toLowerCase();
+      if (rawCode !== rawCode.toUpperCase() && LOWERCASE_ENGLISH_SHORT_WORDS.has(rawLower)) continue;
       const ctxCand = resolveCountryIso2Candidates(rawCode, {
         allowTwoLetterCode: true,
         allowThreeLetterCode: true,
@@ -2333,12 +2476,66 @@ Rules:
     };
   }
 
-  private providerFamilyMatches(citedProvider: string, sentProvider: string): boolean {
-    if (citedProvider === 'rdap') {
-      return sentProvider === 'rdap' || sentProvider.startsWith('infra pivot (rdap');
+  private resolveReservedProviderFamily(provider: string): string | null {
+    const p = provider.trim().toLowerCase();
+    if (!p) return null;
+    if (/^infra\s+pivot\s*\(\s*rdap(?:\b|\s*\))/.test(p) || /^rdap(?:\b|\s*\()/.test(p)) {
+      return 'rdap';
     }
-    if (citedProvider === 'crt.sh') {
-      return sentProvider === 'crt.sh' || sentProvider === 'infra pivot (crt.sh)';
+    if (/^infra\s+pivot\s*\(\s*crt\.sh(?:\b|\s*\))/.test(p) || /^crt\.sh(?:\b|\s*\()/.test(p)) {
+      return 'crt.sh';
+    }
+    if (/^infra\s+pivot\s*\(\s*ripestat(?:\b|\s*\))/.test(p)) {
+      return 'ripestat';
+    }
+    if (/^ripestat\s+country(?:\b|\s*\()/.test(p)) {
+      return 'ripestat-country';
+    }
+    if (/^ripestat(?:\b|\s*\()/.test(p)) {
+      return 'ripestat';
+    }
+    if (/^infra\s+pivot\s*\([^()]+\)/.test(p)) {
+      return 'infra-pivot-other';
+    }
+    if (/^infra\s+pivot(?:\b|$)/.test(p)) {
+      return 'infra-pivot';
+    }
+    if (/^wikipedia(?:\b|\s*\()/.test(p)) return 'wikipedia';
+    if (/^gdelt(?:\b|\s*\()/.test(p)) return 'gdelt';
+    if (/^ioda(?:\b|\s*\()/.test(p)) return 'ioda';
+    if (/^cloudflare\s+radar(?:\b|\s*\()/.test(p)) return 'cloudflare-radar';
+    if (/^sec\s+edgar(?:\b|\s*\()/.test(p)) return 'sec-edgar';
+    if (/^github(?:\b|\s*\()/.test(p)) return 'github';
+    if (/^etherscan(?:\b|\s*\()/.test(p)) return 'etherscan';
+    if (/^dexscreener(?:\b|\s*\()/.test(p)) return 'dexscreener';
+    if (/^wayback\s+machine(?:\b|\s*\()/.test(p)) return 'wayback';
+    if (/^veritas\s+identity(?:\b|\s*\()/.test(p)) return 'veritas-identity';
+    if (/^social\s+graph(?:\b|\s*\()/.test(p)) return 'social-graph';
+    return null;
+  }
+
+  private extractProviderEntityKind(provider: string): 'domain' | 'ip' | 'asn' | null {
+    if (/\bdomain\b/i.test(provider)) return 'domain';
+    if (/\bip\b/i.test(provider)) return 'ip';
+    if (/\basn\b/i.test(provider)) return 'asn';
+    return null;
+  }
+
+  private providerFamilyMatches(citedProvider: string, sentProvider: string): boolean {
+    const cf = this.resolveReservedProviderFamily(citedProvider);
+    const sf = this.resolveReservedProviderFamily(sentProvider);
+    if (cf === null || sf === null) return false;
+    if (cf === sf) {
+      if (cf === 'rdap' || cf === 'ripestat') {
+        const ck = this.extractProviderEntityKind(citedProvider);
+        const sk = this.extractProviderEntityKind(sentProvider);
+        if (ck && sk && ck !== sk) return false;
+      }
+      return true;
+    }
+    if (cf === 'ripestat' && sf === 'ripestat-country') return true;
+    if (cf === 'infra-pivot' && sentProvider.trim().toLowerCase().startsWith('infra pivot')) {
+      return true;
     }
     return false;
   }
@@ -2479,14 +2676,14 @@ Rules:
     let explicitItemUrl: string | null = null;
     if (typeof item.url === 'string' && item.url.trim().length > 0) {
       const rawItemUrl = item.url.trim();
-      const placeholderKey = trimTrailingChars(
-        this.unwrapOuterFormatting(rawItemUrl)
-          .replace(/^\[(.*)\]$/, '$1')
-          .replace(/^\((.*)\)$/, '$1')
-          .trim(),
-        '.,;:',
-      ).toLowerCase();
-      if (!ITEM_URL_PLACEHOLDERS.has(placeholderKey)) {
+      const rawPlaceholder = this.unwrapOuterFormatting(rawItemUrl)
+        .replace(/^\[(.*)\]$/, '$1')
+        .replace(/^\((.*)\)$/, '$1')
+        .trim();
+      const placeholderKey = trimTrailingChars(rawPlaceholder, '.,;:').toLowerCase();
+      const isEmptyPlaceholder =
+        placeholderKey === '' || placeholderKey === '""' || placeholderKey === "''";
+      if (!isEmptyPlaceholder && !ITEM_URL_PLACEHOLDERS.has(placeholderKey)) {
         const itemMd = this.parseMarkdownCitationLink(rawItemUrl);
         if (itemMd) {
           if (itemMd.trailing.length > 0) {
@@ -2526,6 +2723,28 @@ Rules:
             if (!normSm) return null;
             citationUrlSet.add(normSm);
           }
+          const normDestForHost = this.normalizeUrlPreferringRetrieved(itemMd.dest, normalizedSnippetUrlSet);
+          let destHost = '';
+          if (normDestForHost) {
+            try {
+              destHost = new URL(normDestForHost).hostname.toLowerCase().replace(/^www\./, '');
+            } catch {
+              destHost = '';
+            }
+          }
+          if (destHost) {
+            const bareDomainRe =
+              /(?<![a-z0-9_.-])((?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+(?:xn--[a-z0-9-]{2,}|[a-z]{2,24}))(?![a-z0-9_.-])/gi;
+            for (const dm of strippedLabel.matchAll(bareDomainRe)) {
+              const labelHost = dm[1]!.toLowerCase().replace(/^www\./, '');
+              if (labelHost !== destHost && !destHost.endsWith(`.${labelHost}`)) {
+                this.logger.debug(
+                  `Dropping ${side} citation with conflicting bare domain "${labelHost}" in markdown url label "${item.url}"`,
+                );
+                return null;
+              }
+            }
+          }
         }
         const itemCandidate = itemMd ? itemMd.dest : rawItemUrl;
         const unwrappedItemUrl = this.stripUrlCitationWrappers(itemCandidate);
@@ -2561,6 +2780,28 @@ Rules:
               return null;
             }
             citationUrlSet.add(explicitItemUrl);
+            const remainingItemUrl = stripUrlSpans(itemCandidate);
+            if (
+              MALFORMED_HTTP_SCHEME_RE.test(remainingItemUrl) ||
+              /https?:\/\//i.test(remainingItemUrl) ||
+              NON_HTTP_SCHEME_RE.test(remainingItemUrl)
+            ) {
+              this.logger.debug(`Dropping ${side} citation with malformed/extra url in "${item.url}"`);
+              return null;
+            }
+            PROTOCOL_RELATIVE_URL_RE.lastIndex = 0;
+            for (const pr of remainingItemUrl.matchAll(PROTOCOL_RELATIVE_URL_RE)) {
+              const normPr = this.normalizeUrlPreferringRetrieved(`https://${pr[1]!}`, normalizedSnippetUrlSet);
+              if (!normPr) return null;
+              citationUrlSet.add(normPr);
+            }
+            SCHEMELESS_URL_TOKEN_RE.lastIndex = 0;
+            for (const sm of remainingItemUrl.matchAll(SCHEMELESS_URL_TOKEN_RE)) {
+              if (/^\d{1,3}(?:\.\d{1,3}){3}\//.test(sm[1]!)) continue;
+              const normSm = this.normalizeUrlPreferringRetrieved(`https://${sm[1]!}`, normalizedSnippetUrlSet);
+              if (!normSm) return null;
+              citationUrlSet.add(normSm);
+            }
           } else {
             this.logger.debug(`Dropping ${side} citation with unparseable url "${item.url}"`);
             return null;
@@ -2851,17 +3092,20 @@ Rules:
         /^[a-z]{2}$/i.test(ps.identifier)
       ) {
         const expectedIso = ps.identifier.toLowerCase();
-        for (const seg of decodedCitationUrlInfo.segments) {
+        for (let si = 0; si < decodedCitationUrlInfo.segments.length; si++) {
+          const seg = decodedCitationUrlInfo.segments[si]!;
           const segLower = seg.toLowerCase();
+          const prevLower = si > 0 ? decodedCitationUrlInfo.segments[si - 1]!.toLowerCase() : '';
+          const isStructuredPos = STRUCTURED_COUNTRY_URL_PARENTS.has(prevLower);
           if (GENERIC_URL_PATH_TOKENS.has(segLower)) continue;
           if (/^[a-z]{2}$/i.test(seg)) {
-            if (seg === segLower && LOWERCASE_ENGLISH_SHORT_WORDS.has(segLower)) continue;
+            if (!isStructuredPos && seg === segLower && LOWERCASE_ENGLISH_SHORT_WORDS.has(segLower)) continue;
             const segCandidates = resolveCountryIso2Candidates(seg, { allowTwoLetterCode: true });
             if (segCandidates && !segCandidates.has(expectedIso)) {
               return false;
             }
           } else if (/^[a-z]{3}$/i.test(seg)) {
-            if (ENGLISH_UPPER_STOP_WORDS.has(seg.toUpperCase())) continue;
+            if (!isStructuredPos && ENGLISH_UPPER_STOP_WORDS.has(seg.toUpperCase())) continue;
             const segCandidates = resolveCountryIso2Candidates(seg, { allowThreeLetterCode: true });
             if (segCandidates && !segCandidates.has(expectedIso)) {
               return false;
@@ -2992,6 +3236,7 @@ Rules:
       if (
         !hasExactProviderInSent &&
         !RESERVED_PROVIDER_NAMES.has(citedProvider) &&
+        this.resolveReservedProviderFamily(citedProvider) === null &&
         isDelimiterPrefix(sentProvider, citedProvider)
       ) {
         return true;
@@ -3090,7 +3335,8 @@ Rules:
     const isReservedProvider =
       RESERVED_PROVIDER_NAMES.has(cited.provider) ||
       RESERVED_PROVIDER_NAMES.has(cited.full) ||
-      /^infra pivot\s*\([^()]+\)$/.test(cited.provider);
+      this.resolveReservedProviderFamily(cited.provider) !== null ||
+      this.resolveReservedProviderFamily(cited.full) !== null;
     const isRecognizedSource =
       isReservedProvider ||
       (cited.provider.length >= 3 &&

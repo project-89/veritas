@@ -21,6 +21,8 @@ import {
   infraPivotEvidenceAdapter,
   InfraPivotEvidenceAdapter,
   IodaSignalAdapter,
+  ipInCidr,
+  ipInRange,
   isPublicIp,
   isRipeStatOk,
   mapCloudflareAnomalies,
@@ -3495,6 +3497,132 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
           },
         }),
       ).rejects.toThrow('cache mismatch');
+    });
+
+    it('enforces Round 17 script-aware domain scanning, ASN comma/prose guards, IP/country/RDAP reconciliation, active crt.sh dates, and IODA bounds', async () => {
+      // 1. Script-aware domain extraction and ASN comma/prose guards (Claude P2-7, P2-8).
+      expect(extractNetOpsTargets('\u8bbf\u95eeexample.com\u5931\u8d25', []).domains).toEqual(['example.com']);
+      expect(extractNetOpsTargets('\u0441\u0430\u0439\u0442example.com', []).domains).toEqual(['example.com']);
+      expect(extractNetOpsTargets('see example.com%', []).domains).toEqual(['example.com']);
+      expect(extractNetOpsTargets('AS13335,15169 leaked', []).asns).toEqual(['13335']);
+      expect(extractNetOpsTargets('STRIKE AS 5000 WERE AFFECTED BY LAYOFFS', []).asns).toEqual([]);
+
+      // 2. IP CIDR / range helpers (IPv4 & IPv6).
+      expect(ipInCidr('1.1.1.1', '1.1.1.0/24')).toBe(true);
+      expect(ipInCidr('8.8.8.8', '1.1.1.0/24')).toBe(false);
+      expect(ipInCidr('2606:4700:4700::1111', '2606:4700::/32')).toBe(true);
+      expect(ipInCidr('2001:4860:4860::8888', '2606:4700::/32')).toBe(false);
+      expect(ipInRange('1.1.1.5', '1.1.1.0', '1.1.1.255')).toBe(true);
+      expect(ipInRange('8.8.8.8', '1.1.1.0', '1.1.1.255')).toBe(false);
+
+      // 3. RIPEstat network-info mismatch rejected & not cached in both adapters (Codex P1-6).
+      const mismatchedIpFetch = jest.fn(async () =>
+        jsonResponse({ status: 'ok', status_code: 200, data: { resource: '1.1.1.1', prefix: '1.1.1.0/24', asns: ['13335'] } }),
+      ) as unknown as typeof fetch;
+      const ripeIpMismatch = new RipeStatEvidenceAdapter({
+        http: new NetOpsHttpClient({ fetchFn: mismatchedIpFetch, rateLimiter: fastLimiter() }),
+      });
+      expect(await ripeIpMismatch.fetchEvidence({ claim: 'Check 8.8.8.8', entities: [] })).toEqual([]);
+      expect(ripeIpMismatch.getHealth().degraded).toBe(true);
+
+      const pivotIpMismatch = new InfraPivotEvidenceAdapter({
+        http: new NetOpsHttpClient({ fetchFn: mismatchedIpFetch, rateLimiter: fastLimiter() }),
+      });
+      expect(await pivotIpMismatch.fetchEvidence({ claim: 'Check 8.8.8.8', entities: [] })).toEqual([]);
+      expect(pivotIpMismatch.getHealth().degraded).toBe(true);
+
+      // 4. RIPEstat country resource mismatch (string 'IQ' and non-string ['IQ']) rejected in both Signal & Evidence adapters (Claude P2-10, P2-13).
+      const sampleStats = Array.from({ length: 6 }, (_, idx) => ({
+        timeline: [{ endtime: new Date(Date.parse('2026-12-22T00:00:00Z') + idx * 86_400_000).toISOString() }],
+        v4_prefixes_ris: 5000,
+        asns_ris: 350,
+      }));
+      for (const badResource of ['IQ', ['IQ']]) {
+        const badCcFetch = jest.fn(async () =>
+          jsonResponse({ status: 'ok', status_code: 200, data: { resource: badResource, stats: sampleStats } }),
+        ) as unknown as typeof fetch;
+        const badCcSig = new RipeStatSignalAdapter({
+          http: new NetOpsHttpClient({ fetchFn: badCcFetch, rateLimiter: fastLimiter() }),
+          watchlist: () => ['IR'],
+        });
+        await expect(
+          badCcSig.fetchSignals({ keywords: [], startDate: '2026-12-21T00:00:00Z', endDate: '2026-12-28T00:00:00Z' }),
+        ).rejects.toThrow(/resource mismatch/);
+        expect(badCcSig.getHealth().degraded).toBe(true);
+
+        const badCcEv = new RipeStatEvidenceAdapter({
+          http: new NetOpsHttpClient({ fetchFn: badCcFetch, rateLimiter: fastLimiter() }),
+        });
+        expect(await badCcEv.fetchEvidence({ claim: 'Internet outage in Iran', entities: [] })).toEqual([]);
+        expect(badCcEv.getHealth().degraded).toBe(true);
+      }
+
+      // 5. Empty { status: 'ok', data: {} } for ris-prefixes reports "not reported" (never "lookup degraded") with degradedMode=false (Claude P2-10).
+      const emptyCountsRipe = new RipeStatEvidenceAdapter({
+        http: new NetOpsHttpClient({
+          rateLimiter: fastLimiter(),
+          fetchFn: jest.fn(async (url: string | URL | Request) => {
+            if (String(url).includes('as-overview')) {
+              return jsonResponse({ status: 'ok', status_code: 200, data: { resource: '13335', holder: 'CLOUDFLARENET', announced: true } });
+            }
+            return jsonResponse({ status: 'ok', status_code: 200, data: {} });
+          }) as unknown as typeof fetch,
+        }),
+      });
+      const emptyCountsOut = await emptyCountsRipe.fetchEvidence({ claim: 'Check AS13335', entities: [] });
+      expect(emptyCountsOut[0]?.excerpt).toContain('prefix count not reported');
+      expect(emptyCountsOut[0]?.excerpt).not.toContain('lookup degraded');
+      expect((emptyCountsOut[0]?.data['provenance'] as { degradedMode: boolean }).degradedMode).toBe(false);
+
+      // 6. RDAP domain / autnum / IP mismatches rejected before caching (Claude P2-11).
+      const badRdapAll = new InfraPivotEvidenceAdapter({
+        http: new NetOpsHttpClient({
+          rateLimiter: fastLimiter(),
+          fetchFn: jest.fn(async (url: string | URL | Request) => {
+            const s = String(url);
+            if (s.includes('rdap.org/domain/example.com')) {
+              return jsonResponse({ objectClassName: 'domain', ldhName: 'EVIL.ORG', handle: 'BAD-1' });
+            }
+            if (s.includes('rdap.org/autnum/13335')) {
+              return jsonResponse({ objectClassName: 'autnum', startAutnum: 999, endAutnum: 999, handle: 'AS999' });
+            }
+            if (s.includes('rdap.org/ip/1.1.1.1')) {
+              return jsonResponse({ objectClassName: 'ip network', startAddress: '8.8.8.0', endAddress: '8.8.8.255', name: 'WRONG' });
+            }
+            return jsonResponse({}, 404);
+          }) as unknown as typeof fetch,
+        }),
+      });
+      expect(await badRdapAll.fetchEvidence({ claim: 'Check example.com AS13335 1.1.1.1', entities: [] })).toEqual([]);
+      expect(badRdapAll.getHealth().degraded).toBe(true);
+
+      // 7. crt.sh excludes undated, invalid-date, and not-yet-valid certs (Codex P2-9; Claude P2-9, P2-13).
+      const fixedNowMs = Date.parse('2026-12-28T05:00:00.000Z');
+      const strictCrt = summarizeCrtShRecords(
+        'example.com',
+        [
+          { issuer_name: 'NoAfter', common_name: 'a.example.com', not_after: null as never },
+          { issuer_name: 'BadDate', common_name: 'b.example.com', not_before: 'bad', not_after: 'bad' },
+          { issuer_name: 'FutureCert', common_name: 'c.example.com', not_before: '2030-01-01T00:00:00', not_after: '2035-01-01T00:00:00' },
+          { issuer_name: 'ValidCA', common_name: 'ok.example.com', not_before: '2026-01-01T00:00:00', not_after: '2035-01-01T00:00:00' },
+        ],
+        fixedNowMs,
+      );
+      expect(strictCrt.certificateCount).toBe(1);
+      expect(strictCrt.subdomains).toEqual(['ok.example.com']);
+
+      // 8. IODA min-epoch and future-skew bounds (Claude P2-13).
+      const nowSec = Math.floor(fixedNowMs / 1000);
+      expect(
+        selectActiveIodaAlerts(
+          [
+            { datasource: 'bgp', entity: { type: 'country', code: 'IR', name: 'Iran' }, time: 100, level: 'critical' },
+            { datasource: 'bgp', entity: { type: 'country', code: 'IQ', name: 'Iraq' }, time: nowSec + 600, level: 'critical' },
+            { datasource: 'bgp', entity: { type: 'country', code: 'DE', name: 'Germany' }, time: nowSec, level: 'critical' },
+          ],
+          { maxEpochSec: nowSec },
+        ).map((a) => a.entity?.code),
+      ).toEqual(['DE']);
     });
   });
 });

@@ -696,6 +696,7 @@ const COUNTRY_DEMONYMS: ReadonlyMap<string, ReadonlySet<string>> = new Map([
   ['mongolian', new Set(['mn'])],
   ['uzbek', new Set(['uz'])],
   ['turkmen', new Set(['tm'])],
+  ['turkmenistani', new Set(['tm'])],
   ['kyrgyz', new Set(['kg'])],
   ['tajik', new Set(['tj'])],
   ['brazilian', new Set(['br'])],
@@ -779,6 +780,7 @@ const COUNTRY_DEMONYMS: ReadonlyMap<string, ReadonlySet<string>> = new Map([
   ['togolese', new Set(['tg'])],
   ['liberian', new Set(['lr'])],
   ['guinean', new Set(['gn'])],
+  ['papua new guinean', new Set(['pg'])],
   ['mauritanian', new Set(['mr'])],
   ['gambian', new Set(['gm'])],
   ['madagascan', new Set(['mg'])],
@@ -805,7 +807,7 @@ const COUNTRY_DEMONYMS: ReadonlyMap<string, ReadonlySet<string>> = new Map([
   ['nicaraguan', new Set(['ni'])],
   ['costa rican', new Set(['cr'])],
   ['panamanian', new Set(['pa'])],
-  ['dominican', new Set(['do'])],
+  ['dominican', new Set(['do', 'dm'])],
   ['haitian', new Set(['ht'])],
   ['jamaican', new Set(['jm'])],
   ['puerto rican', new Set(['pr'])],
@@ -820,6 +822,7 @@ const COUNTRY_DEMONYMS: ReadonlyMap<string, ReadonlySet<string>> = new Map([
   ['indonesian', new Set(['id'])],
   ['malaysian', new Set(['my'])],
   ['filipino', new Set(['ph'])],
+  ['philippine', new Set(['ph'])],
   ['singaporean', new Set(['sg'])],
   ['burmese', new Set(['mm'])],
   ['palestinian', new Set(['ps'])],
@@ -908,6 +911,10 @@ export function resolveCountryIso2Candidates(
   if (options.includeDemonyms) {
     const demonym = COUNTRY_DEMONYMS.get(withoutThe);
     if (demonym) return demonym;
+    if (withoutThe.length >= 4 && withoutThe.endsWith('s')) {
+      const singular = COUNTRY_DEMONYMS.get(withoutThe.slice(0, -1));
+      if (singular) return singular;
+    }
   }
 
   return null;

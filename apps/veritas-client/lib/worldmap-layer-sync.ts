@@ -1,4 +1,9 @@
 import type { GlobeLayerDefinition } from '@veritas/shared/types';
+import {
+  GLOBAL_MAX_OVERLAY_OBJECTS,
+  normalizePointLayerObjects,
+  resolveLayerBudget,
+} from './globe-layer-registry';
 
 export interface WorldMapOverlayFilterState {
   categories: ReadonlySet<string>;
@@ -79,27 +84,47 @@ export function applyFiltersToEventBackedLayer(
 }
 
 /**
- * Exclude base globe events whose IDs are already rendered by an active, available
- * overlay layer so no event marker renders twice on the globe.
+ * Exclude base globe events whose IDs will actually be drawn by an active, available
+ * overlay layer under the current FPS/global object budgets, so no marker renders twice
+ * and budget-truncated overlay points fall back to the base globe layer instead of disappearing.
  */
 export function excludeOverlayOwnedEvents<T extends { id: string }>(
   events: ReadonlyArray<T>,
   layers: ReadonlyArray<GlobeLayerDefinition>,
+  fpsScale = 1,
 ): T[] {
   const ownedIds = new Set<string>();
+  let globalRemaining = GLOBAL_MAX_OVERLAY_OBJECTS;
+
   for (const layer of layers) {
-    if (
-      !layer.enabled ||
-      layer.capability.status !== 'available' ||
-      layer.id === 'maritime-vessels' ||
-      layer.kind !== 'points'
-    ) {
+    if (!layer.enabled || layer.capability.status !== 'available' || globalRemaining <= 0) {
       continue;
     }
-    for (const pt of layer.points ?? []) {
-      ownedIds.add(pt.id);
+    const budget = resolveLayerBudget(layer.kind, layer.budget, fpsScale);
+    const layerMaxObjects = Math.max(0, Math.min(budget.maxObjects, globalRemaining));
+    if (layerMaxObjects <= 0) continue;
+
+    if (layer.kind === 'points') {
+      const { items } = normalizePointLayerObjects(
+        layer.points ?? [],
+        layerMaxObjects,
+        layer.accentColor,
+      );
+      if (layer.id !== 'maritime-vessels') {
+        for (const item of items) {
+          ownedIds.add(item.id);
+        }
+      }
+      globalRemaining -= items.length;
+    } else if (layer.kind === 'polylines') {
+      globalRemaining -= Math.min((layer.polylines ?? []).length, layerMaxObjects);
+    } else if (layer.kind === 'polygons') {
+      globalRemaining -= Math.min((layer.polygons ?? []).length, layerMaxObjects);
+    } else if (layer.kind === 'heat-cells') {
+      globalRemaining -= Math.min((layer.heatCells ?? []).length, layerMaxObjects);
     }
   }
+
   if (ownedIds.size === 0) return events as T[];
   return events.filter((ev) => !ownedIds.has(ev.id));
 }

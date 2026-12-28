@@ -112,6 +112,12 @@ export default function WorldMapPage() {
   });
   const [search, setSearch] = useState('');
   const [focus, setFocus] = useState<{ lat: number; lng: number } | null>(null);
+  const [clockMs, setClockMs] = useState(() => Date.now());
+
+  useEffect(() => {
+    const id = setInterval(() => setClockMs(Date.now()), 30_000);
+    return () => clearInterval(id);
+  }, []);
 
   const liveSelectedVessel = useMemo(
     () =>
@@ -245,11 +251,14 @@ export default function WorldMapPage() {
     }
   }, []);
 
-  // Apply filters client-side
+  const effectiveNowMs = useMemo(
+    () => Math.max(clockMs, Date.now()),
+    [clockMs, events, pluginLayers, filters.timeRange, search],
+  );
+  const filterCutoffMs = effectiveNowMs - (TIME_RANGE_MS[filters.timeRange] ?? 86400000);
+
+  // Apply filters client-side using one shared cutoff across base events and overlays.
   const filteredEvents = useMemo(() => {
-    const now = Date.now();
-    const rangeMs = TIME_RANGE_MS[filters.timeRange] ?? 86400000;
-    const cutoff = now - rangeMs;
     const q = search.trim().toLowerCase();
 
     return events.filter((ev) => {
@@ -257,7 +266,7 @@ export default function WorldMapPage() {
       if (!filters.categories.has(ev.category)) return false;
       if (!filters.severities.has(ev.severity)) return false;
       const ts = new Date(ev.timestamp).getTime();
-      if (ts < cutoff) return false;
+      if (ts < filterCutoffMs) return false;
       if (
         q &&
         !ev.title.toLowerCase().includes(q) &&
@@ -267,11 +276,10 @@ export default function WorldMapPage() {
       }
       return true;
     });
-  }, [events, filters, search]);
+  }, [events, filterCutoffMs, filters, search]);
 
   // Live per-category counts (everything but the category filter) for the chip bar.
   const categoryCounts = useMemo(() => {
-    const cutoff = Date.now() - (TIME_RANGE_MS[filters.timeRange] ?? 86400000);
     const counts: Record<EventCategory, number> = {
       environmental: 0,
       political: 0,
@@ -287,11 +295,11 @@ export default function WorldMapPage() {
     for (const ev of events) {
       if (!isWorldMapEvent(ev)) continue;
       if (!filters.severities.has(ev.severity)) continue;
-      if (new Date(ev.timestamp).getTime() < cutoff) continue;
+      if (new Date(ev.timestamp).getTime() < filterCutoffMs) continue;
       if (counts[ev.category] !== undefined) counts[ev.category] += 1;
     }
     return counts;
-  }, [events, filters.timeRange, filters.severities]);
+  }, [events, filterCutoffMs, filters.severities]);
 
   const toggleCategory = useCallback((cat: EventCategory) => {
     setFilters((f) => {
@@ -386,11 +394,6 @@ export default function WorldMapPage() {
     [],
   );
 
-  const filterCutoffMs = useMemo(
-    () => Date.now() - (TIME_RANGE_MS[filters.timeRange] ?? 86400000),
-    [events, filters.timeRange],
-  );
-
   const globeLayers = useMemo<GlobeLayerDefinition[]>(() => {
     const maritimeLayer = createMaritimeVesselsLayerDefinition({
       vessels: showVessels ? vessels : EMPTY_VESSELS,
@@ -447,8 +450,8 @@ export default function WorldMapPage() {
   ]);
 
   const baseGlobeEvents = useMemo(
-    () => excludeOverlayOwnedEvents(filteredEvents, globeLayers),
-    [filteredEvents, globeLayers],
+    () => excludeOverlayOwnedEvents(filteredEvents, globeLayers, fpsInfo.scale),
+    [filteredEvents, fpsInfo.scale, globeLayers],
   );
 
   useEffect(() => {
