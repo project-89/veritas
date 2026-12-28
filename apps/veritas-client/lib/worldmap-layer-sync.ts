@@ -26,9 +26,10 @@ interface EventLikeData {
 function isEventBackedNetworkLayer(layer: GlobeLayerDefinition): boolean {
   if (layer.kind !== 'points') return false;
   if (layer.id === 'netops-outages') return true;
-  const points = layer.points ?? [];
+  const points = Array.isArray(layer.points) ? layer.points : [];
   if (points.length === 0) return false;
   return points.some((pt) => {
+    if (!pt || typeof pt !== 'object') return false;
     const data = pt.data as EventLikeData | undefined;
     return (
       Boolean(data) &&

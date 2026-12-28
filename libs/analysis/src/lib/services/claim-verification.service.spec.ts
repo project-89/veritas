@@ -6106,6 +6106,163 @@ describe('ClaimVerificationService', () => {
         });
         expect((await svc.verifySingleClaim(makeClaim({ claim: `Case 33d accept #${idx}` }))).status).toBe('verified');
       }
+
+      // Case 34 (R21 — Codex P1-2, P1-3, P2-5..P2-7; Claude P2-1..P2-6).
+      // 34a: Rejections — newline after abbreviation, U.S. complement anchor, epistemic-noun newline wrap,
+      // trailing verdict line, extended trailing denials, mixed provider labels, and mixed-case AS labels.
+      for (const [idx, [snippet, cited]] of ([
+        ['Officials denied that the U.S.\nNavy attacked Iran', 'Navy attacked Iran'],
+        ['No outage involving Dr.\nSmith reported', 'Smith reported'],
+        ['Officials denied the U.S. Iran sanctions disrupted networks', 'Iran sanctions disrupted networks'],
+        ['Officials denied reports\nIran lost connectivity', 'Iran lost connectivity'],
+        ['Iran lost connectivity\nFalse', 'Iran lost connectivity'],
+        ['Iran lost connectivity, which did not happen', 'Iran lost connectivity'],
+        ['Iran lost connectivity \u2014 this did not happen', 'Iran lost connectivity'],
+        ['Iran lost connectivity, which did not occur', 'Iran lost connectivity'],
+        ['Iran lost connectivity, which is not at all true', 'Iran lost connectivity'],
+        ['Iran lost connectivity, a claim officials deny', 'Iran lost connectivity'],
+        ['Iran lost connectivity, which officials say is false', 'Iran lost connectivity'],
+        ['Iran lost connectivity, which officials said was false', 'Iran lost connectivity'],
+        ['Iran lost connectivity, but officials denied it', 'Iran lost connectivity'],
+      ] as const).entries()) {
+        const svc = new ClaimVerificationService(makeConfigService('test-key'), undefined, undefined, [
+          makeSingleAdapter('Observer', snippet),
+        ]);
+        const cap: { calls?: number } = {};
+        installMockLlm(
+          svc,
+          {
+            status: 'verified',
+            confidence: 0.9,
+            supporting: [{ source: 'Observer', excerpt: cited, credibility: 'high' }],
+            contradicting: [],
+            reasoning: `Case 34a reject #${idx}`,
+            caveats: [],
+          },
+          cap,
+        );
+        expect((await svc.verifySingleClaim(makeClaim({ claim: `Case 34a reject #${idx}` }))).status).toBe('unverified');
+        expect(cap.calls).toBe(1);
+      }
+
+      // 34b: Acceptances — U.S. sentence splits after non-complement anchors, bullets/separators kept positive,
+      // non-refuting denial objects, unknown/none headline prefixes, attitude-noun rejection, and but-without-denial.
+      for (const [idx, [snippet, cited]] of ([
+        ['No outage was reported in the U.S. Cloudflare said Iran lost connectivity', 'Iran lost connectivity'],
+        ['No outage was reported in the U.S. Tehran said Iran lost connectivity', 'Iran lost connectivity'],
+        ['No outage was reported in the U.S. Iranian networks lost connectivity', 'Iranian networks lost connectivity'],
+        ['No outage was reported in the U.S. Internet monitors reported Iran lost connectivity', 'Iran lost connectivity'],
+        ['Key facts:\n- 50 million users lost access', '50 million users lost access'],
+        ['- 50 million users lost access in Iran', '50 million users lost access in Iran'],
+        ['Connectivity level - 45% of normal', '45% of normal'],
+        ['Iran lost connectivity, officials denied responsibility', 'Iran lost connectivity'],
+        ['Iran lost connectivity \u2014 officials denied responsibility', 'Iran lost connectivity'],
+        ['Iran lost connectivity: government denied involvement', 'Iran lost connectivity'],
+        ['Iran lost connectivity, but officials did not comment', 'Iran lost connectivity'],
+        ['Status unknown \u2014 much of Iran lost connectivity', 'Iran lost connectivity'],
+        ['Casualties: none \u2014 on Monday Iran lost connectivity', 'Iran lost connectivity'],
+        ['Iran dismissed concerns and shut down internet nationwide', 'shut down internet nationwide'],
+      ] as const).entries()) {
+        const svc = new ClaimVerificationService(makeConfigService('test-key'), undefined, undefined, [
+          makeSingleAdapter('Observer', snippet),
+        ]);
+        installMockLlm(svc, {
+          status: 'verified',
+          confidence: 0.9,
+          supporting: [{ source: 'Observer', excerpt: cited, credibility: 'high' }],
+          contradicting: [],
+          reasoning: `Case 34b accept #${idx}`,
+          caveats: [],
+        });
+        expect((await svc.verifySingleClaim(makeClaim({ claim: `Case 34b accept #${idx}` }))).status).toBe('verified');
+      }
+
+      // 34c: Mixed reserved-provider labels and mixed-case AS mismatch labels (reject), plus self-identifier exemptions (accept).
+      for (const [idx, [sentSrc, sentUrl, itemUrl, excerpt]] of ([
+        [
+          'RIPEstat: AS13335',
+          'https://stat.ripe.net/AS13335',
+          '[RIPEstat via GitHub](https://stat.ripe.net/AS13335)',
+          'AS13335 routing report.',
+        ],
+        [
+          'RIPEstat: AS13335',
+          'https://stat.ripe.net/AS13335',
+          'RIPEstat via GitHub (https://stat.ripe.net/AS13335)',
+          'AS13335 routing report.',
+        ],
+        [
+          'RIPEstat: AS13335',
+          'https://stat.ripe.net/AS13335',
+          '[RIPEstat: as 15169](https://stat.ripe.net/AS13335)',
+          'AS13335 routing report.',
+        ],
+        [
+          'RIPEstat: AS13335',
+          'https://stat.ripe.net/AS13335',
+          '[RIPEstat as 15169](https://stat.ripe.net/AS13335)',
+          'AS13335 routing report.',
+        ],
+        [
+          'RIPEstat: AS13335',
+          'https://stat.ripe.net/AS13335',
+          '[As 15169](https://stat.ripe.net/AS13335)',
+          'AS13335 routing report.',
+        ],
+      ] as const).entries()) {
+        const svc = new ClaimVerificationService(makeConfigService('test-key'), undefined, undefined, [
+          makeSingleAdapter(sentSrc, excerpt, sentUrl),
+        ]);
+        const cap: { calls?: number } = {};
+        installMockLlm(
+          svc,
+          {
+            status: 'verified',
+            confidence: 0.9,
+            supporting: [{ source: sentSrc, url: itemUrl, excerpt, credibility: 'high' }],
+            contradicting: [],
+            reasoning: `Case 34c reject #${idx}`,
+            caveats: [],
+          },
+          cap,
+        );
+        expect((await svc.verifySingleClaim(makeClaim({ claim: `Case 34c reject #${idx}` }))).status).toBe('unverified');
+        expect(cap.calls).toBe(1);
+      }
+
+      for (const [idx, [sentSrc, sentUrl, itemUrl, excerpt]] of ([
+        [
+          'GitHub: openrdap/rdap',
+          'https://github.com/openrdap/rdap',
+          '[openrdap/rdap](https://github.com/openrdap/rdap)',
+          'Open-source protocol client repository.',
+        ],
+        [
+          'GitHub: InetIntel/ioda',
+          'https://github.com/InetIntel/ioda',
+          '[InetIntel/ioda](https://github.com/InetIntel/ioda)',
+          'Internet outage detection repository.',
+        ],
+        [
+          'Wikipedia: GitHub',
+          'https://en.wikipedia.org/wiki/GitHub',
+          '[GitHub](https://en.wikipedia.org/wiki/GitHub)',
+          'Developer platform owned by Microsoft.',
+        ],
+      ] as const).entries()) {
+        const svc = new ClaimVerificationService(makeConfigService('test-key'), undefined, undefined, [
+          makeSingleAdapter(sentSrc, excerpt, sentUrl),
+        ]);
+        installMockLlm(svc, {
+          status: 'verified',
+          confidence: 0.9,
+          supporting: [{ source: sentSrc, url: itemUrl, excerpt, credibility: 'high' }],
+          contradicting: [],
+          reasoning: `Case 34c accept #${idx}`,
+          caveats: [],
+        });
+        expect((await svc.verifySingleClaim(makeClaim({ claim: `Case 34c accept #${idx}` }))).status).toBe('verified');
+      }
     });
   });
 });

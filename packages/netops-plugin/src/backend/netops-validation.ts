@@ -19,7 +19,7 @@ const ASN_FALSE_AFTER_QUANTITY_RE =
 const ASN_FALSE_AFTER_YEAR_CLAUSE_RE =
   /^\s*(?:ends?|begins?|starts?|approaches?|nears?|closes?|draws?|comes?|wraps?|opens?|looms?|rolls?|hits?|marks?|saw|sees?|brought|brings?|data\b|elections?\b|budget\b|season\b|report\b)/i;
 const ASN_TRUE_BEFORE_CUE_RE =
-  /(?:\b(?:ON|BY|OF|FROM|FOR|IN|TO|VIA|AT|WITH|AND|OR|PEER(?:S|ING)?|ROUTES?|PREFIX(?:ES)?|HIJACK(?:ED|ING|S)?|OUTAGE(?:S)?|NETWORK|ISP|ASN|AUTONOMOUS\s+SYSTEM|RIPESTAT|RDAP|BGP|RPKI|TRANSIT)|[:(\[,])\s*$/;
+  /(?:\b(?:ON|BY|OF|FROM|FOR|IN|TO|VIA|AT|WITH|AND|OR|PEER(?:S|ING)?|ROUTES?|PREFIX(?:ES)?|HIJACK(?:ED|ING|S)?|OUTAGE(?:S)?|NETWORK|ISP|ASN|AUTONOMOUS\s+SYSTEM|RIPESTAT|RDAP|BGP|RPKI|TRANSIT)|[:([,])\s*$/;
 const ASN_TRUE_AFTER_CUE_RE =
   /^\s*(?:\([A-Z0-9\s-]{2,24}\)|[)\],;:](?!\d)|(?:(?:IS|WAS|REMAINS?|WENT|GOES|BECAME)\s+(?:DOWN|UP|OFFLINE|ONLINE|HIJACKED|UNANNOUNCED|ANNOUNCED|DISRUPTED|BLOCKED|FILTERED|DEGRADED|UNREACHABLE)|OUTAGE(?:S)?|DOWN|UP|OFFLINE|ONLINE|HIJACK(?:ED|ING|S)?|LEAK(?:ED|ING|S)?|ANNOUNCE(?:D|S|ING)?|UNANNOUNCED|WITHDRAW(?:N|S|ING)?|WITHDREW|ORIGINAT(?:ES?|ED|ING)|ADVERTIS(?:ES?|ED|ING)|ROUTING|ROUTES?|PREFIX(?:ES)?|BGP|RPKI|PEERS?|PEERING|TRANSIT|LOST|DROP(?:S|PED|PING)?|DISRUPTED|BLOCKED|FILTERED|IN\s+[A-Z]{2,}|AND\s+AS\b)\b)/;
 
@@ -547,6 +547,13 @@ export function ipInRange(ip: string, startAddress: string, endAddress: string):
   return start.value <= target.value && target.value <= end.value;
 }
 
+function hasNonAscii(value: string): boolean {
+  for (let i = 0; i < value.length; i++) {
+    if (value.charCodeAt(i) > 0x7f) return true;
+  }
+  return false;
+}
+
 export function normalizeDomain(
   raw: string,
   options: { fromUrl?: boolean } = {},
@@ -565,7 +572,7 @@ export function normalizeDomain(
     } catch {
       return null;
     }
-  } else if (/[^\x00-\x7F]/.test(trimmed) && !/[\s%:/]/.test(trimmed)) {
+  } else if (hasNonAscii(trimmed) && !/[\s%:/]/.test(trimmed)) {
     try {
       candidate = new URL(`https://${trimmed}`).hostname.toLowerCase();
     } catch {
@@ -618,7 +625,7 @@ function parseIpv6Token(
 ): { ip: string; isPublic: boolean; labelPrefix: string } | null {
   if (!rawToken.includes(':') || rawToken.length > 96) return null;
   let tok = trimEdgeChars(rawToken, '*_~');
-  tok = tok.replace(/^[^0-9a-zA-Z:\[]+/, '');
+  tok = tok.replace(/^[^0-9a-zA-Z:[]+/, '');
   tok = trimTrailingChars(tok, '.!?*_~');
   if (!tok.includes(':')) return null;
 
@@ -742,7 +749,7 @@ function maskAndExtractIpv6(text: string, ips: Set<string>): string {
       if (parsed.isPublic) ips.add(parsed.ip);
       return `${parsed.labelPrefix} `;
     }
-    const parts = tok.split(/([^0-9a-zA-Z:.\[\]%_]+|[/-])/);
+    const parts = tok.split(/([^0-9a-zA-Z:.[\]%_]+|[/-])/);
     if (parts.length > 1) {
       let anyMatched = false;
       const out: string[] = [];

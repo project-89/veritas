@@ -2286,8 +2286,11 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
 
       // Evidence adapter always emits stance: 'neutral' with explicit anomaly status in excerpt,
       // regardless of affirmative, denial, reported, or multi-country claim phrasing.
+      const fixtureNow = () => Date.parse('2026-12-28T05:40:00.000Z');
       const telemetryAdapter = new RipeStatEvidenceAdapter({
+        nowFn: fixtureNow,
         http: new NetOpsHttpClient({
+          nowFn: fixtureNow,
           rateLimiter: fastLimiter(),
           fetchFn: jest.fn(async () =>
             jsonResponse({ status: 'ok', status_code: 200, data: { stats: makeStats(5000, 350) } }),
@@ -2357,8 +2360,9 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         return jsonResponse({}, 404);
       }) as unknown as typeof fetch;
 
-      const http = new NetOpsHttpClient({ fetchFn, rateLimiter: fastLimiter() });
-      const evAdapter = new RipeStatEvidenceAdapter({ http });
+      const evNow = () => Date.parse('2026-12-28T05:40:00.000Z');
+      const http = new NetOpsHttpClient({ nowFn: evNow, fetchFn, rateLimiter: fastLimiter() });
+      const evAdapter = new RipeStatEvidenceAdapter({ nowFn: evNow, http });
 
       // Tight trigger rejects off-topic claims.
       expect(evAdapter.canVerify('Russia blocked Telegram and WhatsApp', [])).toBe(false);
@@ -2392,7 +2396,8 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
 
       // Failed prefix lookup (503) uses a fresh limiter so it does not trip IR/DE assertions above.
       const degradedEvAdapter = new RipeStatEvidenceAdapter({
-        http: new NetOpsHttpClient({ fetchFn, rateLimiter: fastLimiter() }),
+        nowFn: evNow,
+        http: new NetOpsHttpClient({ nowFn: evNow, fetchFn, rateLimiter: fastLimiter() }),
       });
       const degradedEv = await degradedEvAdapter.fetchEvidence({
         claim: 'Check AS16509 routing',
@@ -2427,8 +2432,10 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
       // Preserves accumulated anomalies when aborted mid-watchlist AND when pollBudgetMs expires.
       const midAbort = new AbortController();
       const partialSigAdapter = new RipeStatSignalAdapter({
+        nowFn: evNow,
         watchlist: () => ['IR', 'DE'],
         http: new NetOpsHttpClient({
+          nowFn: evNow,
           rateLimiter: fastLimiter(),
           fetchFn: jest.fn(async (url: string | URL | Request, init?: RequestInit) => {
             const cc = new URL(String(url)).searchParams.get('resource');
@@ -2454,9 +2461,11 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
       expect(partialSigAdapter.getHealth().degraded).toBe(true);
 
       const budgetSigAdapter = new RipeStatSignalAdapter({
+        nowFn: evNow,
         watchlist: () => ['IR', 'DE'],
         pollBudgetMs: 40,
         http: new NetOpsHttpClient({
+          nowFn: evNow,
           rateLimiter: fastLimiter(),
           fetchFn: jest.fn(async (url: string | URL | Request, init?: RequestInit) => {
             const cc = new URL(String(url)).searchParams.get('resource');
@@ -4367,6 +4376,147 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
       // 7. RIPEstat canVerify recognizes U.S. and uppercase US (Codex P2-13).
       expect(ripeStatEvidenceAdapter.canVerify('Internet outage in the U.S.', [])).toBe(true);
       expect(ripeStatEvidenceAdapter.canVerify('Internet outage in the US', [])).toBe(true);
+    });
+
+    it('Round 21: upper-bound interval clipping, 1h resolution weighting, multi-country slice cap, and US suffix/punctuation guards', async () => {
+      // 1. Interval crossing upper window boundary is clipped instead of dropped (Codex P1-1).
+      const clippedUpper = analyzeCountryRoutingHealth(
+        'IR',
+        [
+          {
+            v4_prefixes_ris: 1000,
+            asns_ris: 100,
+            timeline: [{ starttime: '2026-12-20T00:00:00Z', endtime: '2026-12-25T00:00:00Z' }],
+          },
+          {
+            v4_prefixes_ris: 100,
+            asns_ris: 10,
+            timeline: [{ starttime: '2026-12-25T00:00:00Z', endtime: '2026-12-27T00:00:00Z' }],
+          },
+        ],
+        {
+          minObservedMs: Date.parse('2026-12-20T00:00:00Z'),
+          maxObservedMs: Date.parse('2026-12-26T00:00:00Z'),
+        },
+      )!;
+      expect(clippedUpper.sampleCount).toBe(2);
+      expect(clippedUpper.latestObservedAt).toBe('2026-12-26T00:00:00.000Z');
+      expect(clippedUpper.prefixDropPct).toBe(90);
+      expect(clippedUpper.isAnomaly).toBe(true);
+
+      // 2. Live-shaped 1h resolution payload: 152 point-like normal rows + 16h flat outage span (Claude P1-1).
+      const liveShapedStats: Array<{
+        v4_prefixes_ris: number;
+        asns_ris: number;
+        timeline: Array<{ starttime: string; endtime: string }>;
+      }> = [];
+      const startEpoch = Date.parse('2026-12-21T00:00:00Z');
+      for (let h = 0; h < 152; h++) {
+        const ts = new Date(startEpoch + h * 3_600_000).toISOString();
+        liveShapedStats.push({
+          v4_prefixes_ris: 2500 + (h % 5),
+          asns_ris: 500 + (h % 3),
+          timeline: [{ starttime: ts, endtime: ts }],
+        });
+      }
+      liveShapedStats.push({
+        v4_prefixes_ris: 750,
+        asns_ris: 150,
+        timeline: [
+          {
+            starttime: new Date(startEpoch + 152 * 3_600_000).toISOString(),
+            endtime: new Date(startEpoch + 166 * 3_600_000).toISOString(),
+          },
+        ],
+      });
+      liveShapedStats.push({
+        v4_prefixes_ris: 751,
+        asns_ris: 150,
+        timeline: [
+          {
+            starttime: new Date(startEpoch + 167 * 3_600_000).toISOString(),
+            endtime: new Date(startEpoch + 167 * 3_600_000).toISOString(),
+          },
+        ],
+      });
+      const flatOutageHealth = analyzeCountryRoutingHealth('IR', liveShapedStats, {
+        resolution: '1h',
+      })!;
+      expect(flatOutageHealth.baselineV4Prefixes).toBeGreaterThanOrEqual(2500);
+      expect(flatOutageHealth.prefixDropPct).toBeGreaterThanOrEqual(69);
+      expect(flatOutageHealth.isAnomaly).toBe(true);
+
+      const flatOutageSigAdapter = new RipeStatSignalAdapter({
+        watchlist: () => ['IR'],
+        nowFn: () => startEpoch + 168 * 3_600_000,
+        http: new NetOpsHttpClient({
+          nowFn: () => startEpoch + 168 * 3_600_000,
+          rateLimiter: fastLimiter(),
+          fetchFn: jest.fn(async () =>
+            jsonResponse({
+              status: 'ok',
+              status_code: 200,
+              data: { resource: 'IR', resolution: '1h', stats: liveShapedStats },
+            }),
+          ) as unknown as typeof fetch,
+        }),
+      });
+      const flatOutageSignals = await flatOutageSigAdapter.fetchSignals({
+        keywords: [],
+        startDate: new Date(startEpoch).toISOString(),
+        endDate: new Date(startEpoch + 168 * 3_600_000).toISOString(),
+      });
+      expect(flatOutageSignals).toHaveLength(1);
+      expect(flatOutageSignals[0]?.metadata['countryCode']).toBe('IR');
+
+      // 3. Multi-country claim still queries IR beyond the first two mentioned countries (Claude P2-8).
+      const queriedCountries: string[] = [];
+      const multiCountryAdapter = new RipeStatEvidenceAdapter({
+        nowFn: () => Date.parse('2026-12-28T05:40:00.000Z'),
+        http: new NetOpsHttpClient({
+          nowFn: () => Date.parse('2026-12-28T05:40:00.000Z'),
+          rateLimiter: fastLimiter(),
+          fetchFn: jest.fn(async (url: string | URL | Request) => {
+            const cc = new URL(String(url)).searchParams.get('resource') ?? '';
+            queriedCountries.push(cc);
+            return jsonResponse({
+              status: 'ok',
+              status_code: 200,
+              data: {
+                resource: cc,
+                resolution: '1h',
+                stats:
+                  cc === 'IR'
+                    ? liveShapedStats
+                    : [
+                        {
+                          v4_prefixes_ris: 8000,
+                          asns_ris: 500,
+                          timeline: [
+                            {
+                              starttime: new Date(startEpoch).toISOString(),
+                              endtime: new Date(startEpoch + 167 * 3_600_000).toISOString(),
+                            },
+                          ],
+                        },
+                      ],
+              },
+            });
+          }) as unknown as typeof fetch,
+        }),
+      });
+      const multiEv = await multiCountryAdapter.fetchEvidence({
+        claim: 'US and Israel say Iran suffered an internet outage',
+        entities: [],
+      });
+      expect(queriedCountries).toContain('IR');
+      expect(multiEv.some((e) => e.source === 'RIPEstat Country Routing: IR')).toBe(true);
+
+      // 4. US punctuation and case-insensitive suffix exclusions via extractNetOpsTargets (Codex P2-4, Claude P2-7).
+      expect(extractNetOpsTargets('Internet outage in the US.', []).countryCodes).toEqual(['US']);
+      expect(extractNetOpsTargets('Internet outage in US Virgin Islands', []).countryCodes).toEqual(['VI']);
+      expect(extractNetOpsTargets('Internet outage cost 50 million US Dollars', []).countryCodes).toEqual([]);
+      expect(extractNetOpsTargets('Internet outage, US GDP unchanged', []).countryCodes).toEqual([]);
     });
   });
 });

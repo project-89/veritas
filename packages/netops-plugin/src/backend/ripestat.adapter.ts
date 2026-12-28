@@ -49,6 +49,7 @@ export interface RipeStatCountryRoutingData {
   resource?: unknown;
   query_starttime?: string;
   query_endtime?: string;
+  resolution?: string | number;
   stats?: RipeStatCountryStatEntry[];
 }
 
@@ -185,10 +186,27 @@ function pctDrop(latest: number, baseline: number): number {
   return Math.round(((baseline - latest) / baseline) * 1000) / 10;
 }
 
+function parseRipeStatResolutionMs(raw: unknown): number | null {
+  if (typeof raw === 'number' && Number.isFinite(raw) && raw > 0) {
+    return raw <= 30 * 86_400 ? raw * 1000 : raw;
+  }
+  if (typeof raw !== 'string') return null;
+  const match = /^(\d+)\s*(s|sec|secs|m|min|mins|h|hr|hrs|hour|hours|d|day|days)?$/i.exec(raw.trim());
+  if (!match || !match[1]) return null;
+  const qty = Number(match[1]);
+  if (!Number.isFinite(qty) || qty <= 0) return null;
+  const unit = (match[2] ?? 's').toLowerCase();
+  if (unit.startsWith('d')) return qty * 86_400_000;
+  if (unit.startsWith('h')) return qty * 3_600_000;
+  if (unit.startsWith('m')) return qty * 60_000;
+  return qty * 1000;
+}
+
 function expandStatObservations(
   entry: RipeStatCountryStatEntry,
   minObservedMs: number | undefined,
   maxObservedMs: number | undefined,
+  maxFutureMs?: number,
 ): Array<{
   observedMs: number;
   observedAt: string;
@@ -210,6 +228,7 @@ function expandStatObservations(
 
   const hasMin = typeof minObservedMs === 'number' && Number.isFinite(minObservedMs);
   const hasMax = typeof maxObservedMs === 'number' && Number.isFinite(maxObservedMs);
+  const hasMaxFuture = typeof maxFutureMs === 'number' && Number.isFinite(maxFutureMs);
 
   const hasTimelineIntervals =
     Array.isArray(entry.timeline) &&
@@ -233,20 +252,34 @@ function expandStatObservations(
       if (endMs !== undefined && !Number.isFinite(endMs)) continue;
       if (startMs !== undefined && endMs !== undefined && endMs < startMs) continue;
 
+      // Spanned intervals clip to both [minObservedMs, maxObservedMs] while rejecting bogus future endpoints.
+      if (startMs !== undefined && endMs !== undefined && endMs > startMs) {
+        if (hasMaxFuture && endMs > maxFutureMs!) continue;
+        if (hasMin && endMs < minObservedMs!) continue;
+        if (hasMax && startMs > maxObservedMs!) continue;
+        const clippedStartMs = hasMin ? Math.max(startMs, minObservedMs!) : startMs;
+        const clippedEndMs = hasMax ? Math.min(endMs, maxObservedMs!) : endMs;
+        if (clippedEndMs < clippedStartMs) continue;
+        const durationMs = clippedEndMs - clippedStartMs;
+        out.push({
+          observedMs: clippedEndMs,
+          observedAt: new Date(clippedEndMs).toISOString(),
+          durationMs,
+          hasSpan: durationMs > 0,
+          v4,
+          asns,
+        });
+        continue;
+      }
+
+      // Point observations require strict inclusion within window bounds.
       const observedAt = (endIso ?? startIso)!;
       const observedMs = (endMs ?? startMs)!;
       if (hasMin && observedMs < minObservedMs!) continue;
       if (hasMax && observedMs > maxObservedMs!) continue;
+      if (hasMaxFuture && observedMs > maxFutureMs!) continue;
 
-      let durationMs = 0;
-      let hasSpan = false;
-      if (startMs !== undefined && endMs !== undefined && endMs > startMs) {
-        const clippedStartMs = hasMin ? Math.max(startMs, minObservedMs!) : startMs;
-        durationMs = Math.max(0, endMs - clippedStartMs);
-        hasSpan = durationMs > 0;
-      }
-
-      out.push({ observedMs, observedAt, durationMs, hasSpan, v4, asns });
+      out.push({ observedMs, observedAt, durationMs: 0, hasSpan: false, v4, asns });
     }
     return out;
   }
@@ -257,6 +290,7 @@ function expandStatObservations(
   if (!Number.isFinite(fallbackMs)) return out;
   if (hasMin && fallbackMs < minObservedMs!) return out;
   if (hasMax && fallbackMs > maxObservedMs!) return out;
+  if (hasMaxFuture && fallbackMs > maxFutureMs!) return out;
   out.push({ observedMs: fallbackMs, observedAt: fallbackIso, durationMs: 0, hasSpan: false, v4, asns });
   return out;
 }
@@ -269,12 +303,15 @@ export function analyzeCountryRoutingHealth(
     asnDropThresholdPct?: number;
     minObservedMs?: number;
     maxObservedMs?: number;
+    maxFutureMs?: number;
+    resolution?: string | number;
   } = {},
 ): CountryRoutingHealth | null {
   const prefixThreshold = options.prefixDropThresholdPct ?? DEFAULT_PREFIX_DROP_THRESHOLD_PCT;
   const asnThreshold = options.asnDropThresholdPct ?? DEFAULT_ASN_DROP_THRESHOLD_PCT;
   const minObservedMs = options.minObservedMs;
   const maxObservedMs = options.maxObservedMs;
+  const maxFutureMs = options.maxFutureMs;
   const centroid = resolveCountryCentroid(countryCode);
   if (!centroid) return null;
 
@@ -302,7 +339,7 @@ export function analyzeCountryRoutingHealth(
     ) {
       continue;
     }
-    for (const obs of expandStatObservations(s, minObservedMs, maxObservedMs)) {
+    for (const obs of expandStatObservations(s, minObservedMs, maxObservedMs, maxFutureMs)) {
       // Deduplicate duplicate timestamps deterministically by keeping the last observation in input order.
       dedupedByMs.set(obs.observedMs, obs);
     }
@@ -331,8 +368,26 @@ export function analyzeCountryRoutingHealth(
   const latestItem = ordered[ordered.length - 1]!;
   const latestObservedAt = latestItem.observedAt;
   const anyHasSpan = ordered.some((item) => item.hasSpan);
-  const weightOf = (item: { durationMs: number; hasSpan: boolean }): number =>
-    item.hasSpan ? item.durationMs : anyHasSpan ? 60_000 : 1;
+  const explicitResMs = parseRipeStatResolutionMs(options.resolution);
+  let sampleStepMs = 1;
+  if (anyHasSpan || explicitResMs !== null) {
+    if (explicitResMs !== null) {
+      sampleStepMs = explicitResMs;
+    } else {
+      let minGap = Number.POSITIVE_INFINITY;
+      for (let i = 1; i < ordered.length; i++) {
+        const gap = ordered[i]!.observedMs - ordered[i - 1]!.observedMs;
+        if (gap > 0 && gap < minGap) {
+          minGap = gap;
+        }
+      }
+      sampleStepMs = Number.isFinite(minGap)
+        ? Math.max(60_000, Math.min(86_400_000, minGap))
+        : 3_600_000;
+    }
+  }
+  const weightOf = (item: { durationMs: number }): number =>
+    anyHasSpan || explicitResMs !== null ? item.durationMs + sampleStepMs : 1;
 
   const baselineSlice = ordered.length >= 4 ? ordered.slice(0, -1) : ordered;
   const baselineV4Prefixes = weightedMedian(
@@ -550,6 +605,8 @@ export class RipeStatSignalAdapter implements SignalAdapter {
           const health = analyzeCountryRoutingHealth(countryCode, stats, {
             minObservedMs: effectiveStartMs,
             maxObservedMs,
+            maxFutureMs: nowMs + 5 * 60 * 1000,
+            resolution: payload.data?.resolution,
           });
           const signal = health ? mapRipeStatCountryAnomaly(health, ingestedAt) : null;
           if (signal) out.push(signal);
@@ -676,7 +733,7 @@ export class RipeStatEvidenceAdapter implements EvidenceAdapter {
     }
 
     if (COUNTRY_OUTAGE_CLAIM_RE.test(params.claim)) {
-      for (const cc of targets.countryCodes.slice(0, 2)) {
+      for (const cc of targets.countryCodes.slice(0, 4)) {
         if (params.signal?.aborted) break;
         attempted += 1;
         record(
@@ -996,6 +1053,8 @@ export class RipeStatEvidenceAdapter implements EvidenceAdapter {
       const health = analyzeCountryRoutingHealth(countryCode, stats, {
         minObservedMs: effectiveStartMs,
         maxObservedMs,
+        maxFutureMs: nowMs + 5 * 60 * 1000,
+        resolution: payload.data?.resolution,
       });
       if (!health) {
         return { evidence: null, degraded: false, error: null };

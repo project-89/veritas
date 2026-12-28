@@ -218,6 +218,12 @@ describe('url-span-utils and country-codes', () => {
       expect(extractMentionedCountryIso2('$US 50')).toEqual([]);
       expect(extractMentionedCountryIso2('US$50')).toEqual([]);
       expect(extractMentionedCountryIso2('50 million US dollars')).toEqual([]);
+      // R21 punctuation & case-insensitive US suffix guards (Codex P2-4, Claude P2-7).
+      expect(extractMentionedCountryIso2('The outage hit the US.')).toEqual(['us']);
+      expect(extractMentionedCountryIso2('Internet outage in the US.')).toEqual(['us']);
+      expect(extractMentionedCountryIso2('Internet outage in US Virgin Islands')).toEqual(['vi']);
+      expect(extractMentionedCountryIso2('Internet outage cost 50 million US Dollars')).toEqual([]);
+      expect(extractMentionedCountryIso2('Internet outage, US GDP unchanged')).toEqual([]);
     });
   });
 });

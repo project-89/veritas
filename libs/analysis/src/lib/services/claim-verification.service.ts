@@ -434,8 +434,34 @@ const POST_PREDICATE_BRIDGE_TOKENS = new Set([
   'later',
   'reportedly',
   'largely',
+  'do',
+  'does',
+  'did',
+  'would',
+  'could',
+  'should',
+  'may',
+  'might',
+  'say',
+  'says',
+  'said',
+  'state',
+  'states',
+  'stated',
   'claim',
   'claims',
+  'claimed',
+  'insist',
+  'insists',
+  'insisted',
+  'maintain',
+  'maintained',
+  'contend',
+  'contended',
+  'argue',
+  'argued',
+  'assert',
+  'asserted',
   'report',
   'reports',
   'rumor',
@@ -506,6 +532,48 @@ const HEADLINE_LABEL_BRIDGE_TOKENS = new Set([
   'alert',
 ]);
 
+const HEADLINE_DENIAL_LABELS = new Set([
+  'false',
+  'unlikely',
+  'denied',
+  'disputed',
+  'refuted',
+  'rejected',
+  'dismissed',
+  'retracted',
+  'debunked',
+  'unverified',
+  'unconfirmed',
+  'unfounded',
+  'baseless',
+  'incorrect',
+  'inaccurate',
+  'untrue',
+  'fabricated',
+  'hoax',
+  'falsehood',
+]);
+
+const TRAILING_VERDICT_LINE_TOKENS = new Set([
+  'false',
+  'untrue',
+  'incorrect',
+  'inaccurate',
+  'denied',
+  'disputed',
+  'refuted',
+  'rejected',
+  'debunked',
+  'unverified',
+  'unconfirmed',
+  'unfounded',
+  'baseless',
+  'fabricated',
+  'hoax',
+  'falsehood',
+  'unlikely',
+]);
+
 const EPISTEMIC_CLAIM_NOUNS = new Set([
   'claim',
   'claims',
@@ -537,16 +605,6 @@ const EPISTEMIC_CLAIM_NOUNS = new Set([
   'proof',
   'statement',
   'statements',
-  'concern',
-  'concerns',
-  'fear',
-  'fears',
-  'warning',
-  'warnings',
-  'idea',
-  'ideas',
-  'notion',
-  'notions',
   'myth',
   'myths',
   'lie',
@@ -578,6 +636,7 @@ const EPISTEMIC_CLAIM_NOUNS = new Set([
 
 const LINE_WRAP_CONTINUATION_TOKENS = new Set([
   ...LEADING_NEGATION_TOKENS,
+  ...EPISTEMIC_CLAIM_NOUNS,
   'that',
   'which',
   'who',
@@ -688,52 +747,127 @@ const MONTH_ABBREVIATIONS = new Set([
   'dec',
 ]);
 
-const SENTENCE_STARTER_AFTER_INITIALISM = new Set([
+const INITIALISM_MODIFIED_INSTITUTIONS = new Set([
+  'navy',
+  'army',
+  'marines',
+  'air',
+  'cyber',
+  'state',
+  'treasury',
+  'commerce',
+  'defense',
+  'justice',
+  'energy',
+  'homeland',
+  'central',
+  'congress',
+  'senate',
+  'house',
+  'supreme',
+  'pentagon',
+  'embassy',
+  'consulate',
+  'military',
+  'forces',
+  'government',
+  'administration',
+  'intelligence',
+  'security',
+  'command',
+  'department',
+  'agency',
+  'bureau',
+  'president',
+  'secretary',
+  'coast',
+  'national',
+  'federal',
+  'capitol',
+]);
+
+const INITIALISM_COMPLEMENT_ANCHORS = new Set([
+  ...LEADING_NEGATION_TOKENS,
+  'that',
+  'of',
+  'by',
+  'against',
+]);
+
+const DISCOURSE_SENTENCE_STARTERS = new Set([
   'however',
   'meanwhile',
   'therefore',
   'moreover',
   'furthermore',
-  'additionally',
-  'instead',
-  'otherwise',
+  'separately',
   'subsequently',
-  'later',
-  'earlier',
-  'yesterday',
-  'today',
-  'tomorrow',
-  'officials',
-  'authorities',
-  'reports',
-  'sources',
-  'analysts',
-  'experts',
-  'monitors',
-  'researchers',
-  'witnesses',
+  'otherwise',
+  'instead',
+]);
+
+const POST_DENIAL_VERB_TOKENS = new Set([
+  'deny',
+  'denies',
+  'denied',
+  'reject',
+  'rejects',
+  'rejected',
+  'dispute',
+  'disputes',
+  'disputed',
+  'dismiss',
+  'dismisses',
+  'dismissed',
+]);
+
+const NON_REFUTING_DENIAL_OBJECT_SKIP = new Set([
+  'any',
+  'all',
+  'direct',
+  'official',
+  'their',
+  'its',
   'the',
   'a',
   'an',
-  'this',
-  'that',
-  'these',
-  'those',
-  'it',
-  'he',
-  'she',
-  'they',
-  'we',
-  'no',
-  'not',
-  'in',
-  'on',
-  'at',
-  'after',
-  'before',
-  'during',
-  'according',
-  'separately',
+  'having',
+  'personal',
+  'state',
+  'government',
+]);
+
+const NON_REFUTING_DENIAL_OBJECTS = new Set([
+  'responsibility',
+  'involvement',
+  'culpability',
+  'blame',
+  'complicity',
+  'liability',
+  'guilt',
+  'wrongdoing',
+  'intent',
+  'malice',
+  'sabotage',
+  'foul',
+  'access',
+  'entry',
+  'visa',
+  'visas',
+  'permit',
+  'permits',
+  'request',
+  'requests',
+  'bail',
+  'asylum',
+  'service',
+  'services',
+  'aid',
+  'help',
+  'funding',
+  'permission',
+  'authorization',
+  'approval',
 ]);
 
 const POST_DELIM_WEAK_NEGATORS = new Set([
@@ -792,6 +926,28 @@ const POST_DELIM_SKIP_TOKENS = new Set([
   'a',
   'an',
   'any',
+  'at',
+  'all',
+  'in',
+  'way',
+  'even',
+  'remotely',
+  'necessarily',
+  'strictly',
+  'wholly',
+  'entirely',
+  'completely',
+  'fully',
+  'officially',
+  'independently',
+  'publicly',
+  'so',
+  'quite',
+  'very',
+  'simply',
+  'merely',
+  'just',
+  'still',
 ]);
 
 const RESERVED_PROVIDER_PHRASES = [...RESERVED_PROVIDER_NAMES].sort(
@@ -805,12 +961,26 @@ const POST_PREDICATE_DENIAL_TOKENS = new Set([
   'untrue',
   'incorrect',
   'inaccurate',
+  'deny',
+  'denies',
   'denied',
+  'refute',
+  'refutes',
   'refuted',
+  'dispute',
+  'disputes',
   'disputed',
+  'reject',
+  'rejects',
   'rejected',
+  'dismiss',
+  'dismisses',
   'dismissed',
+  'retract',
+  'retracts',
   'retracted',
+  'debunk',
+  'debunks',
   'debunked',
   'unverified',
   'unconfirmed',
@@ -997,10 +1167,10 @@ const GENERIC_PROVIDER_PREFIX_STOPWORDS = new Set([
 ]);
 
 const SCHEMELESS_URL_TOKEN_RE =
-  /(?<![a-z0-9_.\-@])((?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+(?:xn--[a-z0-9-]{2,}|[a-z]{2,24})\.?(?::\d{1,5})?(?:[/?#][^\s<>()\[\]"']+))/gi;
+  /(?<![a-z0-9_.\-@])((?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+(?:xn--[a-z0-9-]{2,}|[a-z]{2,24})\.?(?::\d{1,5})?(?:[/?#][^\s<>()[\]"']+))/gi;
 
 const PROTOCOL_RELATIVE_URL_RE =
-  /(?<![a-z0-9:])\/\/((?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+(?:xn--[a-z0-9-]{2,}|[a-z]{2,24})\.?(?::\d{1,5})?(?:[/?#][^\s<>()\[\]"']*)?)/gi;
+  /(?<![a-z0-9:])\/\/((?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+(?:xn--[a-z0-9-]{2,}|[a-z]{2,24})\.?(?::\d{1,5})?(?:[/?#][^\s<>()[\]"']*)?)/gi;
 
 const SCHEMELESS_DOMAIN_URL_RE =
   /^(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+(?:xn--[a-z0-9-]{2,}|[a-z]{2,24})\.?(?::\d{1,5})?(?:[/?#]\S*)?$/i;
@@ -2121,7 +2291,7 @@ Rules:
       .replace(/\u2013(?=\p{Sc}?\s*(?:\p{Nd}|\.\p{Nd}))/gu, '-')
       .replace(/(?<=^|[\s([,:";=<>!/'{\u2014\u201c\u201d])-\s+(?=\p{Sc}\s*(?:\p{Nd}|\.\p{Nd}))/gu, '-')
       .replace(
-        /(?<=^\s*|[:=(,\[<>]\s*|\b(?:was|were|is|are|be|been|at|by|of|to|from|equals?|minus|negative|net|change|changed|delta|diff|difference|balance|margin|growth|return|yield|profit|loss|income|revenue|temperature|temp|score|value|rate|level|shift|swing|variation|spread|offset)\s+)-\s+(?!\d{4}-\d{2}-\d{2})(?=\p{Nd}|\.\p{Nd})/giu,
+        /(?<=[:=(,[<>][ \t]*|\b(?:was|were|is|are|be|been|equals?|by|to|from|minus)[ \t]+)-\s+(?!\d{4}-\d{2}-\d{2})(?=\p{Nd}|\.\p{Nd})/giu,
         '-',
       )
       .replace(/(\p{Sc})\s+(?=\p{Nd}|\.\p{Nd})/gu, '$1')
@@ -2149,12 +2319,7 @@ Rules:
         const prevVal = tokens[tokens.length - 1]!.value;
         const nextStartsLower = /^\p{Ll}/u.test(normalized.slice(start, start + 2));
         const isHardBoundary = /[!?;|\u3002\uff01\uff1f\uff1b\u0964\u061f]|\r?\n\s*\r?\n/.test(between);
-        const isLineBreakBoundary =
-          /\r?\n/.test(between) &&
-          (/[.!?;]|\r?\n[ \t]*[-*\u2022]\s+/.test(between) ||
-            (!nextStartsLower &&
-              !LINE_WRAP_CONTINUATION_TOKENS.has(prevVal) &&
-              !/[:,\u2014]/.test(between)));
+        let isNonBreakingPeriod = false;
         let isPeriodBoundary = false;
         if (between.includes('.')) {
           const isInitialism = /^(?:[a-z]\.)+[a-z]$/.test(prevVal);
@@ -2162,23 +2327,44 @@ Rules:
           const isCompanyAbbr = COMPANY_SUFFIX_ABBREVIATIONS.has(prevVal) && nextStartsLower;
           const isMonthAbbr =
             MONTH_ABBREVIATIONS.has(prevVal) && (nextStartsLower || /^\d/.test(value));
-          const prevBeforeVal = tokens.length >= 2 ? tokens[tokens.length - 2]!.value : '';
-          const isInitialismContinuation =
-            isInitialism &&
-            (nextStartsLower ||
-              (!SENTENCE_STARTER_AFTER_INITIALISM.has(value) &&
-                !(
-                  resolveCountryIso2(value, { allowTwoLetterCode: false }) !== null &&
-                  prevBeforeVal !== 'that' &&
-                  !LEADING_NEGATION_TOKENS.has(prevBeforeVal)
-                )));
-          const isNonBreakingPeriod =
+          let isInitialismContinuation = false;
+          if (isInitialism) {
+            if (nextStartsLower) {
+              isInitialismContinuation = true;
+            } else {
+              let anchor = '';
+              const curSentence = tokens[tokens.length - 1]!.sentenceIdx;
+              for (let k = tokens.length - 2; k >= 0; k--) {
+                const candidate = tokens[k]!;
+                if (candidate.sentenceIdx !== curSentence) break;
+                if (candidate.value === 'the' || candidate.value === 'a' || candidate.value === 'an') {
+                  continue;
+                }
+                anchor = candidate.value;
+                break;
+              }
+              isInitialismContinuation =
+                !anchor || INITIALISM_COMPLEMENT_ANCHORS.has(anchor)
+                  ? !DISCOURSE_SENTENCE_STARTERS.has(value)
+                  : INITIALISM_MODIFIED_INSTITUTIONS.has(value);
+            }
+          }
+          isNonBreakingPeriod =
             /^\.\s+$/.test(between) &&
             (isTitleAbbr || isCompanyAbbr || isMonthAbbr || isInitialismContinuation);
           if (!isNonBreakingPeriod) {
             isPeriodBoundary = true;
           }
         }
+        const isLineBreakBoundary =
+          /\r?\n/.test(between) &&
+          (/[!?;]|\r?\n[ \t]*[-*\u2022]\s+/.test(between) ||
+            isPeriodBoundary ||
+            (!isNonBreakingPeriod &&
+              !nextStartsLower &&
+              !LINE_WRAP_CONTINUATION_TOKENS.has(prevVal) &&
+              !TRAILING_VERDICT_LINE_TOKENS.has(value) &&
+              !/[:,\u2014]/.test(between)));
         if (isHardBoundary || isLineBreakBoundary || isPeriodBoundary) {
           sentenceIdx += 1;
         }
@@ -2266,7 +2452,7 @@ Rules:
       if (/[:;\u2014,]/.test(normalizedText.slice(before.end, snippetTokens[i]!.start))) return false;
       return this.isAffirmativeNegationIdiom(before.value, snippetTokens[i]!.value);
     };
-    if (TRAILING_DENIAL_VALUES.has(tok.value)) {
+    if (HEADLINE_DENIAL_LABELS.has(tok.value)) {
       return !isNegatedByIdiom(idx);
     }
     if (!HEADLINE_LABEL_BRIDGE_TOKENS.has(tok.value)) return false;
@@ -2278,7 +2464,7 @@ Rules:
       if (/[:;\u2014,]/.test(normalizedText.slice(earlier.end, snippetTokens[earlierIdx + 1]!.start))) {
         break;
       }
-      if (TRAILING_DENIAL_VALUES.has(earlier.value)) {
+      if (HEADLINE_DENIAL_LABELS.has(earlier.value)) {
         return !isNegatedByIdiom(earlierIdx);
       }
       if (!['a', 'an', 'the', 'is', 'was', 'are', 'were'].includes(earlier.value)) break;
@@ -2399,7 +2585,7 @@ Rules:
     const afterClauseDelim = isColonOrDash || firstBetween.includes(',');
 
     const isWeakNegatorDenial = (negIdx: number): boolean => {
-      for (let k = 1; k <= 3; k++) {
+      for (let k = 1; k <= 4; k++) {
         const la = snippetTokens[negIdx + k];
         if (!la || la.sentenceIdx !== last.sentenceIdx) {
           return isColonOrDash && k === 1;
@@ -2414,23 +2600,42 @@ Rules:
       return false;
     };
 
+    const isNonRefutingDenialVerb = (verbIdx: number): boolean => {
+      const verbTok = snippetTokens[verbIdx]!;
+      if (!POST_DENIAL_VERB_TOKENS.has(verbTok.value)) return false;
+      for (let k = 1; k <= 3; k++) {
+        const objTok = snippetTokens[verbIdx + k];
+        if (!objTok || objTok.sentenceIdx !== last.sentenceIdx) return false;
+        const gap = normalizedText.slice(snippetTokens[verbIdx + k - 1]!.end, objTok.start);
+        if (/[,:;\u2014]/.test(gap)) return false;
+        if (NON_REFUTING_DENIAL_OBJECTS.has(objTok.value)) return true;
+        if (!NON_REFUTING_DENIAL_OBJECT_SKIP.has(objTok.value)) return false;
+      }
+      return false;
+    };
+
     if (
       isColonOrDash &&
       TRAILING_DENIAL_VALUES.has(after.value) &&
       !this.isAffirmativeNegationIdiom(after.value, snippetTokens[endIdx + 2]?.value)
     ) {
+      if (isNonRefutingDenialVerb(endIdx + 1)) return false;
       if (!POST_DELIM_WEAK_NEGATORS.has(after.value)) return true;
       return isWeakNegatorDenial(endIdx + 1);
     }
 
     let prev = last;
     let justSkippedAffirmativeIdiom = false;
-    for (let step = 1; step <= 6; step++) {
+    for (let step = 1; step <= 7; step++) {
       const tok = snippetTokens[endIdx + step];
       if (!tok || tok.sentenceIdx !== last.sentenceIdx) return false;
       const between = normalizedText.slice(prev.end, tok.start);
-      if (justSkippedAffirmativeIdiom && (tok.value === 'but' || tok.value === 'yet')) {
-        if (/[:;\u2014]/.test(between)) return false;
+      if (
+        (justSkippedAffirmativeIdiom || (step === 1 && afterClauseDelim)) &&
+        (tok.value === 'but' || tok.value === 'yet')
+      ) {
+        if (/[:;\u2014]/.test(between) && step > 1) return false;
+        if (between.includes(';')) return false;
         prev = tok;
         justSkippedAffirmativeIdiom = false;
         continue;
@@ -2445,6 +2650,7 @@ Rules:
           justSkippedAffirmativeIdiom = true;
           continue;
         }
+        if (isNonRefutingDenialVerb(endIdx + step)) return false;
         if (afterClauseDelim && POST_DELIM_WEAK_NEGATORS.has(tok.value)) {
           return isWeakNegatorDenial(endIdx + step);
         }
@@ -2663,7 +2869,7 @@ Rules:
     }
 
     // 2. Preposition / delimiter context (Report on iq, Report for Iq, IR / IQ), excluding date abbreviations.
-    for (const ctxMatch of text.matchAll(/(?:\b(?:for|in|on|from|about)\s+|[:\/|]\s*)([a-z]{2,3})\b/gi)) {
+    for (const ctxMatch of text.matchAll(/(?:\b(?:for|in|on|from|about)\s+|[:/|]\s*)([a-z]{2,3})\b/gi)) {
       const rawCode = ctxMatch[1]!;
       const matchStart = (ctxMatch.index ?? 0) + ctxMatch[0].length - rawCode.length;
       if (isDateAbbreviationContext(matchStart, rawCode, matchStart + rawCode.length)) continue;
@@ -2792,7 +2998,6 @@ Rules:
       },
     );
 
-    const hasUppercaseText = /[A-Z]/.test(text);
     for (const match of text.matchAll(
       /(?<![a-z0-9])(?:asn[\s:#=-]*|as(?:[\s:#=-]+)?)(?=\d)(\d{1,10})(?![a-z0-9])/gi,
     )) {
@@ -2800,14 +3005,13 @@ Rules:
       if (!digits) continue;
       const fullTok = match[0];
       if (/^as\s+\d/i.test(fullTok)) {
-        if (hasUppercaseText && !/^AS\s+/.test(fullTok)) continue;
         const after = text.slice(
           (match.index ?? 0) + fullTok.length,
           (match.index ?? 0) + fullTok.length + 32,
         );
         const num = Number(digits);
         if (
-          /^\s*(?:%|percent\b|million\b|billion\b|thousand\b|hundred\b|people\b|users\b|hours\b|days\b|weeks\b|months\b|years\b)/i.test(
+          /^\s*(?:%|percent\b|million\b|billion\b|thousand\b|hundred\b|k\b|m\b|people\b|users\b|customers\b|citizens\b|subscribers\b|residents\b|victims\b|hours\b|days\b|weeks\b|months\b|years\b|minutes\b|seconds\b|points\b|shares\b|tons\b|miles\b|km\b|gb\b|tb\b|mb\b)/i.test(
             after,
           )
         ) {
@@ -2930,8 +3134,8 @@ Rules:
       s = s.replace(/\s*\|\s*credibility\s*:[^)]*(\)?).*$/i, '$1').trim();
       // 7. Unwrap leading inline bold/code span around provider prefix when followed by a delimiter.
       s = s
-        .replace(/^\*\*([^*]+)\*\*(?=\s*[:\s\-–—(,\/\[#])/, '$1')
-        .replace(/^`([^`]+)`(?=\s*[:\s\-–—(,\/\[#])/, '$1')
+        .replace(/^\*\*([^*]+)\*\*(?=\s*[:\s\-–—(,/[#])/, '$1')
+        .replace(/^`([^`]+)`(?=\s*[:\s\-–—(,/[#])/, '$1')
         .trim();
       if (s === prev) break;
     }
@@ -3154,7 +3358,7 @@ Rules:
         rawRight.includes(':') &&
         /^[0-9a-f:]/i.test(rawRight) &&
         (/^[0-9a-f]{1,4}$/i.test(rawLeft) ||
-          /(?:^|[\s(,/\[\-#\u2013\u2014])[0-9a-f]{1,4}$/i.test(rawLeft));
+          /(?:^|[\s(,/[#\-\u2013\u2014])[0-9a-f]{1,4}$/i.test(rawLeft));
       if (!looksLikeIpv6Split) {
         const provider = this.unwrapOuterFormatting(rawLeft);
         if (provider && rawRight) {
@@ -3193,7 +3397,7 @@ Rules:
         /^\s*[-–—/]\s*(.+)$/.exec(rest) ??
         /^\s*#\s*(.+)$/.exec(rest) ??
         /^\s*\(([^()]+)\)$/.exec(rest) ??
-        /^\s*\[([^\[\]]+)\]$/.exec(rest) ??
+        /^\s*\[([^[\]]+)\]$/.exec(rest) ??
         /^\s+(.+)$/.exec(rest);
       if (sepMatch && sepMatch[1]?.trim()) {
         const includeRepos = isSnippetRepoProvider(kp);
@@ -3277,7 +3481,7 @@ Rules:
     for (const kp of providerPrefixes) {
       if (!cleaned.endsWith(kp) || cleaned.length <= kp.length) continue;
       const before = cleaned.slice(0, cleaned.length - kp.length);
-      const revMatch = /^(.+?)(?:\s+via\s+|\s*[-–—|,\/]\s*)$/.exec(before);
+      const revMatch = /^(.+?)(?:\s+via\s+|\s*[-–—|,/]\s*)$/.exec(before);
       if (revMatch && revMatch[1]?.trim()) {
         const includeRepos = isSnippetRepoProvider(kp);
         const { providerSentIds, isCountryProvider } = this.getProviderIdContext(kp, parsedSnippets);
@@ -3961,21 +4165,31 @@ Rules:
         }
         const cleanedLabel = this.cleanSourceLabel(cleanedLabelText);
         if (cleanedLabel) {
-          let matchedProvider: string | null = null;
+          const matchedProviders: string[] = [];
           if (this.resolveReservedProviderFamily(cleanedLabel) !== null) {
-            matchedProvider = cleanedLabel;
-          } else {
-            for (const rp of RESERVED_PROVIDER_PHRASES) {
-              const escaped = rp.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-              if (new RegExp(`(?<![a-z0-9_.-])${escaped}(?![a-z0-9_.-])`, 'i').test(cleanedLabel)) {
-                matchedProvider = rp;
-                break;
+            matchedProviders.push(cleanedLabel);
+          }
+          let scanText = cleanedLabel;
+          for (const rp of RESERVED_PROVIDER_PHRASES) {
+            const escaped = rp.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+            const phraseRe = new RegExp(`(?<![a-z0-9_.-])${escaped}(?![a-z0-9_.-])`, 'gi');
+            if (phraseRe.test(scanText)) {
+              if (!matchedProviders.includes(rp)) {
+                matchedProviders.push(rp);
               }
+              scanText = scanText.replace(phraseRe, (m) => ' '.repeat(m.length));
             }
           }
-          if (matchedProvider) {
+          const sentFamily = this.resolveReservedProviderFamily(ps.provider);
+          for (const matchedProvider of matchedProviders) {
+            const escaped = matchedProvider.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+            if (
+              ps.identifier !== null &&
+              new RegExp(`(?<![a-z0-9])${escaped}(?![a-z0-9])`, 'i').test(ps.identifier)
+            ) {
+              continue;
+            }
             const matchedFamily = this.resolveReservedProviderFamily(matchedProvider);
-            const sentFamily = this.resolveReservedProviderFamily(ps.provider);
             if (sentFamily !== null && sentFamily !== 'gdelt' && sentFamily !== 'wikipedia') {
               if (!this.providerFamilyMatches(matchedProvider, ps.provider, ps.identifier)) {
                 return false;
@@ -4121,7 +4335,7 @@ Rules:
       const expectedIso = ps.identifier.toLowerCase();
       const sourceForGroups = effectiveSource;
       const verifiedGroupMasked = sourceForGroups.replace(
-        /\(([^()]+)\)|\[([^\[\]]+)\]/g,
+        /\(([^()]+)\)|\[([^[\]]+)\]/g,
         (fullGroup, g1: string | undefined, g2: string | undefined) => {
           const inner = this.unwrapIdentifierBrackets((g1 ?? g2 ?? '').trim());
           if (!inner) return ' ';
@@ -4141,7 +4355,7 @@ Rules:
         },
       );
 
-      for (const groupMatch of verifiedGroupMasked.matchAll(/\(([^()]+)\)|\[([^\[\]]+)\]/g)) {
+      for (const groupMatch of verifiedGroupMasked.matchAll(/\(([^()]+)\)|\[([^[\]]+)\]/g)) {
         const inner = this.unwrapIdentifierBrackets((groupMatch[1] ?? groupMatch[2] ?? '').trim());
         if (!inner) continue;
         const innerLower = inner.toLowerCase();

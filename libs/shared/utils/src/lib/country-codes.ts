@@ -996,8 +996,12 @@ function normalizeShortCountryInitialisms(raw: string): string {
     );
   const hasLowercase = /[a-z]/.test(raw);
   return step3.replace(
-    /(?<![A-Za-z0-9_.$])US(?![A-Za-z0-9_.$])(?!\s+(?:virgin\s+islands|dollars?|cents?|treasur(?:y|ies)|gdp)\b)/g,
+    /(?<![A-Za-z0-9_.$])US(?![A-Za-z0-9_$]|\.[A-Za-z0-9])/g,
     (match, offset: number, source: string) => {
+      const after = source.slice(offset + match.length);
+      if (/^\s+(?:virgin\s+islands|dollars?|cents?|treasur(?:y|ies)|gdp)\b/i.test(after)) {
+        return match;
+      }
       if (hasLowercase) return 'usa';
       const before = source.slice(0, offset);
       if (/(?:^|[\s([,:;-])(?:IN|THE|ACROSS)\s+$/.test(before)) {

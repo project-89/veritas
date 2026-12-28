@@ -937,5 +937,33 @@ describe('VF-07 NetOpsGlobeLayer', () => {
     expect(refreshedPoly.lat).toBeCloseTo(40 / 3, 5);
     expect(refreshedPoly.lng).toBeCloseTo(30, 5);
     expect(refreshedPoly.accentColor).toBe('#224466');
+
+    // 4. Null point inside a non-netops-outages event-backed layer never throws during filter detection (Codex P2-8, Claude P2-10).
+    const otherLayerWithNullPoint: GlobeLayerDefinition = {
+      id: 'other-plugin',
+      name: 'Other Plugin Layer',
+      kind: 'points',
+      enabled: true,
+      accentColor: '#00AAFF',
+      capability: { status: 'available' },
+      itemCount: 2,
+      points: [
+        null as unknown as NonNullable<GlobeLayerDefinition['points']>[number],
+        {
+          id: 'valid-net-pt',
+          lat: 35,
+          lng: 51,
+          label: 'Valid Network Point',
+          data: { category: 'network', severity: 'critical', timestamp: '2026-12-28T05:00:00Z' },
+        },
+      ],
+    };
+    const filteredOther = applyFiltersToEventBackedLayer(otherLayerWithNullPoint, {
+      categories: new Set(['network']),
+      severities: new Set(['critical']),
+      cutoffMs: Date.parse('2026-12-28T00:00:00Z'),
+      search: '',
+    });
+    expect(filteredOther.points?.map((p) => p.id)).toEqual(['valid-net-pt']);
   });
 });
