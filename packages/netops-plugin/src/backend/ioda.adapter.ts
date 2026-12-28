@@ -277,7 +277,12 @@ export function mapIodaAlertsWithStats(
         : 'unknown';
     const entityType = String(alert.entity.type ?? 'unknown').toLowerCase();
     const entityCode = String(alert.entity.code ?? '').trim();
-    const id = `ioda-${entityType}-${entityCode}-${datasource}-${timeSec}-${level}`;
+    const normalizedCode =
+      entityType === 'asn'
+        ? (normalizeAsn(entityCode) ?? entityCode.toLowerCase())
+        : entityCode.toLowerCase();
+    const normalizedDatasource = datasource.toLowerCase();
+    const id = `ioda-${entityType}-${normalizedCode}-${normalizedDatasource}-${timeSec}-${level}`;
 
     const dropClause = dropPct !== null ? ` (${dropPct}% below baseline)` : '';
     const title = `IODA ${level.toUpperCase()} connectivity alert: ${location.place} [${datasource}]`;

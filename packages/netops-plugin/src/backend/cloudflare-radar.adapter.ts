@@ -36,7 +36,7 @@ export interface CloudflareOutageAnnotation {
   description?: string;
   scope?: string;
   startDate?: string;
-  endDate?: string;
+  endDate?: string | null;
   eventType?: string;
   locations?: string[];
   locationsDetails?: Array<{ code?: string; name?: string }>;
@@ -48,7 +48,7 @@ export interface CloudflareOutageAnnotation {
 export interface CloudflareTrafficAnomaly {
   uuid?: string;
   startDate?: string;
-  endDate?: string;
+  endDate?: string | null;
   status?: string;
   /** Cloudflare Radar documents `'AS'` and `'LOCATION'` (accept `'ASN'` defensively). */
   type?: string;
@@ -87,6 +87,23 @@ function resolveObservedBoundsMs(
         : options.maxObservedMs;
   }
   return { minObservedMs, maxObservedMs };
+}
+
+function isWithinObservedWindow(
+  observedMs: number,
+  rawEndDate: string | null | undefined,
+  minObservedMs: number | undefined,
+  maxObservedMs: number | undefined,
+): boolean {
+  if (maxObservedMs !== undefined && observedMs > maxObservedMs) return false;
+  if (minObservedMs !== undefined && observedMs < minObservedMs) {
+    if (rawEndDate === null) return true;
+    const parsedEndIso = parseStrictIsoDate(rawEndDate);
+    if (!parsedEndIso) return false;
+    const endMs = Date.parse(parsedEndIso);
+    return endMs >= observedMs && endMs >= minObservedMs;
+  }
+  return true;
 }
 
 function resolveAsnLocation(detail: CloudflareAsnDetail | undefined): {
@@ -142,8 +159,7 @@ export function mapCloudflareOutages(
     const observedAt = parseStrictIsoDate(item.startDate);
     if (!observedAt) continue;
     const observedMs = Date.parse(observedAt);
-    if (minObservedMs !== undefined && observedMs < minObservedMs) continue;
-    if (maxObservedMs !== undefined && observedMs > maxObservedMs) continue;
+    if (!isWithinObservedWindow(observedMs, item.endDate, minObservedMs, maxObservedMs)) continue;
 
     const outageObj = item.outage && typeof item.outage === 'object' ? item.outage : undefined;
     if (
@@ -366,8 +382,7 @@ export function mapCloudflareAnomalies(
     const observedAt = parseStrictIsoDate(item.startDate);
     if (!observedAt) continue;
     const observedMs = Date.parse(observedAt);
-    if (minObservedMs !== undefined && observedMs < minObservedMs) continue;
-    if (maxObservedMs !== undefined && observedMs > maxObservedMs) continue;
+    if (!isWithinObservedWindow(observedMs, item.endDate, minObservedMs, maxObservedMs)) continue;
 
     const asn = normalizeAsn(item.asnDetails?.asn);
     const asnLoc = resolveAsnLocation(item.asnDetails);
@@ -528,18 +543,22 @@ export class CloudflareRadarSignalAdapter implements SignalAdapter {
     const ingestedAt = new Date(nowMs).toISOString();
     const parsedStart = Date.parse(params.startDate);
     const parsedEnd = Date.parse(params.endDate);
-    const hasExplicitEnd = Number.isFinite(parsedEnd);
-    const effectiveEndMs = hasExplicitEnd ? Math.min(parsedEnd, nowMs) : nowMs;
-    const hasExplicitStart = Number.isFinite(parsedStart) && parsedStart < effectiveEndMs;
-    const effectiveStartMs = hasExplicitStart
+    const hasParsedStart = Number.isFinite(parsedStart);
+    const hasParsedEnd = Number.isFinite(parsedEnd);
+    if (
+      (hasParsedStart && hasParsedEnd && parsedStart > parsedEnd) ||
+      (hasParsedStart && parsedStart > nowMs)
+    ) {
+      return [];
+    }
+    const effectiveEndMs = hasParsedEnd ? Math.min(parsedEnd, nowMs) : nowMs;
+    const effectiveStartMs = hasParsedStart
       ? parsedStart
       : effectiveEndMs - 24 * 60 * 60 * 1000;
-    const hasExplicitWindow = hasExplicitStart || hasExplicitEnd;
+    const hasExplicitWindow = hasParsedStart || hasParsedEnd;
     const startIso = new Date(effectiveStartMs).toISOString();
     const endIso = new Date(effectiveEndMs).toISOString();
-    const maxObservedMs = hasExplicitEnd
-      ? Math.min(parsedEnd, nowMs + 5 * 60 * 1000)
-      : nowMs + 5 * 60 * 1000;
+    const maxObservedMs = hasExplicitWindow ? effectiveEndMs : nowMs + 5 * 60 * 1000;
     const windowOpts = { minObservedMs: effectiveStartMs, maxObservedMs };
     const cacheWindow = hasExplicitWindow ? `${startIso}:${endIso}` : '1d';
     const out: ExternalSignal[] = [];

@@ -6851,6 +6851,265 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         expect(j59Res.baselineV4Prefixes).toBe(1000);
         expect(j59Res.isAnomaly).toBe(false);
       }
+
+      // Round 46: Cloudflare future/inverted windows & ongoing outages, RIPEstat fractional counts & mixed point/span perf, IODA canonical IDs.
+      {
+        // Cloudflare Radar (Codex P2-4, Claude P2-4).
+        const cfNow = () => Date.parse('2026-12-28T05:40:00.000Z');
+        const cfEmptyFetch = jest.fn(async () => jsonResponse({ success: true, result: {} })) as unknown as typeof fetch;
+        const cfEmptyAdapter = new CloudflareRadarSignalAdapter({
+          nowFn: cfNow,
+          getToken: () => 'cf-r46-token-123456',
+          http: new NetOpsHttpClient({ nowFn: cfNow, fetchFn: cfEmptyFetch, rateLimiter: fastLimiter() }),
+        });
+        expect(
+          await cfEmptyAdapter.fetchSignals({
+            keywords: [],
+            startDate: '2026-12-29T00:00:00Z',
+            endDate: '2026-12-30T00:00:00Z',
+          }),
+        ).toEqual([]);
+        expect(
+          await cfEmptyAdapter.fetchSignals({
+            keywords: [],
+            startDate: '2026-12-28T00:00:00Z',
+            endDate: '2026-12-27T00:00:00Z',
+          }),
+        ).toEqual([]);
+        expect(cfEmptyFetch).toHaveBeenCalledTimes(0);
+
+        const clampUrls: string[] = [];
+        const cfClampFetch = jest.fn(async (url: string | URL | Request) => {
+          const u = String(url);
+          clampUrls.push(u);
+          if (u.includes('annotations/outages')) {
+            return jsonResponse({
+              success: true,
+              result: {
+                annotations: [
+                  {
+                    id: 'out-future-skew',
+                    startDate: '2026-12-28T05:42:00Z',
+                    locations: ['IR'],
+                    outage: { outageType: 'REGIONAL' },
+                  },
+                  {
+                    id: 'out-ongoing',
+                    startDate: '2026-12-26T00:00:00Z',
+                    endDate: null,
+                    locations: ['IR'],
+                    outage: { outageType: 'REGIONAL' },
+                  },
+                  {
+                    id: 'out-overlap-closed',
+                    startDate: '2026-12-26T00:00:00Z',
+                    endDate: '2026-12-27T06:00:00Z',
+                    locations: ['IR'],
+                    outage: { outageType: 'REGIONAL' },
+                  },
+                  {
+                    id: 'out-prior-closed',
+                    startDate: '2026-12-25T00:00:00Z',
+                    endDate: '2026-12-26T12:00:00Z',
+                    locations: ['IR'],
+                    outage: { outageType: 'REGIONAL' },
+                  },
+                ],
+              },
+            });
+          }
+          return jsonResponse({
+            success: true,
+            result: {
+              trafficAnomalies: [
+                {
+                  uuid: 'anom-undef-prior',
+                  type: 'LOCATION',
+                  status: 'VERIFIED',
+                  startDate: '2026-12-26T00:00:00Z',
+                  locationDetails: { code: 'IR', name: 'Iran' },
+                },
+                {
+                  uuid: 'anom-future-skew',
+                  type: 'LOCATION',
+                  status: 'VERIFIED',
+                  startDate: '2026-12-28T05:42:00Z',
+                  locationDetails: { code: 'IR', name: 'Iran' },
+                },
+                {
+                  uuid: 'anom-ongoing',
+                  type: 'LOCATION',
+                  status: 'VERIFIED',
+                  startDate: '2026-12-26T00:00:00Z',
+                  endDate: null,
+                  locationDetails: { code: 'IR', name: 'Iran' },
+                },
+              ],
+            },
+          });
+        }) as unknown as typeof fetch;
+        const cfClampAdapter = new CloudflareRadarSignalAdapter({
+          nowFn: cfNow,
+          getToken: () => 'cf-r46-token-123456',
+          http: new NetOpsHttpClient({ nowFn: cfNow, fetchFn: cfClampFetch, rateLimiter: fastLimiter() }),
+        });
+        const clampSignals = await cfClampAdapter.fetchSignals({
+          keywords: [],
+          startDate: '2026-12-27T00:00:00Z',
+          endDate: '2026-12-29T00:00:00Z',
+        });
+        expect(clampSignals.map((s) => s.id).sort()).toEqual([
+          'cf-anomaly-anom-ongoing',
+          'cf-outage-out-ongoing',
+          'cf-outage-out-overlap-closed',
+        ]);
+        for (const rawUrl of clampUrls) {
+          expect(new URL(rawUrl).searchParams.get('dateEnd')).toBe('2026-12-28T05:40:00.000Z');
+        }
+
+        // RIPEstat fractional counts rejected (Codex P2-7).
+        const fracBase = Date.parse('2026-01-01T00:00:00Z');
+        const fracHealth = analyzeCountryRoutingHealth(
+          'IR',
+          [
+            {
+              v4_prefixes_ris: 1000,
+              asns_ris: 100,
+              timeline: [{ starttime: new Date(fracBase).toISOString(), endtime: new Date(fracBase).toISOString() }],
+            },
+            {
+              v4_prefixes_ris: 1000,
+              asns_ris: 100,
+              timeline: [{ starttime: new Date(fracBase + 60_000).toISOString(), endtime: new Date(fracBase + 60_000).toISOString() }],
+            },
+            {
+              v4_prefixes_ris: 0.5,
+              asns_ris: 10.5,
+              timeline: [{ starttime: new Date(fracBase + 120_000).toISOString(), endtime: new Date(fracBase + 120_000).toISOString() }],
+            },
+          ],
+          { resolution: '1m' },
+        )!;
+        expect(fracHealth.baselineV4Prefixes).toBe(1000);
+        expect(fracHealth.latestV4Prefixes).toBe(1000);
+        expect(fracHealth.isAnomaly).toBe(false);
+
+        // RIPEstat mixed point/span removal perf guard (Codex P2-5).
+        const nMix = 6_000;
+        const disjointMix = [
+          {
+            v4_prefixes_ris: 1000,
+            asns_ris: 100,
+            timeline: [
+              ...Array.from({ length: nMix }, (_, i) => {
+                const ts = new Date(fracBase + (-nMix - 1 - i) * 15_000).toISOString();
+                return { starttime: ts, endtime: ts };
+              }),
+              {
+                starttime: new Date(fracBase + 10 * nMix * 15_000).toISOString(),
+                endtime: new Date(fracBase + 10 * nMix * 15_000).toISOString(),
+              },
+            ],
+          },
+          {
+            v4_prefixes_ris: 1000,
+            asns_ris: 100,
+            timeline: Array.from({ length: nMix }, (_, i) => ({
+              starttime: new Date(fracBase + i * 15_000).toISOString(),
+              endtime: new Date(fracBase + (i + nMix + 1) * 15_000).toISOString(),
+            })),
+          },
+        ];
+        const tDisjoint = Date.now();
+        const disjointRes = analyzeCountryRoutingHealth('IR', disjointMix, { resolution: '15s' })!;
+        expect(Date.now() - tDisjoint).toBeLessThan(150);
+        expect(disjointRes.baselineV4Prefixes).toBe(1000);
+        expect(disjointRes.isAnomaly).toBe(false);
+
+        const overlapMix = [
+          {
+            v4_prefixes_ris: 500,
+            asns_ris: 50,
+            timeline: Array.from({ length: nMix }, (_, i) => {
+              const ts = new Date(fracBase + (nMix - 1 - i) * 15_000).toISOString();
+              return { starttime: ts, endtime: ts };
+            }),
+          },
+          {
+            v4_prefixes_ris: 1000,
+            asns_ris: 100,
+            timeline: [
+              ...Array.from({ length: nMix }, (_, i) => ({
+                starttime: new Date(fracBase + i * 15_000).toISOString(),
+                endtime: new Date(fracBase + (i + nMix + 1) * 15_000).toISOString(),
+              })),
+              {
+                starttime: new Date(fracBase + 10 * nMix * 15_000).toISOString(),
+                endtime: new Date(fracBase + 10 * nMix * 15_000).toISOString(),
+              },
+            ],
+          },
+        ];
+        const tOverlap = Date.now();
+        const overlapRes = analyzeCountryRoutingHealth('IR', overlapMix, { resolution: '15s' })!;
+        expect(Date.now() - tOverlap).toBeLessThan(150);
+        expect(overlapRes.baselineV4Prefixes).toBe(1000);
+        expect(overlapRes.prefixDropPct).toBe(0);
+        expect(overlapRes.isAnomaly).toBe(false);
+
+        // IODA canonical alert IDs across polling cycles (Codex P2-8).
+        const iodaTs = 1798350300;
+        const iodaNow = '2026-12-28T05:00:00.000Z';
+        const iodaPoll1 = mapIodaAlerts(
+          [
+            {
+              entity: { type: 'country', code: 'IR', name: 'Iran' },
+              datasource: 'BGP',
+              time: iodaTs,
+              level: 'critical',
+              value: 10,
+              historyValue: 100,
+            },
+            {
+              entity: { type: 'asn', code: 'AS13335', name: 'Cloudflare' },
+              datasource: 'MERIT-NT',
+              time: iodaTs,
+              level: 'warning',
+              value: 20,
+              historyValue: 100,
+            },
+          ],
+          iodaNow,
+          { '13335': 'US' },
+        );
+        const iodaPoll2 = mapIodaAlerts(
+          [
+            {
+              entity: { type: 'COUNTRY', code: 'ir', name: 'Iran' },
+              datasource: 'bgp',
+              time: iodaTs,
+              level: 'critical',
+              value: 10,
+              historyValue: 100,
+            },
+            {
+              entity: { type: 'ASN', code: '13335', name: 'Cloudflare' },
+              datasource: 'merit-nt',
+              time: iodaTs,
+              level: 'warning',
+              value: 20,
+              historyValue: 100,
+            },
+          ],
+          iodaNow,
+          { '13335': 'US' },
+        );
+        expect(iodaPoll1.map((s) => s.id).sort()).toEqual([
+          `ioda-asn-13335-merit-nt-${iodaTs}-warning`,
+          `ioda-country-ir-bgp-${iodaTs}-critical`,
+        ]);
+        expect(iodaPoll2.map((s) => s.id).sort()).toEqual(iodaPoll1.map((s) => s.id).sort());
+      }
     });
   });
 });

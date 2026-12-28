@@ -367,10 +367,10 @@ export function analyzeCountryRoutingHealth(
       !s ||
       typeof s !== 'object' ||
       typeof s.v4_prefixes_ris !== 'number' ||
-      !Number.isFinite(s.v4_prefixes_ris) ||
+      !Number.isSafeInteger(s.v4_prefixes_ris) ||
       s.v4_prefixes_ris < 0 ||
       typeof s.asns_ris !== 'number' ||
-      !Number.isFinite(s.asns_ris) ||
+      !Number.isSafeInteger(s.asns_ris) ||
       s.asns_ris < 0
     ) {
       continue;
@@ -1021,6 +1021,98 @@ export function analyzeCountryRoutingHealth(
     return false;
   };
   const pointMap = new Map<number, GridSegment>();
+  const POINT_BLOCK_SPLIT = 256;
+  type PointPhaseBlock = { minT: number; maxT: number; keys: number[] };
+  const phasePointBlocks = new Map<number, PointPhaseBlock[]>();
+  let minPointMs = Number.POSITIVE_INFINITY;
+  let maxPointMs = Number.NEGATIVE_INFINITY;
+  const insertPointIndex = (t: number): void => {
+    const phase = ((t % sampleStepMs) + sampleStepMs) % sampleStepMs;
+    const blocks = phasePointBlocks.get(phase);
+    if (!blocks) {
+      phasePointBlocks.set(phase, [{ minT: t, maxT: t, keys: [t] }]);
+    } else {
+      let lo = 0;
+      let hi = blocks.length;
+      while (lo < hi) {
+        const mid = (lo + hi) >>> 1;
+        if (blocks[mid]!.minT <= t) lo = mid + 1;
+        else hi = mid;
+      }
+      const idx = lo > 0 ? lo - 1 : 0;
+      const block = blocks[idx]!;
+      const keys = block.keys;
+      const pos = lowerBound(keys, t);
+      keys.splice(pos, 0, t);
+      if (t < block.minT) block.minT = t;
+      if (t > block.maxT) block.maxT = t;
+      if (keys.length > POINT_BLOCK_SPLIT) {
+        const midIdx = keys.length >>> 1;
+        const rightKeys = keys.splice(midIdx);
+        block.maxT = keys[keys.length - 1]!;
+        blocks.splice(idx + 1, 0, {
+          minT: rightKeys[0]!,
+          maxT: rightKeys[rightKeys.length - 1]!,
+          keys: rightKeys,
+        });
+      }
+    }
+    if (t < minPointMs) minPointMs = t;
+    if (t > maxPointMs) maxPointMs = t;
+  };
+  const deletePointsInSpan = (startMs: number, endMs: number): void => {
+    if (endMs < minPointMs || startMs > maxPointMs) return;
+    const phase = ((startMs % sampleStepMs) + sampleStepMs) % sampleStepMs;
+    const blocks = phasePointBlocks.get(phase);
+    if (!blocks || blocks.length === 0) return;
+    let lo = 0;
+    let hi = blocks.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >>> 1;
+      if (blocks[mid]!.maxT < startMs) lo = mid + 1;
+      else hi = mid;
+    }
+    let emptyStart = -1;
+    let emptyCount = 0;
+    for (let b = lo; b < blocks.length; b++) {
+      const block = blocks[b]!;
+      if (block.minT > endMs) break;
+      const keys = block.keys;
+      if (block.minT >= startMs && block.maxT <= endMs) {
+        for (let k = 0; k < keys.length; k++) {
+          pointMap.delete(keys[k]!);
+        }
+        if (emptyStart === -1) emptyStart = b;
+        emptyCount += 1;
+      } else {
+        const kLo = lowerBound(keys, startMs);
+        const kHi = upperBound(keys, endMs);
+        if (kHi > kLo) {
+          for (let k = kLo; k < kHi; k++) {
+            pointMap.delete(keys[k]!);
+          }
+          keys.splice(kLo, kHi - kLo);
+          if (keys.length === 0) {
+            if (emptyStart === -1) emptyStart = b;
+            emptyCount += 1;
+          } else {
+            block.minT = keys[0]!;
+            block.maxT = keys[keys.length - 1]!;
+          }
+        }
+      }
+    }
+    if (emptyCount > 0) {
+      blocks.splice(emptyStart, emptyCount);
+    }
+    if (blocks.length === 0) {
+      phasePointBlocks.delete(phase);
+    }
+    if (pointMap.size === 0) {
+      minPointMs = Number.POSITIVE_INFINITY;
+      maxPointMs = Number.NEGATIVE_INFINITY;
+    }
+  };
   const spanBlocks: SpanBlock[] = [];
   const checkDisjoint = (items: ReadonlyArray<GridSegment>): boolean => {
     for (let i = 1; i < items.length; i++) {
@@ -1083,12 +1175,38 @@ export function analyzeCountryRoutingHealth(
     const lo = upperBoundBlockMinStart(seg.startMs);
     const idx = lo > 0 ? lo - 1 : 0;
     const block = spanBlocks[idx]!;
-    if (block.disjoint && seg.startMs <= block.maxEnd) {
-      block.disjoint = false;
+    if (block.disjoint) {
+      if (seg.startMs > block.maxEnd) {
+        block.items.push(seg);
+        block.maxEnd = seg.endMs;
+      } else if (seg.endMs < block.minStart) {
+        block.items.unshift(seg);
+        block.minStart = seg.startMs;
+      } else {
+        let ilo = 0;
+        let ihi = block.items.length;
+        while (ilo < ihi) {
+          const mid = (ilo + ihi) >>> 1;
+          if (block.items[mid]!.startMs <= seg.startMs) ilo = mid + 1;
+          else ihi = mid;
+        }
+        const canInsertDisjoint =
+          (ilo === 0 || block.items[ilo - 1]!.endMs < seg.startMs) &&
+          (ilo === block.items.length || seg.endMs < block.items[ilo]!.startMs);
+        if (canInsertDisjoint) {
+          block.items.splice(ilo, 0, seg);
+        } else {
+          block.disjoint = false;
+          block.items.push(seg);
+        }
+        if (seg.startMs < block.minStart) block.minStart = seg.startMs;
+        if (seg.endMs > block.maxEnd) block.maxEnd = seg.endMs;
+      }
+    } else {
+      block.items.push(seg);
+      if (seg.startMs < block.minStart) block.minStart = seg.startMs;
+      if (seg.endMs > block.maxEnd) block.maxEnd = seg.endMs;
     }
-    block.items.push(seg);
-    if (seg.startMs < block.minStart) block.minStart = seg.startMs;
-    if (seg.endMs > block.maxEnd) block.maxEnd = seg.endMs;
     splitOversizedBlock(idx);
   };
   let nextSeq = 0;
@@ -1143,93 +1261,91 @@ export function analyzeCountryRoutingHealth(
     if (!seg) continue;
     // Last-write-wins overlap subtraction so overlapping intervals never double-count grid samples.
     if (!seg.fromSpan) {
+      if (!pointMap.has(seg.startMs)) {
+        insertPointIndex(seg.startMs);
+      }
       pointMap.set(seg.startMs, seg);
     } else if (pointMap.size > 0) {
-      if (seg.sampleCount <= pointMap.size) {
-        for (let k = 0; k < seg.sampleCount; k++) {
-          pointMap.delete(seg.startMs + k * sampleStepMs);
-        }
-      } else {
-        for (const t of pointMap.keys()) {
-          if (t >= seg.startMs && t <= seg.endMs && (t - seg.startMs) % sampleStepMs === 0) {
-            pointMap.delete(t);
-          }
-        }
-      }
+      deletePointsInSpan(seg.startMs, seg.endMs);
     }
     const maxBlockIdx = upperBoundBlockMinStart(seg.endMs) - 1;
     for (let b = maxBlockIdx; b >= 0; b--) {
       const block = spanBlocks[b]!;
       if (block.maxEnd < seg.startMs || block.minStart > seg.endMs) continue;
-      if (!seg.fromSpan && block.disjoint) {
+      if (block.disjoint) {
         const items = block.items;
-        let lo = 0;
-        let hi = items.length;
-        while (lo < hi) {
-          const mid = (lo + hi) >>> 1;
-          if (items[mid]!.startMs <= seg.startMs) lo = mid + 1;
-          else hi = mid;
+        let hitLo = 0;
+        let hiLo = items.length;
+        while (hitLo < hiLo) {
+          const mid = (hitLo + hiLo) >>> 1;
+          if (items[mid]!.endMs < seg.startMs) hitLo = mid + 1;
+          else hiLo = mid;
         }
-        const hitIdx = lo - 1;
-        if (hitIdx < 0) continue;
-        const ex = items[hitIdx]!;
-        if (ex.endMs < seg.startMs) continue;
-        const phaseOffset =
-          (((ex.startMs - seg.startMs) % sampleStepMs) + sampleStepMs) % sampleStepMs;
-        if (phaseOffset !== 0) continue;
-        const touchesBounds = ex.startMs === block.minStart || ex.endMs === block.maxEnd;
-        const prevMinStart = block.minStart;
-        if (ex.sampleCount === 1) {
-          items.splice(hitIdx, 1);
-        } else {
+        let hitHi = hitLo;
+        let hiHi = items.length;
+        while (hitHi < hiHi) {
+          const mid = (hitHi + hiHi) >>> 1;
+          if (items[mid]!.startMs <= seg.endMs) hitHi = mid + 1;
+          else hiHi = mid;
+        }
+        if (hitLo >= hitHi) continue;
+        let changed = false;
+        const replacements: GridSegment[] = [];
+        for (let k = hitLo; k < hitHi; k++) {
+          const ex = items[k]!;
+          const pairTol = ex.fromSpan && seg.fromSpan ? jitterTol : 0;
+          const phaseOffset =
+            (((ex.startMs - seg.startMs) % sampleStepMs) + sampleStepMs) % sampleStepMs;
+          const phaseDist = Math.min(phaseOffset, sampleStepMs - phaseOffset);
+          if (phaseDist > pairTol) {
+            replacements.push(ex);
+            continue;
+          }
+          changed = true;
+          if (ex.sampleCount === 1) continue;
           const exMaxK = ex.sampleCount - 1;
-          const kLeft = Math.floor((seg.startMs - 1 - ex.startMs) / sampleStepMs);
-          const kRight = Math.ceil((seg.endMs + 1 - ex.startMs) / sampleStepMs);
-          const leftPart: GridSegment | null =
-            kLeft >= 0
-              ? {
-                  startMs: ex.startMs,
-                  endMs: ex.startMs + Math.min(kLeft, exMaxK) * sampleStepMs,
-                  observedEndMs: ex.startMs + Math.min(kLeft, exMaxK) * sampleStepMs,
-                  sampleCount: Math.min(kLeft, exMaxK) + 1,
-                  fromSpan: ex.fromSpan,
-                  v4: ex.v4,
-                  asns: ex.asns,
-                  seq: ex.seq,
-                }
-              : null;
-          const rightPart: GridSegment | null =
-            kRight <= exMaxK
-              ? {
-                  startMs: ex.startMs + kRight * sampleStepMs,
-                  endMs: ex.endMs,
-                  observedEndMs: ex.observedEndMs,
-                  sampleCount: exMaxK - kRight + 1,
-                  fromSpan: ex.fromSpan,
-                  v4: ex.v4,
-                  asns: ex.asns,
-                  seq: ex.seq,
-                }
-              : null;
-          if (leftPart && rightPart) {
-            items.splice(hitIdx, 1, leftPart, rightPart);
-          } else if (leftPart) {
-            items[hitIdx] = leftPart;
-          } else if (rightPart) {
-            items[hitIdx] = rightPart;
-          } else {
-            items.splice(hitIdx, 1);
+          const kLeft = Math.floor((seg.startMs - pairTol - 1 - ex.startMs) / sampleStepMs);
+          if (kLeft >= 0) {
+            const count = Math.min(kLeft, exMaxK) + 1;
+            const leftEndMs = ex.startMs + (count - 1) * sampleStepMs;
+            replacements.push({
+              startMs: ex.startMs,
+              endMs: leftEndMs,
+              observedEndMs: leftEndMs,
+              sampleCount: count,
+              fromSpan: ex.fromSpan,
+              v4: ex.v4,
+              asns: ex.asns,
+              seq: ex.seq,
+            });
+          }
+          const kRight = Math.ceil((seg.endMs + pairTol + 1 - ex.startMs) / sampleStepMs);
+          if (kRight <= exMaxK) {
+            const count = exMaxK - kRight + 1;
+            replacements.push({
+              startMs: ex.startMs + kRight * sampleStepMs,
+              endMs: ex.endMs,
+              observedEndMs: ex.observedEndMs,
+              sampleCount: count,
+              fromSpan: ex.fromSpan,
+              v4: ex.v4,
+              asns: ex.asns,
+              seq: ex.seq,
+            });
           }
         }
-        if (items.length === 0) {
-          spanBlocks.splice(b, 1);
-        } else {
-          if (touchesBounds) {
-            recomputeBlockBounds(block);
+        if (changed) {
+          const prevMinStart = block.minStart;
+          items.splice(hitLo, hitHi - hitLo, ...replacements);
+          if (items.length === 0) {
+            spanBlocks.splice(b, 1);
+          } else {
+            block.minStart = items[0]!.startMs;
+            block.maxEnd = items[items.length - 1]!.endMs;
             if (block.minStart > prevMinStart) bubbleBlockRight(b);
-          }
-          if (items.length > SPAN_BLOCK_SPLIT) {
-            splitOversizedBlock(b);
+            if (items.length > SPAN_BLOCK_SPLIT) {
+              splitOversizedBlock(b);
+            }
           }
         }
         continue;

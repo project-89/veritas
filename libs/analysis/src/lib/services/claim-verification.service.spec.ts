@@ -9374,5 +9374,139 @@ describe('ClaimVerificationService', () => {
         expect((await svc.verifySingleClaim(makeClaim({ claim: `Case 58 accept #${idx}` }))).status).toBe('verified');
       }
     });
+
+    it('Case 59 (R46): compact-range/bare/detached unit case, numeric operator substitution, spaced-dash harmonization, and PHP perf guard', async () => {
+      mockEvidenceFetch(fetchSpy, [], []);
+      const makeSingleAdapter = (source: string, excerpt: string, url?: string) => ({
+        name: `R46 ${source}`,
+        sourceType: 'network' as const,
+        claimDomains: ['r46'],
+        canVerify: () => true,
+        fetchEvidence: async () => [
+          {
+            source,
+            sourceType: 'network' as const,
+            credibilityScore: 0.9,
+            url,
+            data: {},
+            excerpt,
+            relevance: 0.9,
+            freshness: 0.95,
+            stance: 'neutral' as const,
+            retrievedAt: '2026-12-28T05:00:00.000Z',
+          },
+        ],
+      });
+
+      for (const [idx, [snippet, cited]] of ([
+        // Compact-range unit case swaps (Codex P1-1).
+        ['Throughput 10 Mbps\u201320 Mbps', 'Throughput 10 MBps\u201320 Mbps'],
+        ['Output 10 mW\u201320 mW', 'Output 10 MW\u201320 mW'],
+        ['Link speed 5Gb/s\u201310Gb/s', 'Link speed 5Gb/s\u201310GB/s'],
+        ['Link speed 5Gb/s\u201310Gb/s', 'Link speed 5GB/s\u201310Gb/s'],
+        // /sec, unprefixed B/b, and first-token detached unit swap (Codex P2-6, Claude P2-1).
+        ['Transfer 10 MB/sec sustained', 'Transfer 10 Mb/sec sustained'],
+        ['Packet size 64 B', 'Packet size 64 b'],
+        ['Buffer 64B allocated', 'Buffer 64b allocated'],
+        ['Throughput was 10 MB transferred per user', 'Mb transferred per user'],
+        ['Output was 10 mW peak', 'MW peak'],
+        // Spaced rate ranges, newly mapped units, U+2010/U+2012 dashes, and fused unit-dash truncation (Codex P1-2, Claude P2-2).
+        ['Latency 10 ms \u2013 20 ms per hop', 'Latency 10 ms'],
+        ['Price $5 \u2013 $10 per month', 'Price $5'],
+        ['Loss 5% \u2013 10% per minute', 'Loss 5%'],
+        ['Outage 20 \u2013 30 minutes per day', 'Outage 20'],
+        ['Output 10 MW \u2013 20 MW', 'Output 10 MW'],
+        ['Output 10MW\u201320MW', 'Output 10MW'],
+        ['Throughput 10 Gb/s ~ 20 Gb/s', 'Throughput 10 Gb/s'],
+        ['Throughput 10Gb/s ~ 20Gb/s', 'Throughput 10Gb/s'],
+        ['Latency 5\u201010 ms', 'Latency 5'],
+        ['Latency 5\u201210 ms', 'Latency 5'],
+        ['Latency 5 ms\u201310 ms', 'Latency 5'],
+        ['Link speed 5Gb/s\u201310Gb/s', 'Link speed 5Gb'],
+        // Numeric separator operator substitutions (Codex P1-3).
+        ['Latency 5\u201310 ms', 'Latency 5 \u00d7 10 ms'],
+        ['Loss 5%\u201310%', 'Loss 5% + 10%'],
+        ['Uptime 90\u201395%', 'Uptime 90/95%'],
+        ['Observed at 12:30 UTC', 'Observed at 12/30 UTC'],
+        ['Latency 5 ms \u2013 10 ms', 'Latency 5 ms + 10 ms'],
+        ['Ratio 4:1 reported', 'Ratio 4/1 reported'],
+        ['Observed at 12:30 UTC', 'Observed at 12 30 UTC'],
+      ] as const).entries()) {
+        const svc = new ClaimVerificationService(makeConfigService('test-key'), undefined, undefined, [
+          makeSingleAdapter('Observer', snippet),
+        ]);
+        const cap: { calls?: number } = {};
+        installMockLlm(
+          svc,
+          {
+            status: 'verified',
+            confidence: 0.9,
+            supporting: [{ source: 'Observer', excerpt: cited, credibility: 'high' }],
+            contradicting: [],
+            reasoning: `Case 59 reject #${idx}`,
+            caveats: [],
+          },
+          cap,
+        );
+        expect((await svc.verifySingleClaim(makeClaim({ claim: `Case 59 reject #${idx}` }))).status).toBe('unverified');
+        expect(cap.calls).toBe(1);
+      }
+
+      for (const [idx, [snippet, cited]] of ([
+        // Exact first-token detached unit controls.
+        ['Throughput was 10 MB transferred per user', 'MB transferred per user'],
+        ['Output was 10 mW peak', 'mW peak'],
+        // Currency / count-billion bare B/b controls.
+        ['Market cap $5B', 'Market cap $5b'],
+        ['Valuation EUR 5 B', 'Valuation EUR 5 b'],
+        ['Revenue 5B USD', 'Revenue 5b USD'],
+        ['Revenue 5B USD', '5B'],
+        ['Reached 5B users', 'Reached 5b users'],
+        // Equivalent numeric separator controls.
+        ['Latency 5\u201310 ms', 'Latency 5-10 ms'],
+        ['Ratio 5 \u00d7 10', 'Ratio 5 * 10'],
+        ['Observed at 12:30 UTC', 'Observed at 12:30 UTC'],
+        // Spaced-dash clause controls (Claude P1-1).
+        ['Traffic fell 40% \u2013 12 ASNs withdrew routes', 'Traffic fell 40%'],
+        ['Traffic fell 5% \u2013 12 ASNs withdrew routes', 'Traffic fell 5%'],
+        ['Outage lasted 3 hours \u2013 12 prefixes offline', 'Outage lasted 3 hours'],
+        ['Count reached 120 - 45 prefixes withdrawn', 'Count reached 120'],
+        ['Observed December 28 - 5 providers affected', 'Observed December 28'],
+        ['Loss reached $5m \u2013 $2m recovered later', 'Loss reached $5m'],
+        ['5 F-16 jets deployed', '5 F-16 jets'],
+      ] as const).entries()) {
+        const svc = new ClaimVerificationService(makeConfigService('test-key'), undefined, undefined, [
+          makeSingleAdapter('Observer', snippet),
+        ]);
+        installMockLlm(svc, {
+          status: 'verified',
+          confidence: 0.9,
+          supporting: [{ source: 'Observer', excerpt: cited, credibility: 'high' }],
+          contradicting: [],
+          reasoning: `Case 59 accept #${idx}`,
+          caveats: [],
+        });
+        expect((await svc.verifySingleClaim(makeClaim({ claim: `Case 59 accept #${idx}` }))).status).toBe('verified');
+      }
+
+      // PHP version guard backtracking perf guard (Claude P2-3).
+      {
+        const longSnippet = `Net change - PHP 5.5-6${' '.repeat(16000)}x`;
+        const svc = new ClaimVerificationService(makeConfigService('test-key'), undefined, undefined, [
+          makeSingleAdapter('Observer', longSnippet),
+        ]);
+        installMockLlm(svc, {
+          status: 'verified',
+          confidence: 0.9,
+          supporting: [{ source: 'Observer', excerpt: 'Net change', credibility: 'high' }],
+          contradicting: [],
+          reasoning: 'Case 59 PHP perf guard',
+          caveats: [],
+        });
+        const t0 = Date.now();
+        expect((await svc.verifySingleClaim(makeClaim({ claim: 'Case 59 PHP perf guard' }))).status).toBe('verified');
+        expect(Date.now() - t0).toBeLessThan(100);
+      }
+    });
   });
 });

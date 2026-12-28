@@ -303,7 +303,7 @@ const PHP_SCALE_WORDS_SRC =
   '(?:thousand|million|billion|trillion|bn|bln|mn|mln|mm|mio|bio|tn|trn|k|m|b|t)';
 
 const PHP_VERSION_GUARD_SRC =
-  `(?!php[\\t\\p{Zs}]+(?:[1-9]\\.\\d(?!\\d|${PHP_SCALE_WORDS_SRC}(?![a-z0-9])|-[\\t\\p{Zs}]*${PHP_SCALE_WORDS_SRC}\\b|[\\t\\p{Zs}]*(?:[-\\u2013~]|to\\b)[\\t\\p{Zs}]*\\d+(?:\\.\\d+)?(?:[\\t\\p{Zs}]*-?[\\t\\p{Zs}]*)?${PHP_SCALE_WORDS_SRC}\\b|/[a-z]|[\\t\\p{Zs}]+(?:${PHP_SCALE_WORDS_SRC}|per)\\b)|[1-9]\\.\\d+\\.\\d+(?!\\d)|[1-9](?=[\\t\\p{Zs}]+(?:or\\b|and\\b|is\\b|was\\b|runtime\\b|version\\b|release\\b|upgrade\\b|support|eol\\b|compat|required|recommended|deprecated|affected|installed|enabled|only\\b))))`;
+  `(?!php[\\t\\p{Zs}]+(?:[1-9]\\.\\d(?!\\d|${PHP_SCALE_WORDS_SRC}(?![a-z0-9])|-[\\t\\p{Zs}]*${PHP_SCALE_WORDS_SRC}\\b|[\\t\\p{Zs}]*(?:[-\\u2013~]|to\\b)[\\t\\p{Zs}]*\\d+(?:\\.\\d+)?[\\t\\p{Zs}]*(?:-[\\t\\p{Zs}]*)?${PHP_SCALE_WORDS_SRC}\\b|/[a-z]|[\\t\\p{Zs}]+(?:${PHP_SCALE_WORDS_SRC}|per)\\b)|[1-9]\\.\\d+\\.\\d+(?!\\d)|[1-9](?=[\\t\\p{Zs}]+(?:or\\b|and\\b|is\\b|was\\b|runtime\\b|version\\b|release\\b|upgrade\\b|support|eol\\b|compat|required|recommended|deprecated|affected|installed|enabled|only\\b))))`;
 
 const RANGE_SCALE_TOKEN_RE = /^(?:thousand|million|billion|trillion|bn|bln|mn|mln|mio|bio|tn|trn|k|m|b|t)$/i;
 
@@ -338,7 +338,7 @@ const RANGE_RATE_PREPOSITION_RE = /^(?:per|each|every)$/i;
 const RANGE_RELATIVE_TIME_ADVERB_RE = /^(?:ago|later|earlier|prior|before|after|old)$/i;
 
 const RANGE_NON_UNIT_COUNT_NOUN_RE =
-  /^(?:users?|people|customers?|citizens?|residents?|victims?|workers?|troops?|soldiers?|countries|nations?|cities|provinces?|regions?|districts?|states|homes?|sites?|stations?|servers?|nodes?|routers?|networks?|cables?|operators?|providers?|isps?|planes?|ships?|vessels?|hospitals?|schools?|companies|firms|banks|protesters?|officials?)$/i;
+  /^(?:users?|people|customers?|citizens?|residents?|victims?|workers?|troops?|soldiers?|countries|nations?|cities|provinces?|regions?|districts?|states|homes?|sites?|stations?|servers?|nodes?|routers?|networks?|cables?|operators?|providers?|isps?|planes?|ships?|vessels?|hospitals?|schools?|companies|firms|banks|protesters?|officials?|asns?|prefixes?|exchanges?|routes?|subnets?|endpoints?|domains?|ips?|alerts?|events?|incidents?|outages?|suspects?|devices?|accounts?)$/i;
 
 const ISO_CURRENCY_EXACT_RE = new RegExp(`^${ISO_CURRENCY_CODE_SRC}$`, 'iu');
 
@@ -492,6 +492,7 @@ const RANGE_UNIT_DIM_MAP: ReadonlyMap<string, string> = new Map([
   ['%', 'percent'],
   ['percent', 'percent'],
   ['pct', 'percent'],
+  ['b', 'data'],
   ['kb', 'data'],
   ['mb', 'data'],
   ['gb', 'data'],
@@ -508,6 +509,77 @@ const RANGE_UNIT_DIM_MAP: ReadonlyMap<string, string> = new Map([
   ['mbps', 'rate'],
   ['gbps', 'rate'],
   ['tbps', 'rate'],
+  ['b/s', 'rate'],
+  ['kb/s', 'rate'],
+  ['mb/s', 'rate'],
+  ['gb/s', 'rate'],
+  ['tb/s', 'rate'],
+  ['pb/s', 'rate'],
+  ['kib/s', 'rate'],
+  ['mib/s', 'rate'],
+  ['gib/s', 'rate'],
+  ['tib/s', 'rate'],
+  ['b/sec', 'rate'],
+  ['kb/sec', 'rate'],
+  ['mb/sec', 'rate'],
+  ['gb/sec', 'rate'],
+  ['tb/sec', 'rate'],
+  ['pb/sec', 'rate'],
+  ['kib/sec', 'rate'],
+  ['mib/sec', 'rate'],
+  ['gib/sec', 'rate'],
+  ['tib/sec', 'rate'],
+  ['b/second', 'rate'],
+  ['kb/second', 'rate'],
+  ['mb/second', 'rate'],
+  ['gb/second', 'rate'],
+  ['tb/second', 'rate'],
+  ['pb/second', 'rate'],
+  ['w', 'power'],
+  ['mw', 'power'],
+  ['kw', 'power'],
+  ['gw', 'power'],
+  ['tw', 'power'],
+  ['watt', 'power'],
+  ['watts', 'power'],
+  ['milliwatt', 'power'],
+  ['milliwatts', 'power'],
+  ['kilowatt', 'power'],
+  ['kilowatts', 'power'],
+  ['megawatt', 'power'],
+  ['megawatts', 'power'],
+  ['gigawatt', 'power'],
+  ['gigawatts', 'power'],
+  ['wh', 'energy'],
+  ['mwh', 'energy'],
+  ['kwh', 'energy'],
+  ['gwh', 'energy'],
+  ['twh', 'energy'],
+  ['j', 'energy'],
+  ['kj', 'energy'],
+  ['mj', 'energy'],
+  ['gj', 'energy'],
+  ['joule', 'energy'],
+  ['joules', 'energy'],
+  ['v', 'voltage'],
+  ['mv', 'voltage'],
+  ['kv', 'voltage'],
+  ['volt', 'voltage'],
+  ['volts', 'voltage'],
+  ['a', 'current'],
+  ['ma', 'current'],
+  ['ka', 'current'],
+  ['amp', 'current'],
+  ['amps', 'current'],
+  ['ampere', 'current'],
+  ['amperes', 'current'],
+  ['ohm', 'resistance'],
+  ['ohms', 'resistance'],
+  ['mohm', 'resistance'],
+  ['kohm', 'resistance'],
+  ['k\u03a9', 'resistance'],
+  ['m\u03a9', 'resistance'],
+  ['\u03a9', 'resistance'],
   ['hz', 'freq'],
   ['khz', 'freq'],
   ['mhz', 'freq'],
@@ -662,23 +734,29 @@ const NUMERIC_OR_CURRENCY_TOKEN_RE = new RegExp(
   'iu',
 );
 
-const canonicalUnitCaseKey = (rawToken: string, prevTokIsNumeric: boolean): string | null => {
+const canonicalSingleUnitCaseKey = (
+  rawSegment: string,
+  prevTokIsNumeric: boolean,
+  allowBareBitByte: boolean,
+): string | null => {
   const attachedMatch =
     /^[-+\u00b1\u2213]?(?:\p{Nd}+(?:,\p{Nd}{3})*(?:\.\p{Nd}+)?|\.\p{Nd}+)(?:(?:e|\^)[+-]?\p{Nd}+|x10\^[+-]?\p{Nd}+)?([\p{L}\u03a9/]+)$/u.exec(
-      rawToken,
+      rawSegment,
     );
   const attachedToNum = attachedMatch !== null;
-  const unitPart = attachedMatch ? attachedMatch[1]! : rawToken;
+  const unitPart = attachedMatch ? attachedMatch[1]! : rawSegment;
 
-  const rateMatch = /^([kKmMgGtTpP][iI]?)?([bB])([pP][sS]|\/[sS])$/.exec(unitPart);
+  const rateMatch = /^([kKmMgGtTpP][iI]?)?([bB])([pP][sS]|\/[sS](?:[eE][cC](?:[oO][nN][dD])?)?)$/.exec(
+    unitPart,
+  );
   if (rateMatch) {
     return `${(rateMatch[1] ?? '').toLowerCase()}-${rateMatch[2] === 'B' ? 'byte' : 'bit'}-${rateMatch[3]!.toLowerCase()}`;
   }
 
   if (attachedToNum || prevTokIsNumeric) {
-    const sizeMatch = /^([kKmMgGtTpP][iI]?)([bB])$/.exec(unitPart);
-    if (sizeMatch) {
-      return `${sizeMatch[1]!.toLowerCase()}-${sizeMatch[2] === 'B' ? 'byte' : 'bit'}`;
+    const sizeMatch = /^([kKmMgGtTpP][iI]?)?([bB])$/.exec(unitPart);
+    if (sizeMatch && (sizeMatch[1] !== undefined || allowBareBitByte)) {
+      return `${(sizeMatch[1] ?? '').toLowerCase()}-${sizeMatch[2] === 'B' ? 'byte' : 'bit'}`;
     }
     const siMatch = /^([mM])(s|[wW]|[wW][hH]|[hH][zZ]|[vV]|[aA]|[jJ]|[oO][hH][mM]|\u03a9)$/.exec(
       unitPart,
@@ -690,7 +768,30 @@ const canonicalUnitCaseKey = (rawToken: string, prevTokIsNumeric: boolean): stri
   return null;
 };
 
-const DASH_RANGE_BETWEEN_RE = /^[\t\p{Zs}]*[-\u2013\u2011][\t\p{Zs}]*$/u;
+const canonicalUnitCaseKey = (
+  rawToken: string,
+  prevTokIsNumeric: boolean,
+  allowBareBitByte = true,
+): string | null => {
+  if (/-(?=\p{Nd})/u.test(rawToken)) {
+    const parts = rawToken.split(/-(?=\p{Nd})/u);
+    const keyed: string[] = [];
+    for (let i = 0; i < parts.length; i++) {
+      const k = canonicalSingleUnitCaseKey(
+        parts[i]!,
+        i === 0 ? prevTokIsNumeric : false,
+        allowBareBitByte,
+      );
+      if (k !== null) {
+        keyed.push(`${i}:${k}`);
+      }
+    }
+    return keyed.length > 0 ? keyed.join('|') : null;
+  }
+  return canonicalSingleUnitCaseKey(rawToken, prevTokIsNumeric, allowBareBitByte);
+};
+
+const DASH_RANGE_BETWEEN_RE = /^[\t\p{Zs}]*[-\u2010\u2011\u2012\u2013][\t\p{Zs}]*$/u;
 
 const VERSION_PREFIX_RE =
   /^(?:v|ver|version|release|build|rev|revision|patch|kernel|php|node|python|ruby|java|go|rust|gcc|openssl|ubuntu|debian|centos|rhel|alpine|linux|macos|ios|android)$/i;
@@ -2394,6 +2495,9 @@ Rules:
       skippableCountryCodeParen: boolean;
       hasLeadingLineBullet: boolean;
       unitCaseKey: string | null;
+      rawValue: string;
+      bareBNeutralized: boolean;
+      prevNumSep: string;
     }>;
   } {
     const mapSuperscriptExp = (raw: string): string =>
@@ -2471,12 +2575,15 @@ Rules:
       .replace(/[\u2018\u2019]/g, "'");
     const tokens: Array<{
       value: string;
+      rawValue: string;
       start: number;
       end: number;
       sentenceIdx: number;
       skippableCountryCodeParen: boolean;
       hasLeadingLineBullet: boolean;
       unitCaseKey: string | null;
+      bareBNeutralized: boolean;
+      prevNumSep: string;
     }> = [];
     GROUNDING_TOKEN_RE.lastIndex = 0;
     let sentenceIdx = 0;
@@ -2676,23 +2783,68 @@ Rules:
         }
       }
       const prevTok = tokens.length > 0 ? tokens[tokens.length - 1]! : null;
-      const prevTokIsNumeric =
-        prevTok !== null && prevTok.sentenceIdx === sentenceIdx && /\p{Nd}$/u.test(prevTok.value);
-      const unitCaseKey = canonicalUnitCaseKey(rawValue, prevTokIsNumeric);
+      const prevTokSameSentence = prevTok !== null && prevTok.sentenceIdx === sentenceIdx;
+      const prevTokIsNumeric = prevTokSameSentence && /\p{Nd}$/u.test(prevTok.value);
+      const prevTokParsed = prevTokSameSentence ? parseScalarRangeToken(prevTok.value) : null;
+      const prevTokIsCurrency = Boolean(prevTokParsed?.dim.startsWith('currency:'));
+      const unitCaseKey = canonicalUnitCaseKey(rawValue, prevTokIsNumeric, !prevTokIsCurrency);
+      let prevNumSep = '';
+      if (prevTokSameSentence && parseScalarRangeToken(value) !== null) {
+        const prevIsDirectNum = prevTokParsed !== null;
+        const prevPrevTok = tokens.length > 1 ? tokens[tokens.length - 2]! : null;
+        const prevIsNumUnit =
+          !prevIsDirectNum &&
+          prevPrevTok !== null &&
+          prevPrevTok.sentenceIdx === sentenceIdx &&
+          parseScalarRangeToken(prevPrevTok.value) !== null &&
+          (RANGE_UNIT_DIM_MAP.has(prevTok.value) ||
+            ISO_CURRENCY_EXACT_RE.test(prevTok.value) ||
+            CURRENCY_RANGE_SCALE_TOKEN_RE.test(prevTok.value));
+        if (prevIsDirectNum || prevIsNumUnit) {
+          const opMatch =
+            /^[\t\p{Zs}]*([-\u2010\u2011\u2012\u2013\u2014+*\u00d7\u00b7\u22c5/\u00f7\u2044])[\t\p{Zs}]*$/u.exec(
+              rawBetween,
+            );
+          if (opMatch) {
+            const op = opMatch[1]!;
+            if (/[-\u2010\u2011\u2012\u2013\u2014]/.test(op)) prevNumSep = 'range';
+            else if (op === '+') prevNumSep = 'plus';
+            else if (/[*\u00d7\u00b7\u22c5]/.test(op)) prevNumSep = 'mul';
+            else prevNumSep = 'div';
+          } else if (prevIsDirectNum && rawBetween === ':') {
+            prevNumSep = 'colon';
+          }
+        }
+      }
       tokens.push({
         value,
+        rawValue,
         start,
         end,
         sentenceIdx,
         skippableCountryCodeParen: false,
         hasLeadingLineBullet,
         unitCaseKey,
+        bareBNeutralized: false,
+        prevNumSep,
       });
       prevEnd = end;
     }
 
     for (let i = 0; i < tokens.length; i++) {
       const tok = tokens[i]!;
+      if (tok.unitCaseKey === '-byte' || tok.unitCaseKey === '-bit') {
+        const nextTok = i + 1 < tokens.length ? tokens[i + 1]! : null;
+        if (
+          nextTok &&
+          nextTok.sentenceIdx === tok.sentenceIdx &&
+          (ISO_CURRENCY_EXACT_RE.test(nextTok.value) ||
+            RANGE_NON_UNIT_COUNT_NOUN_RE.test(nextTok.value))
+        ) {
+          tok.unitCaseKey = null;
+          tok.bareBNeutralized = true;
+        }
+      }
       const beforeEnd = i > 0 ? tokens[i - 1]!.end : 0;
       const afterStart = i + 1 < tokens.length ? tokens[i + 1]!.start : normalized.length;
       const before = normalized.slice(beforeEnd, tok.start);
@@ -2783,7 +2935,21 @@ Rules:
           lhs = single;
         } else if (prev && prev.sentenceIdx === last.sentenceIdx) {
           const prevParsed = parseScalarRangeToken(prev.value);
-          if (
+          const isSlashSec =
+            /^(?:s|sec|second)$/i.test(last.value) &&
+            snippetNormalized.slice(prev.end, last.start) === '/';
+          if (isSlashSec && prevParsed?.dim === 'data') {
+            lhs = { dim: 'rate', hasScale: prevParsed.hasScale, numVal: prevParsed.numVal };
+          } else if (
+            isSlashSec &&
+            prev2 &&
+            prev2.sentenceIdx === last.sentenceIdx &&
+            parseScalarRangeToken(prev2.value)?.dim === 'bare' &&
+            parseUnitOrCurrency(prev.value)?.dim === 'data'
+          ) {
+            const prev2Parsed = parseScalarRangeToken(prev2.value)!;
+            lhs = { dim: 'rate', hasScale: prev2Parsed.hasScale, numVal: prev2Parsed.numVal };
+          } else if (
             prevParsed &&
             !prevParsed.hasScale &&
             isRangeScaleTokenForDim(last.value, prevParsed.dim)
@@ -2855,6 +3021,17 @@ Rules:
             rhsEndIdx += 1;
           }
         }
+        if (rhs.dim === 'data') {
+          const slashTok = sameSentence(rhsEndIdx + 1);
+          if (
+            slashTok &&
+            /^(?:s|sec|second)$/i.test(slashTok.value) &&
+            snippetNormalized.slice(snippetTokens[rhsEndIdx]!.end, slashTok.start) === '/'
+          ) {
+            rhs.dim = 'rate';
+            rhsEndIdx += 1;
+          }
+        }
       }
       const postRhs = sameSentence(rhsEndIdx + 1);
       return {
@@ -2904,13 +3081,13 @@ Rules:
             isTildeRange = false;
           } else if (lhs.dim === 'year') {
             const rhsYearNum = /^\d{4}$/.test(rhsTokValue) ? Number(rhsTokValue) : null;
+            const isFourDigitYear = rhsYearNum !== null && rhsYearNum >= 1900 && rhsYearNum <= 2100;
             isTildeRange =
               rhs.dim === 'bare' &&
               !rhs.hasScale &&
-              !rhsFollowedByCountNoun &&
               !rhsFollowedByOtherUnit &&
-              ((rhsYearNum !== null && rhsYearNum >= 1900 && rhsYearNum <= 2100) ||
-                /^\d{2}$/.test(rhsTokValue));
+              ((isFourDigitYear && (!rhsFollowedByCountNoun || !isPrefixApproxSpacing)) ||
+                (/^\d{2}$/.test(rhsTokValue) && !rhsFollowedByCountNoun));
           } else if (lhs.dim === 'eth') {
             isTildeRange = rhs.dim === 'eth';
           } else if (lhs.dim === 'time') {
@@ -2967,6 +3144,7 @@ Rules:
           } = parseRangeSides(idx, idx + 1);
           if (lhs && rhs) {
             const isTightAsciiHyphen = between === '-';
+            const isSpacedDash = /\s/.test(between);
             const isVersionOrYearMonth =
               isTightAsciiHyphen &&
               lhs.dim === 'bare' &&
@@ -2981,21 +3159,52 @@ Rules:
                     rhs.numVal < lhs.numVal) ||
                   (/^\d{4}$/.test(last.value) && /^(?:0[1-9]|1[0-2])$/.test(rhsTokValue)),
               );
-            const isSpacedNonRange =
-              /\s/.test(between) &&
-              (rhsFollowedByRatePrep ||
-                (lhs.dim === 'bare' && lhs.hasScale && rhs.dim !== 'bare' && !rhs.hasScale) ||
-                (/\s-\s/.test(between) &&
-                  lhs.dim !== rhs.dim &&
-                  rhs.dim === 'bare' &&
-                  Boolean(postRhs && /^[a-z]/i.test(postRhs.value))));
-            if (!isVersionOrYearMonth && !isSpacedNonRange) {
-              if (
-                lhs.dim === rhs.dim ||
-                (lhs.dim === 'bare' && (rhs.dim !== 'bare' || !rhsFollowedByOtherUnit)) ||
-                (rhs.dim === 'bare' && !rhsFollowedByCountNoun && !rhsFollowedByOtherUnit)
-              ) {
-                return true;
+            if (!isVersionOrYearMonth) {
+              if (!isSpacedDash) {
+                if (
+                  lhs.dim === rhs.dim ||
+                  (lhs.dim === 'bare' && (rhs.dim !== 'bare' || !rhsFollowedByOtherUnit)) ||
+                  (rhs.dim === 'bare' && !rhsFollowedByCountNoun && !rhsFollowedByOtherUnit)
+                ) {
+                  return true;
+                }
+              } else {
+                const lhsCmp =
+                  lhs.dim === 'time' && lhs.numVal !== undefined && lhs.timeSecFactor !== undefined
+                    ? lhs.numVal * lhs.timeSecFactor
+                    : lhs.numVal;
+                const rhsCmp =
+                  rhs.dim === 'time' && rhs.numVal !== undefined && rhs.timeSecFactor !== undefined
+                    ? rhs.numVal * rhs.timeSecFactor
+                    : rhs.numVal;
+                const isDescending =
+                  lhsCmp !== undefined && rhsCmp !== undefined && lhsCmp > rhsCmp;
+                if (!isDescending) {
+                  if (lhs.dim === rhs.dim && lhs.dim !== 'bare') {
+                    return true;
+                  }
+                  if (lhs.dim === 'bare' && rhs.dim === 'bare') {
+                    if (
+                      !rhsFollowedByRatePrep &&
+                      !rhsFollowedByCountNoun &&
+                      !rhsFollowedByOtherUnit &&
+                      (lhs.hasScale || rhs.hasScale || !postRhs)
+                    ) {
+                      return true;
+                    }
+                  } else if (lhs.dim === 'bare' && rhs.dim !== 'bare') {
+                    if (
+                      !(rhs.dim.startsWith('currency:') && rhsFollowedByRatePrep) &&
+                      !(lhs.hasScale && !rhs.hasScale)
+                    ) {
+                      return true;
+                    }
+                  } else if (lhs.dim !== 'bare' && rhs.dim === 'bare') {
+                    if (!postRhs) {
+                      return true;
+                    }
+                  }
+                }
               }
             }
           }
@@ -3042,6 +3251,43 @@ Rules:
         if (unitInfo) {
           curDim = unitInfo.dim;
           operandEndIdx += 1;
+        } else if (unitTok && unitTok.sentenceIdx === endSent) {
+          const fusedMatch =
+            /^([\p{L}\u00b5\u03bc%]+(?:\/[\p{L}]+)?)-(\p{Nd}+(?:,\p{Nd}{3})*(?:\.\p{Nd}+)?[\p{L}%]*)$/iu.exec(
+              unitTok.value,
+            );
+          if (fusedMatch) {
+            const prefixInfo = parseUnitOrCurrency(fusedMatch[1]!);
+            const rhsParsed = parseScalarRangeToken(fusedMatch[2]!);
+            const nextAfterFused = snippetTokens[operandEndIdx + 2];
+            const nextAfterFusedInfo =
+              nextAfterFused && nextAfterFused.sentenceIdx === endSent
+                ? parseUnitOrCurrency(nextAfterFused.value)
+                : null;
+            if (
+              prefixInfo &&
+              rhsParsed &&
+              (rhsParsed.dim === prefixInfo.dim || nextAfterFusedInfo?.dim === prefixInfo.dim)
+            ) {
+              return true;
+            }
+          }
+        }
+      }
+      if (curDim === 'data') {
+        const slashTok = snippetTokens[operandEndIdx + 1];
+        if (
+          slashTok &&
+          slashTok.sentenceIdx === endSent &&
+          snippetNormalized.slice(snippetTokens[operandEndIdx]!.end, slashTok.start) === '/'
+        ) {
+          if (/^(?:s|sec|second)-(\p{Nd}+.*)$/iu.test(slashTok.value)) {
+            return true;
+          }
+          if (/^(?:s|sec|second)$/i.test(slashTok.value)) {
+            curDim = 'rate';
+            operandEndIdx += 1;
+          }
         }
       }
       if (operandEndIdx > endIdx && checkTruncationAt(operandEndIdx)) {
@@ -3076,6 +3322,24 @@ Rules:
       return null;
     }
 
+    const unitCaseKeysMatch = (
+      snipTok: (typeof snippetTokens)[number],
+      citedTok: (typeof citedTokens)[number],
+      isFirstCitedToken: boolean,
+    ): boolean => {
+      if (snipTok.unitCaseKey === citedTok.unitCaseKey) return true;
+      if (
+        snipTok.bareBNeutralized &&
+        (citedTok.unitCaseKey === '-byte' || citedTok.unitCaseKey === '-bit')
+      ) {
+        return true;
+      }
+      if (isFirstCitedToken && citedTok.unitCaseKey === null && snipTok.unitCaseKey !== null) {
+        return canonicalUnitCaseKey(citedTok.rawValue, true, true) === snipTok.unitCaseKey;
+      }
+      return false;
+    };
+
     const runMatch = (
       cTokens: typeof citedTokens,
     ): { verbatim: boolean; overlap: number } | null => {
@@ -3086,7 +3350,11 @@ Rules:
         for (let j = 0; j < cTokens.length; j++) {
           const snipTok = snippetTokens[s + j]!;
           const citedTok = cTokens[j]!;
-          if (snipTok.value !== citedTok.value || snipTok.unitCaseKey !== citedTok.unitCaseKey) {
+          if (snipTok.value !== citedTok.value || !unitCaseKeysMatch(snipTok, citedTok, j === 0)) {
+            allMatch = false;
+            break;
+          }
+          if (j > 0 && snipTok.prevNumSep !== citedTok.prevNumSep) {
             allMatch = false;
             break;
           }
@@ -3121,7 +3389,7 @@ Rules:
       for (let s = 0; s <= maxStart; s++) {
         if (
           snippetTokens[s]!.value !== cTokens[0]!.value ||
-          snippetTokens[s]!.unitCaseKey !== cTokens[0]!.unitCaseKey
+          !unitCaseKeysMatch(snippetTokens[s]!, cTokens[0]!, true)
         ) {
           continue;
         }
@@ -3143,7 +3411,12 @@ Rules:
               break;
             }
             if (tok.value === want) {
-              if (tok.unitCaseKey !== wantTok.unitCaseKey) {
+              if (!unitCaseKeysMatch(tok, wantTok, false)) {
+                break;
+              }
+              if (p === cur + 1) {
+                if (tok.prevNumSep !== wantTok.prevNumSep) break;
+              } else if (wantTok.prevNumSep !== '') {
                 break;
               }
               if (wantTok.hasLeadingLineBullet && !tok.hasLeadingLineBullet) {
