@@ -653,6 +653,11 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
       expect(extractNetOpsTargets('reported as 2024 data', []).asns).toEqual([]);
 
       // Substring-budget exhaustion fails closed (Codex P2-10, Claude P2-5, P2-8).
+      expect(extractNetOpsTargets('xiran '.repeat(10), ['Iran', 'Iraq']).countryCodes).toEqual([
+        'IR',
+        'IQ',
+      ]);
+      expect(extractNetOpsTargets('xiran '.repeat(2050), ['Iran', 'Iraq']).countryCodes).toEqual([]);
       expect(extractNetOpsTargets(`${'$ITx '.repeat(2048)}$IT`, ['IT']).countryCodes).toEqual([]);
       const exhaustStart = Date.now();
       expect(
@@ -662,6 +667,38 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         ).countryCodes,
       ).toEqual([]);
       expect(Date.now() - exhaustStart).toBeLessThan(100);
+
+      // Shared free-text country extraction parity (Codex P2-6, Claude P2-3 & Minor).
+      expect(extractNetOpsTargets('Outage in Republic of China', []).countryCodes).toEqual(['TW']);
+      expect(extractNetOpsTargets('Outage in Congo-Kinshasa', []).countryCodes).toEqual(['CD']);
+      expect(extractNetOpsTargets('Outage in Bosnia & Herzegovina', []).countryCodes).toEqual(['BA']);
+      expect(extractNetOpsTargets('Outage in St. Lucia', []).countryCodes).toEqual(['LC']);
+      expect(extractNetOpsTargets('Outage in Trinidad & Tobago', []).countryCodes).toEqual(['TT']);
+      expect(extractNetOpsTargets('Outage in State of Georgia', []).countryCodes).toEqual([]);
+      expect(resolveCountryCentroid('State of Georgia')).toBeNull();
+
+      // RFC 3986 userinfo '!', Unicode symbol IDN host, and full-width semicolon path break (Codex P2-7).
+      const bangUserinfo = extractNetOpsTargets('https://a!b@example.com/Iran/$IT', []);
+      expect(bangUserinfo.domains).toEqual(['example.com']);
+      expect(bangUserinfo.countryCodes).toEqual([]);
+      const symbolIdn = extractNetOpsTargets('https://\u2603.net/$IT', []);
+      expect(symbolIdn.domains).toEqual(['xn--n3h.net']);
+      expect(symbolIdn.countryCodes).toEqual([]);
+      expect(
+        extractNetOpsTargets('https://example.com/a\uFF1Bhttps://site.net/path', []).domains,
+      ).toEqual(['example.com', 'site.net']);
+
+      // All-caps headlines must not synthesize false ASNs (Claude P2-5).
+      for (const headline of [
+        'OUTAGES RISE AS 2024 ENDS',
+        'INTERNET DOWN AS 100 MILLION LOSE ACCESS',
+        'AS 9 PEOPLE DIED',
+      ]) {
+        expect(extractNetOpsTargets(headline, []).asns).toEqual([]);
+      }
+      expect(extractNetOpsTargets('BGP HIJACK ON AS 13335', []).asns).toEqual(['13335']);
+      expect(extractNetOpsTargets('AS 13335', []).asns).toEqual(['13335']);
+      expect(extractNetOpsTargets('OUTAGES ON AS13335', []).asns).toEqual(['13335']);
 
       expect(() => assertSafeHttpsUrl('http://rdap.org/ip/1.1.1.1')).toThrow(/HTTPS/);
       expect(() => assertSafeHttpsUrl('https://127.0.0.1/secret')).toThrow(/IPv4/);

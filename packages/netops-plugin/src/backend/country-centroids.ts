@@ -1,4 +1,4 @@
-import { resolveCountryIso2 } from '@veritas/shared/utils';
+import { extractMentionedCountryIso2, resolveCountryIso2 } from '@veritas/shared/utils';
 
 export interface CountryCentroid {
   code: string;
@@ -264,46 +264,6 @@ export const ISO_COUNTRY_CENTROIDS: Readonly<Record<string, Omit<CountryCentroid
   ZW: { name: 'Zimbabwe', lat: -19.02, lng: 29.15 },
 };
 
-const COUNTRY_NAME_ALIASES: Readonly<Record<string, string>> = {
-  usa: 'US',
-  'united states of america': 'US',
-  uk: 'GB',
-  'great britain': 'GB',
-  england: 'GB',
-  'czech republic': 'CZ',
-  turkiye: 'TR',
-  uae: 'AE',
-  'ivory coast': 'CI',
-  drc: 'CD',
-  'dr congo': 'CD',
-  'democratic republic of congo': 'CD',
-  'republic of georgia': 'GE',
-  'tbilisi georgia': 'GE',
-  'republic of korea': 'KR',
-  'russian federation': 'RU',
-  'islamic republic of iran': 'IR',
-  'iran, islamic republic of': 'IR',
-  'syrian arab republic': 'SY',
-  burma: 'MM',
-  'state of palestine': 'PS',
-  'palestinian territories': 'PS',
-  'bolivarian republic of venezuela': 'VE',
-  'taiwan, province of china': 'TW',
-  'viet nam': 'VN',
-  'us virgin islands': 'VI',
-  'u s virgin islands': 'VI',
-  'guinea bissau': 'GW',
-  'timor leste': 'TL',
-};
-
-const NORMALIZED_NAME_TO_CODE = new Map<string, string>();
-for (const [code, entry] of Object.entries(ISO_COUNTRY_CENTROIDS)) {
-  NORMALIZED_NAME_TO_CODE.set(entry.name.toLowerCase(), code);
-}
-for (const [alias, code] of Object.entries(COUNTRY_NAME_ALIASES)) {
-  NORMALIZED_NAME_TO_CODE.set(alias, code);
-}
-
 /**
  * Fallback HQ/country mapping for globally prominent ASNs when an upstream
  * outage alert omits explicit country attributes.
@@ -341,14 +301,6 @@ export const WELL_KNOWN_ASN_COUNTRIES: Readonly<Record<string, string>> = {
   '3360': 'US', // DXC
 };
 
-function normalizeCountryText(raw: string): string {
-  return raw
-    .normalize('NFKD')
-    .replace(/[\u0300-\u036f]/g, '')
-    .replace(/[\u2018\u2019\u201A\u201B\u02BC\u2032`]/g, "'")
-    .toLowerCase();
-}
-
 export function resolveCountryCentroid(input: string | null | undefined): CountryCentroid | null {
   if (typeof input !== 'string') return null;
   const trimmed = input.trim();
@@ -358,15 +310,6 @@ export function resolveCountryCentroid(input: string | null | undefined): Countr
   const direct = ISO_COUNTRY_CENTROIDS[upper];
   if (direct) {
     return { code: upper, name: direct.name, lat: direct.lat, lng: direct.lng };
-  }
-
-  const normalizedName = normalizeCountryText(trimmed).replace(/\s+/g, ' ');
-  const aliasCode = NORMALIZED_NAME_TO_CODE.get(normalizedName);
-  if (aliasCode) {
-    const entry = ISO_COUNTRY_CENTROIDS[aliasCode];
-    if (entry) {
-      return { code: aliasCode, name: entry.name, lat: entry.lat, lng: entry.lng };
-    }
   }
 
   const sharedCode = resolveCountryIso2(trimmed)?.toUpperCase();
@@ -380,156 +323,13 @@ export function resolveCountryCentroid(input: string | null | undefined): Countr
   return null;
 }
 
-// Phrases masked before free-text country extraction to prevent US state / region false hits.
-const AMBIGUOUS_FREE_TEXT_PHRASES = [
-  'jersey city',
-  'new jersey',
-  'new mexico',
-  'northern ireland',
-  'west virginia',
-  'new england',
-  'georgia tech',
-  'atlanta georgia',
-  'savannah georgia',
-  'state of georgia',
-  'georgia usa',
-  'georgia us',
-];
-
-const MAX_COUNTRY_SCAN_CHARS = 65_536;
-
-function sliceOnWhitespaceBoundary(text: string, maxLen: number): string {
-  if (text.length <= maxLen) return text;
-  let end = maxLen;
-  if (end > 0 && !/\s/.test(text[end - 1]!) && !/\s/.test(text[end]!)) {
-    while (end > 0 && !/\s/.test(text[end - 1]!)) end--;
-  }
-  return text.slice(0, end);
-}
-
-function tokenizeCountryScanText(raw: string): string[] {
-  const preBounded = sliceOnWhitespaceBoundary(raw, MAX_COUNTRY_SCAN_CHARS);
-  const normalized = sliceOnWhitespaceBoundary(normalizeCountryText(preBounded), MAX_COUNTRY_SCAN_CHARS);
-  const rawTokens = normalized.match(/[a-z']+/g);
-  if (!rawTokens) return [];
-  const tokens: string[] = [];
-  for (const tok of rawTokens) {
-    let start = 0;
-    let end = tok.length;
-    while (start < end && tok[start] === "'") start++;
-    while (end > start && tok[end - 1] === "'") end--;
-    if (start >= end) continue;
-    let cleaned = start === 0 && end === tok.length ? tok : tok.slice(start, end);
-    if (cleaned.length > 2 && cleaned.endsWith("'s")) {
-      cleaned = cleaned.slice(0, -2);
-      let trimmedEnd = cleaned.length;
-      while (trimmedEnd > 0 && cleaned[trimmedEnd - 1] === "'") trimmedEnd--;
-      cleaned = trimmedEnd === cleaned.length ? cleaned : cleaned.slice(0, trimmedEnd);
-    }
-    if (cleaned) tokens.push(cleaned);
-  }
-  return tokens;
-}
-
-function matchesTokenSequenceAt(
-  tokens: ReadonlyArray<string | null>,
-  idx: number,
-  phrase: ReadonlyArray<string>,
-): boolean {
-  if (idx + phrase.length > tokens.length) return false;
-  for (let j = 0; j < phrase.length; j++) {
-    if (tokens[idx + j] !== phrase[j]) return false;
-  }
-  return true;
-}
-
-const AMBIGUOUS_BY_FIRST = new Map<string, string[][]>();
-for (const phrase of AMBIGUOUS_FREE_TEXT_PHRASES) {
-  const phraseTokens = tokenizeCountryScanText(phrase);
-  if (phraseTokens.length === 0) continue;
-  const first = phraseTokens[0]!;
-  const bucket = AMBIGUOUS_BY_FIRST.get(first) ?? [];
-  bucket.push(phraseTokens);
-  AMBIGUOUS_BY_FIRST.set(first, bucket);
-}
-for (const bucket of AMBIGUOUS_BY_FIRST.values()) {
-  bucket.sort((a, b) => b.length - a.length || b.join(' ').length - a.join(' ').length);
-}
-
-const seenNormalizedCountryKeys = new Set<string>();
-const COUNTRY_BY_FIRST = new Map<string, Array<{ tokens: string[]; code: string }>>();
-for (const [name, code] of NORMALIZED_NAME_TO_CODE.entries()) {
-  const phraseTokens = tokenizeCountryScanText(name);
-  if (phraseTokens.length === 0) continue;
-  const joined = phraseTokens.join(' ');
-  if (joined === 'georgia') continue;
-  if (!(joined.length >= 4 || joined === 'usa' || joined === 'uk' || joined === 'drc' || joined === 'uae')) {
-    continue;
-  }
-  if (seenNormalizedCountryKeys.has(joined)) continue;
-  seenNormalizedCountryKeys.add(joined);
-  const first = phraseTokens[0]!;
-  const bucket = COUNTRY_BY_FIRST.get(first) ?? [];
-  bucket.push({ tokens: phraseTokens, code });
-  COUNTRY_BY_FIRST.set(first, bucket);
-}
-for (const bucket of COUNTRY_BY_FIRST.values()) {
-  bucket.sort(
-    (a, b) =>
-      b.tokens.length - a.tokens.length || b.tokens.join(' ').length - a.tokens.join(' ').length,
-  );
-}
-
 export function extractMentionedCountryCodes(text: string): string[] {
-  const found = new Set<string>();
-  const tokens: Array<string | null> = tokenizeCountryScanText(text);
-
-  // Pass 1: mask ambiguous sub-national / US-state phrases with null sentinels so
-  // adjacent repeats are all consumed and surrounding tokens cannot stitch together.
-  let i = 0;
-  while (i < tokens.length) {
-    const tok = tokens[i];
-    const candidates = tok !== null && tok !== undefined ? AMBIGUOUS_BY_FIRST.get(tok) : undefined;
-    let consumed = 0;
-    if (candidates) {
-      for (const phrase of candidates) {
-        if (matchesTokenSequenceAt(tokens, i, phrase)) {
-          consumed = phrase.length;
-          break;
-        }
-      }
-    }
-    if (consumed > 0) {
-      for (let j = 0; j < consumed; j++) tokens[i + j] = null;
-      i += consumed;
-    } else {
-      i += 1;
+  const found: string[] = [];
+  for (const iso2 of extractMentionedCountryIso2(text)) {
+    const upper = iso2.toUpperCase();
+    if (upper in ISO_COUNTRY_CENTROIDS) {
+      found.push(upper);
     }
   }
-
-  // Pass 2: match longest country names first and null-consume matched spans so
-  // repeated multi-word countries (e.g. "South Sudan, South Sudan") never leak shorter names.
-  i = 0;
-  while (i < tokens.length) {
-    const tok = tokens[i];
-    const candidates = tok !== null && tok !== undefined ? COUNTRY_BY_FIRST.get(tok) : undefined;
-    let matched: { tokens: string[]; code: string } | null = null;
-    if (candidates) {
-      for (const candidate of candidates) {
-        if (matchesTokenSequenceAt(tokens, i, candidate.tokens)) {
-          matched = candidate;
-          break;
-        }
-      }
-    }
-    if (matched) {
-      found.add(matched.code);
-      for (let j = 0; j < matched.tokens.length; j++) tokens[i + j] = null;
-      i += matched.tokens.length;
-    } else {
-      i += 1;
-    }
-  }
-
-  return [...found];
+  return found;
 }

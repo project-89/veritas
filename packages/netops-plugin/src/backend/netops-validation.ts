@@ -12,7 +12,26 @@ import {
 const MAX_ASN = 4_294_967_295;
 const DOMAIN_LABEL_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
 const IPV4_RE = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/;
-const ASN_TOKEN_RE = /(?<![A-Za-z0-9])(?:[Aa][Ss][Nn][\s:#-]*|[Aa][Ss](?=\d)|AS(?:\s+|-))(\d{1,10})\b/g;
+const ASN_EXPLICIT_RE = /(?<![A-Za-z0-9])(?:[Aa][Ss][Nn][\s:#-]*|[Aa][Ss](?=\d)|AS-)(\d{1,10})\b/g;
+const ASN_SPACED_RE = /(?<![A-Za-z0-9])AS\s+(\d{1,10})\b/g;
+const HAS_ROUTING_TERM_RE =
+  /\b(?:bgp|autonomous\s+system|rpki|peering|ripestat|rdap|route\s+leak|prefix(?:es)?|hijack)\b/i;
+
+function extractAsnsFromText(text: string, asns: Set<string>): void {
+  for (const match of text.matchAll(ASN_EXPLICIT_RE)) {
+    const asn = normalizeAsn(match[1]);
+    if (asn) asns.add(asn);
+  }
+  const isAllCapsProse =
+    !/[a-z]/.test(text) && /[A-Z]{2,}/.test(text.replace(ASN_SPACED_RE, ' '));
+  if (isAllCapsProse && !HAS_ROUTING_TERM_RE.test(text)) {
+    return;
+  }
+  for (const match of text.matchAll(ASN_SPACED_RE)) {
+    const asn = normalizeAsn(match[1]);
+    if (asn) asns.add(asn);
+  }
+}
 const MAX_EXTRACT_CHARS = 65_536;
 const MAX_URL_TOKEN_CHARS = 2_048;
 const MAX_ENTITIES = 100;
@@ -618,10 +637,7 @@ function extractUrlTarget(
     `${parsed.pathname} ${parsed.search} ${parsed.hash}`,
   ).replace(/[?&#=]/g, ' ');
   const suffixWithoutIpv6 = maskAndExtractIpv6(decodedSuffix, ips).replace(/\//g, ' ');
-  for (const match of suffixWithoutIpv6.matchAll(ASN_TOKEN_RE)) {
-    const asn = normalizeAsn(match[1]);
-    if (asn) asns.add(asn);
-  }
+  extractAsnsFromText(suffixWithoutIpv6, asns);
   for (const match of suffixWithoutIpv6.matchAll(IPV4_TOKEN_RE)) {
     const ip = match[0];
     if (isPublicIpv4(ip)) ips.add(ip);
@@ -730,10 +746,7 @@ export function extractNetOpsTargets(
   // Extract and mask explicit URLs in one linear pass without discarding trailing delimiters or adjacent targets.
   const withoutUrls = extractAndMaskUrls(haystack, domains, ips, asns);
 
-  for (const match of withoutUrls.matchAll(ASN_TOKEN_RE)) {
-    const asn = normalizeAsn(match[1]);
-    if (asn) asns.add(asn);
-  }
+  extractAsnsFromText(withoutUrls, asns);
 
   // Extract canonical public IPv6 literals from free text and mask all IPv6 literals (including labels,
   // unmatched brackets, and zone IDs) before IPv4 scanning.

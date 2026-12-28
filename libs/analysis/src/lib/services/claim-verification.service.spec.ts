@@ -3404,16 +3404,6 @@ describe('ClaimVerificationService', () => {
           status: 'unverified',
           dropped: 1,
         },
-        {
-          label: 'valid-item-url-overwrites-canonical',
-          side: 'supporting' as const,
-          source: 'RIPEstat: AS133',
-          url: 'https://STAT.RIPE.NET/AS133/',
-          excerpt: 'Global network routing remains stable today',
-          status: 'verified',
-          dropped: 0,
-          expectedUrl: 'https://stat.ripe.net/AS133',
-        },
       ]) {
         const svcDir = new ClaimVerificationService(makeConfigService('test-key'), undefined, undefined, [urlCompeteAdapter]);
         const sentinel = `Case 24a ${directCase.label}`;
@@ -3439,6 +3429,54 @@ describe('ClaimVerificationService', () => {
           const matchedItem = r.evidence.supporting.find((e) => e.excerpt === directCase.excerpt && e.url === directCase.expectedUrl);
           expect(matchedItem).toBeDefined();
         }
+      }
+
+      // Canonical URL overwrite on BOTH supporting (:847) and contradicting (:854) sides using a neutral adapter
+      // so verifySingleClaim does not append the adapter's own evidence item alongside the grounded LLM citation.
+      const neutralUrlAdapter = {
+        name: 'Neutral URL Overwrite Adapter',
+        sourceType: 'network' as const,
+        claimDomains: ['asn'],
+        canVerify: () => true,
+        fetchEvidence: async () => [
+          {
+            source: 'RIPEstat: AS133',
+            sourceType: 'network' as const,
+            credibilityScore: 0.92,
+            url: 'https://stat.ripe.net/AS133',
+            data: {},
+            excerpt: 'Neutral BGP snapshot for AS133.',
+            relevance: 0.9,
+            freshness: 0.95,
+            stance: 'neutral' as const,
+            retrievedAt: '2026-12-28T05:00:00.000Z',
+          },
+        ],
+      };
+      for (const side of ['supporting', 'contradicting'] as const) {
+        const svcOv = new ClaimVerificationService(makeConfigService('test-key'), undefined, undefined, [neutralUrlAdapter]);
+        const sentinel = `Case 24a canonical overwrite ${side}`;
+        const citedItem = {
+          source: 'RIPEstat: AS133',
+          url: 'https://STAT.RIPE.NET/AS133/',
+          excerpt: 'Neutral BGP snapshot for AS133.',
+          credibility: 'high' as const,
+        };
+        installMockLlm(svcOv, {
+          status: side === 'supporting' ? 'verified' : 'false',
+          confidence: 0.9,
+          supporting: side === 'supporting' ? [citedItem] : [],
+          contradicting: side === 'contradicting' ? [citedItem] : [],
+          reasoning: sentinel,
+          caveats: [],
+        });
+        const r = await svcOv.verifySingleClaim(makeClaim({ claim: `Case 24a overwrite ${side}` }));
+        expect(r.reasoning).toBe(sentinel);
+        expect(r.status).toBe(side === 'supporting' ? 'verified' : 'false');
+        expect(r.droppedUngroundedCitations).toBe(0);
+        const list = side === 'supporting' ? r.evidence.supporting : r.evidence.contradicting;
+        expect(list).toHaveLength(1);
+        expect(list[0]?.url).toBe('https://stat.ripe.net/AS133');
       }
 
       // Markdown link & URL-less item.url checks (incl. encoded IPv6, query IPv6, country path, host mismatch).
@@ -3586,6 +3624,12 @@ describe('ClaimVerificationService', () => {
         { code: 'TT', cited: 'RIPEstat Country Routing: Trinidad and Tobago' },
         { code: 'CD', cited: 'RIPEstat Country Routing: Democratic Republic of the Congo' },
         { code: 'CG', cited: 'RIPEstat Country Routing: Republic of the Congo' },
+        { code: 'NL', cited: 'RIPEstat Country Routing: NL (The Netherlands)' },
+        { code: 'CN', cited: "RIPEstat Country Routing: CN (People's Republic of China)" },
+        { code: 'GB', cited: 'RIPEstat Country Routing: GB (Britain)' },
+        { code: 'KR', cited: 'RIPEstat Country Routing: KR (Korea)' },
+        { code: 'US', cited: 'RIPEstat Country Routing: US (America)' },
+        { code: 'IR', cited: 'RIPEstat Country Routing: IR (country code)' },
       ]) {
         const cAdapter = {
           name: `CountryOk ${countryOk.code}`,
@@ -3626,7 +3670,8 @@ describe('ClaimVerificationService', () => {
         { sent: 'RIPEstat Country Routing: IR', cited: 'RIPEstat Country Routing: IR (IQ)' },
         { sent: 'RIPEstat Country Routing: IR', cited: 'RIPEstat Country Routing: Iran (IQ)' },
         { sent: 'RIPEstat Country Routing: IR', cited: 'RIPEstat Country Routing: IR (Republic of Iraq)' },
-        { sent: 'RIPEstat Country Routing: IR', cited: 'RIPEstat Country Routing: IR (Unknown Region)' },
+        { sent: 'RIPEstat Country Routing: IR', cited: 'RIPEstat Country Routing: IR (America)' },
+        { sent: 'RIPEstat Country Routing: IR', cited: 'RIPEstat Country Routing: IR (ZZ)' },
         { sent: 'Wikipedia: IT', cited: 'Wikipedia: Italy' },
         { sent: 'DexScreener: IT', cited: 'DexScreener: Italy' },
       ]) {
@@ -3758,13 +3803,28 @@ describe('ClaimVerificationService', () => {
       installMockLlm(svcDotPerf, {
         status: 'verified',
         confidence: 0.9,
-        supporting: [{ source: `x${'.'.repeat(64_000)}x`, excerpt: 'AS13335 (Cloudflare) announced=true, 2000 visible prefixes.', credibility: 'high' }],
+        supporting: [{ source: `x${'.'.repeat(2_038)}x`, excerpt: 'AS13335 (Cloudflare) announced=true, 2000 visible prefixes.', credibility: 'high' }],
         contradicting: [],
         reasoning: 'Case 26c linear dotted source.',
         caveats: [],
       });
       await svcDotPerf.verifySingleClaim(makeClaim({ claim: 'Case 26c dotted source timing' }));
       expect(Date.now() - dottedStart).toBeLessThan(100);
+
+      // Oversized citation source rejected upfront (Codex P2-5, P2-10).
+      const svcOversize = new ClaimVerificationService(makeConfigService('test-key'), undefined, undefined, [neutralUrlAdapter]);
+      installMockLlm(svcOversize, {
+        status: 'verified',
+        confidence: 0.9,
+        supporting: [{ source: `${'RIPEstat: AS133'.padEnd(2048)} AS999`, excerpt: 'Neutral BGP snapshot for AS133.', credibility: 'high' }],
+        contradicting: [],
+        reasoning: 'Case 26c oversize rejected.',
+        caveats: [],
+      });
+      const rOversize = await svcOversize.verifySingleClaim(makeClaim({ claim: 'Case 26c oversize source' }));
+      expect(rOversize.status).toBe('unverified');
+      expect(rOversize.droppedUngroundedCitations).toBe(1);
+      expect(rOversize.evidence.supporting).toHaveLength(0);
 
       // Fallback pool mutant killers (other-verbatim, stronger-match, overlap-stance).
       const fbPoolAdapter = {
@@ -3817,6 +3877,499 @@ describe('ClaimVerificationService', () => {
         expect(r.status).toBe('unverified');
         expect(r.droppedUngroundedCitations).toBe(1);
       }
+
+      // Case 27 (R14 — Codex P1-1..P1-4, P2-8, P2-9; Claude P1-1, P1-2, P2-1, P2-4, P2-6).
+      const r14CrossProviderAdapter = {
+        name: 'Cross Provider Adapter',
+        sourceType: 'network' as const,
+        claimDomains: ['news'],
+        canVerify: () => true,
+        fetchEvidence: async () => [
+          {
+            source: 'GDELT: reuters.com',
+            sourceType: 'network' as const,
+            credibilityScore: 0.85,
+            url: 'https://www.reuters.com/world/a',
+            data: {},
+            excerpt: 'Reuters cable report text.',
+            relevance: 0.9,
+            freshness: 0.95,
+            stance: 'neutral' as const,
+            retrievedAt: '2026-12-28T05:00:00.000Z',
+          },
+          {
+            source: 'RIPEstat: AS133',
+            sourceType: 'network' as const,
+            credibilityScore: 0.92,
+            url: 'https://stat.ripe.net/AS133',
+            data: {},
+            excerpt: 'AS133 prefix count observed.',
+            relevance: 0.9,
+            freshness: 0.95,
+            stance: 'neutral' as const,
+            retrievedAt: '2026-12-28T05:00:00.000Z',
+          },
+        ],
+      };
+      // Codex P1-1: known provider cannot borrow another provider's URL/evidence.
+      for (const crossCite of [
+        { source: 'GDELT', url: 'https://stat.ripe.net/AS133', excerpt: 'AS133 prefix count observed.' },
+        { source: '[GDELT](https://stat.ripe.net/AS133)', excerpt: 'AS133 prefix count observed.' },
+      ]) {
+        const svcXp = new ClaimVerificationService(makeConfigService('test-key'), undefined, undefined, [r14CrossProviderAdapter]);
+        installMockLlm(svcXp, {
+          status: 'verified',
+          confidence: 0.9,
+          supporting: [{ ...crossCite, credibility: 'high' }],
+          contradicting: [],
+          reasoning: 'Case 27a cross-provider rejected.',
+          caveats: [],
+        });
+        const r = await svcXp.verifySingleClaim(makeClaim({ claim: `Case 27a ${crossCite.source}` }));
+        expect(r.status).toBe('unverified');
+        expect(r.droppedUngroundedCitations).toBe(1);
+      }
+
+      // Codex P1-2 & Claude P1-1: wrapped/formatted/balanced-paren/prefixed/scheme-less fabricated URLs rejected.
+      for (const fakeUrlSource of [
+        '**[GDELT](https://www.reuters.com/world/FAKE)**',
+        '[GDELT](https://www.reuters.com/world/fake_(story))',
+        'Source: https://www.reuters.com/world/FAKE',
+        '[1] https://www.reuters.com/world/FAKE',
+        '<https://www.reuters.com/world/FAKE>',
+        '(https://www.reuters.com/world/FAKE)',
+        '- https://www.reuters.com/world/FAKE',
+        'https://www.reuters.com/world/FAKE [1]',
+        'Reuters https://www.reuters.com/world/FAKE',
+        'reuters.com/world/FAKE',
+        'GDELT: reuters.com/world/FAKE',
+      ]) {
+        const svcFake = new ClaimVerificationService(makeConfigService('test-key'), undefined, undefined, [r14CrossProviderAdapter]);
+        installMockLlm(svcFake, {
+          status: 'verified',
+          confidence: 0.9,
+          supporting: [{ source: fakeUrlSource, excerpt: 'Reuters cable report text.', credibility: 'high' }],
+          contradicting: [],
+          reasoning: `Case 27b fake URL ${fakeUrlSource}`,
+          caveats: [],
+        });
+        const r = await svcFake.verifySingleClaim(makeClaim({ claim: `Case 27b ${fakeUrlSource}` }));
+        expect(r.status).toBe('unverified');
+        expect(r.droppedUngroundedCitations).toBe(1);
+      }
+
+      // Balanced-paren Wikipedia mismatch rejected.
+      const mercuryAdapter = {
+        name: 'Mercury Adapter',
+        sourceType: 'network' as const,
+        claimDomains: ['space'],
+        canVerify: () => true,
+        fetchEvidence: async () => [
+          {
+            source: 'Wikipedia: Mercury (planet)',
+            sourceType: 'network' as const,
+            credibilityScore: 0.9,
+            url: 'https://en.wikipedia.org/wiki/Mercury_(planet)',
+            data: {},
+            excerpt: 'Innermost solar system planet.',
+            relevance: 0.9,
+            freshness: 0.95,
+            stance: 'neutral' as const,
+            retrievedAt: '2026-12-28T05:00:00.000Z',
+          },
+        ],
+      };
+      const svcMerc = new ClaimVerificationService(makeConfigService('test-key'), undefined, undefined, [mercuryAdapter]);
+      installMockLlm(svcMerc, {
+        status: 'verified',
+        confidence: 0.9,
+        supporting: [{ source: '[Wikipedia](https://en.wikipedia.org/wiki/Venus_(planet))', excerpt: 'Innermost solar system planet.', credibility: 'high' }],
+        contradicting: [],
+        reasoning: 'Case 27b Venus vs Mercury',
+        caveats: [],
+      });
+      expect((await svcMerc.verifySingleClaim(makeClaim({ claim: 'Case 27b Venus' }))).status).toBe('unverified');
+
+      // Codex P1-3: prefixed IPv6 literals bound to owner and masked before IPv4 scan.
+      const ipv4AndAsnAdapter = {
+        name: 'IPv4/ASN Adapter',
+        sourceType: 'network' as const,
+        claimDomains: ['network'],
+        canVerify: () => true,
+        fetchEvidence: async () => [
+          {
+            source: 'RIPEstat: AS133',
+            sourceType: 'network' as const,
+            credibilityScore: 0.9,
+            data: {},
+            excerpt: 'AS133 observation.',
+            relevance: 0.9,
+            freshness: 0.95,
+            stance: 'neutral' as const,
+            retrievedAt: '2026-12-28T05:00:00.000Z',
+          },
+          {
+            source: 'RIPEstat: 8.8.8.8',
+            sourceType: 'network' as const,
+            credibilityScore: 0.9,
+            data: {},
+            excerpt: 'DNS resolver observation.',
+            relevance: 0.9,
+            freshness: 0.95,
+            stance: 'neutral' as const,
+            retrievedAt: '2026-12-28T05:00:00.000Z',
+          },
+        ],
+      };
+      for (const prefV6 of [
+        { source: 'RIPEstat: AS133 (IP:[2606:4700::1])', excerpt: 'AS133 observation.' },
+        { source: 'RIPEstat: IP:[::ffff:8.8.8.8]', excerpt: 'DNS resolver observation.' },
+      ]) {
+        const svcPv6 = new ClaimVerificationService(makeConfigService('test-key'), undefined, undefined, [ipv4AndAsnAdapter]);
+        installMockLlm(svcPv6, {
+          status: 'verified',
+          confidence: 0.9,
+          supporting: [{ ...prefV6, credibility: 'high' }],
+          contradicting: [],
+          reasoning: `Case 27c ${prefV6.source}`,
+          caveats: [],
+        });
+        const r = await svcPv6.verifySingleClaim(makeClaim({ claim: `Case 27c ${prefV6.source}` }));
+        expect(r.status).toBe('unverified');
+        expect(r.droppedUngroundedCitations).toBe(1);
+      }
+
+      // Codex P1-4 & Claude P2-4: provider-side, shortened, reversed, and fallback country conflicts rejected.
+      const irCountryAdapter = {
+        name: 'IR Country Adapter',
+        sourceType: 'network' as const,
+        claimDomains: ['routing'],
+        canVerify: () => true,
+        fetchEvidence: async () => [
+          {
+            source: 'RIPEstat Country Routing: IR',
+            sourceType: 'network' as const,
+            credibilityScore: 0.9,
+            data: {},
+            excerpt: 'Iran routing telemetry observed.',
+            relevance: 0.9,
+            freshness: 0.95,
+            stance: 'neutral' as const,
+            retrievedAt: '2026-12-28T05:00:00.000Z',
+          },
+        ],
+      };
+      for (const badCountry of [
+        'RIPEstat Country Routing (Iraq): IR',
+        'RIPEstat Country Routing (IQ): IR',
+        'RIPEstat - Iraq',
+        'RIPEstat Iraq',
+        'Iraq - RIPEstat',
+        'Outage report for Iraq',
+        'Source: https://stat.ripe.net/app/launchpad/IQ',
+      ]) {
+        const svcIc = new ClaimVerificationService(makeConfigService('test-key'), undefined, undefined, [irCountryAdapter]);
+        installMockLlm(svcIc, {
+          status: 'verified',
+          confidence: 0.9,
+          supporting: [{ source: badCountry, excerpt: 'Iran routing telemetry observed.', credibility: 'high' }],
+          contradicting: [],
+          reasoning: `Case 27d bad country ${badCountry}`,
+          caveats: [],
+        });
+        const r = await svcIc.verifySingleClaim(makeClaim({ claim: `Case 27d ${badCountry}` }));
+        expect(r.status).toBe('unverified');
+        expect(r.droppedUngroundedCitations).toBe(1);
+      }
+      for (const okCountry of [
+        'RIPEstat - Iran',
+        'Iran - RIPEstat',
+        'RIPEstat Country Routing (Iran): IR',
+      ]) {
+        const svcOkc = new ClaimVerificationService(makeConfigService('test-key'), undefined, undefined, [irCountryAdapter]);
+        installMockLlm(svcOkc, {
+          status: 'verified',
+          confidence: 0.9,
+          supporting: [{ source: okCountry, excerpt: 'Iran routing telemetry observed.', credibility: 'high' }],
+          contradicting: [],
+          reasoning: `Case 27d ok country ${okCountry}`,
+          caveats: [],
+        });
+        const r = await svcOkc.verifySingleClaim(makeClaim({ claim: `Case 27d ok ${okCountry}` }));
+        expect(r.status).toBe('verified');
+        expect(r.droppedUngroundedCitations).toBe(0);
+      }
+
+      // Claude P1-2: placeholder url treated as absent; scheme-less matching url accepted; bad schemes/paths rejected.
+      const teslaAdapter = {
+        name: 'Tesla Adapter',
+        sourceType: 'network' as const,
+        claimDomains: ['org'],
+        canVerify: () => true,
+        fetchEvidence: async () => [
+          {
+            source: 'Wikipedia: Tesla',
+            sourceType: 'network' as const,
+            credibilityScore: 0.9,
+            url: 'https://en.wikipedia.org/wiki/Tesla',
+            data: {},
+            excerpt: 'Tesla builds electric vehicles.',
+            relevance: 0.9,
+            freshness: 0.95,
+            stance: 'neutral' as const,
+            retrievedAt: '2026-12-28T05:00:00.000Z',
+          },
+        ],
+      };
+      for (const placeholder of ['N/A', 'null', 'None', 'unknown', 'Not available', 'en.wikipedia.org/wiki/Tesla']) {
+        for (const side of ['supporting', 'contradicting'] as const) {
+          const svcPh = new ClaimVerificationService(makeConfigService('test-key'), undefined, undefined, [teslaAdapter]);
+          const item = { source: 'Wikipedia: Tesla', url: placeholder, excerpt: 'Tesla builds electric vehicles.', credibility: 'high' as const };
+          installMockLlm(svcPh, {
+            status: side === 'supporting' ? 'verified' : 'false',
+            confidence: 0.9,
+            supporting: side === 'supporting' ? [item] : [],
+            contradicting: side === 'contradicting' ? [item] : [],
+            reasoning: `Case 27e placeholder ${placeholder} ${side}`,
+            caveats: [],
+          });
+          const r = await svcPh.verifySingleClaim(makeClaim({ claim: `Case 27e ${placeholder} ${side}` }));
+          expect(r.status).toBe(side === 'supporting' ? 'verified' : 'false');
+          expect(r.droppedUngroundedCitations).toBe(0);
+          const list = side === 'supporting' ? r.evidence.supporting : r.evidence.contradicting;
+          expect(list[0]?.url).toBe('https://en.wikipedia.org/wiki/Tesla');
+        }
+      }
+      for (const badUrl of ['javascript:alert(1)', 'ftp://example.com/a', 'https://[bad', 'en.wikipedia.org/wiki/FAKE']) {
+        const svcBadU = new ClaimVerificationService(makeConfigService('test-key'), undefined, undefined, [teslaAdapter]);
+        installMockLlm(svcBadU, {
+          status: 'verified',
+          confidence: 0.9,
+          supporting: [{ source: 'Wikipedia: Tesla', url: badUrl, excerpt: 'Tesla builds electric vehicles.', credibility: 'high' }],
+          contradicting: [],
+          reasoning: `Case 27e bad url ${badUrl}`,
+          caveats: [],
+        });
+        expect((await svcBadU.verifySingleClaim(makeClaim({ claim: `Case 27e bad ${badUrl}` }))).status).toBe('unverified');
+      }
+
+      // Claude P2-1 & Codex P2-8: URL equivalence and trailing-dot fallback.
+      for (const eqCase of [
+        { sentUrl: 'https://en.wikipedia.org/wiki/Washington%2C_D.C.', citedUrl: 'https://en.wikipedia.org/wiki/Washington,_D.C.', ok: true },
+        { sentUrl: 'https://stat.ripe.net/2606%3A4700%3A%3A1', citedUrl: 'https://stat.ripe.net/2606:4700::1', ok: true },
+        { sentUrl: 'https://reuters.com/real', citedUrl: 'http://reuters.com/real', ok: true },
+        { sentUrl: 'https://reuters.com/real', citedUrl: 'https://reuters.com/real#', ok: true },
+        { sentUrl: 'https://reuters.com/real', citedUrl: 'https://reuters.com/real.', ok: true },
+        { sentUrl: 'https://en.wikipedia.org/wiki/Apple_Inc.', citedUrl: 'https://en.wikipedia.org/wiki/Apple_Inc.', ok: true },
+        { sentUrl: 'https://reuters.com/real', citedUrl: 'https://reuters.com/fake.', ok: false },
+        { sentUrl: 'https://example.com/a%2Fb', citedUrl: 'https://example.com/a/b', ok: false },
+      ]) {
+        const eqAdapter = {
+          name: 'Eq URL Adapter',
+          sourceType: 'network' as const,
+          claimDomains: ['url'],
+          canVerify: () => true,
+          fetchEvidence: async () => [
+            {
+              source: 'Reference Doc',
+              sourceType: 'network' as const,
+              credibilityScore: 0.9,
+              url: eqCase.sentUrl,
+              data: {},
+              excerpt: 'Reference equivalence excerpt.',
+              relevance: 0.9,
+              freshness: 0.95,
+              stance: 'neutral' as const,
+              retrievedAt: '2026-12-28T05:00:00.000Z',
+            },
+          ],
+        };
+        const svcEq = new ClaimVerificationService(makeConfigService('test-key'), undefined, undefined, [eqAdapter]);
+        installMockLlm(svcEq, {
+          status: 'verified',
+          confidence: 0.9,
+          supporting: [{ source: eqCase.citedUrl, excerpt: 'Reference equivalence excerpt.', credibility: 'high' }],
+          contradicting: [],
+          reasoning: `Case 27f ${eqCase.citedUrl}`,
+          caveats: [],
+        });
+        const r = await svcEq.verifySingleClaim(makeClaim({ claim: `Case 27f ${eqCase.citedUrl}` }));
+        expect(r.status).toBe(eqCase.ok ? 'verified' : 'unverified');
+      }
+
+      // Codex P2-9: unrelated GitHub snippet does not break RIPEstat: AS133 (N/A) or News/Media; extractEntities filters non-repos.
+      const repoCoexistAdapter = {
+        name: 'Repo Coexist Adapter',
+        sourceType: 'network' as const,
+        claimDomains: ['network'],
+        canVerify: () => true,
+        fetchEvidence: async () => [
+          {
+            source: 'GitHub: acme/tool',
+            sourceType: 'network' as const,
+            credibilityScore: 0.8,
+            data: {},
+            excerpt: 'Repository activity log.',
+            relevance: 0.9,
+            freshness: 0.95,
+            stance: 'neutral' as const,
+            retrievedAt: '2026-12-28T05:00:00.000Z',
+          },
+          {
+            source: 'RIPEstat: AS133',
+            sourceType: 'network' as const,
+            credibilityScore: 0.9,
+            data: {},
+            excerpt: 'AS133 routing telemetry.',
+            relevance: 0.9,
+            freshness: 0.95,
+            stance: 'neutral' as const,
+            retrievedAt: '2026-12-28T05:00:00.000Z',
+          },
+          {
+            source: 'Local Wire',
+            sourceType: 'network' as const,
+            credibilityScore: 0.8,
+            data: {},
+            excerpt: 'Regional bulletin reported.',
+            relevance: 0.9,
+            freshness: 0.95,
+            stance: 'neutral' as const,
+            retrievedAt: '2026-12-28T05:00:00.000Z',
+          },
+        ],
+      };
+      for (const coCase of [
+        { source: 'RIPEstat: AS133 (N/A)', excerpt: 'AS133 routing telemetry.' },
+        { source: 'News/Media', excerpt: 'Regional bulletin reported.' },
+      ]) {
+        const svcRc = new ClaimVerificationService(makeConfigService('test-key'), undefined, undefined, [repoCoexistAdapter]);
+        installMockLlm(svcRc, {
+          status: 'verified',
+          confidence: 0.9,
+          supporting: [{ ...coCase, credibility: 'high' }],
+          contradicting: [],
+          reasoning: `Case 27g ${coCase.source}`,
+          caveats: [],
+        });
+        expect((await svcRc.verifySingleClaim(makeClaim({ claim: `Case 27g ${coCase.source}` }))).status).toBe('verified');
+      }
+      const extractEntitiesFn = (
+        new ClaimVerificationService(makeConfigService('test-key'), undefined, undefined, []) as unknown as {
+          extractEntities: (c: string) => Array<{ type: string; value: string }>;
+        }
+      ).extractEntities.bind(new ClaimVerificationService(makeConfigService('test-key'), undefined, undefined, []));
+      expect(
+        extractEntitiesFn('News/Media N/A 8.8.8.8/32 https://example.org/AS133 project-89/veritas')
+          .filter((e) => e.type === 'repo')
+          .map((e) => e.value),
+      ).toEqual(['project-89/veritas']);
+
+      // Claude P2-6 isolated mutant killers: fallback citationUrl binding, explicit/anySnippetHasUrl, host-label check.
+      const svcFallbackUrl = new ClaimVerificationService(makeConfigService('test-key'), undefined, undefined, [teslaAdapter]);
+      installMockLlm(svcFallbackUrl, {
+        status: 'verified',
+        confidence: 0.9,
+        supporting: [{ source: 'Some paraphrase', url: 'https://evil.example/x', excerpt: 'Tesla builds electric vehicles.', credibility: 'high' }],
+        contradicting: [],
+        reasoning: 'Case 27h fallback url binding',
+        caveats: [],
+      });
+      expect((await svcFallbackUrl.verifySingleClaim(makeClaim({ claim: 'Case 27h fallback url' }))).status).toBe('unverified');
+
+      const urlLessRipeAdapter = {
+        name: 'URL-less RIPE Adapter',
+        sourceType: 'network' as const,
+        claimDomains: ['asn'],
+        canVerify: () => true,
+        fetchEvidence: async () => [
+          {
+            source: 'RIPEstat: AS13335',
+            sourceType: 'network' as const,
+            credibilityScore: 0.9,
+            data: {},
+            excerpt: 'AS13335 routing report.',
+            relevance: 0.9,
+            freshness: 0.95,
+            stance: 'neutral' as const,
+            retrievedAt: '2026-12-28T05:00:00.000Z',
+          },
+        ],
+      };
+      const svcExplicitUrlLess = new ClaimVerificationService(makeConfigService('test-key'), undefined, undefined, [urlLessRipeAdapter]);
+      installMockLlm(svcExplicitUrlLess, {
+        status: 'verified',
+        confidence: 0.9,
+        supporting: [{ source: 'RIPEstat: AS13335', url: 'https://stat.ripe.net/AS13335', excerpt: 'AS13335 routing report.', credibility: 'high' }],
+        contradicting: [],
+        reasoning: 'Case 27h explicit url on url-less',
+        caveats: [],
+      });
+      expect((await svcExplicitUrlLess.verifySingleClaim(makeClaim({ claim: 'Case 27h explicit url-less' }))).status).toBe('unverified');
+
+      const mixedUrlAdapter = {
+        name: 'Mixed URL Adapter',
+        sourceType: 'network' as const,
+        claimDomains: ['asn'],
+        canVerify: () => true,
+        fetchEvidence: async () => [
+          {
+            source: 'RIPEstat: AS13335',
+            sourceType: 'network' as const,
+            credibilityScore: 0.9,
+            data: {},
+            excerpt: 'AS13335 routing report.',
+            relevance: 0.9,
+            freshness: 0.95,
+            stance: 'neutral' as const,
+            retrievedAt: '2026-12-28T05:00:00.000Z',
+          },
+          {
+            source: 'GDELT: reuters.com',
+            sourceType: 'network' as const,
+            credibilityScore: 0.85,
+            url: 'https://www.reuters.com/world/a',
+            data: {},
+            excerpt: 'Unrelated cable story.',
+            relevance: 0.8,
+            freshness: 0.9,
+            stance: 'neutral' as const,
+            retrievedAt: '2026-12-28T05:00:00.000Z',
+          },
+        ],
+      };
+      const svcAnyUrl = new ClaimVerificationService(makeConfigService('test-key'), undefined, undefined, [mixedUrlAdapter]);
+      installMockLlm(svcAnyUrl, {
+        status: 'verified',
+        confidence: 0.9,
+        supporting: [{ source: '[RIPEstat: AS13335](https://stat.ripe.net/AS13335)', excerpt: 'AS13335 routing report.', credibility: 'high' }],
+        contradicting: [],
+        reasoning: 'Case 27h anySnippetHasUrl',
+        caveats: [],
+      });
+      expect((await svcAnyUrl.verifySingleClaim(makeClaim({ claim: 'Case 27h anySnippetHasUrl' }))).status).toBe('unverified');
+
+      const svcHostBad = new ClaimVerificationService(makeConfigService('test-key'), undefined, undefined, [urlLessRipeAdapter]);
+      installMockLlm(svcHostBad, {
+        status: 'verified',
+        confidence: 0.9,
+        supporting: [{ source: '[RIPEstat: AS13335](https://evil.example/AS13335)', excerpt: 'AS13335 routing report.', credibility: 'high' }],
+        contradicting: [],
+        reasoning: 'Case 27h host mismatch url-less',
+        caveats: [],
+      });
+      expect((await svcHostBad.verifySingleClaim(makeClaim({ claim: 'Case 27h host bad' }))).status).toBe('unverified');
+
+      const svcHostOk = new ClaimVerificationService(makeConfigService('test-key'), undefined, undefined, [urlLessRipeAdapter]);
+      installMockLlm(svcHostOk, {
+        status: 'verified',
+        confidence: 0.9,
+        supporting: [{ source: '[RIPEstat: AS13335](https://stat.ripe.net/AS13335)', excerpt: 'AS13335 routing report.', credibility: 'high' }],
+        contradicting: [],
+        reasoning: 'Case 27h host match url-less',
+        caveats: [],
+      });
+      expect((await svcHostOk.verifySingleClaim(makeClaim({ claim: 'Case 27h host ok' }))).status).toBe('verified');
     });
   });
 });

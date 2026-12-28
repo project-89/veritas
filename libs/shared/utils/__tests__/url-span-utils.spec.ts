@@ -1,5 +1,6 @@
 import {
   CANONICAL_ISO_COUNTRY_NAMES,
+  extractMentionedCountryIso2,
   resolveCountryIso2,
   safeDecodePercent,
   scanUrlSpans,
@@ -29,6 +30,27 @@ describe('url-span-utils and country-codes', () => {
           'https://example.com%2Fpath'.slice(s.start, s.end),
         ),
       ).toEqual(['https://example.com']);
+      // RFC 3986 userinfo '!', Unicode/symbol IDN labels, full-width/CJK path breaks, and balanced []/{}.
+      expect(
+        scanUrlSpans('https://a!b@example.com/Iran/$IT').map((s) =>
+          'https://a!b@example.com/Iran/$IT'.slice(s.start, s.end),
+        ),
+      ).toEqual(['https://a!b@example.com/Iran/$IT']);
+      expect(
+        scanUrlSpans('https://\u2603.net/$IT').map((s) =>
+          'https://\u2603.net/$IT'.slice(s.start, s.end),
+        ),
+      ).toEqual(['https://\u2603.net/$IT']);
+      for (const sep of ['\uFF1B', '\uFF01', '\uFF1F', '\u3011', '\u300B', '\u300F', '\u3001']) {
+        const text = `https://example.com/a${sep}https://site.net/path`;
+        expect(scanUrlSpans(text).map((s) => text.slice(s.start, s.end))).toEqual([
+          'https://example.com/a',
+          'https://site.net/path',
+        ]);
+      }
+      expect(stripUrlSpans('https://example.com/api?filter[a]=1&q={id}')).toBe(' ');
+      expect(stripUrlSpans('[https://example.com/a]')).toBe('[ ]');
+      expect(stripUrlSpans('{https://example.com/a}')).toBe('{ }');
     });
   });
 
@@ -67,6 +89,31 @@ describe('url-span-utils and country-codes', () => {
       expect(resolveCountryIso2('IQ', { allowTwoLetterCode: true })).toBe('iq');
       expect(resolveCountryIso2('Republic of Congo')).toBeNull();
       expect(resolveCountryIso2('Republic of Korea')).toBe('kr');
+      expect(resolveCountryIso2('The Netherlands')).toBe('nl');
+      expect(resolveCountryIso2('The Gambia')).toBe('gm');
+      expect(resolveCountryIso2('The Bahamas')).toBe('bs');
+      expect(resolveCountryIso2("People's Republic of China")).toBe('cn');
+      expect(resolveCountryIso2('Britain')).toBe('gb');
+      expect(resolveCountryIso2('America')).toBe('us');
+      expect(resolveCountryIso2('Macau')).toBe('mo');
+      expect(resolveCountryIso2('Swaziland')).toBe('sz');
+      expect(resolveCountryIso2('Cabo Verde')).toBe('cv');
+      expect(resolveCountryIso2('Holy See')).toBe('va');
+      expect(resolveCountryIso2('Korea, Republic of')).toBe('kr');
+      expect(resolveCountryIso2('St. Lucia')).toBe('lc');
+      expect(resolveCountryIso2('St Kitts and Nevis')).toBe('kn');
+      expect(resolveCountryIso2('State of Georgia')).toBeNull();
+      expect(resolveCountryIso2('The State of Georgia')).toBeNull();
+      expect(resolveCountryIso2('Republic of Georgia')).toBe('ge');
+
+      expect(extractMentionedCountryIso2('Republic of China')).toEqual(['tw']);
+      expect(extractMentionedCountryIso2("People's Republic of China")).toEqual(['cn']);
+      expect(extractMentionedCountryIso2('Congo-Kinshasa')).toEqual(['cd']);
+      expect(extractMentionedCountryIso2('Bosnia & Herzegovina')).toEqual(['ba']);
+      expect(extractMentionedCountryIso2('St. Lucia')).toEqual(['lc']);
+      expect(extractMentionedCountryIso2('Trinidad & Tobago')).toEqual(['tt']);
+      expect(extractMentionedCountryIso2('State of Georgia')).toEqual([]);
+      expect(extractMentionedCountryIso2('South America')).toEqual([]);
     });
   });
 });
