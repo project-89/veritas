@@ -121,21 +121,21 @@ export function mapCloudflareOutages(
       asn: string;
       name?: string;
       centroid: { code: string; name: string; lat: number; lng: number } | null;
+      hasExplicitLocation: boolean;
     };
     const explicitByKey = new Map<string, ParsedAsnEntry>();
     const fallbackNameByAsn = new Map<string, string>();
     const asnsWithExplicitLoc = new Set<string>();
-    const asnsInDetailsOrder: string[] = [];
     const asnsInDetails = new Set<string>();
+    const unlocatedSlotAsns = new Set<string>();
+    const orderedSlots: Array<{ kind: 'explicit'; key: string } | { kind: 'unlocated'; asn: string }> =
+      [];
     if (Array.isArray(item.asnsDetails)) {
       for (const detail of item.asnsDetails) {
         if (!detail || typeof detail !== 'object') continue;
         const normalized = normalizeAsn(detail.asn);
         if (!normalized) continue;
-        if (!asnsInDetails.has(normalized)) {
-          asnsInDetails.add(normalized);
-          asnsInDetailsOrder.push(normalized);
-        }
+        asnsInDetails.add(normalized);
         const name =
           typeof detail.name === 'string' && detail.name.trim() ? detail.name.trim() : undefined;
         if (name && !fallbackNameByAsn.has(normalized)) {
@@ -151,22 +151,39 @@ export function mapCloudflareOutages(
           if (existing) {
             if (!existing.name && name) existing.name = name;
           } else {
-            explicitByKey.set(key, { asn: normalized, name, centroid: explicitCentroid });
+            explicitByKey.set(key, {
+              asn: normalized,
+              name,
+              centroid: explicitCentroid,
+              hasExplicitLocation: true,
+            });
+            orderedSlots.push({ kind: 'explicit', key });
           }
+        } else if (!unlocatedSlotAsns.has(normalized)) {
+          unlocatedSlotAsns.add(normalized);
+          orderedSlots.push({ kind: 'unlocated', asn: normalized });
         }
       }
     }
     const parsedAsns: ParsedAsnEntry[] = [];
-    for (const entry of explicitByKey.values()) {
-      parsedAsns.push({
-        ...entry,
-        name: entry.name ?? fallbackNameByAsn.get(entry.asn),
-      });
-    }
-    for (const asn of asnsInDetailsOrder) {
-      if (asnsWithExplicitLoc.has(asn)) continue;
-      const inferredCentroid = resolveCountryCentroid(WELL_KNOWN_ASN_COUNTRIES[asn]);
-      parsedAsns.push({ asn, name: fallbackNameByAsn.get(asn), centroid: inferredCentroid });
+    for (const slot of orderedSlots) {
+      if (slot.kind === 'explicit') {
+        const entry = explicitByKey.get(slot.key);
+        if (entry) {
+          parsedAsns.push({
+            ...entry,
+            name: entry.name ?? fallbackNameByAsn.get(entry.asn),
+          });
+        }
+      } else if (!asnsWithExplicitLoc.has(slot.asn)) {
+        const inferredCentroid = resolveCountryCentroid(WELL_KNOWN_ASN_COUNTRIES[slot.asn]);
+        parsedAsns.push({
+          asn: slot.asn,
+          name: fallbackNameByAsn.get(slot.asn),
+          centroid: inferredCentroid,
+          hasExplicitLocation: false,
+        });
+      }
     }
     if (Array.isArray(item.asns)) {
       const seenBareAsns = new Set<string>();
@@ -175,7 +192,7 @@ export function mapCloudflareOutages(
         if (!normalized || asnsInDetails.has(normalized) || seenBareAsns.has(normalized)) continue;
         seenBareAsns.add(normalized);
         const locCentroid = resolveCountryCentroid(WELL_KNOWN_ASN_COUNTRIES[normalized]);
-        parsedAsns.push({ asn: normalized, centroid: locCentroid });
+        parsedAsns.push({ asn: normalized, centroid: locCentroid, hasExplicitLocation: false });
       }
     }
 
@@ -227,7 +244,10 @@ export function mapCloudflareOutages(
 
     for (const centroid of targets.values()) {
       const matchedAsn = parsedAsns.find((entry) => entry.centroid?.code === centroid.code);
-      const selectedAsn = matchedAsn ?? (multiCountry ? undefined : parsedAsns[0]);
+      const fallbackAsn = !multiCountry
+        ? parsedAsns.find((entry) => !entry.hasExplicitLocation)
+        : undefined;
+      const selectedAsn = matchedAsn ?? fallbackAsn;
       const countryAsn = selectedAsn?.asn;
       const countryAsnName = selectedAsn?.name;
       const baseId = rawId || `${centroid.code}-${countryAsn ?? 'region'}-${observedAt}`;

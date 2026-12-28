@@ -7950,6 +7950,153 @@ describe('ClaimVerificationService', () => {
         });
         expect((await svc.verifySingleClaim(makeClaim({ claim: `Case 48b accept headline #${idx}` }))).status).toBe('verified');
       }
+
+      // Case 49 (R36 — prefixed negative currency after `<`, shared Unicode relational/membership/±/~ operators,
+      // strict provider/header precedence over count nouns, fail-closed all-caps ASNs, and holder-list cases).
+      for (const [idx, [snippet, cited]] of ([
+        ['Change <\u2212US$5 million', 'US$5 million'],
+        ['Change <-US$5 million', 'US$5 million'],
+        ['Latency \u2a7b 5 ms', 'Latency \u2a7c 5 ms'],
+        ['Latency \u2a7b 5 ms', 'Latency'],
+        ['Origin AS \u2208 allowed', 'Origin AS \u2209 allowed'],
+        ['Origin AS \u2208 allowed', 'Origin AS'],
+        ['Latency \u22dc 5 ms', 'Latency \u22dd 5 ms'],
+        ['Latency \u22dc 5 ms', 'Latency 5 ms'],
+        ['Latency \u22dc 5 ms', 'Latency'],
+        ['Latency \u2aaf 5 ms', 'Latency \u2ab0 5 ms'],
+        ['Latency \u2a75 5 ms', 'Latency 5 ms'],
+        ['Loss \u00b15%', 'Loss 5%'],
+        ['Loss \u00b15%', 'Loss'],
+        ['Latency \u223c5 ms', 'Latency 5 ms'],
+        ['Latency \u223c5 ms', 'Latency \u2241 5 ms'],
+      ] as const).entries()) {
+        const svc = new ClaimVerificationService(makeConfigService('test-key'), undefined, undefined, [
+          makeSingleAdapter('Observer', snippet),
+        ]);
+        const cap: { calls?: number } = {};
+        installMockLlm(
+          svc,
+          {
+            status: 'verified',
+            confidence: 0.9,
+            supporting: [{ source: 'Observer', excerpt: cited, credibility: 'high' }],
+            contradicting: [],
+            reasoning: `Case 49a reject #${idx}`,
+            caveats: [],
+          },
+          cap,
+        );
+        expect((await svc.verifySingleClaim(makeClaim({ claim: `Case 49a reject #${idx}` }))).status).toBe('unverified');
+        expect(cap.calls).toBe(1);
+      }
+
+      for (const [idx, [snippet, cited]] of ([
+        ['Change <\u2212US$5 million', '-US$5 million'],
+        ['Change <\u2212US$5 million', 'Change < -US$5 million'],
+        ['Change <-US$5 million', '-US$5 million'],
+        ['Change <-US$5 million', 'Change < -US$5 million'],
+        ['Latency \u2a7b 5 ms', 'Latency \u2a7b 5 ms'],
+        ['Origin AS \u2208 allowed', 'Origin AS \u2208 allowed'],
+        ['Latency \u22dc 5 ms', 'Latency \u22dc 5 ms'],
+        ['Latency \u2aaf 5 ms', 'Latency \u2aaf 5 ms'],
+        ['Latency \u2a75 5 ms', 'Latency \u2a75 5 ms'],
+        ['Loss \u00b15%', 'Loss \u00b15%'],
+        ['Loss \u00b15%', 'Loss \u00b1 5%'],
+        ['Latency \u223c5 ms', 'Latency ~5 ms'],
+      ] as const).entries()) {
+        const svc = new ClaimVerificationService(makeConfigService('test-key'), undefined, undefined, [
+          makeSingleAdapter('Observer', snippet),
+        ]);
+        installMockLlm(svc, {
+          status: 'verified',
+          confidence: 0.9,
+          supporting: [{ source: 'Observer', excerpt: cited, credibility: 'high' }],
+          contradicting: [],
+          reasoning: `Case 49a accept #${idx}`,
+          caveats: [],
+        });
+        expect((await svc.verifySingleClaim(makeClaim({ claim: `Case 49a accept #${idx}` }))).status).toBe('verified');
+      }
+
+      const r36AsnRejects: Array<{ source: string; url?: string }> = [
+        { source: 'RIPEstat: AS13335 cloudflare, as 15169 google' },
+        { source: 'ripestat: as13335 cloudflare; as 15169 routes' },
+        { source: 'RIPEstat: AS13335 traffic, as 15169 google' },
+        { source: 'RIPEstat: AS13335', url: '[RIPESTAT: AS13335 CLOUDFLARE EDGE | AS 15169 GOOGLE](https://stat.ripe.net/AS13335)' },
+      ];
+      for (const label of [
+        'RIPESTAT: AS 15169 USERS BY COUNTRY',
+        'ripestat: as 15169 users by country',
+        'RIPESTAT: AS 15169 SUBSCRIBERS',
+        'RIPESTAT: AS 15169 PORTS',
+        'RIPESTAT: AS 15169 USERS',
+        'RIPESTAT: AS 15169 PORT STATUS',
+        'RIPESTAT: AS 15169 SITES',
+        'RIPESTAT: AS 15169 REGION OUTAGE',
+        'RIPESTAT: AS 15169 USERS OFFLINE',
+        'GOOGLE AS 15169 DOWN',
+        'GOOGLE AS 15169 OFFLINE',
+        'GOOGLE AS 15169 ANNOUNCED',
+        'GOOGLE AS 15169 VISIBLE PREFIXES',
+        'ROUTE LEAK FROM AS 15169 HITS EUROPE',
+        'HIJACK OF AS 15169 CONFIRMED',
+        'OUTAGE HITS AS 15169 GOOGLE',
+        'OUTAGE AT AS 15169 CONTINUES',
+      ]) {
+        r36AsnRejects.push(
+          { source: 'RIPEstat: AS13335', url: `[${label}](https://stat.ripe.net/AS13335)` },
+          { source: `RIPESTAT: AS13335; ${label}` },
+        );
+      }
+      for (const [idx, citation] of r36AsnRejects.entries()) {
+        const svc = new ClaimVerificationService(makeConfigService('test-key'), undefined, undefined, [
+          makeSingleAdapter('RIPEstat: AS13335', '300 visible originating prefixes in RIPE RIS', 'https://stat.ripe.net/AS13335'),
+        ]);
+        const cap: { calls?: number } = {};
+        installMockLlm(
+          svc,
+          {
+            status: 'verified',
+            confidence: 0.9,
+            supporting: [
+              {
+                source: citation.source,
+                ...(citation.url ? { url: citation.url } : {}),
+                excerpt: '300 visible originating prefixes in RIPE RIS',
+                credibility: 'high',
+              },
+            ],
+            contradicting: [],
+            reasoning: `Case 49b reject ASN #${idx}`,
+            caveats: [],
+          },
+          cap,
+        );
+        expect((await svc.verifySingleClaim(makeClaim({ claim: `Case 49b reject ASN #${idx}` }))).status).toBe('unverified');
+        expect(cap.calls).toBe(1);
+      }
+
+      {
+        const svc = new ClaimVerificationService(makeConfigService('test-key'), undefined, undefined, [
+          makeSingleAdapter('GDELT: reuters.com', 'Global outage coverage report.', 'https://reuters.com/a'),
+        ]);
+        installMockLlm(svc, {
+          status: 'verified',
+          confidence: 0.9,
+          supporting: [
+            {
+              source: 'GDELT: reuters.com',
+              url: '[INTERNET OUTAGE: AS 40 COUNTRIES GO DARK](https://reuters.com/a)',
+              excerpt: 'Global outage coverage report.',
+              credibility: 'high',
+            },
+          ],
+          contradicting: [],
+          reasoning: 'Case 49b accept generic colon headline',
+          caveats: [],
+        });
+        expect((await svc.verifySingleClaim(makeClaim({ claim: 'Case 49b accept generic colon headline' }))).status).toBe('verified');
+      }
     });
   });
 });

@@ -2313,6 +2313,45 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         expect(de.metadata['asn']).toBe('13335');
         expect(de.metadata['place']).toContain('CF (AS13335');
       }
+
+      // Round 36: preserve original asnsDetails order and never fall back to a foreign explicit-location ASN (Claude P2-2).
+      const singleCountryOrder = mapCloudflareOutages(
+        [
+          {
+            id: 'ir-local-first',
+            startDate: '2026-01-01T00:00:00Z',
+            locations: ['IR'],
+            asnsDetails: [
+              { asn: 64512, name: 'Local ISP' },
+              { asn: 3320, name: 'DTAG', location: { code: 'DE' } },
+            ],
+          },
+          {
+            id: 'ir-foreign-first',
+            startDate: '2026-01-01T00:00:00Z',
+            locations: ['IR'],
+            asnsDetails: [
+              { asn: 3320, name: 'DTAG', location: { code: 'DE' } },
+              { asn: 64512, name: 'Local ISP' },
+            ],
+          },
+          {
+            id: 'ir-only-foreign',
+            startDate: '2026-01-01T00:00:00Z',
+            locations: ['IR'],
+            asnsDetails: [{ asn: 3320, name: 'DTAG', location: { code: 'DE' } }],
+          },
+        ],
+        '2026-01-01T00:10:00.000Z',
+      );
+      for (const id of ['cf-outage-ir-local-first', 'cf-outage-ir-foreign-first']) {
+        const s = singleCountryOrder.find((x) => x.id === id)!;
+        expect(s.metadata['asn']).toBe('64512');
+        expect(s.metadata['place']).toBe('Local ISP (AS64512, Iran)');
+      }
+      const onlyForeign = singleCountryOrder.find((x) => x.id === 'cf-outage-ir-only-foreign')!;
+      expect(onlyForeign.metadata['asn']).toBeUndefined();
+      expect(onlyForeign.metadata['place']).toBe('Iran');
     });
 
     it('sends bearer auth and redacts token in Logger warnings', async () => {
@@ -5679,6 +5718,23 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         expect(inf.baselineV4Prefixes).toBe(exp.baselineV4Prefixes);
         expect(inf.prefixDropPct).toBe(exp.prefixDropPct);
         expect(inf.isAnomaly).toBe(exp.isAnomaly);
+        expect(inf.baselineV4Prefixes).toBe(pts.baselineV4Prefixes);
+        expect(inf.prefixDropPct).toBe(pts.prefixDropPct);
+        expect(inf.isAnomaly).toBe(pts.isAnomaly);
+      }
+
+      // Round 36: repeated consistent 5m/10m sampling gaps landing on a coarse grid still preserve cadence (Codex P1-1).
+      for (const [rows, stepM, res] of [
+        [[[0, 55, 1000], [60, 115, 900], [120, 235, 100], [295, 295, 100]], 5, '5m'],
+        [[[0, 50, 1000], [60, 110, 900], [120, 230, 100], [290, 290, 100]], 10, '10m'],
+      ] as const) {
+        const inf = analyzeCountryRoutingHealth('IR', spanSeries(rows), {})!;
+        const exp = analyzeCountryRoutingHealth('IR', spanSeries(rows), { resolution: res })!;
+        const pts = analyzeCountryRoutingHealth('IR', expandRange(rows, stepM), {})!;
+        expect(inf.baselineV4Prefixes).toBe(500);
+        expect(inf.prefixDropPct).toBe(80);
+        expect(inf.isAnomaly).toBe(true);
+        expect(inf).toEqual(exp);
         expect(inf.baselineV4Prefixes).toBe(pts.baselineV4Prefixes);
         expect(inf.prefixDropPct).toBe(pts.prefixDropPct);
         expect(inf.isAnomaly).toBe(pts.isAnomaly);

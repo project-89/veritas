@@ -469,6 +469,15 @@ export function analyzeCountryRoutingHealth(
           }
           return tinyGapInfos.every((t) => t.prevDur >= 30 * 60_000 && t.currDur >= 30 * 60_000);
         }
+        const sameExactSmallCount = smallGapInfos.filter((s) => s.gap === info.gap).length;
+        if (
+          sameExactSmallCount >= 2 &&
+          info.gap % (5 * 60_000) === 0 &&
+          rawDurs.every((d) => d % info.gap === 0) &&
+          coarseGaps.every((g) => g % info.gap === 0)
+        ) {
+          return false;
+        }
         if (coarseGaps.length > 0 && rawDurs.some((d) => d >= 15 * 60_000)) {
           if (landsOnCoarseGrid(info)) return true;
           const sameNonGridSmallCount = nonGridSmallInfos.filter(
