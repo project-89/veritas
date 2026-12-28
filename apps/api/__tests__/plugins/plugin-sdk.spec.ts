@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import util from 'node:util';
 import { Logger } from '@nestjs/common';
 import type { ModuleRef } from '@nestjs/core';
 import { Test } from '@nestjs/testing';
@@ -457,6 +458,19 @@ describe('VF-03 generalized plugin SDK', () => {
           writePluginFixture(packagesDir, 'bad-pkg', "@veritas/pkg'; console.log(1)//", {
             id: 'veritas.plugin.bad-pkg',
             manifest: { entry: 'src/manifest.ts', symbol: 'm' },
+          }),
+      },
+      {
+        name: 'explicitly empty backend symbol',
+        pattern: /Invalid export symbol ""/,
+        setup: (packagesDir) =>
+          writePluginFixture(packagesDir, 'empty-backend-sym', '@veritas/plugin-empty-sym', {
+            id: 'veritas.plugin.empty-sym',
+            manifest: { entry: 'src/manifest.ts', symbol: 'm' },
+            backend: {
+              entry: 'src/backend/index.ts',
+              capabilityProviderSymbol: '',
+            },
           }),
       },
     ];
@@ -2835,8 +2849,8 @@ describe('VF-03 generalized plugin SDK', () => {
       .map((d) => ts.flattenDiagnosticMessageText(d.messageText, ' '))
       .join('\n');
     expect(invalidDiags.length).toBeGreaterThanOrEqual(7);
-    expect(combinedMessages).toContain('Type<unknown>');
-    expect(combinedMessages).toContain('Provider');
+    expect(combinedMessages).toContain('readonly Type<unknown>[]');
+    expect(combinedMessages).toContain('readonly Provider[]');
     expect(combinedMessages).toContain('PluginSignalAdapterRegistration');
     expect(combinedMessages).toContain('EvidenceAdapter');
     expect(combinedMessages).toContain('VeritasPluginConnectorDescriptor');
@@ -3312,5 +3326,139 @@ describe('VF-03 generalized plugin SDK', () => {
       expect.stringContaining('failed during inspection'),
     );
     warnSpy.mockRestore();
+  });
+
+  it('isolates non-integer symbol array lengths and throwing util.inspect.custom errors in controller and generated backend module', async () => {
+    const symbolLengthArray = new Proxy([] as VeritasPluginCapabilityEntry[], {
+      get(target, prop, receiver) {
+        if (prop === 'length') return Symbol('bad-len');
+        return Reflect.get(target, prop, receiver);
+      },
+    });
+
+    const warnSpy = jest.spyOn(Logger.prototype, 'warn').mockImplementation(() => undefined);
+    const consoleWarnSpy = jest.spyOn(console, 'warn').mockImplementation(() => undefined);
+
+    const { ingestion, webSearch } = makeMockServices();
+    const ctrl = new CapabilitiesController(ingestion, webSearch, [
+      {
+        pluginId: 'veritas.plugin.sym-len-cap',
+        getCapabilities: () => symbolLengthArray,
+      },
+      {
+        pluginId: 'veritas.plugin.healthy-after-sym-len',
+        getCapabilities: () => ({
+          pluginId: 'veritas.plugin.healthy-after-sym-len',
+          key: 'healthy-after-sym-len-cap',
+          available: true,
+          status: 'live',
+        }),
+      },
+    ]);
+
+    const caps = await ctrl.getCapabilities();
+    expect(caps.plugins['veritas.plugin.sym-len-cap']).toMatchObject({
+      pluginId: 'veritas.plugin.sym-len-cap',
+      available: false,
+      status: 'unavailable',
+      detail: 'Capability payload not JSON-serializable',
+    });
+    expect(caps.plugins['healthy-after-sym-len-cap']).toMatchObject({
+      pluginId: 'veritas.plugin.healthy-after-sym-len',
+      available: true,
+      status: 'live',
+    });
+    expect(warnSpy).toHaveBeenCalledWith(expect.stringContaining('invalid length'));
+
+    const { tmp, packagesDir } = makeTempPluginWorkspace();
+    writePluginFixture(packagesDir, 'bad-inspect', '@veritas/plugin-bad-inspect', {
+      id: 'veritas.plugin.bad-inspect',
+      manifest: { entry: 'src/manifest.ts', symbol: 'badInspectManifest' },
+      backend: {
+        entry: 'src/backend/index.ts',
+        connectorsSymbol: 'BAD_INSPECT_CONNECTORS',
+        capabilityProviderSymbol: 'SYM_LEN_CAPS',
+      },
+    });
+    writePluginFixture(packagesDir, 'good-peer', '@veritas/plugin-good-peer', {
+      id: 'veritas.plugin.good-peer',
+      manifest: { entry: 'src/manifest.ts', symbol: 'goodPeerManifest' },
+      backend: {
+        entry: 'src/backend/index.ts',
+        connectorsSymbol: 'GOOD_PEER_CONNECTORS',
+      },
+    });
+
+    const apiOutput = path.join(tmp, 'generated-api.ts');
+    registry.generatePluginRegistries({
+      pluginRoots: [packagesDir],
+      sharedOutput: path.join(tmp, 'shared.ts'),
+      clientOutput: path.join(tmp, 'client.ts'),
+      apiOutput,
+    });
+    const tsSource = fs.readFileSync(apiOutput, 'utf8');
+    const jsOutput = ts.transpileModule(tsSource, {
+      compilerOptions: {
+        module: ts.ModuleKind.CommonJS,
+        target: ts.ScriptTarget.ES2022,
+      },
+    }).outputText;
+
+    const throwingInspectErr = {
+      [util.inspect.custom]() {
+        throw new Error('inspect boom');
+      },
+      toString() {
+        return 'custom-err-text';
+      },
+    };
+    const badConnectors: unknown[] = [];
+    badConnectors.length = 1;
+    Object.defineProperty(badConnectors, 0, {
+      enumerable: true,
+      get() {
+        throw throwingInspectErr;
+      },
+    });
+
+    const mod = {
+      exports: {} as {
+        GENERATED_PLUGIN_CONNECTORS: Array<{ platform: string }>;
+        GENERATED_PLUGIN_CAPABILITY_PROVIDERS: VeritasPluginCapabilityProvider[];
+      },
+    };
+    const fn = new Function('require', 'module', 'exports', jsOutput);
+    expect(() =>
+      fn(
+        (spec: string) => {
+          if (spec === '@veritas/plugin-bad-inspect/backend') {
+            return {
+              BAD_INSPECT_CONNECTORS: badConnectors,
+              SYM_LEN_CAPS: symbolLengthArray,
+            };
+          }
+          if (spec === '@veritas/plugin-good-peer/backend') {
+            return {
+              GOOD_PEER_CONNECTORS: [{ platform: 'rss', available: () => true }],
+            };
+          }
+          throw new Error(`Unexpected require: ${spec}`);
+        },
+        mod,
+        mod.exports,
+      ),
+    ).not.toThrow();
+
+    expect(mod.exports.GENERATED_PLUGIN_CONNECTORS).toHaveLength(1);
+    expect(mod.exports.GENERATED_PLUGIN_CONNECTORS[0]?.platform).toBe('rss');
+    expect(mod.exports.GENERATED_PLUGIN_CAPABILITY_PROVIDERS).toHaveLength(1);
+    expect(mod.exports.GENERATED_PLUGIN_CAPABILITY_PROVIDERS[0]?.pluginId).toBe(
+      'veritas.plugin.bad-inspect',
+    );
+    expect(consoleWarnSpy).toHaveBeenCalledWith(expect.stringContaining('custom-err-text'));
+    expect(consoleWarnSpy).toHaveBeenCalledWith(expect.stringContaining('invalid capabilityProviders.length'));
+
+    warnSpy.mockRestore();
+    consoleWarnSpy.mockRestore();
   });
 });

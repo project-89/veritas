@@ -281,7 +281,19 @@ export class CapabilitiesController {
         const rawEntries = result.raw as VeritasPluginCapabilityEntry[];
         let rawLength: number;
         try {
-          rawLength = rawEntries.length;
+          const candidateLength: unknown = rawEntries.length;
+          if (
+            typeof candidateLength !== 'number' ||
+            !Number.isSafeInteger(candidateLength) ||
+            candidateLength < 0
+          ) {
+            this.logger.warn(
+              `Capability entry array for "${result.pluginId}" has an invalid length`,
+            );
+            recordError(result.pluginId, 'Capability payload not JSON-serializable');
+            continue;
+          }
+          rawLength = candidateLength;
         } catch (err) {
           this.logger.warn(
             `Capability entry array for "${result.pluginId}" failed during inspection: ${formatUnknownError(err)}`,

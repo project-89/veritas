@@ -476,7 +476,7 @@ function buildApiOutput(plugins) {
     const importNames = [];
     const registerBackendSymbol = (field, aliasPrefix, targetList) => {
       const symbolName = plugin.backend[field];
-      if (!symbolName) return;
+      if (symbolName === undefined) return;
       assertValidIdentifier(symbolName, `${plugin.id}.backend.${field}`);
       const alias = `${aliasPrefix}${index}`;
       importNames.push(`${symbolName} as ${alias}`);
@@ -523,6 +523,22 @@ interface CollectPluginExportsOptions<T> {
   fallbackOnError?: (pluginId: string) => T;
 }
 
+function formatPluginLoadError(err: unknown): string {
+  try {
+    if (err instanceof Error && typeof err.message === 'string' && err.message) {
+      return err.message;
+    }
+    return String(err);
+  } catch {
+    try {
+      const json = JSON.stringify(err);
+      return typeof json === 'string' ? json : 'Unknown error';
+    } catch {
+      return 'Unknown error';
+    }
+  }
+}
+
 function collectPluginExports<T>(
   slot: string,
   sources: ReadonlyArray<PluginExportSource<readonly T[]>>,
@@ -548,7 +564,7 @@ function collectPluginExports<T>(
     try {
       result = options.validateItem(pluginId, raw);
     } catch (err) {
-      console.warn(\`[veritas-plugins] Failed validating \${slot} item from "\${pluginId}"\`, err);
+      console.warn(\`[veritas-plugins] Failed validating \${slot} item from "\${pluginId}": \${formatPluginLoadError(err)}\`);
       if (options.fallbackOnError) out.push(options.fallbackOnError(pluginId));
       return;
     }
@@ -564,7 +580,7 @@ function collectPluginExports<T>(
     try {
       value = source.getValue();
     } catch (err) {
-      console.warn(\`[veritas-plugins] Failed reading \${slot} export from "\${source.pluginId}"\`, err);
+      console.warn(\`[veritas-plugins] Failed reading \${slot} export from "\${source.pluginId}": \${formatPluginLoadError(err)}\`);
       if (options?.fallbackOnError) out.push(options.fallbackOnError(source.pluginId));
       continue;
     }
@@ -572,7 +588,7 @@ function collectPluginExports<T>(
     try {
       isArr = Array.isArray(value);
     } catch (err) {
-      console.warn(\`[veritas-plugins] Failed inspecting \${slot} export from "\${source.pluginId}"\`, err);
+      console.warn(\`[veritas-plugins] Failed inspecting \${slot} export from "\${source.pluginId}": \${formatPluginLoadError(err)}\`);
       if (options?.fallbackOnError) out.push(options.fallbackOnError(source.pluginId));
       continue;
     }
@@ -588,9 +604,19 @@ function collectPluginExports<T>(
     const items = value as readonly unknown[];
     let length: number;
     try {
-      length = items.length;
+      const candidateLength: unknown = items.length;
+      if (
+        typeof candidateLength !== 'number' ||
+        !Number.isSafeInteger(candidateLength) ||
+        candidateLength < 0
+      ) {
+        console.warn(\`[veritas-plugins] Ignoring invalid \${slot}.length from "\${source.pluginId}"\`);
+        if (options?.fallbackOnError) out.push(options.fallbackOnError(source.pluginId));
+        continue;
+      }
+      length = candidateLength;
     } catch (err) {
-      console.warn(\`[veritas-plugins] Failed reading \${slot}.length from "\${source.pluginId}"\`, err);
+      console.warn(\`[veritas-plugins] Failed reading \${slot}.length from "\${source.pluginId}": \${formatPluginLoadError(err)}\`);
       if (options?.fallbackOnError) out.push(options.fallbackOnError(source.pluginId));
       continue;
     }
@@ -599,7 +625,7 @@ function collectPluginExports<T>(
       try {
         item = items[i];
       } catch (err) {
-        console.warn(\`[veritas-plugins] Failed reading \${slot}[\${i}] from "\${source.pluginId}"\`, err);
+        console.warn(\`[veritas-plugins] Failed reading \${slot}[\${i}] from "\${source.pluginId}": \${formatPluginLoadError(err)}\`);
         if (options?.fallbackOnError) out.push(options.fallbackOnError(source.pluginId));
         continue;
       }
