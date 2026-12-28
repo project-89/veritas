@@ -13,10 +13,10 @@ const MAX_URL_TOKEN_CHARS = 2_048;
 const MAX_ENTITIES = 100;
 const MAX_ENTITY_CHARS = 512;
 const IPV4_TOKEN_RE = /\b(?:\d{1,3}\.){3}\d{1,3}\b/g;
-const FREE_TEXT_TOKEN_RE = /[^\s"'`<>(),;\u2018\u2019\u201C\u201D]+/g;
+const FREE_TEXT_TOKEN_RE = /[^\s"'`<>(),;{}|\u2018\u2019\u201C\u201D\u2013\u2014\u2026]+/g;
 const TOKEN_RUN_RE = /[a-zA-Z0-9._-]+/g;
 const URL_TOKEN_RE =
-  /https?:\/\/(?:\[[0-9a-fA-F:.]+\][^\s"'`<>)\],\u2018\u2019\u201C\u201D]*|[^\s"'`<>)\][,\u2018\u2019\u201C\u201D][^\s"'`<>)\],\u2018\u2019\u201C\u201D]*)/gi;
+  /https?:\/\/(?:\[[0-9a-fA-F:.]+\][^\s"'`<>)\],;|{}\u2018\u2019\u201C\u201D\u2013\u2014\u2026]*|[^\s"'`<>)\][,;|{}\u2018\u2019\u201C\u201D\u2013\u2014\u2026][^\s"'`<>)\],;|{}\u2018\u2019\u201C\u201D\u2013\u2014\u2026]*)/gi;
 
 function sliceOnWhitespaceBoundary(text: string, maxLen: number): string {
   if (text.length <= maxLen) return text;
@@ -35,10 +35,54 @@ function trimEdgeChars(str: string, chars: string): string {
   return start === 0 && end === str.length ? str : str.slice(start, end);
 }
 
+function trimLeadingChars(str: string, chars: string): string {
+  let start = 0;
+  while (start < str.length && chars.includes(str[start]!)) start++;
+  return start === 0 ? str : str.slice(start);
+}
+
 function trimTrailingChars(str: string, chars: string): string {
   let end = str.length;
   while (end > 0 && chars.includes(str[end - 1]!)) end--;
   return end === str.length ? str : str.slice(0, end);
+}
+
+function countChar(str: string, target: string): number {
+  let n = 0;
+  for (let i = 0; i < str.length; i++) {
+    if (str[i] === target) n++;
+  }
+  return n;
+}
+
+function trimUrlTrailingPunctuation(rawUrl: string): string {
+  let s = rawUrl;
+  const unconditional = '.,;!?*_~\'"`\u2018\u2019\u201C\u201D\u2013\u2014\u2026';
+  while (s.length > 0) {
+    const last = s[s.length - 1]!;
+    if (unconditional.includes(last)) {
+      s = s.slice(0, -1);
+      continue;
+    }
+    if (last === ')' && countChar(s, ')') > countChar(s, '(')) {
+      s = s.slice(0, -1);
+      continue;
+    }
+    if (last === ']' && countChar(s, ']') > countChar(s, '[')) {
+      s = s.slice(0, -1);
+      continue;
+    }
+    if (last === '}' && countChar(s, '}') > countChar(s, '{')) {
+      s = s.slice(0, -1);
+      continue;
+    }
+    if (last === ':' && !s.endsWith('::')) {
+      s = s.slice(0, -1);
+      continue;
+    }
+    break;
+  }
+  return s;
 }
 
 /**
@@ -337,7 +381,9 @@ function parseIpv6Token(
   rawToken: string,
 ): { ip: string; isPublic: boolean; labelPrefix: string } | null {
   if (!rawToken.includes(':') || rawToken.length > 96) return null;
-  let tok = trimTrailingChars(rawToken, '.!?*');
+  let tok = trimEdgeChars(rawToken, '*_~');
+  tok = trimLeadingChars(tok, '#');
+  tok = trimTrailingChars(tok, '.!?*_~');
   if (!tok.includes(':')) return null;
 
   let labelPrefix = '';
@@ -348,7 +394,7 @@ function parseIpv6Token(
     labelPrefix = tok.slice(0, openBracketIdx);
     tok = tok.slice(openBracketIdx);
   } else if (openBracketIdx === -1) {
-    const eqIdx = tok.indexOf('=');
+    const eqIdx = tok.lastIndexOf('=');
     if (eqIdx > 0) {
       labelPrefix = tok.slice(0, eqIdx + 1);
       tok = tok.slice(eqIdx + 1);
@@ -420,17 +466,22 @@ function maskAndExtractIpv6(text: string, ips: Set<string>): string {
       if (parsed.isPublic) ips.add(parsed.ip);
       return `${parsed.labelPrefix} `;
     }
-    if (tok.includes('/')) {
+    if (tok.includes('/') || tok.includes('-')) {
+      // Do not re-split malformed numeric CIDR suffixes (e.g. 2606:4700:4700::/999).
+      const slashParts = tok.split('/');
+      if (slashParts.length === 2 && !tok.includes('-') && /^\d+$/.test(slashParts[1]!)) {
+        return tok;
+      }
       let anyMatched = false;
-      const replaced = tok.split('/').map((seg) => {
-        if (!seg.includes(':')) return seg;
+      const replaced = tok.split(/([/-])/).map((seg) => {
+        if (seg === '/' || seg === '-' || !seg.includes(':')) return seg;
         const segParsed = parseIpv6Token(seg);
         if (!segParsed) return seg;
         anyMatched = true;
         if (segParsed.isPublic) ips.add(segParsed.ip);
         return `${segParsed.labelPrefix} `;
       });
-      if (anyMatched) return replaced.join('/');
+      if (anyMatched) return replaced.join('');
     }
     return tok;
   });
@@ -443,7 +494,7 @@ function extractUrlTarget(
   asns: Set<string>,
 ): void {
   if (rawUrl.length > MAX_URL_TOKEN_CHARS) return;
-  const cleaned = trimTrailingChars(rawUrl, '.,;:!?*)]}\'"`');
+  const cleaned = trimUrlTrailingPunctuation(rawUrl);
   let parsed: URL;
   try {
     parsed = new URL(cleaned);
@@ -468,6 +519,8 @@ function extractUrlTarget(
   // Extract ASNs and public IPs from URL path, query, and fragment while masking non-public IPv6 literals.
   const suffix = `${parsed.pathname} ${parsed.search} ${parsed.hash}`
     .replace(/%3a/gi, ':')
+    .replace(/%5b/gi, '[')
+    .replace(/%5d/gi, ']')
     .replace(/[/?&#=]/g, ' ');
   for (const match of suffix.matchAll(ASN_TOKEN_RE)) {
     const asn = normalizeAsn(match[1]);
@@ -491,6 +544,7 @@ export function extractNetOpsTargets(
 
   const boundedClaim =
     typeof claim === 'string' ? sliceOnWhitespaceBoundary(claim, MAX_EXTRACT_CHARS) : '';
+  const boundedClaimLower = boundedClaim.toLowerCase();
   const boundedEntities = entities
     .slice(0, MAX_ENTITIES)
     .filter((s): s is string => typeof s === 'string' && s.length > 0);
@@ -533,7 +587,11 @@ export function extractNetOpsTargets(
         continue;
       }
     }
-    entityPhrases.push(trimmed);
+    // Skip entity phrases already contained in the claim so org/repo fragments from masked
+    // URLs, CIDRs, or country phrases are never re-scanned out of context.
+    if (!boundedClaimLower.includes(lower)) {
+      entityPhrases.push(trimmed);
+    }
   }
 
   let haystack = boundedClaim;

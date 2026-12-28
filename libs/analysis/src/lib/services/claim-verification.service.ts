@@ -835,14 +835,66 @@ Rules:
     return side === 'supporting' ? stance === 'contradicts' : stance === 'supports';
   }
 
-  /** Lowercase and collapse whitespace while preserving identifier punctuation (., -, :, /). */
-  private normalizeSourceId(source: string): string {
-    return source.toLowerCase().replace(/\s+/g, ' ').trim();
+  /** Lowercase and collapse whitespace while stripping outer citation wrappers ([n], quotes, outer parens, trailing .,;). */
+  private cleanSourceWrapper(raw: string): string {
+    let s = raw.trim().replace(/\s+/g, ' ');
+    if (!s) return '';
+    s = s.replace(/^(?:\[\d+\]|\(\d+\))\s*/, '').trim();
+    for (let i = 0; i < 4 && s.length >= 2; i++) {
+      if (s.startsWith('**') && s.endsWith('**') && s.length > 4) {
+        s = s.slice(2, -2).trim();
+      } else if (
+        (s.startsWith('"') && s.endsWith('"')) ||
+        (s.startsWith("'") && s.endsWith("'")) ||
+        (s.startsWith('`') && s.endsWith('`')) ||
+        (s.startsWith('(') && s.endsWith(')')) ||
+        (s.startsWith('[') && s.endsWith(']'))
+      ) {
+        const inner = s.slice(1, -1).trim();
+        if (!inner) break;
+        s = inner;
+      } else {
+        break;
+      }
+    }
+    let end = s.length;
+    while (end > 0 && '.,;'.includes(s[end - 1]!)) end--;
+    if (end < s.length) s = s.slice(0, end).trim();
+    return s.toLowerCase().replace(/\s+/g, ' ').trim();
   }
 
-  private sourcesMatch(citedSource: string, snippetSource: string): boolean {
-    const a = this.normalizeSourceId(citedSource);
-    const b = this.normalizeSourceId(snippetSource);
+  /** Parse provider and identifier while keeping internal identifier punctuation (., -, :, /) intact. */
+  private parseStructuredSource(
+    raw: string,
+    knownProviders?: ReadonlyArray<string>,
+  ): { full: string; provider: string; identifier: string | null } {
+    const full = this.cleanSourceWrapper(raw);
+    if (!full) return { full: '', provider: '', identifier: null };
+    const colonMatch = /^([^:]+?)\s*:\s*(.+)$/.exec(full);
+    if (colonMatch) {
+      const provider = colonMatch[1]!.trim();
+      const identifier = colonMatch[2]!.trim();
+      if (provider && identifier && !/^[0-9a-f]{1,4}$/.test(provider)) {
+        return { full, provider, identifier };
+      }
+    }
+    if (knownProviders) {
+      for (const kp of knownProviders) {
+        if (!full.startsWith(kp) || full.length <= kp.length) continue;
+        const rest = full.slice(kp.length);
+        const m =
+          /^\s+-\s+(.+)$/.exec(rest) ??
+          /^\s*\(([^()]+)\)$/.exec(rest) ??
+          /^\s+(.+)$/.exec(rest);
+        if (m && m[1]?.trim()) {
+          return { full, provider: kp, identifier: m[1].trim() };
+        }
+      }
+    }
+    return { full, provider: full, identifier: null };
+  }
+
+  private providerMatches(a: string, b: string): boolean {
     if (!a || !b) return false;
     if (a === b) return true;
     if (a.length < 3 || b.length < 3) return false;
@@ -851,10 +903,7 @@ Rules:
       const next = full[prefix.length];
       return next === ':' || next === ' ' || next === '(';
     };
-    if (isDelimiterPrefix(a, b) || isDelimiterPrefix(b, a)) return true;
-    const colonIdx = b.indexOf(': ');
-    if (colonIdx > 0 && b.slice(colonIdx + 2) === a) return true;
-    return false;
+    return isDelimiterPrefix(a, b) || isDelimiterPrefix(b, a);
   }
 
   private checkAndLogGrounding(
@@ -869,13 +918,67 @@ Rules:
     }
 
     const excerptTokens = new Set(this.tokenize(item.excerpt));
-    const citedNormSource = this.normalizeSourceId(item.source);
-    const hasExactSourceInSent = Boolean(
-      citedNormSource &&
-        sentSnippets.some((s) => this.normalizeSourceId(s.source) === citedNormSource),
-    );
+    const parsedSnippets = sentSnippets.map((s) => this.parseStructuredSource(s.source));
+    const knownProviders = [
+      ...new Set(
+        parsedSnippets
+          .filter((ps) => ps.identifier !== null && ps.provider.length >= 3)
+          .map((ps) => ps.provider),
+      ),
+    ].sort((a, b) => b.length - a.length);
+    const cited = this.parseStructuredSource(item.source, knownProviders);
+
+    const exactSourceMatchesFn = (ps: {
+      full: string;
+      provider: string;
+      identifier: string | null;
+    }): boolean => {
+      if (cited.identifier !== null && ps.identifier !== null) {
+        return cited.provider === ps.provider && cited.identifier === ps.identifier;
+      }
+      if (cited.identifier === null && ps.identifier === null) {
+        return Boolean(cited.full) && cited.full === ps.full;
+      }
+      return false;
+    };
+
+    const genericSourceMatchesFn = (ps: {
+      full: string;
+      provider: string;
+      identifier: string | null;
+    }): boolean => {
+      if (!cited.full) return false;
+      if (cited.identifier !== null) {
+        return (
+          ps.identifier !== null &&
+          this.providerMatches(cited.provider, ps.provider) &&
+          ps.identifier === cited.identifier
+        );
+      }
+      if (cited.full.length < 3) return false;
+      return (
+        this.providerMatches(cited.full, ps.provider) ||
+        this.providerMatches(cited.full, ps.full) ||
+        (ps.identifier !== null && ps.identifier === cited.full)
+      );
+    };
+
+    const hasExactSourceInSent = parsedSnippets.some((ps) => exactSourceMatchesFn(ps));
     const hasAnySourceInSent =
-      hasExactSourceInSent || sentSnippets.some((s) => this.sourcesMatch(item.source, s.source));
+      hasExactSourceInSent || parsedSnippets.some((ps) => genericSourceMatchesFn(ps));
+    const isAbsentStructuredForKnownProvider =
+      !hasExactSourceInSent &&
+      cited.identifier !== null &&
+      parsedSnippets.some((ps) => this.providerMatches(cited.provider, ps.provider));
+
+    // Reject structured provider+identifier citations when the provider is present in retrieved
+    // snippets but the cited identifier is absent, instead of falling through to unmatched fallback.
+    if (isAbsentStructuredForKnownProvider) {
+      this.logger.debug(
+        `Dropping misattributed ${side} citation from "${item.source}": identifier "${cited.identifier}" not present in retrieved "${cited.provider}" snippets`,
+      );
+      return false;
+    }
 
     const matches: Array<{
       snippet: RetrievedSnippet;
@@ -885,7 +988,9 @@ Rules:
       exactSourceMatches: boolean;
     }> = [];
 
-    for (const snippet of sentSnippets) {
+    for (let i = 0; i < sentSnippets.length; i++) {
+      const snippet = sentSnippets[i]!;
+      const ps = parsedSnippets[i]!;
       const verbatim = this.normalizeForGrounding(snippet.text).includes(normalizedExcerpt);
       let overlap = verbatim ? 1 : 0;
       if (!verbatim && excerptTokens.size > 0) {
@@ -897,13 +1002,13 @@ Rules:
         overlap = shared / excerptTokens.size;
       }
       if (verbatim || (excerptTokens.size > 0 && overlap >= GROUNDING_OVERLAP_THRESHOLD)) {
-        const snippetNormSource = this.normalizeSourceId(snippet.source);
+        const isExact = exactSourceMatchesFn(ps);
         matches.push({
           snippet,
           verbatim,
           overlap,
-          sourceMatches: this.sourcesMatch(item.source, snippet.source),
-          exactSourceMatches: Boolean(citedNormSource) && citedNormSource === snippetNormSource,
+          sourceMatches: isExact || genericSourceMatchesFn(ps),
+          exactSourceMatches: isExact,
         });
       }
     }

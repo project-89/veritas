@@ -1421,6 +1421,250 @@ describe('ClaimVerificationService', () => {
       expect(res9.reasoning).toBe(case9Sentinel);
       expect(res9.status).toBe('verified');
       expect(res9.droppedUngroundedCitations).toBe(0);
+
+      // Case 10 (Claude P1-1): Reformatted source labels (spacing, colon, dash, parens, [n], trailing dot, quotes)
+      // still bind to the provider+identifier and cannot bypass misattribution or opposite-stance checks.
+      for (const reformatted of [
+        'RIPEstat:AS133',
+        'RIPEstat AS133',
+        'RIPEstat - AS133',
+        'RIPEstat (AS133)',
+        '[1] RIPEstat: AS133',
+        'RIPEstat: AS133.',
+        '"RIPEstat: AS133"',
+      ]) {
+        const svc = new ClaimVerificationService(makeConfigService('test-key'), undefined, undefined, [asnPrefixAdapter]);
+        const sentinel = `Reformatted label blocked: ${reformatted}`;
+        installMockLlm(svc, {
+          status: 'verified',
+          confidence: 0.9,
+          supporting: [
+            {
+              source: reformatted,
+              excerpt: 'AS13335 (Cloudflare) announced=true, 2000 visible prefixes.',
+              credibility: 'high',
+            },
+          ],
+          contradicting: [],
+          reasoning: sentinel,
+          caveats: [],
+        });
+        const r = await svc.verifySingleClaim(
+          makeClaim({ claim: `Case 10a reformatted ${reformatted} claim` }),
+        );
+        expect(r.reasoning).toBe(sentinel);
+        expect(r.status).toBe('unverified');
+        expect(r.droppedUngroundedCitations).toBe(1);
+      }
+
+      const oppositeReformatAdapter = {
+        name: 'Opposite Reformatted Adapter',
+        sourceType: 'on-chain' as const,
+        claimDomains: ['eth'],
+        canVerify: () => true,
+        fetchEvidence: async () => [
+          {
+            source: 'Etherscan: 0xabc',
+            sourceType: 'on-chain' as const,
+            credibilityScore: 0.95,
+            data: {},
+            excerpt: sharedText,
+            relevance: 0.9,
+            freshness: 0.95,
+            stance: 'contradicts' as const,
+            retrievedAt: '2026-12-28T05:00:00.000Z',
+          },
+          {
+            source: 'DexScreener: ABC',
+            sourceType: 'on-chain' as const,
+            credibilityScore: 0.9,
+            data: {},
+            excerpt: sharedText,
+            relevance: 0.9,
+            freshness: 0.95,
+            stance: 'supports' as const,
+            retrievedAt: '2026-12-28T05:00:00.000Z',
+          },
+        ],
+      };
+      for (const reformattedEth of ['Etherscan:0xabc', 'Etherscan 0xabc']) {
+        const svc = new ClaimVerificationService(makeConfigService('test-key'), undefined, undefined, [oppositeReformatAdapter]);
+        const sentinel = `Opposite reformatted blocked: ${reformattedEth}`;
+        installMockLlm(svc, {
+          status: 'verified',
+          confidence: 0.9,
+          supporting: [{ source: reformattedEth, excerpt: sharedText, credibility: 'high' }],
+          contradicting: [],
+          reasoning: sentinel,
+          caveats: [],
+        });
+        const r = await svc.verifySingleClaim(
+          makeClaim({ claim: `Case 10b opposite reformatted ${reformattedEth} claim` }),
+        );
+        expect(r.reasoning).toBe(sentinel);
+        expect(r.status).toBe('unverified');
+        expect(r.droppedUngroundedCitations).toBe(1);
+      }
+
+      // Case 11 (Codex P1-1): Absent structured identifiers for a present provider are dropped (never fallback-accepted).
+      const absentCases: Array<{
+        label: string;
+        sentSource: string;
+        sentExcerpt: string;
+        citedSource: string;
+      }> = [
+        {
+          label: 'asn',
+          sentSource: 'RIPEstat: AS13335',
+          sentExcerpt: 'AS13335 (Cloudflare) announced=true, 2000 visible prefixes.',
+          citedSource: 'RIPEstat: AS133',
+        },
+        {
+          label: 'domain',
+          sentSource: 'Infra Pivot (Domain): foo-bar.com',
+          sentExcerpt: 'RDAP foo-bar.com: registrar/org=Beta Registrar, registered=2021-01-01',
+          citedSource: 'Infra Pivot (Domain): foo.bar.com',
+        },
+        {
+          label: 'ipv6',
+          sentSource: 'RIPEstat: 2606::4700:1111',
+          sentExcerpt: 'IP 2606::4700:1111 maps to prefix 2606::/32 originated by AS64500.',
+          citedSource: 'RIPEstat: 2606:4700::1111',
+        },
+      ];
+      for (const ac of absentCases) {
+        const singleAdapter = {
+          name: `Single ${ac.label} Adapter`,
+          sourceType: 'network' as const,
+          claimDomains: ['network'],
+          canVerify: () => true,
+          fetchEvidence: async () => [
+            {
+              source: ac.sentSource,
+              sourceType: 'network' as const,
+              credibilityScore: 0.92,
+              data: {},
+              excerpt: ac.sentExcerpt,
+              relevance: 0.9,
+              freshness: 0.95,
+              stance: 'neutral' as const,
+              retrievedAt: '2026-12-28T05:00:00.000Z',
+            },
+          ],
+        };
+        const svc = new ClaimVerificationService(makeConfigService('test-key'), undefined, undefined, [singleAdapter]);
+        const sentinel = `Absent identifier dropped: ${ac.label}`;
+        installMockLlm(svc, {
+          status: 'verified',
+          confidence: 0.92,
+          supporting: [{ source: ac.citedSource, excerpt: ac.sentExcerpt, credibility: 'high' }],
+          contradicting: [],
+          reasoning: sentinel,
+          caveats: [],
+        });
+        const r = await svc.verifySingleClaim(
+          makeClaim({ claim: `Case 11 absent structured ${ac.label} identifier` }),
+        );
+        expect(r.reasoning).toBe(sentinel);
+        expect(r.status).toBe('unverified');
+        expect(r.groundingScore).toBe(0);
+        expect(r.droppedUngroundedCitations).toBe(1);
+      }
+
+      // Case 12 (Claude P2-4 / Codex R8 mutants): delimiter-bounded provider matching and ": " suffix equality.
+      const delimiterAdapter = {
+        name: 'Delimiter Adapter',
+        sourceType: 'network' as const,
+        claimDomains: ['network'],
+        canVerify: () => true,
+        fetchEvidence: async () => [
+          {
+            source: 'SourceAlpha: data',
+            sourceType: 'network' as const,
+            credibilityScore: 0.9,
+            data: {},
+            excerpt: 'Alpha telemetry observed.',
+            relevance: 0.9,
+            freshness: 0.95,
+            stance: 'contradicts' as const,
+            retrievedAt: '2026-12-28T05:00:00.000Z',
+          },
+          {
+            source: 'Other',
+            sourceType: 'network' as const,
+            credibilityScore: 0.9,
+            data: {},
+            excerpt: 'Alpha telemetry observed.',
+            relevance: 0.9,
+            freshness: 0.95,
+            stance: 'supports' as const,
+            retrievedAt: '2026-12-28T05:00:00.000Z',
+          },
+        ],
+      };
+      const case12d = new ClaimVerificationService(makeConfigService('test-key'), undefined, undefined, [delimiterAdapter]);
+      const case12dSentinel = 'Delimiter prevents Source matching SourceAlpha.';
+      installMockLlm(case12d, {
+        status: 'verified',
+        confidence: 0.9,
+        supporting: [{ source: 'Source', excerpt: 'Alpha telemetry observed.', credibility: 'high' }],
+        contradicting: [],
+        reasoning: case12dSentinel,
+        caveats: [],
+      });
+      const res12d = await case12d.verifySingleClaim(
+        makeClaim({ claim: 'Case 12a delimiter-bounded prefix check' }),
+      );
+      expect(res12d.reasoning).toBe(case12dSentinel);
+      expect(res12d.status).toBe('verified');
+      expect(res12d.droppedUngroundedCitations).toBe(0);
+
+      const suffixAdapter = {
+        name: 'Suffix Adapter',
+        sourceType: 'network' as const,
+        claimDomains: ['news'],
+        canVerify: () => true,
+        fetchEvidence: async () => [
+          {
+            source: 'GDELT: reuters.com',
+            sourceType: 'network' as const,
+            credibilityScore: 0.9,
+            data: {},
+            excerpt: 'Network disruption reported globally.',
+            relevance: 0.9,
+            freshness: 0.95,
+            stance: 'contradicts' as const,
+            retrievedAt: '2026-12-28T05:00:00.000Z',
+          },
+          {
+            source: 'GDELT: bbc.co.uk',
+            sourceType: 'network' as const,
+            credibilityScore: 0.9,
+            data: {},
+            excerpt: 'Network disruption reported globally.',
+            relevance: 0.9,
+            freshness: 0.95,
+            stance: 'supports' as const,
+            retrievedAt: '2026-12-28T05:00:00.000Z',
+          },
+        ],
+      };
+      const case12s = new ClaimVerificationService(makeConfigService('test-key'), undefined, undefined, [suffixAdapter]);
+      const case12sSentinel = 'Suffix equality binds reuters.com to GDELT: reuters.com.';
+      installMockLlm(case12s, {
+        status: 'verified',
+        confidence: 0.9,
+        supporting: [{ source: 'reuters.com', excerpt: 'Network disruption reported globally.', credibility: 'high' }],
+        contradicting: [],
+        reasoning: case12sSentinel,
+        caveats: [],
+      });
+      const res12s = await case12s.verifySingleClaim(
+        makeClaim({ claim: 'Case 12b colon suffix equality check' }),
+      );
+      expect(res12s.reasoning).toBe(case12sSentinel);
+      expect(res12s.status).toBe('unverified');
+      expect(res12s.droppedUngroundedCitations).toBe(1);
     });
   });
 });

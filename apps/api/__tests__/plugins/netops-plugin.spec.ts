@@ -122,6 +122,12 @@ function fastLimiter(): SourceRateLimiter {
 describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
   const originalCfToken = process.env['CLOUDFLARE_RADAR_API_TOKEN'];
 
+  beforeEach(() => {
+    jest.spyOn(globalThis, 'fetch').mockImplementation(async (url) => {
+      throw new Error(`Unexpected unmocked global fetch: ${String(url)}`);
+    });
+  });
+
   afterEach(() => {
     if (originalCfToken === undefined) {
       delete process.env['CLOUDFLARE_RADAR_API_TOKEN'];
@@ -317,6 +323,76 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         'a.com',
         'b.com',
       ]);
+      for (const extraPunct of [
+        'https://example.com\u2014which',
+        'https://example.com\u2026',
+        '_https://example.com_',
+        '~~https://example.com~~',
+        '|https://example.com|',
+      ]) {
+        expect(extractNetOpsTargets(extraPunct, []).domains).toEqual(['example.com']);
+      }
+      expect(extractNetOpsTargets('https://a.com;https://b.com', []).domains).toEqual([
+        'a.com',
+        'b.com',
+      ]);
+
+      // Host-only bracketed IPv6 URLs, trailing dot, and terminal :: compression.
+      expect(extractNetOpsTargets('https://[2606:4700:4700::1111]', []).ips).toEqual([
+        '2606:4700:4700::1111',
+      ]);
+      expect(extractNetOpsTargets('https://[2606:4700:4700::1111].', []).ips).toEqual([
+        '2606:4700:4700::1111',
+      ]);
+      const termTargets = extractNetOpsTargets('https://example.org/ip/2606:4700::', []);
+      expect(termTargets.domains).toEqual(['example.org']);
+      expect(termTargets.ips).toEqual(['2606:4700::']);
+
+      // Symmetric markdown/prose IPv6 wrappers, hyphen ranges, chained = labels, and encoded brackets.
+      for (const wrappedV6 of [
+        '**2606:4700:4700::1111**',
+        '*2606:4700:4700::1111*',
+        '_2606:4700:4700::1111_',
+        '{2606:4700:4700::1111}',
+        '|2606:4700:4700::1111|',
+        '#2606:4700:4700::1111',
+        '2606:4700:4700::1111\u2014down',
+        '2606:4700:4700::1111\u2026',
+        'host=2606:4700:4700::1111',
+      ]) {
+        expect(extractNetOpsTargets(wrappedV6, []).ips).toEqual(['2606:4700:4700::1111']);
+      }
+      expect(
+        extractNetOpsTargets('2606:4700:4700::1111-2606:4700:4700::1112', []).ips,
+      ).toEqual(['2606:4700:4700::1111', '2606:4700:4700::1112']);
+      expect(extractNetOpsTargets('**::ffff:8.8.8.8**', []).ips).toEqual([]);
+      expect(extractNetOpsTargets('x=y=::ffff:8.8.8.8', []).ips).toEqual([]);
+      expect(
+        extractNetOpsTargets('https://example.org/?ip=%5B2606%3A4700%3A4700%3A%3A1111%5D', []).ips,
+      ).toEqual(['2606:4700:4700::1111']);
+      expect(
+        extractNetOpsTargets('https://example.org/?ip=%5B%3A%3Affff%3A8.8.8.8%5D', []).ips,
+      ).toEqual([]);
+
+      // %3A decoding, query/fragment extraction, CIDR validity, and zone-ID non-publicity.
+      expect(
+        extractNetOpsTargets(
+          'https://stat.ripe.net/data/network-info/data.json?resource=2606%3A4700%3A4700%3A%3A1111',
+          [],
+        ).ips,
+      ).toEqual(['2606:4700:4700::1111']);
+      const queryTargets = extractNetOpsTargets(
+        'https://example.org/check?asn=AS13335&ip=8.8.8.8',
+        [],
+      );
+      expect(queryTargets.asns).toEqual(['13335']);
+      expect(queryTargets.ips).toEqual(['8.8.8.8']);
+      const fragTargets = extractNetOpsTargets('https://example.org/page#AS14593-9.9.9.9', []);
+      expect(fragTargets.asns).toEqual(['14593']);
+      expect(fragTargets.ips).toEqual(['9.9.9.9']);
+      expect(extractNetOpsTargets('', ['2606:4700:4700::/48']).ips).toEqual(['2606:4700:4700::']);
+      expect(extractNetOpsTargets('Prefix 2606:4700:4700::/999', []).ips).toEqual([]);
+      expect(extractNetOpsTargets('Local 2606:4700:4700::1111%eth0 link', []).ips).toEqual([]);
 
       expect(() => assertSafeHttpsUrl('http://rdap.org/ip/1.1.1.1')).toThrow(/HTTPS/);
       expect(() => assertSafeHttpsUrl('https://127.0.0.1/secret')).toThrow(/IPv4/);
@@ -2370,15 +2446,19 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
           return jsonResponse({}, 404);
         }) as unknown as typeof fetch,
       });
+      const urlAsnRipe = new RipeStatEvidenceAdapter({ http: urlAsnHttp, nowFn: () => Date.parse(fixedNow) });
+      const urlAsnPivot = new InfraPivotEvidenceAdapter({ http: urlAsnHttp, nowFn: () => Date.parse(fixedNow) });
       const urlAsnVerifier = new ClaimVerificationService(
         { get: () => undefined } as unknown as ConfigService,
         undefined,
         undefined,
-        [
-          new RipeStatEvidenceAdapter({ http: urlAsnHttp, nowFn: () => Date.parse(fixedNow) }),
-          new InfraPivotEvidenceAdapter({ http: urlAsnHttp, nowFn: () => Date.parse(fixedNow) }),
-        ],
+        [urlAsnRipe, urlAsnPivot],
       );
+      // Restrict to NetOps adapters so built-in GitHub/Wayback adapters never call unmocked global fetch.
+      (urlAsnVerifier as unknown as { evidenceAdapters: EvidenceAdapter[] }).evidenceAdapters = [
+        urlAsnRipe,
+        urlAsnPivot,
+      ];
       jest.spyOn(urlAsnVerifier, 'searchWikipedia').mockResolvedValue([]);
       jest.spyOn(urlAsnVerifier, 'searchGdelt').mockResolvedValue([]);
       const urlAsnRes = await urlAsnVerifier.verifySingleClaim({
@@ -2392,6 +2472,52 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
       expect(urlAsnRes.evidenceSources?.map((e) => e.source)).toEqual(
         expect.arrayContaining(['RIPEstat: AS13335', 'Infra Pivot (ASN): AS13335']),
       );
+
+      // End-to-end masking through ClaimVerificationService (claim-substring org/repo fragments must not leak).
+      const maskingCases: Array<{ claim: string; expectedResources: string[] }> = [
+        { claim: 'Network outage in South Sudan/South Sudan', expectedResources: ['SS'] },
+        { claim: 'Network outage in New Jersey/New Jersey', expectedResources: [] },
+        { claim: 'Block ::ffff:8.8.8.8/96 now', expectedResources: [] },
+        { claim: '::ffff:8.8.8.8/128', expectedResources: [] },
+        { claim: 'Docs use 2001:db8::1.1.1.1/64 only', expectedResources: [] },
+        { claim: 'Network outage reported at https://bbc.co.uk/news/iran/turkey', expectedResources: [] },
+        { claim: 'Reported **::ffff:1.1.1.1** outage', expectedResources: [] },
+        { claim: 'Reported **2606:4700:4700::1111** outage', expectedResources: ['2606:4700:4700::1111'] },
+      ];
+      for (const mc of maskingCases) {
+        const seenResources: string[] = [];
+        const maskRipe = new RipeStatEvidenceAdapter({
+          nowFn: () => Date.parse(fixedNow),
+          http: new NetOpsHttpClient({
+            rateLimiter: fastLimiter(),
+            fetchFn: jest.fn(async (url: string | URL | Request) => {
+              const resParam = new URL(String(url)).searchParams.get('resource');
+              if (resParam) seenResources.push(resParam);
+              return jsonResponse({ status: 'ok', status_code: 200, data: {} });
+            }) as unknown as typeof fetch,
+          }),
+        });
+        const maskVerifier = new ClaimVerificationService(
+          { get: () => undefined } as unknown as ConfigService,
+          undefined,
+          undefined,
+          [maskRipe],
+        );
+        (maskVerifier as unknown as { evidenceAdapters: EvidenceAdapter[] }).evidenceAdapters = [
+          maskRipe,
+        ];
+        jest.spyOn(maskVerifier, 'searchWikipedia').mockResolvedValue([]);
+        jest.spyOn(maskVerifier, 'searchGdelt').mockResolvedValue([]);
+        await maskVerifier.verifySingleClaim({
+          claim: mc.claim,
+          type: 'factual',
+          verifiability: 'verifiable',
+          sources: [],
+          firstSeen: fixedNow,
+          frequency: 1,
+        });
+        expect(seenResources).toEqual(mc.expectedResources);
+      }
 
       // Manifest adapter names stay aligned with registered backend adapter exports.
       expect(netopsPluginManifest.backend?.signalAdapters).toEqual(
@@ -2437,6 +2563,10 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         undefined,
         [ipv6Ripe, ipv6Pivot],
       );
+      (ipv6Verifier as unknown as { evidenceAdapters: EvidenceAdapter[] }).evidenceAdapters = [
+        ipv6Ripe,
+        ipv6Pivot,
+      ];
       jest.spyOn(ipv6Verifier, 'searchWikipedia').mockResolvedValue([]);
       jest.spyOn(ipv6Verifier, 'searchGdelt').mockResolvedValue([]);
       const ipv6Res = await ipv6Verifier.verifySingleClaim({
@@ -2589,6 +2719,10 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
           undefined,
           [syncThrowAdapter, neutralAdapter],
         );
+        (verifier as unknown as { evidenceAdapters: EvidenceAdapter[] }).evidenceAdapters = [
+          syncThrowAdapter,
+          neutralAdapter,
+        ];
         jest.spyOn(verifier, 'searchWikipedia').mockResolvedValue([]);
         jest.spyOn(verifier, 'searchGdelt').mockResolvedValue([]);
         const res = await verifier.verifySingleClaim({
@@ -2677,6 +2811,10 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
           undefined,
           [partialRipe, nonCooperative],
         );
+        (timeoutVerifier as unknown as { evidenceAdapters: EvidenceAdapter[] }).evidenceAdapters = [
+          partialRipe,
+          nonCooperative,
+        ];
         (timeoutVerifier as unknown as { adapterTimeoutMs: number; adapterGraceMs: number }).adapterTimeoutMs = 150;
         (timeoutVerifier as unknown as { adapterTimeoutMs: number; adapterGraceMs: number }).adapterGraceMs = 60;
         jest.spyOn(timeoutVerifier, 'searchWikipedia').mockResolvedValue([]);
