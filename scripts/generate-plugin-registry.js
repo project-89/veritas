@@ -508,25 +508,58 @@ function buildApiOutput(plugins) {
     mcpToolSources.length > 0 ||
     capabilityProviderSources.length > 0;
 
+  const hasSignals = signalAdapterSources.length > 0;
   const hasCapabilities = capabilityProviderSources.length > 0;
   const helpersBlock = hasAnyBackend
     ? `
-interface PluginExportSource {
+interface PluginExportSource<TValue> {
   pluginId: string;
-  getValue: () => unknown;
+  getValue: () => TValue;
+}
+
+interface CollectPluginExportsOptions<T> {
+  allowSingle?: boolean;
+  validateItem?: (pluginId: string, item: unknown) => { ok: true; value: T } | { ok: false };
+  fallbackOnError?: (pluginId: string) => T;
 }
 
 function collectPluginExports<T>(
   slot: string,
-  sources: PluginExportSource[],
-  options?: {
-    allowSingle?: boolean;
-    fallbackOnError?: (pluginId: string) => T;
-  },
+  sources: ReadonlyArray<PluginExportSource<readonly T[]>>,
+  options?: Omit<CollectPluginExportsOptions<T>, 'allowSingle'> & { allowSingle?: false },
+): T[];
+function collectPluginExports<T>(
+  slot: string,
+  sources: ReadonlyArray<PluginExportSource<T | readonly T[]>>,
+  options: Omit<CollectPluginExportsOptions<T>, 'allowSingle'> & { allowSingle: true },
+): T[];
+function collectPluginExports<T>(
+  slot: string,
+  sources: ReadonlyArray<PluginExportSource<unknown>>,
+  options?: CollectPluginExportsOptions<T>,
 ): T[] {
   const out: T[] = [];
-  for (let s = 0; s < sources.length; s++) {
-    const source = sources[s];
+  const pushValidated = (pluginId: string, raw: unknown) => {
+    if (!options?.validateItem) {
+      out.push(raw as T);
+      return;
+    }
+    let result: { ok: true; value: T } | { ok: false };
+    try {
+      result = options.validateItem(pluginId, raw);
+    } catch (err) {
+      console.warn(\`[veritas-plugins] Failed validating \${slot} item from "\${pluginId}"\`, err);
+      if (options.fallbackOnError) out.push(options.fallbackOnError(pluginId));
+      return;
+    }
+    if (result.ok) {
+      out.push(result.value);
+    } else if (options.fallbackOnError) {
+      out.push(options.fallbackOnError(pluginId));
+    }
+  };
+
+  for (const source of sources) {
     let value: unknown;
     try {
       value = source.getValue();
@@ -545,35 +578,81 @@ function collectPluginExports<T>(
     }
     if (!isArr) {
       if (options?.allowSingle && value !== null && value !== undefined) {
-        out.push(value as T);
+        pushValidated(source.pluginId, value);
       } else {
         console.warn(\`[veritas-plugins] Ignoring invalid \${slot} export from "\${source.pluginId}" (expected \${options?.allowSingle ? 'object or array' : 'array'})\`);
         if (options?.fallbackOnError) out.push(options.fallbackOnError(source.pluginId));
       }
       continue;
     }
+    const items = value as readonly unknown[];
     let length: number;
     try {
-      length = value.length;
+      length = items.length;
     } catch (err) {
       console.warn(\`[veritas-plugins] Failed reading \${slot}.length from "\${source.pluginId}"\`, err);
       if (options?.fallbackOnError) out.push(options.fallbackOnError(source.pluginId));
       continue;
     }
     for (let i = 0; i < length; i++) {
+      let item: unknown;
       try {
-        out.push((value as unknown[])[i] as T);
+        item = items[i];
       } catch (err) {
         console.warn(\`[veritas-plugins] Failed reading \${slot}[\${i}] from "\${source.pluginId}"\`, err);
         if (options?.fallbackOnError) out.push(options.fallbackOnError(source.pluginId));
+        continue;
       }
+      pushValidated(source.pluginId, item);
     }
   }
   return out;
 }
 ${
+  hasSignals
+    ? `
+function validateSignalAdapterIdentity(
+  declaredPluginId: string,
+  raw: unknown,
+): { ok: true; value: PluginSignalAdapterRegistration } | { ok: false } {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    console.warn(\`[veritas-plugins] Ignoring invalid signalAdapters item from "\${declaredPluginId}" (expected object)\`);
+    return { ok: false };
+  }
+  const claimed = (raw as { pluginId?: unknown }).pluginId;
+  if (typeof claimed !== 'string' || claimed.trim() !== declaredPluginId) {
+    console.warn(\`[veritas-plugins] Rejecting signalAdapters item from "\${declaredPluginId}" with mismatched pluginId\`);
+    return { ok: false };
+  }
+  const locked = Object.create(raw as object, {
+    pluginId: { value: declaredPluginId, enumerable: true, configurable: true },
+  }) as PluginSignalAdapterRegistration;
+  return { ok: true, value: locked };
+}
+`
+    : ''
+}${
   hasCapabilities
     ? `
+function validateCapabilityProviderIdentity(
+  declaredPluginId: string,
+  raw: unknown,
+): { ok: true; value: VeritasPluginCapabilityProvider } | { ok: false } {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    console.warn(\`[veritas-plugins] Ignoring invalid capabilityProviders item from "\${declaredPluginId}" (expected object)\`);
+    return { ok: false };
+  }
+  const claimed = (raw as { pluginId?: unknown }).pluginId;
+  if (typeof claimed !== 'string' || claimed.trim() !== declaredPluginId) {
+    console.warn(\`[veritas-plugins] Rejecting capabilityProviders item from "\${declaredPluginId}" with mismatched pluginId\`);
+    return { ok: false };
+  }
+  const locked = Object.create(raw as object, {
+    pluginId: { value: declaredPluginId, enumerable: true, configurable: true },
+  }) as VeritasPluginCapabilityProvider;
+  return { ok: true, value: locked };
+}
+
 function makeUnavailableCapabilityProvider(pluginId: string): VeritasPluginCapabilityProvider {
   return {
     pluginId,
@@ -612,7 +691,13 @@ ${formatArrayExport('GENERATED_PLUGIN_APP_PROVIDERS', 'Provider', 'providers', p
 
 ${formatArrayExport('GENERATED_PLUGIN_CONTROLLERS', 'Type<unknown>', 'controllers', controllerSources)}
 
-${formatArrayExport('GENERATED_PLUGIN_SIGNAL_ADAPTERS', 'PluginSignalAdapterRegistration', 'signalAdapters', signalAdapterSources)}
+${formatArrayExport(
+  'GENERATED_PLUGIN_SIGNAL_ADAPTERS',
+  'PluginSignalAdapterRegistration',
+  'signalAdapters',
+  signalAdapterSources,
+  '{ validateItem: validateSignalAdapterIdentity }',
+)}
 
 ${formatArrayExport('GENERATED_PLUGIN_EVIDENCE_ADAPTERS', 'EvidenceAdapter', 'evidenceAdapters', evidenceAdapterSources)}
 
@@ -625,7 +710,7 @@ ${formatArrayExport(
   'VeritasPluginCapabilityProvider',
   'capabilityProviders',
   capabilityProviderSources,
-  '{ allowSingle: true, fallbackOnError: makeUnavailableCapabilityProvider }',
+  '{ allowSingle: true, validateItem: validateCapabilityProviderIdentity, fallbackOnError: makeUnavailableCapabilityProvider }',
 )}
 `;
 }

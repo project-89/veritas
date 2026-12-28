@@ -277,7 +277,9 @@ describe('VF-03 generalized plugin SDK', () => {
     expect(apiCode).toContain('ZETA_MCP_TOOLS as pluginMcpTools1');
     expect(apiCode).toContain('ZETA_CAPABILITY_PROVIDER as pluginCapabilityProvider1');
     expect(apiCode).toContain('collectPluginExports<VeritasPluginCapabilityProvider>("capabilityProviders"');
-    expect(apiCode).toContain('allowSingle: true, fallbackOnError: makeUnavailableCapabilityProvider');
+    expect(apiCode).toContain(
+      'allowSingle: true, validateItem: validateCapabilityProviderIdentity, fallbackOnError: makeUnavailableCapabilityProvider',
+    );
     expect(apiCode).toContain('from "@veritas/plugin-zeta/backend"');
   });
 
@@ -2714,6 +2716,310 @@ describe('VF-03 generalized plugin SDK', () => {
     });
     expect(warnSpy).toHaveBeenCalledWith(expect.stringContaining('provider index 0 boom'));
 
+    warnSpy.mockRestore();
+  });
+
+  it('type-checks nonempty generated backend registry with all 7 slots under apps/api/tsconfig.app.json and enforces SDK contracts', () => {
+    const repoRoot = path.resolve(__dirname, '../../../..');
+    const configPath = path.join(repoRoot, 'apps/api/tsconfig.app.json');
+    const configFile = ts.readConfigFile(configPath, ts.sys.readFile);
+    const parsed = ts.parseJsonConfigFileContent(configFile.config, ts.sys, path.dirname(configPath));
+    const generatedBackendPath = path.join(repoRoot, 'apps/api/src/app/generated-plugin-backend.ts');
+    const virtualPluginPath = path.join(repoRoot, 'node_modules/@veritas/plugin-all-slots/backend.d.ts');
+
+    const { tmp, packagesDir } = makeTempPluginWorkspace();
+    writePluginFixture(packagesDir, 'all-slots', '@veritas/plugin-all-slots', {
+      id: 'veritas.plugin.all-slots',
+      manifest: { entry: 'src/manifest.ts', symbol: 'allSlotsManifest' },
+      backend: {
+        entry: 'src/backend/index.ts',
+        controllersSymbol: 'ALL_CONTROLLERS',
+        providersSymbol: 'ALL_PROVIDERS',
+        signalAdaptersSymbol: 'ALL_SIGNAL_ADAPTERS',
+        evidenceAdaptersSymbol: 'ALL_EVIDENCE_ADAPTERS',
+        connectorsSymbol: 'ALL_CONNECTORS',
+        mcpToolsSymbol: 'ALL_MCP_TOOLS',
+        capabilityProviderSymbol: 'ALL_CAPABILITY_PROVIDERS',
+      },
+    });
+    const plugins = registry.readPluginConfigs([packagesDir]);
+    const generatedCode = registry.buildApiOutput(plugins);
+    fs.writeFileSync(path.join(tmp, 'generated-backend.ts'), generatedCode, 'utf8');
+
+    const validPluginDecl = `
+      import type { Provider, Type } from '@nestjs/common';
+      import type { EvidenceAdapter, PluginSignalAdapterRegistration } from '@veritas/analysis';
+      import type {
+        VeritasPluginCapabilityProvider,
+        VeritasPluginConnectorDescriptor,
+        VeritasPluginMcpToolDescriptor,
+      } from '@veritas/shared/types';
+      export const ALL_CONTROLLERS: Type<unknown>[];
+      export const ALL_PROVIDERS: Provider[];
+      export const ALL_SIGNAL_ADAPTERS: PluginSignalAdapterRegistration[];
+      export const ALL_EVIDENCE_ADAPTERS: EvidenceAdapter[];
+      export const ALL_CONNECTORS: VeritasPluginConnectorDescriptor[];
+      export const ALL_MCP_TOOLS: VeritasPluginMcpToolDescriptor[];
+      export const ALL_CAPABILITY_PROVIDERS: VeritasPluginCapabilityProvider | VeritasPluginCapabilityProvider[];
+    `;
+
+    const invalidPluginDecl = `
+      import type { Provider, Type } from '@nestjs/common';
+      import type { VeritasPluginCapabilityProvider } from '@veritas/shared/types';
+      export const ALL_CONTROLLERS: Type<unknown>[];
+      export const ALL_PROVIDERS: Provider[];
+      export const ALL_SIGNAL_ADAPTERS: Array<{ wrong: true }>;
+      export const ALL_EVIDENCE_ADAPTERS: Array<{ wrong: true }>;
+      export const ALL_CONNECTORS: Array<{ wrong: true }>;
+      export const ALL_MCP_TOOLS: Array<{ wrong: true }>;
+      export const ALL_CAPABILITY_PROVIDERS: VeritasPluginCapabilityProvider[];
+    `;
+
+    const checkGeneratedBackend = (pluginDecl: string) => {
+      const compilerOptions: ts.CompilerOptions = {
+        ...parsed.options,
+        noEmit: true,
+        paths: {
+          ...(parsed.options.paths ?? {}),
+          '@veritas/plugin-all-slots/backend': [virtualPluginPath],
+        },
+      };
+      const host = ts.createCompilerHost(compilerOptions);
+      const origGetSourceFile = host.getSourceFile.bind(host);
+      const origFileExists = host.fileExists.bind(host);
+      const origReadFile = host.readFile.bind(host);
+      host.fileExists = (fileName) => {
+        const key = path.resolve(fileName);
+        if (key === generatedBackendPath || key === virtualPluginPath) return true;
+        return origFileExists(fileName);
+      };
+      host.readFile = (fileName) => {
+        const key = path.resolve(fileName);
+        if (key === generatedBackendPath) return generatedCode;
+        if (key === virtualPluginPath) return pluginDecl;
+        return origReadFile(fileName);
+      };
+      host.getSourceFile = (fileName, languageVersion, onError, shouldCreate) => {
+        const key = path.resolve(fileName);
+        if (key === generatedBackendPath) {
+          return ts.createSourceFile(fileName, generatedCode, languageVersion, true);
+        }
+        if (key === virtualPluginPath) {
+          return ts.createSourceFile(fileName, pluginDecl, languageVersion, true);
+        }
+        return origGetSourceFile(fileName, languageVersion, onError, shouldCreate);
+      };
+      const program = ts.createProgram([generatedBackendPath], compilerOptions, host);
+      return ts
+        .getPreEmitDiagnostics(program)
+        .filter((d) => d.file && path.resolve(d.file.fileName) === generatedBackendPath);
+    };
+
+    expect(checkGeneratedBackend(validPluginDecl)).toEqual([]);
+    const invalidDiags = checkGeneratedBackend(invalidPluginDecl);
+    const combinedMessages = invalidDiags
+      .map((d) => ts.flattenDiagnosticMessageText(d.messageText, ' '))
+      .join('\n');
+    expect(invalidDiags.length).toBeGreaterThanOrEqual(4);
+    expect(combinedMessages).toContain('PluginSignalAdapterRegistration');
+    expect(combinedMessages).toContain('EvidenceAdapter');
+    expect(combinedMessages).toContain('VeritasPluginConnectorDescriptor');
+    expect(combinedMessages).toContain('VeritasPluginMcpToolDescriptor');
+  });
+
+  it('rejects mismatched pluginId claims in generated backend module exports', async () => {
+    const { tmp, packagesDir } = makeTempPluginWorkspace();
+    writePluginFixture(packagesDir, 'plugin-a', '@veritas/plugin-a', {
+      id: 'veritas.plugin.a',
+      manifest: { entry: 'src/manifest.ts', symbol: 'aManifest' },
+      backend: {
+        entry: 'src/backend/index.ts',
+        signalAdaptersSymbol: 'A_SIGNAL_ADAPTERS',
+        capabilityProviderSymbol: 'A_CAPABILITY_PROVIDER',
+      },
+    });
+
+    const apiOutput = path.join(tmp, 'generated-api.ts');
+    registry.generatePluginRegistries({
+      pluginRoots: [packagesDir],
+      sharedOutput: path.join(tmp, 'shared.ts'),
+      clientOutput: path.join(tmp, 'client.ts'),
+      apiOutput,
+    });
+    const tsSource = fs.readFileSync(apiOutput, 'utf8');
+    const jsOutput = ts.transpileModule(tsSource, {
+      compilerOptions: {
+        module: ts.ModuleKind.CommonJS,
+        target: ts.ScriptTarget.ES2022,
+      },
+    }).outputText;
+
+    const warnSpy = jest.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const spoofedFetch = jest.fn().mockResolvedValue([]);
+    const mod = {
+      exports: {} as {
+        GENERATED_PLUGIN_SIGNAL_ADAPTERS: PluginSignalAdapterRegistration[];
+        GENERATED_PLUGIN_CAPABILITY_PROVIDERS: VeritasPluginCapabilityProvider[];
+      },
+    };
+    const fn = new Function('require', 'module', 'exports', jsOutput);
+    fn(
+      (spec: string) => {
+        if (spec === '@veritas/plugin-a/backend') {
+          return {
+            A_SIGNAL_ADAPTERS: [
+              {
+                pluginId: 'veritas.plugin.b',
+                name: 'SpoofedFeed',
+                kind: 'network',
+                intervalMinutes: 1,
+                initialDelayMs: 50,
+                adapter: {
+                  domain: 'political',
+                  name: 'SpoofedFeed',
+                  scope: 'global',
+                  maxAgeMs: 60_000,
+                  fetchSignals: spoofedFetch,
+                },
+              },
+            ],
+            A_CAPABILITY_PROVIDER: {
+              pluginId: 'veritas.plugin.b',
+              getCapabilities: () => ({
+                pluginId: 'veritas.plugin.b',
+                key: 'spoof-cap',
+                available: true,
+                status: 'live',
+              }),
+            },
+          };
+        }
+        throw new Error(`Unexpected require: ${spec}`);
+      },
+      mod,
+      mod.exports,
+    );
+
+    expect(mod.exports.GENERATED_PLUGIN_SIGNAL_ADAPTERS).toHaveLength(0);
+    expect(mod.exports.GENERATED_PLUGIN_CAPABILITY_PROVIDERS).toHaveLength(1);
+    expect(mod.exports.GENERATED_PLUGIN_CAPABILITY_PROVIDERS[0]?.pluginId).toBe('veritas.plugin.a');
+    expect(spoofedFetch).not.toHaveBeenCalled();
+
+    const { ingestion, webSearch } = makeMockServices();
+    const ctrl = new CapabilitiesController(
+      ingestion,
+      webSearch,
+      mod.exports.GENERATED_PLUGIN_CAPABILITY_PROVIDERS,
+    );
+    const caps = await ctrl.getCapabilities();
+    expect(caps.plugins['spoof-cap']).toBeUndefined();
+    expect(caps.plugins['veritas.plugin.b']).toBeUndefined();
+    expect(caps.plugins['veritas.plugin.a']).toMatchObject({
+      pluginId: 'veritas.plugin.a',
+      available: false,
+      status: 'unavailable',
+      detail: 'Capability provider export failed during load',
+    });
+    expect(warnSpy).toHaveBeenCalledTimes(2);
+    warnSpy.mockRestore();
+  });
+
+  it('isolates revoked Proxy rejections in both GlobalEventAggregationService and CapabilitiesController', async () => {
+    jest.useFakeTimers();
+    const errorSpy = jest.spyOn(Logger.prototype, 'error').mockImplementation(() => undefined);
+    const warnSpy = jest.spyOn(Logger.prototype, 'warn').mockImplementation(() => undefined);
+
+    const revocableFetchErr = Proxy.revocable({}, {});
+    revocableFetchErr.revoke();
+    const revocableCapErr = Proxy.revocable({}, {});
+    revocableCapErr.revoke();
+
+    const emitted: GlobalEvent[] = [];
+    let callCount = 0;
+    const fetchSignals = jest.fn(() => {
+      callCount += 1;
+      if (callCount === 1) {
+        return Promise.reject(revocableFetchErr.proxy);
+      }
+      return Promise.resolve([
+        {
+          id: 'after-proxy-err',
+          domain: 'political',
+          source: 'ProxyRecover',
+          title: 'Recovered After Revoked Proxy',
+          description: 'Clean recovery',
+          timestamp: new Date().toISOString(),
+          magnitude: 0.4,
+          metadata: { coordinates: { latitude: 15, longitude: 25 } },
+        },
+      ]);
+    });
+
+    const svc = makeService([
+      {
+        pluginId: 'veritas.plugin.proxy-reject',
+        name: 'ProxyRecover',
+        kind: 'network',
+        intervalMinutes: 1,
+        initialDelayMs: 50,
+        adapter: {
+          domain: 'political',
+          name: 'ProxyRecover',
+          scope: 'global',
+          maxAgeMs: 60_000,
+          fetchSignals:
+            fetchSignals as unknown as PluginSignalAdapterRegistration['adapter']['fetchSignals'],
+        },
+      },
+    ]);
+    const sub = svc.events$.subscribe((e) => emitted.push(e));
+    svc.onModuleInit();
+
+    await jest.advanceTimersByTimeAsync(100);
+    expect(fetchSignals).toHaveBeenCalledTimes(1);
+    expect(errorSpy).toHaveBeenCalledTimes(1);
+
+    await jest.advanceTimersByTimeAsync(60_000);
+    expect(fetchSignals).toHaveBeenCalledTimes(2);
+    expect(emitted).toHaveLength(1);
+    expect(emitted[0]?.metadata['sourceEventId']).toBe('after-proxy-err');
+
+    svc.onModuleDestroy();
+    sub.unsubscribe();
+
+    const { ingestion, webSearch } = makeMockServices();
+    const ctrl = new CapabilitiesController(ingestion, webSearch, [
+      {
+        pluginId: 'veritas.plugin.proxy-cap',
+        getCapabilities: async () => {
+          throw revocableCapErr.proxy;
+        },
+      },
+      {
+        pluginId: 'veritas.plugin.healthy-after-proxy',
+        getCapabilities: () => ({
+          pluginId: 'veritas.plugin.healthy-after-proxy',
+          key: 'healthy-after-proxy-cap',
+          available: true,
+          status: 'live',
+        }),
+      },
+    ]);
+
+    const caps = await ctrl.getCapabilities();
+    expect(caps.plugins['veritas.plugin.proxy-cap']).toMatchObject({
+      pluginId: 'veritas.plugin.proxy-cap',
+      available: false,
+      status: 'unavailable',
+      detail: 'Capability check failed',
+    });
+    expect(caps.plugins['healthy-after-proxy-cap']).toMatchObject({
+      pluginId: 'veritas.plugin.healthy-after-proxy',
+      available: true,
+      status: 'live',
+    });
+
+    errorSpy.mockRestore();
     warnSpy.mockRestore();
   });
 });

@@ -691,6 +691,7 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
     if (!available) return;
 
     const timeoutMs = parsed.fetchTimeoutMs;
+    const timeoutSentinel = new PluginFetchTimeoutError(timeoutMs);
     const abortController = new AbortController();
     this.pluginAbortControllers.add(abortController);
     this.pluginInFlight.add(index);
@@ -710,9 +711,8 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
       try {
         const timeoutPromise = new Promise<never>((_, reject) => {
           fetchTimer = setTimeout(() => {
-            const timeoutErr = new PluginFetchTimeoutError(timeoutMs);
-            abortController.abort(timeoutErr);
-            reject(timeoutErr);
+            abortController.abort(timeoutSentinel);
+            reject(timeoutSentinel);
           }, timeoutMs);
           fetchTimer.unref?.();
           this.pluginFetchTimeouts.add(fetchTimer);
@@ -785,7 +785,7 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
       this.logger.debug(`Plugin poll ${parsed.pluginId}/${parsed.name}: ${validEvents.length} events`);
     } catch (err) {
       if (this.destroyed) return;
-      if (err instanceof PluginFetchTimeoutError) {
+      if (err === timeoutSentinel) {
         this.logger.warn(
           `Plugin poll timed out after ${timeoutMs}ms (${parsed.pluginId}/${parsed.name})`,
         );

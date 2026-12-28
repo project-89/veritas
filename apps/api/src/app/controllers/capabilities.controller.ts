@@ -148,16 +148,17 @@ export class CapabilitiesController {
 
           const invoke = Promise.resolve().then(() => getCapabilitiesFn());
           invoke.catch(() => undefined);
+          const timeoutSentinel = new CapabilityTimeoutError();
           let timer: ReturnType<typeof setTimeout> | undefined;
           try {
             const timeoutPromise = new Promise<never>((_, reject) => {
-              timer = setTimeout(() => reject(new CapabilityTimeoutError()), timeoutMs);
+              timer = setTimeout(() => reject(timeoutSentinel), timeoutMs);
               timer.unref?.();
             });
             const raw = await Promise.race([invoke, timeoutPromise]);
             return { kind: 'ok' as const, pluginId, raw };
           } catch (err) {
-            if (err instanceof CapabilityTimeoutError) {
+            if (err === timeoutSentinel) {
               this.logger.warn(
                 `Capability provider "${pluginId}" timed out after ${timeoutMs}ms`,
               );
