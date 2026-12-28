@@ -4895,6 +4895,119 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         expect(unclipped.baselineV4Prefixes).toBe(1000);
         expect(unclipped.isAnomaly).toBe(false);
       }
+
+      // Round 27: short-gap jitter protection (Codex P1-1, Claude P1-2), >6h sparse hourly (Claude P2-2),
+      // daily DST jitter protection, and occupied grid endpoint for overlap subtraction (Codex P2-5).
+      const codexShortGapStats = [
+        ...([0, 60, 120, 121, 180] as const).map((m) => ({
+          v4_prefixes_ris: 1000,
+          asns_ris: 100,
+          timeline: [{ starttime: new Date(baseMs + m * 60_000).toISOString(), endtime: new Date(baseMs + m * 60_000).toISOString() }],
+        })),
+        {
+          v4_prefixes_ris: 100,
+          asns_ris: 10,
+          timeline: [{ starttime: new Date(baseMs + 240 * 60_000).toISOString(), endtime: new Date(baseMs + 360 * 60_000).toISOString() }],
+        },
+      ];
+      const codexShortGapHealth = analyzeCountryRoutingHealth('IR', codexShortGapStats)!;
+      expect(codexShortGapHealth.baselineV4Prefixes).toBe(1000);
+      expect(codexShortGapHealth.prefixDropPct).toBe(90);
+      expect(codexShortGapHealth.isAnomaly).toBe(true);
+
+      for (const gapMin of [1, 5, 10] as const) {
+        const claudeFalseAnomalyStats = [
+          {
+            v4_prefixes_ris: 1000,
+            asns_ris: 100,
+            timeline: [{ starttime: new Date(baseMs).toISOString(), endtime: new Date(baseMs + 3_600_000).toISOString() }],
+          },
+          ...([2 * 60, 3 * 60, 4 * 60, 5 * 60, 6 * 60, 6 * 60 + gapMin, 7 * 60] as const).map((m) => ({
+            v4_prefixes_ris: 100,
+            asns_ris: 10,
+            timeline: [{ starttime: new Date(baseMs + m * 60_000).toISOString(), endtime: new Date(baseMs + m * 60_000).toISOString() }],
+          })),
+        ];
+        const h = analyzeCountryRoutingHealth('IR', claudeFalseAnomalyStats)!;
+        expect(h.baselineV4Prefixes).toBe(100);
+        expect(h.isAnomaly).toBe(false);
+      }
+
+      const claudeMissedOutageStats = [
+        {
+          v4_prefixes_ris: 100,
+          asns_ris: 10,
+          timeline: [{ starttime: new Date(baseMs).toISOString(), endtime: new Date(baseMs + 3_600_000).toISOString() }],
+        },
+        ...([2 * 60, 3 * 60, 4 * 60, 5 * 60, 6 * 60, 6 * 60 + 1] as const).map((m) => ({
+          v4_prefixes_ris: 1000,
+          asns_ris: 100,
+          timeline: [{ starttime: new Date(baseMs + m * 60_000).toISOString(), endtime: new Date(baseMs + m * 60_000).toISOString() }],
+        })),
+        {
+          v4_prefixes_ris: 100,
+          asns_ris: 10,
+          timeline: [{ starttime: new Date(baseMs + 7 * 3_600_000).toISOString(), endtime: new Date(baseMs + 7 * 3_600_000).toISOString() }],
+        },
+      ];
+      const claudeMissedOutageHealth = analyzeCountryRoutingHealth('IR', claudeMissedOutageStats)!;
+      expect(claudeMissedOutageHealth.baselineV4Prefixes).toBe(1000);
+      expect(claudeMissedOutageHealth.isAnomaly).toBe(true);
+
+      const sparse8hStats = [
+        {
+          v4_prefixes_ris: 1000,
+          asns_ris: 100,
+          timeline: [{ starttime: new Date(baseMs).toISOString(), endtime: new Date(baseMs + 3 * 3_600_000).toISOString() }],
+        },
+        ...([11, 19, 27, 35] as const).map((h) => ({
+          v4_prefixes_ris: 100,
+          asns_ris: 10,
+          timeline: [{ starttime: new Date(baseMs + h * 3_600_000).toISOString(), endtime: new Date(baseMs + h * 3_600_000).toISOString() }],
+        })),
+      ];
+      const sparse8hHealth = analyzeCountryRoutingHealth('IR', sparse8hStats)!;
+      expect(sparse8hHealth.baselineV4Prefixes).toBe(1000);
+      expect(sparse8hHealth.prefixDropPct).toBe(90);
+      expect(sparse8hHealth.isAnomaly).toBe(true);
+
+      const dailyDstStats = [
+        {
+          v4_prefixes_ris: 1000,
+          asns_ris: 100,
+          timeline: [{ starttime: new Date(baseMs).toISOString(), endtime: new Date(baseMs + 24 * 3_600_000).toISOString() }],
+        },
+        ...([47, 71, 96, 120] as const).map((h) => ({
+          v4_prefixes_ris: 100,
+          asns_ris: 10,
+          timeline: [{ starttime: new Date(baseMs + h * 3_600_000).toISOString(), endtime: new Date(baseMs + h * 3_600_000).toISOString() }],
+        })),
+      ];
+      const dailyDstHealth = analyzeCountryRoutingHealth('IR', dailyDstStats)!;
+      expect(dailyDstHealth.baselineV4Prefixes).toBe(100);
+      expect(dailyDstHealth.isAnomaly).toBe(false);
+
+      const offGridOverlapStats = [
+        {
+          v4_prefixes_ris: 1000,
+          asns_ris: 100,
+          timeline: [{ starttime: new Date(baseMs).toISOString(), endtime: new Date(baseMs).toISOString() }],
+        },
+        {
+          v4_prefixes_ris: 100,
+          asns_ris: 10,
+          timeline: [{ starttime: new Date(baseMs + 60 * 60_000).toISOString(), endtime: new Date(baseMs + 89 * 60_000).toISOString() }],
+        },
+        {
+          v4_prefixes_ris: 100,
+          asns_ris: 10,
+          timeline: [{ starttime: new Date(baseMs + 75 * 60_000).toISOString(), endtime: new Date(baseMs + 75 * 60_000).toISOString() }],
+        },
+      ];
+      const offGridOverlapHealth = analyzeCountryRoutingHealth('IR', offGridOverlapStats, { resolution: '1h' })!;
+      expect(offGridOverlapHealth.baselineV4Prefixes).toBe(100);
+      expect(offGridOverlapHealth.prefixDropPct).toBe(0);
+      expect(offGridOverlapHealth.isAnomaly).toBe(false);
     });
   });
 });

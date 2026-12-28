@@ -422,10 +422,13 @@ export function analyzeCountryRoutingHealth(
       const rawDurGcdMs = gcdMinutes(rawDurs);
       const minInterGap = sortedInterGaps.length > 0 ? sortedInterGaps[0]! : null;
       const maxInferredStepMs = minInterGap === null ? 3_600_000 : 86_400_000;
+      const isLikelyHourlySeries =
+        (minInterGap !== null && minInterGap <= 12 * 3_600_000) ||
+        (minRawDur !== null && minRawDur <= 12 * 3_600_000);
       const trustAllGcd =
         allGcdMs !== null &&
-        (minInterGap !== null
-          ? allGcdMs >= minInterGap / 3 || (allGcdMs === 3_600_000 && minInterGap <= 6 * 3_600_000)
+        (medianInterGap !== null
+          ? allGcdMs >= medianInterGap / 3 || (allGcdMs === 3_600_000 && isLikelyHourlySeries)
           : allGcdMs >= 60_000);
       if (trustAllGcd) {
         sampleStepMs = Math.max(60_000, Math.min(maxInferredStepMs, allGcdMs));
@@ -473,7 +476,7 @@ export function analyzeCountryRoutingHealth(
       if (kMax < kMin) continue;
       const sampleCount = kMax - kMin + 1;
       const firstMs = item.rawStartMs + kMin * sampleStepMs;
-      const lastMs = isRightClipped ? item.rawStartMs + kMax * sampleStepMs : item.rawEndMs;
+      const lastMs = item.rawStartMs + kMax * sampleStepMs;
       seg = {
         startMs: firstMs,
         endMs: lastMs,

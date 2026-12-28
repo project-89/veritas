@@ -1608,6 +1608,9 @@ Rules:
     }>;
   } {
     const normalized = text
+      .replace(/\u2260/g, '!=')
+      .replace(/\u2264/g, '<=')
+      .replace(/\u2265/g, '>=')
       .replace(/\u2212\s*(?=\p{Sc}?\s*(?:\p{Nd}|\.\p{Nd}))/gu, '-')
       .replace(/\u2013(?=\p{Sc}?\s*(?:\p{Nd}|\.\p{Nd}))/gu, '-')
       .replace(/(?<=^|[\s([,:";=<>!/'{\u2014\u201c\u201d])-\s+(?=\p{Sc}\s*(?:\p{Nd}|\.\p{Nd}))/gu, '-')
@@ -1629,10 +1632,7 @@ Rules:
     let prevEnd = 0;
     let match: RegExpExecArray | null;
     while ((match = GROUNDING_TOKEN_RE.exec(normalized)) !== null) {
-      let value = match[0]!.toLowerCase();
-      if (value === '\u2260') value = '!=';
-      else if (value === '\u2264') value = '<=';
-      else if (value === '\u2265') value = '>=';
+      const value = match[0]!.toLowerCase();
       const start = match.index;
       const end = start + match[0]!.length;
       if (tokens.length > 0) {
@@ -1655,9 +1655,11 @@ Rules:
             isPeriodBoundary = true;
           }
         }
+        const isStructuredLabelLine =
+          !nextStartsLower && /^[^.\n!?;:]{1,40}:[ \t]/.test(normalized.slice(start));
         const isLineBreakBoundary =
           /\r?\n/.test(between) &&
-          (/\r?\n[ \t]*[-*\u2022]\s+/.test(between) || isPeriodBoundary);
+          (/\r?\n[ \t]*[-*\u2022]\s+/.test(between) || isPeriodBoundary || isStructuredLabelLine);
         if (isHardBoundary || isLineBreakBoundary || isPeriodBoundary) {
           sentenceIdx += 1;
         }
@@ -1710,7 +1712,8 @@ Rules:
     return Boolean(
       after &&
         after.sentenceIdx === last.sentenceIdx &&
-        COMPARISON_OPERATOR_TOKENS.has(after.value),
+        (COMPARISON_OPERATOR_TOKENS.has(after.value) ||
+          COMPARISON_OPERATOR_TOKENS.has(last.value)),
     );
   }
 
@@ -2000,6 +2003,7 @@ Rules:
     text: string,
     knownProviders: ReadonlyArray<string> = [],
     includeRepos = false,
+    assumeStructuredIdentifier = false,
   ): string[] {
     const ids = new Set<string>();
     const lower = text.toLowerCase();
@@ -2070,9 +2074,6 @@ Rules:
         ) {
           continue;
         }
-        if (!/^AS\s/.test(fullTok) && /^\s*(?:prefixes?|routes?)\b/i.test(after)) {
-          continue;
-        }
         if (
           num >= 1900 &&
           num <= 2100 &&
@@ -2114,6 +2115,23 @@ Rules:
           RESERVED_PROVIDER_PHRASES.some((rp) => beforeTrimmed.endsWith(rp)) ||
           (hasClauseNetOpsCue &&
             /\b(?:for|on|of|from|by|via|at|to|in|with|about|regarding)\s*$/i.test(before));
+        const hasStrictAsnContextBefore =
+          (assumeStructuredIdentifier && /^\s*$/.test(before)) ||
+          /[:([,/\-\u2013\u2014]\s*$/.test(before) ||
+          /\b(?:bgp|rpki|asn|autonomous\s+system|peering|transit|routing|network|isp|lookup|origin|overview|upstream|downstream|provider|owner|holder|announced|unannounced)\s*$/i.test(
+            before,
+          ) ||
+          knownProviders.some((kp) => kp && beforeTrimmed.endsWith(kp.toLowerCase())) ||
+          RESERVED_PROVIDER_PHRASES.some((rp) => beforeTrimmed.endsWith(rp)) ||
+          (hasClauseNetOpsCue &&
+            /\b(?:for|on|of|from|by|via|at|to|in|with|about|regarding)\s*$/i.test(before));
+        if (
+          !/^AS\s/.test(fullTok) &&
+          /^\s*(?:prefixes?|routes?)\b/i.test(after) &&
+          !hasStrictAsnContextBefore
+        ) {
+          continue;
+        }
         if (/^as\s+/.test(fullTok) && isLowercaseProseFollowing && !hasAsnContextBefore) {
           continue;
         }
@@ -2162,8 +2180,8 @@ Rules:
     return [...ids];
   }
 
-  /** Convergently strip citation indexes, prompt headers, trailing punctuation, and outer wrappers. */
-  private cleanSourceLabel(raw: string): string {
+  /** Convergently strip citation indexes, prompt headers, trailing punctuation, and outer wrappers while preserving case. */
+  private cleanSourceLabelPreserveCase(raw: string): string {
     let s = raw.trim().replace(/\s+/g, ' ');
     if (!s) return '';
     for (let i = 0; i < 8; i++) {
@@ -2230,7 +2248,11 @@ Rules:
         .trim();
       if (s === prev) break;
     }
-    return s.toLowerCase().replace(/\s+/g, ' ').trim();
+    return s.replace(/\s+/g, ' ').trim();
+  }
+
+  private cleanSourceLabel(raw: string): string {
+    return this.cleanSourceLabelPreserveCase(raw).toLowerCase();
   }
 
   private isTechnicalIdentifier(val: string): boolean {
@@ -2244,25 +2266,15 @@ Rules:
     );
   }
 
-  private isSpecificIdentifier(
-    candidate: string,
-    sentIds: ReadonlySet<string>,
-    hasTwoCharSentId: boolean,
-  ): boolean {
-    return (
-      sentIds.has(candidate) ||
-      this.isTechnicalIdentifier(candidate) ||
-      (hasTwoCharSentId && /^[a-z]{2}$/i.test(candidate))
-    );
-  }
-
   private parseSentSource(raw: string): {
     full: string;
+    fullPreserveCase: string;
     provider: string;
     identifier: string | null;
   } {
-    const full = this.cleanSourceLabel(raw);
-    if (!full) return { full: '', provider: '', identifier: null };
+    const fullPreserveCase = this.cleanSourceLabelPreserveCase(raw);
+    const full = fullPreserveCase.toLowerCase();
+    if (!full) return { full: '', fullPreserveCase: '', provider: '', identifier: null };
     const colonIdx = full.indexOf(':');
     if (colonIdx > 0) {
       const provider = this.unwrapOuterFormatting(full.slice(0, colonIdx).trim());
@@ -2276,10 +2288,10 @@ Rules:
       if (provider && rawId && !looksLikeIpv6) {
         const unwrapped = this.unwrapIdentifierBrackets(rawId);
         const identifier = this.canonicalizeIpv6Literal(unwrapped) ?? this.normalizeAsnLike(unwrapped);
-        return { full, provider, identifier };
+        return { full, fullPreserveCase, provider, identifier };
       }
     }
-    return { full, provider: full, identifier: null };
+    return { full, fullPreserveCase, provider: full, identifier: null };
   }
 
   private parseIdentifierPart(
@@ -2289,10 +2301,16 @@ Rules:
     knownProviders: ReadonlyArray<string>,
     includeRepos: boolean,
     allowGenericSuffix: boolean,
+    rawPartPreserveCase?: string,
   ): { identifier: string | null; allTechIds: string[] } {
     const cand = this.unwrapIdentifierBrackets(rawPart);
     const normCand = this.canonicalizeIpv6Literal(cand) ?? this.normalizeAsnLike(cand);
-    const allTechIds = this.extractTechnicalIdentifiers(rawPart, knownProviders, includeRepos);
+    const allTechIds = this.extractTechnicalIdentifiers(
+      rawPartPreserveCase ?? rawPart,
+      knownProviders,
+      includeRepos,
+      true,
+    );
     if (allTechIds.length > 0) {
       const chosenId = allTechIds.find((id) => !providerSentIds.has(id)) ?? allTechIds[0]!;
       return { identifier: chosenId, allTechIds };
@@ -2377,7 +2395,8 @@ Rules:
     isSnippetRepoProvider: (provider: string) => boolean,
     hasAnyRepoProvider: boolean,
   ): { full: string; provider: string; identifier: string | null; allTechIds: string[] } {
-    const cleaned = this.cleanSourceLabel(raw);
+    const cleanedCase = this.cleanSourceLabelPreserveCase(raw);
+    const cleaned = cleanedCase.toLowerCase();
     if (!cleaned) return { full: '', provider: '', identifier: null, allTechIds: [] };
 
     const knownProviderSet = new Set(knownProviders.map((kp) => kp.toLowerCase()));
@@ -2398,7 +2417,7 @@ Rules:
     const recognizedProviders = [...new Set([...knownProviders, ...RESERVED_PROVIDER_NAMES])];
 
     const wholeLabelTechIdsFor = (includeRepos: boolean): string[] =>
-      this.extractTechnicalIdentifiers(cleaned, knownProviders, includeRepos).filter(
+      this.extractTechnicalIdentifiers(cleanedCase, knownProviders, includeRepos).filter(
         (id) => !knownProviderSet.has(id),
       );
     const withWholeLabelTechIds = (
@@ -2458,6 +2477,9 @@ Rules:
             provider,
             parsedSnippets,
           );
+          const colonIdxCase = cleanedCase.indexOf(':');
+          const rawRightCase =
+            colonIdxCase > 0 ? cleanedCase.slice(colonIdxCase + 1).trim() : rawRight;
           const parsedId = this.parseIdentifierPart(
             rawRight,
             providerSentIds,
@@ -2465,6 +2487,7 @@ Rules:
             knownProviders,
             includeRepos,
             false,
+            rawRightCase,
           );
           return withWholeLabelTechIds(
             {
@@ -2493,6 +2516,22 @@ Rules:
       if (sepMatch && sepMatch[1]?.trim()) {
         const includeRepos = isSnippetRepoProvider(kp);
         const { providerSentIds, isCountryProvider } = this.getProviderIdContext(kp, parsedSnippets);
+        const kpEsc = kp.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        const kpPrefixCaseMatch = new RegExp(
+          `^${kpEsc}(?:\\s*,\\s*(.+)|\\s*[-–—/]\\s*(.+)|\\s*#\\s*(.+)|\\s*\\(([^()]+)\\)|\\s*\\[([^\\[\\]]+)\\]|\\s+(.+))$`,
+          'i',
+        ).exec(cleanedCase);
+        const rawRestCase = kpPrefixCaseMatch
+          ? (
+              kpPrefixCaseMatch[1] ??
+              kpPrefixCaseMatch[2] ??
+              kpPrefixCaseMatch[3] ??
+              kpPrefixCaseMatch[4] ??
+              kpPrefixCaseMatch[5] ??
+              kpPrefixCaseMatch[6] ??
+              ''
+            ).trim()
+          : undefined;
         const parsedId = this.parseIdentifierPart(
           sepMatch[1].trim(),
           providerSentIds,
@@ -2500,6 +2539,7 @@ Rules:
           knownProviders,
           includeRepos,
           true,
+          rawRestCase || undefined,
         );
         return withWholeLabelTechIds(
           {
@@ -2516,9 +2556,16 @@ Rules:
     // Rule 4: Parenthesized reversed ("AS133 (RIPEstat)", "Iraq (RIPEstat Country Routing)"),
     // shortened-provider ("Infra Pivot (foo.bar.com)"), and reversed-delimiter forms ("X via P", "X - P", "Reuters/GDELT").
     const parenMatch = /^(.+?)\s*\(([^()]+)\)$/.exec(cleaned);
+    const parenMatchCase = /^(.+?)\s*\(([^()]+)\)$/.exec(cleanedCase);
     if (parenMatch && parenMatch[1]?.trim() && parenMatch[2]?.trim()) {
       const left = this.unwrapOuterFormatting(parenMatch[1].trim());
       const right = this.unwrapOuterFormatting(parenMatch[2].trim());
+      const leftCase = parenMatchCase?.[1]?.trim()
+        ? this.unwrapOuterFormatting(parenMatchCase[1].trim())
+        : undefined;
+      const rightCase = parenMatchCase?.[2]?.trim()
+        ? this.unwrapOuterFormatting(parenMatchCase[2].trim())
+        : undefined;
       if (recognizedProviders.some((kp) => this.providerMatches(right, kp))) {
         const includeRepos = isSnippetRepoProvider(right);
         const { providerSentIds, isCountryProvider } = this.getProviderIdContext(
@@ -2532,6 +2579,7 @@ Rules:
           knownProviders,
           includeRepos,
           true,
+          leftCase,
         );
         return withWholeLabelTechIds(
           {
@@ -2556,6 +2604,7 @@ Rules:
           knownProviders,
           includeRepos,
           true,
+          rightCase,
         );
         return withWholeLabelTechIds(
           {
@@ -2576,6 +2625,11 @@ Rules:
       if (revMatch && revMatch[1]?.trim()) {
         const includeRepos = isSnippetRepoProvider(kp);
         const { providerSentIds, isCountryProvider } = this.getProviderIdContext(kp, parsedSnippets);
+        const kpEsc = kp.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        const revCaseMatch = new RegExp(
+          `^(.+?)(?:\\s+via\\s+|\\s*[-–—|,/]\\s*)${kpEsc}$`,
+          'i',
+        ).exec(cleanedCase);
         const parsedId = this.parseIdentifierPart(
           revMatch[1].trim(),
           providerSentIds,
@@ -2583,6 +2637,7 @@ Rules:
           knownProviders,
           includeRepos,
           true,
+          revCaseMatch?.[1]?.trim(),
         );
         return withWholeLabelTechIds(
           {
@@ -3174,7 +3229,7 @@ Rules:
       if (ps.identifier !== null) owned.add(ps.identifier);
       if (ps.full) owned.add(ps.full);
       const includeRepos = isSnippetRepoProvider(ps.provider);
-      for (const id of this.extractTechnicalIdentifiers(ps.full, knownProviders, includeRepos)) {
+      for (const id of this.extractTechnicalIdentifiers(ps.fullPreserveCase, knownProviders, includeRepos)) {
         owned.add(id);
       }
       if (snippet.url) {

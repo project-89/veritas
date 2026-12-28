@@ -6524,6 +6524,139 @@ describe('ClaimVerificationService', () => {
         expect((await svc.verifySingleClaim(makeClaim({ claim: 'Case 39b reject uppercase AS 15169 prefixes' }))).status).toBe('unverified');
         expect(cap.calls).toBe(1);
       }
+
+      // Case 40 (R27 — trailing operator truncation, Unicode operator signs, structured Label: newline boundary,
+      // and case-preserving item.source / strict-context item.url prefixes/routes AS guards).
+      for (const [idx, [snippet, cited]] of ([
+        ['AS13335 (CLOUDFLARENET) \u2014 announced=false, 300 visible prefixes', 'AS13335 (CLOUDFLARENET) \u2014 announced='],
+        ['packet loss < 5% today', 'packet loss <'],
+        ['AS13335 delta \u2264\u22125%', 'AS13335 delta <=5%'],
+        ['AS13335 delta \u2260\u22125%', 'AS13335 delta !=5%'],
+        ['AS13335 delta \u2265\u22125%', 'AS13335 delta >=5%'],
+        ['Countries offline: Iran\nIraq: online', 'Countries offline: Iran Iraq'],
+      ] as const).entries()) {
+        const svc = new ClaimVerificationService(makeConfigService('test-key'), undefined, undefined, [
+          makeSingleAdapter('Observer', snippet),
+        ]);
+        const cap: { calls?: number } = {};
+        installMockLlm(
+          svc,
+          {
+            status: 'verified',
+            confidence: 0.9,
+            supporting: [{ source: 'Observer', excerpt: cited, credibility: 'high' }],
+            contradicting: [],
+            reasoning: `Case 40a reject #${idx}`,
+            caveats: [],
+          },
+          cap,
+        );
+        expect((await svc.verifySingleClaim(makeClaim({ claim: `Case 40a reject #${idx}` }))).status).toBe('unverified');
+        expect(cap.calls).toBe(1);
+      }
+
+      for (const [idx, [snippet, cited]] of ([
+        ['AS13335 (CLOUDFLARENET) \u2014 announced=false, 300 visible prefixes', 'AS13335 (CLOUDFLARENET) \u2014 announced=false'],
+        ['packet loss < 5% today', 'packet loss < 5%'],
+        ['AS13335 delta \u2264\u22125%', 'AS13335 delta <=-5%'],
+        ['AS13335 delta \u2264\u22125%', 'AS13335 delta \u2264\u22125%'],
+        ['AS13335 delta \u2260\u22125%', 'AS13335 delta !=-5%'],
+        ['AS13335 delta \u2265\u22125%', 'AS13335 delta >=-5%'],
+        ['Countries offline: Iran\nIraq: online', 'Countries offline: Iran'],
+        ['Countries offline: Iran\nIraq: online', 'Iraq: online'],
+      ] as const).entries()) {
+        const svc = new ClaimVerificationService(makeConfigService('test-key'), undefined, undefined, [
+          makeSingleAdapter('Observer', snippet),
+        ]);
+        installMockLlm(svc, {
+          status: 'verified',
+          confidence: 0.9,
+          supporting: [{ source: 'Observer', excerpt: cited, credibility: 'high' }],
+          contradicting: [],
+          reasoning: `Case 40a accept #${idx}`,
+          caveats: [],
+        });
+        expect((await svc.verifySingleClaim(makeClaim({ claim: `Case 40a accept #${idx}` }))).status).toBe('verified');
+      }
+
+      for (const [idx, citedSrc] of ([
+        'BGP report: AS 15169 prefixes',
+        'AS 15169 prefixes',
+        'AS 15169 routes',
+        'RIPEstat: as 15169 prefixes',
+      ] as const).entries()) {
+        const svc = new ClaimVerificationService(makeConfigService('test-key'), undefined, undefined, [
+          makeSingleAdapter('RIPEstat: AS13335', '300 visible originating prefixes in RIPE RIS', 'https://stat.ripe.net/AS13335'),
+        ]);
+        const cap: { calls?: number } = {};
+        installMockLlm(
+          svc,
+          {
+            status: 'verified',
+            confidence: 0.9,
+            supporting: [{ source: citedSrc, excerpt: '300 visible originating prefixes in RIPE RIS', credibility: 'high' }],
+            contradicting: [],
+            reasoning: `Case 40b reject src #${idx}`,
+            caveats: [],
+          },
+          cap,
+        );
+        expect((await svc.verifySingleClaim(makeClaim({ claim: `Case 40b reject src #${idx}` }))).status).toBe('unverified');
+        expect(cap.calls).toBe(1);
+      }
+
+      for (const [idx, citedSrc] of ([
+        'RIPEstat AS 13335 prefixes',
+        'RIPEstat: AS 13335 prefixes',
+        'AS 13335 prefixes (RIPEstat)',
+        'RIPEstat: as 13335 prefixes',
+      ] as const).entries()) {
+        const svc = new ClaimVerificationService(makeConfigService('test-key'), undefined, undefined, [
+          makeSingleAdapter('RIPEstat: AS13335', '300 visible originating prefixes in RIPE RIS', 'https://stat.ripe.net/AS13335'),
+        ]);
+        installMockLlm(svc, {
+          status: 'verified',
+          confidence: 0.9,
+          supporting: [{ source: citedSrc, excerpt: '300 visible originating prefixes in RIPE RIS', credibility: 'high' }],
+          contradicting: [],
+          reasoning: `Case 40b accept src #${idx}`,
+          caveats: [],
+        });
+        expect((await svc.verifySingleClaim(makeClaim({ claim: `Case 40b accept src #${idx}` }))).status).toBe('verified');
+      }
+
+      for (const [idx, itemUrl] of ([
+        '[RIPEstat ASN lookup for as 15169 prefixes](https://stat.ripe.net/AS13335)',
+        '[RIPEstat: origin as 15169 routes withdrawn](https://stat.ripe.net/AS13335)',
+        '[RIPEstat: as 15169 prefixes](https://stat.ripe.net/AS13335)',
+        '[RIPEstat prefixes for as 15169 routes](https://stat.ripe.net/AS13335)',
+      ] as const).entries()) {
+        const svc = new ClaimVerificationService(makeConfigService('test-key'), undefined, undefined, [
+          makeSingleAdapter('RIPEstat: AS13335', '300 visible originating prefixes in RIPE RIS', 'https://stat.ripe.net/AS13335'),
+        ]);
+        const cap: { calls?: number } = {};
+        installMockLlm(
+          svc,
+          {
+            status: 'verified',
+            confidence: 0.9,
+            supporting: [
+              {
+                source: 'RIPEstat: AS13335',
+                url: itemUrl,
+                excerpt: '300 visible originating prefixes in RIPE RIS',
+                credibility: 'high',
+              },
+            ],
+            contradicting: [],
+            reasoning: `Case 40c reject url #${idx}`,
+            caveats: [],
+          },
+          cap,
+        );
+        expect((await svc.verifySingleClaim(makeClaim({ claim: `Case 40c reject url #${idx}` }))).status).toBe('unverified');
+        expect(cap.calls).toBe(1);
+      }
     });
   });
 });
