@@ -472,47 +472,102 @@ export function analyzeCountryRoutingHealth(
         }
         return false;
       };
-      const nonGridSmallInfos = smallGapInfos.filter((s) => !landsOnCoarseGrid(s));
+      const gridSmallSet = new Set<(typeof smallGapInfos)[number]>();
+      const nonGridSmallInfos: typeof smallGapInfos = [];
+      for (const s of smallGapInfos) {
+        if (landsOnCoarseGrid(s)) {
+          gridSmallSet.add(s);
+        } else {
+          nonGridSmallInfos.push(s);
+        }
+      }
+      const tinyAllTouchCoarse = tinyGapInfos.every(
+        (t) =>
+          snapSubMinuteJitter(t.prevDur) >= 30 * 60_000 ||
+          snapSubMinuteJitter(t.currDur) >= 30 * 60_000,
+      );
+      const tinyAllBetweenCoarse = tinyGapInfos.every(
+        (t) =>
+          snapSubMinuteJitter(t.prevDur) >= 30 * 60_000 &&
+          snapSubMinuteJitter(t.currDur) >= 30 * 60_000,
+      );
+      const smallAllBetweenCoarse = smallGapInfos.every(
+        (s) =>
+          snapSubMinuteJitter(s.prevDur) >= 30 * 60_000 &&
+          snapSubMinuteJitter(s.currDur) >= 30 * 60_000,
+      );
+      const hasRawDurAtLeast15m = snappedRawDurs.some((d) => d >= 15 * 60_000);
+      const maxSnappedCoarseGap = snappedCoarseGaps.reduce((m, g) => (g > m ? g : m), 0);
+      const smallGapCounts = new Map<number, number>();
+      for (const s of smallGapInfos) {
+        const sg = snapSubMinuteJitter(s.gap);
+        smallGapCounts.set(sg, (smallGapCounts.get(sg) ?? 0) + 1);
+      }
+      const sortedNonGridSmallGaps = nonGridSmallInfos
+        .map((s) => snapSubMinuteJitter(s.gap))
+        .sort((a, b) => a - b);
+      const countNonGridWithinMinute = (target: number): number => {
+        const loTarget = target - 60_000;
+        const hiTarget = target + 60_000;
+        let lo = 0;
+        let hi = sortedNonGridSmallGaps.length;
+        while (lo < hi) {
+          const mid = (lo + hi) >>> 1;
+          if (sortedNonGridSmallGaps[mid]! < loTarget) lo = mid + 1;
+          else hi = mid;
+        }
+        const startIdx = lo;
+        lo = startIdx;
+        hi = sortedNonGridSmallGaps.length;
+        while (lo < hi) {
+          const mid = (lo + hi) >>> 1;
+          if (sortedNonGridSmallGaps[mid]! <= hiTarget) lo = mid + 1;
+          else hi = mid;
+        }
+        return lo - startIdx;
+      };
+      const distinctSnappedRawDurs = [...new Set(snappedRawDurs)];
+      const distinctSnappedCoarseGaps = [...new Set(snappedCoarseGaps)];
+      const rawDurExactDivCache = new Map<number, boolean>();
+      const allRawDursExactDivisibleBy = (gap: number): boolean => {
+        const cached = rawDurExactDivCache.get(gap);
+        if (cached !== undefined) return cached;
+        const ok = distinctSnappedRawDurs.every((d) => d % gap === 0);
+        rawDurExactDivCache.set(gap, ok);
+        return ok;
+      };
+      const coarseGapExactDivCache = new Map<number, boolean>();
+      const allCoarseGapsExactDivisibleBy = (gap: number): boolean => {
+        const cached = coarseGapExactDivCache.get(gap);
+        if (cached !== undefined) return cached;
+        const ok = distinctSnappedCoarseGaps.every((g) => g % gap === 0);
+        coarseGapExactDivCache.set(gap, ok);
+        return ok;
+      };
       const isBoundaryOffsetGap = (info: { gap: number; prevDur: number; currDur: number }): boolean => {
         const snappedGap = snapSubMinuteJitter(info.gap);
         if (snappedGap >= 15 * 60_000) return false;
         if (snappedGap <= 2 * 60_000) {
           if (!allRawDursAtLeast30m) return false;
           if (coarseGaps.length > 0) {
-            return (
-              tinyGapInfos.length <= coarseGaps.length ||
-              tinyGapInfos.every(
-                (t) =>
-                  snapSubMinuteJitter(t.prevDur) >= 30 * 60_000 ||
-                  snapSubMinuteJitter(t.currDur) >= 30 * 60_000,
-              )
-            );
+            return tinyGapInfos.length <= coarseGaps.length || tinyAllTouchCoarse;
           }
-          return tinyGapInfos.every(
-            (t) =>
-              snapSubMinuteJitter(t.prevDur) >= 30 * 60_000 &&
-              snapSubMinuteJitter(t.currDur) >= 30 * 60_000,
-          );
+          return tinyAllBetweenCoarse;
         }
-        const sameExactSmallCount = smallGapInfos.filter(
-          (s) => snapSubMinuteJitter(s.gap) === snappedGap,
-        ).length;
+        const sameExactSmallCount = smallGapCounts.get(snappedGap) ?? 0;
         if (
           sameExactSmallCount >= 2 &&
           snappedGap % (5 * 60_000) === 0 &&
-          snappedRawDurs.every((d) => d % snappedGap === 0) &&
-          snappedCoarseGaps.every((g) => g % snappedGap === 0)
+          allRawDursExactDivisibleBy(snappedGap) &&
+          allCoarseGapsExactDivisibleBy(snappedGap)
         ) {
           return false;
         }
-        if (coarseGaps.length > 0 && snappedRawDurs.some((d) => d >= 15 * 60_000)) {
-          if (landsOnCoarseGrid(info)) return true;
-          const sameNonGridSmallCount = nonGridSmallInfos.filter(
-            (s) => Math.abs(snapSubMinuteJitter(s.gap) - snappedGap) <= 60_000,
-          ).length;
+        if (coarseGaps.length > 0 && hasRawDurAtLeast15m) {
+          if (gridSmallSet.has(info)) return true;
           if (
-            sameNonGridSmallCount === 1 &&
-            snappedCoarseGaps.some((cg) => snappedGap <= cg / 4) &&
+            countNonGridWithinMinute(snappedGap) === 1 &&
+            snappedGap <= maxSnappedCoarseGap / 4 &&
             (hasCoarseRawDur ||
               snapSubMinuteJitter(info.prevDur) >= 30 * 60_000 ||
               snapSubMinuteJitter(info.currDur) >= 30 * 60_000)
@@ -521,7 +576,7 @@ export function analyzeCountryRoutingHealth(
           }
         }
         if (coarseGaps.length === 0 && rawDurs.length >= 2 && allRawDursAtLeast30m) {
-          if (snappedRawDurs.every((d) => d % snappedGap === 0) && snappedGap % (5 * 60_000) === 0) {
+          if (allRawDursExactDivisibleBy(snappedGap) && snappedGap % (5 * 60_000) === 0) {
             return false;
           }
           if (
@@ -529,11 +584,7 @@ export function analyzeCountryRoutingHealth(
             rawDurGcd !== null &&
             rawDurGcd >= 30 * 60_000 &&
             snappedGap <= rawDurGcd / 4 &&
-            smallGapInfos.every(
-              (s) =>
-                snapSubMinuteJitter(s.prevDur) >= 30 * 60_000 &&
-                snapSubMinuteJitter(s.currDur) >= 30 * 60_000,
-            )
+            smallAllBetweenCoarse
           ) {
             return true;
           }
@@ -555,39 +606,119 @@ export function analyzeCountryRoutingHealth(
       };
       const keptInterGapInfos = interGapInfos.filter((info) => !isBoundaryOffsetGap(info));
       const keptSnappedGaps = keptInterGapInfos.map((info) => snapSubMinuteJitter(info.gap));
+      const totalKeptGaps = keptSnappedGaps.length;
+      const gapCounts = new Map<number, number>();
+      for (const g of keptSnappedGaps) {
+        gapCounts.set(g, (gapCounts.get(g) ?? 0) + 1);
+      }
+      const rawDurSet = new Set<number>(snappedRawDurs);
+      const rawDurTolDivCache = new Map<number, boolean>();
+      const allRawDursDivideWithinTol = (step: number): boolean => {
+        const cached = rawDurTolDivCache.get(step);
+        if (cached !== undefined) return cached;
+        const ok = distinctSnappedRawDurs.every((d) => dividesWithinTol(d, step));
+        rawDurTolDivCache.set(step, ok);
+        return ok;
+      };
+      const totalDivisibleCache = new Map<number, number>();
+      const getTotalDivisibleByStep = (step: number): number => {
+        const cached = totalDivisibleCache.get(step);
+        if (cached !== undefined) return cached;
+        let count = 0;
+        for (const [g, c] of gapCounts.entries()) {
+          if (dividesWithinTol(g, step)) count += c;
+        }
+        totalDivisibleCache.set(step, count);
+        return count;
+      };
+      const multiStepCandidates: number[] = [];
+      {
+        const seen = new Set<number>();
+        const addCand = (s: number | null): void => {
+          if (
+            s !== null &&
+            s >= 60 * 60_000 &&
+            s % 3_600_000 === 0 &&
+            !seen.has(s) &&
+            (gapCounts.get(s) ?? 0) >= 2 &&
+            allRawDursDivideWithinTol(s)
+          ) {
+            seen.add(s);
+            multiStepCandidates.push(s);
+          }
+        };
+        for (const g of gapCounts.keys()) addCand(g);
+        addCand(rawDurGcd);
+        addCand(coarseGapsGcd);
+      }
+      const countOtherDivisible = (step: number, g1: number, g2: number): number => {
+        let count = getTotalDivisibleByStep(step);
+        if (dividesWithinTol(g1, step)) count -= 1;
+        if (dividesWithinTol(g2, step)) count -= 1;
+        return count;
+      };
       const collapsedInterGapInfos: Array<{ gap: number; prevDur: number; currDur: number }> = [];
-      for (let i = 0; i < keptInterGapInfos.length; i++) {
+      for (let i = 0; i < totalKeptGaps; i++) {
         const cur = keptInterGapInfos[i]!;
         const nxt = keptInterGapInfos[i + 1];
         if (nxt && cur.currDur === 0 && nxt.prevDur === 0) {
           const g1 = keptSnappedGaps[i]!;
           const g2 = keptSnappedGaps[i + 1]!;
           const mergedGap = g1 + g2;
-          const otherSnappedGaps = keptSnappedGaps.filter((_, idx) => idx !== i && idx !== i + 1);
-          const exactMergedInOther = otherSnappedGaps.filter((g) => g === mergedGap).length;
-          const divisibleOtherCount = otherSnappedGaps.filter((g) =>
-            dividesWithinTol(g, mergedGap),
-          ).length;
-          const baseValid =
+          const otherCount = totalKeptGaps - 2;
+          let isOffGridSingletonSplit = false;
+          if (
             mergedGap >= 60 * 60_000 &&
             mergedGap % 3_600_000 === 0 &&
-            otherSnappedGaps.length >= 1 &&
-            snappedRawDurs.length > 0 &&
-            snappedRawDurs.every((d) => dividesWithinTol(d, mergedGap)) &&
-            !otherSnappedGaps.includes(g1) &&
-            !otherSnappedGaps.includes(g2) &&
-            exactMergedInOther >= 1 &&
-            divisibleOtherCount >= Math.max(1, Math.ceil(otherSnappedGaps.length / 2));
-          const isOffGridSingletonSplit =
-            baseValid &&
-            (otherSnappedGaps.length >= 2
-              ? g1 !== g2 ||
-                exactMergedInOther >= 2 ||
-                (otherSnappedGaps.length >= 3 && divisibleOtherCount === otherSnappedGaps.length)
-              : g1 !== g2 &&
-                cur.prevDur > 0 &&
-                nxt.currDur > 0 &&
-                Math.min(g1, g2) <= mergedGap / 4);
+            otherCount >= 1 &&
+            snappedRawDurs.length > 0
+          ) {
+            const otherG1Count = (gapCounts.get(g1) ?? 0) - (g1 === g2 ? 2 : 1);
+            const otherG2Count = (gapCounts.get(g2) ?? 0) - (g1 === g2 ? 2 : 1);
+            if (otherG1Count === 0 && otherG2Count === 0) {
+              // Case A: single-step split (step === mergedGap), supporting exact gap or span-corroborated multiples (Claude P2-6).
+              const exactMergedInOther = gapCounts.get(mergedGap) ?? 0;
+              const mayBeSpanCorroborated =
+                exactMergedInOther === 0 && (rawDurSet.has(mergedGap) || rawDurGcd === mergedGap);
+              let singleStepValid = false;
+              if (exactMergedInOther >= 1 || mayBeSpanCorroborated) {
+                const divisibleOtherCount = countOtherDivisible(mergedGap, g1, g2);
+                const stepCorroborated =
+                  exactMergedInOther >= 1 ||
+                  (mayBeSpanCorroborated && divisibleOtherCount === otherCount);
+                singleStepValid =
+                  stepCorroborated &&
+                  allRawDursDivideWithinTol(mergedGap) &&
+                  divisibleOtherCount >= Math.max(1, Math.ceil(otherCount / 2)) &&
+                  (otherCount >= 2
+                    ? g1 !== g2 ||
+                      exactMergedInOther >= 2 ||
+                      (otherCount >= 3 && divisibleOtherCount === otherCount)
+                    : g1 !== g2 &&
+                      cur.prevDur > 0 &&
+                      nxt.currDur > 0 &&
+                      Math.min(g1, g2) <= mergedGap / 4);
+              }
+              if (singleStepValid) {
+                isOffGridSingletonSplit = true;
+              } else if (otherCount >= 2 && g1 !== g2) {
+                // Case B: off-grid sample splitting a missing multi-step interval (Codex P1-1),
+                // excluding half-step splits (g1 % step === step / 2) to preserve genuine half-cadence series (Claude R41 P2-2).
+                for (const step of multiStepCandidates) {
+                  if (
+                    step < mergedGap &&
+                    mergedGap % step === 0 &&
+                    g1 % step !== 0 &&
+                    g1 % step !== step / 2 &&
+                    countOtherDivisible(step, g1, g2) === otherCount
+                  ) {
+                    isOffGridSingletonSplit = true;
+                    break;
+                  }
+                }
+              }
+            }
+          }
           if (isOffGridSingletonSplit) {
             collapsedInterGapInfos.push({
               gap: cur.gap + nxt.gap,
@@ -616,7 +747,10 @@ export function analyzeCountryRoutingHealth(
       const significantDeltas = [...significantRawDurs, ...significantInterGaps];
       const allGcdMs = gcdMinutes(significantDeltas);
       const sigRawDurGcdMs = gcdMinutes(significantRawDurs);
-      const minSigRawDur = significantRawDurs.length > 0 ? Math.min(...significantRawDurs) : null;
+      let minSigRawDur: number | null = null;
+      for (const d of significantRawDurs) {
+        if (minSigRawDur === null || d < minSigRawDur) minSigRawDur = d;
+      }
       const minInterGap = sortedInterGaps.length > 0 ? sortedInterGaps[0]! : null;
       const maxInterGap =
         sortedInterGaps.length > 0 ? sortedInterGaps[sortedInterGaps.length - 1]! : null;
@@ -729,6 +863,8 @@ export function analyzeCountryRoutingHealth(
   const jitterTol = anyHasSpan || explicitResMs !== null ? stepJitterTolMs(sampleStepMs) : 0;
   const hasMaxFuture = typeof maxFutureMs === 'number' && Number.isFinite(maxFutureMs);
   let activeSegments: GridSegment[] = [];
+  let minActiveStartMs = Number.POSITIVE_INFINITY;
+  let maxActiveEndMs = Number.NEGATIVE_INFINITY;
   for (const item of rawList) {
     let seg: GridSegment | null = null;
     if (item.rawEndMs <= item.rawStartMs) {
@@ -790,8 +926,21 @@ export function analyzeCountryRoutingHealth(
       };
     }
     if (!seg) continue;
+    if (seg.startMs > maxActiveEndMs || seg.endMs < minActiveStartMs) {
+      activeSegments.push(seg);
+      if (seg.startMs < minActiveStartMs) minActiveStartMs = seg.startMs;
+      if (seg.endMs > maxActiveEndMs) maxActiveEndMs = seg.endMs;
+      continue;
+    }
     // Last-write-wins overlap subtraction so overlapping intervals never double-count grid samples.
     const nextSegments: GridSegment[] = [];
+    let nextMinStart = seg.startMs;
+    let nextMaxEnd = seg.endMs;
+    const pushNext = (part: GridSegment): void => {
+      nextSegments.push(part);
+      if (part.startMs < nextMinStart) nextMinStart = part.startMs;
+      if (part.endMs > nextMaxEnd) nextMaxEnd = part.endMs;
+    };
     for (const ex of activeSegments) {
       const intervalsOverlap = ex.startMs <= seg.endMs && seg.startMs <= ex.endMs;
       const pairTol = ex.fromSpan && seg.fromSpan && intervalsOverlap ? jitterTol : 0;
@@ -803,7 +952,7 @@ export function analyzeCountryRoutingHealth(
         ex.startMs > seg.endMs + pairTol ||
         phaseDist > pairTol
       ) {
-        nextSegments.push(ex);
+        pushNext(ex);
         continue;
       }
       if (ex.sampleCount === 1) continue;
@@ -812,7 +961,7 @@ export function analyzeCountryRoutingHealth(
       if (kLeft >= 0) {
         const count = Math.min(kLeft, exMaxK) + 1;
         const leftEndMs = ex.startMs + (count - 1) * sampleStepMs;
-        nextSegments.push({
+        pushNext({
           startMs: ex.startMs,
           endMs: leftEndMs,
           observedEndMs: leftEndMs,
@@ -825,7 +974,7 @@ export function analyzeCountryRoutingHealth(
       const kRight = Math.ceil((seg.endMs + pairTol + 1 - ex.startMs) / sampleStepMs);
       if (kRight <= exMaxK) {
         const count = exMaxK - kRight + 1;
-        nextSegments.push({
+        pushNext({
           startMs: ex.startMs + kRight * sampleStepMs,
           endMs: ex.endMs,
           observedEndMs: ex.observedEndMs,
@@ -838,6 +987,8 @@ export function analyzeCountryRoutingHealth(
     }
     nextSegments.push(seg);
     activeSegments = nextSegments;
+    minActiveStartMs = nextMinStart;
+    maxActiveEndMs = nextMaxEnd;
   }
   activeSegments.sort((a, b) => a.observedEndMs - b.observedEndMs || a.endMs - b.endMs);
   if (activeSegments.length === 0) return null;

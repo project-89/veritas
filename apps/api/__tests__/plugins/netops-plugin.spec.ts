@@ -2623,6 +2623,46 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
       expect(round42FallbackIds).toHaveLength(2);
       expect(round42FallbackIds[0]?.id).toBe('cf-anomaly-as-DE-13335-2026-01-01T00:00:00.000Z');
       expect(round42FallbackIds[1]?.id).toBe('cf-anomaly-location-DE-13335-2026-01-01T00:00:00.000Z');
+
+      // Round 43: UUID-less LOCATION anomalies distinguish subnational names and excluded foreign ASNs (Codex P2-7, Claude P2-7).
+      const round43FallbackIds = mapCloudflareAnomalies(
+        [
+          {
+            type: 'LOCATION',
+            status: 'VERIFIED',
+            startDate: '2026-01-01T00:00:00Z',
+            locationDetails: { code: 'IR', name: 'Tehran' },
+          },
+          {
+            type: 'LOCATION',
+            status: 'VERIFIED',
+            startDate: '2026-01-01T00:00:00Z',
+            locationDetails: { code: 'IR', name: 'Shiraz' },
+          },
+          {
+            type: 'LOCATION',
+            status: 'VERIFIED',
+            startDate: '2026-01-01T00:00:00Z',
+            locationDetails: { code: 'DE', name: 'Germany' },
+            asnDetails: { asn: 13335, name: 'Cloudflare', location: { code: 'US' } },
+          },
+          {
+            type: 'LOCATION',
+            status: 'VERIFIED',
+            startDate: '2026-01-01T00:00:00Z',
+            locationDetails: { code: 'DE', name: 'Germany' },
+            asnDetails: { asn: 15169, name: 'Google', location: { code: 'US' } },
+          },
+        ],
+        '2026-01-01T00:10:00.000Z',
+      );
+      expect(round43FallbackIds).toHaveLength(4);
+      expect(round43FallbackIds[0]?.id).toBe('cf-anomaly-location-IR-tehran-loc-2026-01-01T00:00:00.000Z');
+      expect(round43FallbackIds[1]?.id).toBe('cf-anomaly-location-IR-shiraz-loc-2026-01-01T00:00:00.000Z');
+      expect(round43FallbackIds[2]?.id).toBe('cf-anomaly-location-DE-rawas13335-2026-01-01T00:00:00.000Z');
+      expect(round43FallbackIds[3]?.id).toBe('cf-anomaly-location-DE-rawas15169-2026-01-01T00:00:00.000Z');
+      expect(round43FallbackIds[2]?.metadata['asn']).toBeUndefined();
+      expect(round43FallbackIds[3]?.metadata['asn']).toBeUndefined();
     });
 
     it('sends bearer auth and redacts token in Logger warnings', async () => {
@@ -6328,6 +6368,79 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         expect(inf.baselineV4Prefixes).toBe(pts.baselineV4Prefixes);
         expect(inf.prefixDropPct).toBe(pts.prefixDropPct);
         expect(inf.isAnomaly).toBe(pts.isAnomaly);
+      }
+
+      // Round 43: multi-step off-grid split (Codex P1-1), span-corroborated sparse split (Claude P2-6),
+      // and O(N) performance guard on 4,000 consecutive 1m observations (Codex P2-8).
+      for (const [rows, stepM, res, baseline, dropPct, isAnomaly] of [
+        [
+          [
+            [0, 120, 1000],
+            [180, 180, 100],
+            [195, 195, 100],
+            [300, 300, 100],
+            [360, 360, 100],
+            [420, 420, 100],
+            [480, 480, 100],
+          ],
+          60,
+          '1h',
+          100,
+          0,
+          false,
+        ],
+        [
+          [
+            [0, 0, 1000],
+            [120, 180, 1000],
+            [195, 195, 1000],
+            [240, 420, 100],
+          ],
+          60,
+          '1h',
+          1000,
+          90,
+          true,
+        ],
+      ] as const) {
+        const inf = analyzeCountryRoutingHealth('IR', spanSeries(rows), {})!;
+        const exp = analyzeCountryRoutingHealth('IR', spanSeries(rows), { resolution: res })!;
+        expect(inf.baselineV4Prefixes).toBe(baseline);
+        expect(inf.prefixDropPct).toBe(dropPct);
+        expect(inf.isAnomaly).toBe(isAnomaly);
+        expect(inf).toEqual(exp);
+        if (!isAnomaly) {
+          const pts = analyzeCountryRoutingHealth('IR', expandRange(rows, stepM), {})!;
+          expect(inf.baselineV4Prefixes).toBe(pts.baselineV4Prefixes);
+          expect(inf.prefixDropPct).toBe(pts.prefixDropPct);
+          expect(inf.isAnomaly).toBe(pts.isAnomaly);
+        }
+      }
+      {
+        const perfBase = Date.parse('2026-01-01T00:00:00Z');
+        const perfStats = [
+          {
+            v4_prefixes_ris: 1000,
+            asns_ris: 100,
+            timeline: [
+              {
+                starttime: new Date(perfBase).toISOString(),
+                endtime: new Date(perfBase + 60 * 60_000).toISOString(),
+              },
+            ],
+          },
+          ...Array.from({ length: 4000 }, (_, k) => {
+            const ts = new Date(perfBase + (61 + k) * 60_000).toISOString();
+            return {
+              v4_prefixes_ris: 100,
+              asns_ris: 10,
+              timeline: [{ starttime: ts, endtime: ts }],
+            };
+          }),
+        ];
+        const t0 = Date.now();
+        analyzeCountryRoutingHealth('IR', perfStats, {});
+        expect(Date.now() - t0).toBeLessThan(120);
       }
     });
   });

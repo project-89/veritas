@@ -8976,6 +8976,122 @@ describe('ClaimVerificationService', () => {
         expect((await svc.verifySingleClaim(makeClaim({ claim: `Case 55b accept headline #${idx}` }))).status).toBe('verified');
       }
 
+      // Case 56 (R43): literal bullet quotes, PHP pre-release versions, duration/relative/scaled ~ ranges,
+      // routing-action qualifiers, abbreviation periods, explicit NetOps roles, and headline accepts.
+      for (const [idx, [snippet, cited]] of ([
+        ['Latency 1s ~2000ms', 'Latency 1s'],
+        ['Down 1 hour~2 hours ago', 'Down 1 hour'],
+        ['Latency 5ms~10ms after reboot', 'Latency 5ms'],
+        ['Outage began 5 min ~ 10 min ago', 'Outage began 5 min'],
+        ['Stolen 10K ~ 20K ETH', 'Stolen 10K'],
+        ['Losses 5M ~ 10M tons', 'Losses 5M'],
+        ['Transferred 5M ~ 10M bytes', 'Transferred 5M'],
+        ['Downtime 1K ~ 2K hours', 'Downtime 1K'],
+      ] as const).entries()) {
+        const svc = new ClaimVerificationService(makeConfigService('test-key'), undefined, undefined, [
+          makeSingleAdapter('Observer', snippet),
+        ]);
+        const cap: { calls?: number } = {};
+        installMockLlm(
+          svc,
+          {
+            status: 'verified',
+            confidence: 0.9,
+            supporting: [{ source: 'Observer', excerpt: cited, credibility: 'high' }],
+            contradicting: [],
+            reasoning: `Case 56a reject #${idx}`,
+            caveats: [],
+          },
+          cap,
+        );
+        expect((await svc.verifySingleClaim(makeClaim({ claim: `Case 56a reject #${idx}` }))).status).toBe('unverified');
+        expect(cap.calls).toBe(1);
+      }
+
+      for (const [idx, [snippet, cited]] of ([
+        ['- $5 million in Q3', '- $5 million in Q3'],
+        ['- USD 5 million in Q3', '- USD 5 million in Q3'],
+        ['- ETH 5 staked in Q3', '- ETH 5 staked in Q3'],
+        ['Highlights:\n- $5 million raised in Q3', '- $5 million raised in Q3'],
+        ['Released - PHP 8.2RC1 for testing', 'PHP 8.2RC1 for testing'],
+        ['Users hit 5M ~$10 each', 'Users hit 5M'],
+      ] as const).entries()) {
+        const svc = new ClaimVerificationService(makeConfigService('test-key'), undefined, undefined, [
+          makeSingleAdapter('Observer', snippet),
+        ]);
+        installMockLlm(svc, {
+          status: 'verified',
+          confidence: 0.9,
+          supporting: [{ source: 'Observer', excerpt: cited, credibility: 'high' }],
+          contradicting: [],
+          reasoning: `Case 56a accept #${idx}`,
+          caveats: [],
+        });
+        expect((await svc.verifySingleClaim(makeClaim({ claim: `Case 56a accept #${idx}` }))).status).toBe('verified');
+      }
+
+      for (const [idx, source] of ([
+        'RIPEstat: AS13335; BGP update as 15169 blocks 200 prefixes',
+        'RIPEstat: AS13335 while as 15169 filters inbound prefixes',
+        'RIPEstat: AS13335 while as 15169 blocks malicious prefixes',
+        'RIPEstat: AS13335 while as 15169 filtering invalid routes',
+        'RIPEstat: AS13335; peer as 15169 users by country',
+        'RIPEstat: AS13335; peer as 15169 ports down',
+        'RIPEstat: AS13335; origin as 15169 regions',
+        'RIPEstat: AS13335; Google Inc. as 15169 users',
+      ] as const).entries()) {
+        const svc = new ClaimVerificationService(makeConfigService('test-key'), undefined, undefined, [
+          makeSingleAdapter('RIPEstat: AS13335', '300 visible originating prefixes in RIPE RIS', 'https://stat.ripe.net/AS13335'),
+        ]);
+        const cap: { calls?: number } = {};
+        installMockLlm(
+          svc,
+          {
+            status: 'verified',
+            confidence: 0.9,
+            supporting: [
+              {
+                source,
+                excerpt: '300 visible originating prefixes in RIPE RIS',
+                credibility: 'high',
+              },
+            ],
+            contradicting: [],
+            reasoning: `Case 56b reject ASN #${idx}`,
+            caveats: [],
+          },
+          cap,
+        );
+        expect((await svc.verifySingleClaim(makeClaim({ claim: `Case 56b reject ASN #${idx}` }))).status).toBe('unverified');
+        expect(cap.calls).toBe(1);
+      }
+
+      for (const [idx, title] of ([
+        'Ceasefire announced as 2025 ends',
+        'Layoffs announced as 2025 begins',
+        'Tycoon named new owner as 2025 begins',
+      ] as const).entries()) {
+        const svc = new ClaimVerificationService(makeConfigService('test-key'), undefined, undefined, [
+          makeSingleAdapter('GDELT: reuters.com', 'Global outage coverage report.', 'https://reuters.com/a'),
+        ]);
+        installMockLlm(svc, {
+          status: 'verified',
+          confidence: 0.9,
+          supporting: [
+            {
+              source: 'GDELT: reuters.com',
+              url: `[${title}](https://reuters.com/a)`,
+              excerpt: 'Global outage coverage report.',
+              credibility: 'high',
+            },
+          ],
+          contradicting: [],
+          reasoning: `Case 56b accept headline #${idx}`,
+          caveats: [],
+        });
+        expect((await svc.verifySingleClaim(makeClaim({ claim: `Case 56b accept headline #${idx}` }))).status).toBe('verified');
+      }
+
       // Linear-time guard against quadratic prefix rescanning (Codex P2-10, Claude P2-3).
       {
         const perfSvc = new ClaimVerificationService(makeConfigService('test-key'), undefined, undefined, []);

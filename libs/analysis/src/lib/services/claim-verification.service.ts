@@ -300,7 +300,7 @@ const ISO_NUM_GUARD_SRC =
   '(?!0x[0-9a-f]|\\d{1,3}(?:\\.\\d{1,3}){2,3}(?![\\d.])|\\d{4}-\\d{2}-\\d{2})';
 
 const PHP_VERSION_GUARD_SRC =
-  '(?!php[\\t\\p{Zs}]+(?:[1-9]\\.\\d(?![\\p{L}\\p{N}]|/[a-z]|[\\t\\p{Zs}]+(?:thousand|million|billion|trillion|k|m|b|t|per)\\b)|[1-9]\\.\\d+\\.\\d+(?![\\p{L}\\p{N}])|[1-9](?=[\\t\\p{Zs}]+(?:or\\b|and\\b|is\\b|was\\b|runtime\\b|version\\b|release\\b|upgrade\\b|support|eol\\b|compat|required|recommended|deprecated|affected|installed|enabled|only\\b))))';
+  '(?!php[\\t\\p{Zs}]+(?:[1-9]\\.\\d(?!\\d|[kmbt](?![a-z0-9])|/[a-z]|[\\t\\p{Zs}]+(?:thousand|million|billion|trillion|k|m|b|t|per)\\b)|[1-9]\\.\\d+\\.\\d+(?!\\d)|[1-9](?=[\\t\\p{Zs}]+(?:or\\b|and\\b|is\\b|was\\b|runtime\\b|version\\b|release\\b|upgrade\\b|support|eol\\b|compat|required|recommended|deprecated|affected|installed|enabled|only\\b))))';
 
 const RANGE_SCALE_TOKEN_RE = /^(?:thousand|million|billion|trillion|k|m|b|t)$/i;
 
@@ -372,39 +372,39 @@ const canonicalCurrencyDim = (raw: string): string => {
   return CANONICAL_CURRENCY_DIM_MAP.get(key) ?? `currency:${key}`;
 };
 
-const RANGE_TIME_UNIT_RANK: ReadonlyMap<string, number> = new Map([
-  ['ns', 0],
-  ['us', 1],
-  ['ms', 2],
-  ['s', 3],
-  ['sec', 3],
-  ['secs', 3],
-  ['second', 3],
-  ['seconds', 3],
-  ['min', 4],
-  ['mins', 4],
-  ['minute', 4],
-  ['minutes', 4],
-  ['hr', 5],
-  ['hrs', 5],
-  ['h', 5],
-  ['hour', 5],
-  ['hours', 5],
-  ['d', 6],
-  ['day', 6],
-  ['days', 6],
-  ['wk', 7],
-  ['wks', 7],
-  ['week', 7],
-  ['weeks', 7],
-  ['mo', 8],
-  ['mos', 8],
-  ['month', 8],
-  ['months', 8],
-  ['yr', 9],
-  ['yrs', 9],
-  ['year', 9],
-  ['years', 9],
+const RANGE_TIME_UNIT_SECONDS: ReadonlyMap<string, number> = new Map([
+  ['ns', 1e-9],
+  ['us', 1e-6],
+  ['ms', 1e-3],
+  ['s', 1],
+  ['sec', 1],
+  ['secs', 1],
+  ['second', 1],
+  ['seconds', 1],
+  ['min', 60],
+  ['mins', 60],
+  ['minute', 60],
+  ['minutes', 60],
+  ['hr', 3600],
+  ['hrs', 3600],
+  ['h', 3600],
+  ['hour', 3600],
+  ['hours', 3600],
+  ['d', 86400],
+  ['day', 86400],
+  ['days', 86400],
+  ['wk', 604800],
+  ['wks', 604800],
+  ['week', 604800],
+  ['weeks', 604800],
+  ['mo', 2592000],
+  ['mos', 2592000],
+  ['month', 2592000],
+  ['months', 2592000],
+  ['yr', 31536000],
+  ['yrs', 31536000],
+  ['year', 31536000],
+  ['years', 31536000],
 ]);
 
 const RANGE_UNIT_DIM_MAP: ReadonlyMap<string, string> = new Map([
@@ -494,36 +494,39 @@ const RANGE_UNIT_DIM_MAP: ReadonlyMap<string, string> = new Map([
 ]);
 
 const SCALAR_RANGE_TOKEN_RE = new RegExp(
-  `^[-+\\u00b1\\u2213]?(?:((?:[a-z]{1,3})?\\p{Sc})|(${ISO_CURRENCY_CODE_SRC}))?(?:\\p{Nd}+(?:,\\p{Nd}{3})*(?:\\.\\p{Nd}+)?|\\.\\p{Nd}+)(?:(?:e|\\^)[+-]?\\p{Nd}+|x10\\^[+-]?\\p{Nd}+)?(%|[\\p{L}]+)?$`,
+  `^[-+\\u00b1\\u2213]?(?:((?:[a-z]{1,3})?\\p{Sc})|(${ISO_CURRENCY_CODE_SRC}))?((?:\\p{Nd}+(?:,\\p{Nd}{3})*(?:\\.\\p{Nd}+)?|\\.\\p{Nd}+)(?:(?:e|\\^)[+-]?\\p{Nd}+|x10\\^[+-]?\\p{Nd}+)?)(%|[\\p{L}]+)?$`,
   'iu',
 );
 
 const parseScalarRangeToken = (
   val: string,
-): { dim: string; hasScale: boolean; timeRank?: number } | null => {
+): { dim: string; hasScale: boolean; numVal?: number; timeSecFactor?: number } | null => {
   const m = SCALAR_RANGE_TOKEN_RE.exec(val);
   if (!m) return null;
   const curSym = m[1]?.toLowerCase();
   const isoCur = m[2]?.toLowerCase();
-  const suffix = m[3]?.toLowerCase() ?? '';
+  const rawNum = m[3] ?? '';
+  const suffix = m[4]?.toLowerCase() ?? '';
+  const parsedNum = Number(rawNum.replace(/,/g, '').replace(/x10\^/i, 'e').replace(/\^/, 'e'));
+  const numVal = Number.isFinite(parsedNum) ? parsedNum : undefined;
   if (curSym) {
     if (suffix && !RANGE_SCALE_TOKEN_RE.test(suffix)) return null;
-    return { dim: canonicalCurrencyDim(curSym), hasScale: Boolean(suffix) };
+    return { dim: canonicalCurrencyDim(curSym), hasScale: Boolean(suffix), numVal };
   }
   if (isoCur) {
     if (suffix && !RANGE_SCALE_TOKEN_RE.test(suffix)) return null;
-    return { dim: canonicalCurrencyDim(isoCur), hasScale: Boolean(suffix) };
+    return { dim: canonicalCurrencyDim(isoCur), hasScale: Boolean(suffix), numVal };
   }
-  if (!suffix) return { dim: 'bare', hasScale: false };
+  if (!suffix) return { dim: 'bare', hasScale: false, numVal };
   if (ISO_CURRENCY_EXACT_RE.test(suffix)) {
-    return { dim: canonicalCurrencyDim(suffix), hasScale: false };
+    return { dim: canonicalCurrencyDim(suffix), hasScale: false, numVal };
   }
-  if (RANGE_SCALE_TOKEN_RE.test(suffix)) return { dim: 'bare', hasScale: true };
+  if (RANGE_SCALE_TOKEN_RE.test(suffix)) return { dim: 'bare', hasScale: true, numVal };
   const mapped = RANGE_UNIT_DIM_MAP.get(suffix);
   if (mapped) {
     return mapped === 'time'
-      ? { dim: mapped, hasScale: false, timeRank: RANGE_TIME_UNIT_RANK.get(suffix) }
-      : { dim: mapped, hasScale: false };
+      ? { dim: mapped, hasScale: false, numVal, timeSecFactor: RANGE_TIME_UNIT_SECONDS.get(suffix) }
+      : { dim: mapped, hasScale: false, numVal };
   }
   return null;
 };
@@ -563,7 +566,7 @@ const CAP_HOLDER_AFTER_RE =
   /^\s+([A-Z][A-Za-z0-9.&-]*(?:\s+[A-Z][A-Za-z0-9.&-]*){0,3})(?:\s*\(([A-Z]{2})\)|\s*\([^()]{1,24}\))?(?:\s*$|[,;:|)\]]|\s*[|;:\u2013\u2014]|\s+-\s|\s+(?:bgp|rpki|ris|rdap|whois)\b)/;
 
 const TECHNICAL_ROUTING_ACTION_AFTER_RE =
-  /^\s*(?:(?:starts?|begins?|stops?|ceases?|resumes?|continues?)\s+)?(?:(?:announc(?:e[sd]?|ing)|withdr(?:ew|awn|aw(?:s|ing)?)|originat(?:e[sd]?|ing)|advertis(?:e[sd]?|ing)|hijack(?:s|ed|ing)?|leak(?:s|ed|ing)?|filter(?:s|ed|ing)?|block(?:s|ed|ing)?|drop(?:s|ped|ping)?|rout(?:e[sd]?|ing))\s+(?:(?:bgp|rpki|ris|ipv[46]|internet|global|more-specific)\s+)?(?:bgp\b|rpki\b|prefix(?:es)?\b|routes?\b|asn?s?\b|traffic\s+(?:via|through|over)\s+as\d+)|(?:bgp|rpki|whois|rdap)\b)/i;
+  /^\s*(?:(?:starts?|begins?|stops?|ceases?|resumes?|continues?)\s+)?(?:(?:announc(?:e[sd]?|ing)|withdr(?:ew|awn|aw(?:s|ing)?)|originat(?:e[sd]?|ing)|advertis(?:e[sd]?|ing)|hijack(?:s|ed|ing)?|leak(?:s|ed|ing)?|filter(?:s|ed|ing)?|block(?:s|ed|ing)?|drop(?:s|ped|ping)?|rout(?:e[sd]?|ing))\s+(?:[a-z0-9./-]+\s+){0,3}(?:bgp\b|rpki\b|prefix(?:es)?\b|routes?\b|asn?s?\b|traffic\s+(?:via|through|over)\s+as\d+)|(?:bgp|rpki|whois|rdap)\b)/i;
 
 const CLAUSE_SEP_RE = /[\n.!?;|\u2013\u2014]/;
 
@@ -2602,16 +2605,19 @@ Rules:
         const tok = snippetTokens[idx];
         return tok && tok.sentenceIdx === last.sentenceIdx ? tok : undefined;
       };
-      const parseUnitOrCurrency = (val: string): { dim: string; timeRank?: number } | null => {
+      const parseUnitOrCurrency = (
+        val: string,
+      ): { dim: string; timeSecFactor?: number } | null => {
         const v = val.toLowerCase();
         if (ISO_CURRENCY_EXACT_RE.test(v)) return { dim: canonicalCurrencyDim(v) };
         const mapped = RANGE_UNIT_DIM_MAP.get(v);
         if (!mapped) return null;
         return mapped === 'time'
-          ? { dim: mapped, timeRank: RANGE_TIME_UNIT_RANK.get(v) }
+          ? { dim: mapped, timeSecFactor: RANGE_TIME_UNIT_SECONDS.get(v) }
           : { dim: mapped };
       };
-      let lhs: { dim: string; hasScale: boolean; timeRank?: number } | null = null;
+      let lhs: { dim: string; hasScale: boolean; numVal?: number; timeSecFactor?: number } | null =
+        null;
       const lastNum = /^\d{4}$/.test(last.value) ? Number(last.value) : null;
       if (
         lastNum !== null &&
@@ -2621,7 +2627,7 @@ Rules:
         prev.sentenceIdx === last.sentenceIdx &&
         /^(?:in|since|during|before|after|until|circa|year)$/i.test(prev.value)
       ) {
-        lhs = { dim: 'year', hasScale: false };
+        lhs = { dim: 'year', hasScale: false, numVal: lastNum };
       } else {
         const single = parseScalarRangeToken(last.value);
         if (single) {
@@ -2629,11 +2635,21 @@ Rules:
         } else if (prev && prev.sentenceIdx === last.sentenceIdx) {
           const prevParsed = parseScalarRangeToken(prev.value);
           if (prevParsed && !prevParsed.hasScale && RANGE_SCALE_TOKEN_RE.test(last.value)) {
-            lhs = { dim: prevParsed.dim, hasScale: true, timeRank: prevParsed.timeRank };
+            lhs = {
+              dim: prevParsed.dim,
+              hasScale: true,
+              numVal: prevParsed.numVal,
+              timeSecFactor: prevParsed.timeSecFactor,
+            };
           } else if (prevParsed?.dim === 'bare') {
             const unitInfo = parseUnitOrCurrency(last.value);
             if (unitInfo) {
-              lhs = { dim: unitInfo.dim, hasScale: prevParsed.hasScale, timeRank: unitInfo.timeRank };
+              lhs = {
+                dim: unitInfo.dim,
+                hasScale: prevParsed.hasScale,
+                numVal: prevParsed.numVal,
+                timeSecFactor: unitInfo.timeSecFactor,
+              };
             }
           } else if (
             prev2 &&
@@ -2643,15 +2659,19 @@ Rules:
             const prev2Parsed = parseScalarRangeToken(prev2.value);
             const unitInfo = parseUnitOrCurrency(last.value);
             if (prev2Parsed?.dim === 'bare' && !prev2Parsed.hasScale && unitInfo) {
-              lhs = { dim: unitInfo.dim, hasScale: true, timeRank: unitInfo.timeRank };
+              lhs = {
+                dim: unitInfo.dim,
+                hasScale: true,
+                numVal: prev2Parsed.numVal,
+                timeSecFactor: unitInfo.timeSecFactor,
+              };
             }
           }
         }
       }
       const rhsBase = parseScalarRangeToken(afterAfter.value);
-      const rhs: { dim: string; hasScale: boolean; timeRank?: number } | null = rhsBase
-        ? { ...rhsBase }
-        : null;
+      const rhs: { dim: string; hasScale: boolean; numVal?: number; timeSecFactor?: number } | null =
+        rhsBase ? { ...rhsBase } : null;
       let rhsEndIdx = endIdx + 2;
       if (rhs) {
         const nextAfterRhs = sameSentence(rhsEndIdx + 1);
@@ -2664,7 +2684,7 @@ Rules:
           const unitInfo = unitTok ? parseUnitOrCurrency(unitTok.value) : null;
           if (unitInfo) {
             rhs.dim = unitInfo.dim;
-            rhs.timeRank = unitInfo.timeRank;
+            rhs.timeSecFactor = unitInfo.timeSecFactor;
             rhsEndIdx += 1;
           }
         }
@@ -2683,7 +2703,10 @@ Rules:
         postRhs && parseUnitOrCurrency(postRhs.value) !== null,
       );
       if (lhs && rhs) {
-        if (rhsIsRelativeTimeAdverbial && (lhs.dim !== 'bare' || isPrefixApproxSpacing)) {
+        if (
+          rhsIsRelativeTimeAdverbial &&
+          (isPrefixApproxSpacing || (lhs.dim !== 'bare' && lhs.dim !== 'time'))
+        ) {
           isTildeRange = false;
         } else if (lhs.dim === 'year') {
           const rhsYearNum = /^\d{4}$/.test(afterAfter.value) ? Number(afterAfter.value) : null;
@@ -2698,12 +2721,18 @@ Rules:
           isTildeRange = rhs.dim === 'eth';
         } else if (lhs.dim === 'time') {
           if (rhs.dim === 'time') {
+            const lhsSec =
+              lhs.numVal !== undefined && lhs.timeSecFactor !== undefined
+                ? lhs.numVal * lhs.timeSecFactor
+                : undefined;
+            const rhsSec =
+              rhs.numVal !== undefined && rhs.timeSecFactor !== undefined
+                ? rhs.numVal * rhs.timeSecFactor
+                : undefined;
             isTildeRange = !(
               isPrefixApproxSpacing &&
               (rhsFollowedByRatePrep ||
-                (lhs.timeRank !== undefined &&
-                  rhs.timeRank !== undefined &&
-                  lhs.timeRank > rhs.timeRank))
+                (lhsSec !== undefined && rhsSec !== undefined && lhsSec > rhsSec))
             );
           } else {
             isTildeRange = rhs.dim === 'bare' && !rhsFollowedByCountNoun && !rhsFollowedByOtherUnit;
@@ -2714,10 +2743,14 @@ Rules:
             (rhs.dim === 'bare' && !rhsFollowedByCountNoun && !rhsFollowedByOtherUnit);
         } else {
           // lhs.dim === 'bare'
-          isTildeRange = lhs.hasScale
-            ? (rhs.dim === 'bare' || rhs.dim.startsWith('currency:') || rhs.dim === 'length') &&
-              !rhsFollowedByOtherUnit
-            : true;
+          if (
+            isPrefixApproxSpacing &&
+            (rhsFollowedByRatePrep || (lhs.hasScale && rhs.dim !== 'bare' && !rhs.hasScale))
+          ) {
+            isTildeRange = false;
+          } else {
+            isTildeRange = lhs.hasScale ? !rhsFollowedByOtherUnit : true;
+          }
         }
       }
     }
@@ -2752,78 +2785,104 @@ Rules:
     snippetText: string,
   ): { verbatim: boolean; overlap: number } | null {
     const { tokens: citedTokens } = this.tokenizeForGrounding(citedExcerpt);
-    const { tokens: snippetTokens } = this.tokenizeForGrounding(snippetText, true);
+    const { normalized: snippetNormalized, tokens: snippetTokens } = this.tokenizeForGrounding(
+      snippetText,
+      true,
+    );
     if (citedTokens.length === 0 || citedTokens.length > snippetTokens.length) {
       return null;
     }
 
-    // Pass 1: exact contiguous token-sequence match preserving sentence boundaries, operators, signs, currencies, and digits.
-    const maxStart = snippetTokens.length - citedTokens.length;
-    for (let s = 0; s <= maxStart; s++) {
-      let allMatch = true;
-      for (let j = 0; j < citedTokens.length; j++) {
-        if (snippetTokens[s + j]!.value !== citedTokens[j]!.value) {
-          allMatch = false;
-          break;
+    const isSnippetLineStartBullet = (tokStart: number): boolean => {
+      const lineStart = snippetNormalized.lastIndexOf('\n', Math.max(0, tokStart - 1)) + 1;
+      return /^[\t\p{Zs}]*-[\t\p{Zs}]+$/u.test(snippetNormalized.slice(lineStart, tokStart));
+    };
+
+    const runMatch = (
+      cTokens: typeof citedTokens,
+      requireBulletStart: boolean,
+    ): { verbatim: boolean; overlap: number } | null => {
+      // Pass 1: exact contiguous token-sequence match preserving sentence boundaries, operators, signs, currencies, and digits.
+      const maxStart = snippetTokens.length - cTokens.length;
+      for (let s = 0; s <= maxStart; s++) {
+        if (requireBulletStart && !isSnippetLineStartBullet(snippetTokens[s]!.start)) continue;
+        let allMatch = true;
+        for (let j = 0; j < cTokens.length; j++) {
+          if (snippetTokens[s + j]!.value !== cTokens[j]!.value) {
+            allMatch = false;
+            break;
+          }
+          if (
+            j > 0 &&
+            (snippetTokens[s + j]!.sentenceIdx === snippetTokens[s + j - 1]!.sentenceIdx) !==
+              (cTokens[j]!.sentenceIdx === cTokens[j - 1]!.sentenceIdx)
+          ) {
+            allMatch = false;
+            break;
+          }
         }
         if (
-          j > 0 &&
-          (snippetTokens[s + j]!.sentenceIdx === snippetTokens[s + j - 1]!.sentenceIdx) !==
-            (citedTokens[j]!.sentenceIdx === citedTokens[j - 1]!.sentenceIdx)
+          allMatch &&
+          !this.hasTrailingOperatorTruncation(snippetTokens, s + cTokens.length - 1)
         ) {
-          allMatch = false;
-          break;
+          return { verbatim: true, overlap: 1 };
         }
       }
-      if (
-        allMatch &&
-        !this.hasTrailingOperatorTruncation(snippetTokens, s + citedTokens.length - 1)
-      ) {
-        return { verbatim: true, overlap: 1 };
-      }
-    }
 
-    // Pass 2: ordered intra-sentence subsequence match permitting only safe filler or balanced matching country-code parentheticals.
-    if (citedTokens.length < 2) return null;
-    let bestCompactness = 0;
-    for (let s = 0; s <= maxStart; s++) {
-      if (snippetTokens[s]!.value !== citedTokens[0]!.value) continue;
-      let cur = s;
-      let matched = true;
-      for (let j = 1; j < citedTokens.length; j++) {
-        const want = citedTokens[j]!.value;
-        const citedSameSentence = citedTokens[j]!.sentenceIdx === citedTokens[j - 1]!.sentenceIdx;
-        const curSent = snippetTokens[cur]!.sentenceIdx;
-        let found = -1;
-        for (let p = cur + 1; p < snippetTokens.length; p++) {
-          const tok = snippetTokens[p]!;
-          const snipSameSentence = tok.sentenceIdx === curSent;
-          if (p === cur + 1) {
-            if (snipSameSentence !== citedSameSentence) break;
-          } else if (!snipSameSentence || !citedSameSentence) {
+      // Pass 2: ordered intra-sentence subsequence match permitting only safe filler or balanced matching country-code parentheticals.
+      if (cTokens.length < 2) return null;
+      let bestCompactness = 0;
+      for (let s = 0; s <= maxStart; s++) {
+        if (requireBulletStart && !isSnippetLineStartBullet(snippetTokens[s]!.start)) continue;
+        if (snippetTokens[s]!.value !== cTokens[0]!.value) continue;
+        let cur = s;
+        let matched = true;
+        for (let j = 1; j < cTokens.length; j++) {
+          const want = cTokens[j]!.value;
+          const citedSameSentence = cTokens[j]!.sentenceIdx === cTokens[j - 1]!.sentenceIdx;
+          const curSent = snippetTokens[cur]!.sentenceIdx;
+          let found = -1;
+          for (let p = cur + 1; p < snippetTokens.length; p++) {
+            const tok = snippetTokens[p]!;
+            const snipSameSentence = tok.sentenceIdx === curSent;
+            if (p === cur + 1) {
+              if (snipSameSentence !== citedSameSentence) break;
+            } else if (!snipSameSentence || !citedSameSentence) {
+              break;
+            }
+            if (tok.value === want) {
+              found = p;
+              break;
+            }
+            if (!this.isSafeSkippableToken(tok)) break;
+          }
+          if (found === -1) {
+            matched = false;
             break;
           }
-          if (tok.value === want) {
-            found = p;
-            break;
-          }
-          if (!this.isSafeSkippableToken(tok)) break;
+          cur = found;
         }
-        if (found === -1) {
-          matched = false;
-          break;
+        if (matched && !this.hasTrailingOperatorTruncation(snippetTokens, cur)) {
+          const spanLen = cur - s + 1;
+          const compactness = cTokens.length / spanLen;
+          if (compactness > bestCompactness) bestCompactness = compactness;
         }
-        cur = found;
       }
-      if (matched && !this.hasTrailingOperatorTruncation(snippetTokens, cur)) {
-        const spanLen = cur - s + 1;
-        const compactness = citedTokens.length / spanLen;
-        if (compactness > bestCompactness) bestCompactness = compactness;
-      }
-    }
 
-    if (bestCompactness >= GROUNDING_OVERLAP_THRESHOLD) {
-      return { verbatim: false, overlap: bestCompactness };
+      if (bestCompactness >= GROUNDING_OVERLAP_THRESHOLD) {
+        return { verbatim: false, overlap: bestCompactness };
+      }
+      return null;
+    };
+
+    const directMatch = runMatch(citedTokens, false);
+    if (directMatch) return directMatch;
+
+    if (/^[\t\p{Zs}]*-[\t\p{Zs}]+/u.test(citedExcerpt)) {
+      const { tokens: bulletCitedTokens } = this.tokenizeForGrounding(citedExcerpt, true);
+      if (bulletCitedTokens.length > 0 && bulletCitedTokens.length <= snippetTokens.length) {
+        return runMatch(bulletCitedTokens, true);
+      }
     }
     return null;
   }
@@ -3119,7 +3178,20 @@ Rules:
       if (/^as\s+\d/i.test(fullTok)) {
         const matchStart = match.index ?? 0;
         while (clauseScanPos < matchStart) {
-          if (CLAUSE_SEP_RE.test(text[clauseScanPos]!)) {
+          const ch = text[clauseScanPos]!;
+          let isClauseSep = CLAUSE_SEP_RE.test(ch);
+          if (isClauseSep && ch === '.') {
+            const nextCh = text[clauseScanPos + 1] ?? '';
+            if (
+              /[a-z0-9]/i.test(nextCh) ||
+              /(?:^|[^a-z])(?:inc|corp|ltd|co|llc|plc|vs|mr|mrs|ms|dr|st|u\.s|u\.k)$/i.test(
+                lower.slice(Math.max(0, clauseScanPos - 6), clauseScanPos),
+              )
+            ) {
+              isClauseSep = false;
+            }
+          }
+          if (isClauseSep) {
             currentClauseStart = clauseScanPos + 1;
             cueScanPos = currentClauseStart;
             clauseHasProvider = false;
@@ -3259,16 +3331,19 @@ Rules:
           !/^\s*(?:cables?|operators?|links?|fibers?|lines?|towers?|servers?|nodes?|routers?|networks?|carriers?|providers?|isps?)\s+[a-z]{2,}\b/i.test(
             after,
           );
-        const hasPeerRoleBefore =
+        const hasExplicitRoleBefore =
           (hasNetOpsProviderHeader ||
             clauseHasNetOpsCue ||
-            (isFullClauseInWindow && /^\s*peer(?:s|ing)?\s*$/i.test(localClauseBefore))) &&
-          /\bpeer(?:s|ing)?\s*$/i.test(beforeWindow);
+            (isFullClauseInWindow &&
+              /^\s*(?:peer(?:s|ing)?|origin|upstream|downstream|lookup)\s*$/i.test(
+                localClauseBefore,
+              ))) &&
+          /\b(?:peer(?:s|ing)?|origin|lookup|upstream|downstream)\s*$/i.test(beforeWindow);
         const hasNetOpsRoleKeywordBefore =
-          hasPeerRoleBefore ||
-          /\b(?:rpki|whois|asn|autonomous\s+system|lookup|origin|overview|upstream|downstream|provider|owner|holder|announced|unannounced)\s*$/i.test(
-            beforeWindow,
-          );
+          /\b(?:rpki|whois|asn|autonomous\s+system)\s*$/i.test(beforeWindow) ||
+          hasExplicitRoleBefore ||
+          ((hasNetOpsProviderHeader || clauseHasNetOpsCue) &&
+            /\b(?:overview|provider|owner|holder|announced|unannounced)\s*$/i.test(beforeWindow));
         const hasStrictAsnContextBefore =
           (assumeStructuredIdentifier && (firstNonWsIdx === -1 || matchStart <= firstNonWsIdx)) ||
           hasStructuredIdBeforeDelim ||
@@ -3326,6 +3401,7 @@ Rules:
           !isUpperAs &&
           !hasExplicitTechnicalPrefixBefore &&
           !hasDirectPrepositionBefore &&
+          !hasExplicitRoleBefore &&
           !hasImmediateNetOpsRecordDelimBefore &&
           !(hasWholeSegmentOperatorBefore && hasNetOpsProviderHeader) &&
           (hasStructuredIdBeforeDelim || hasWholeSegmentOperatorBefore
@@ -3347,7 +3423,7 @@ Rules:
           !hasExplicitTechnicalPrefixBefore &&
           !hasDirectPrepositionBefore &&
           !hasNetOpsPrepositionBefore &&
-          !hasNetOpsRoleKeywordBefore &&
+          !hasExplicitRoleBefore &&
           !hasImmediateNetOpsRecordDelimBefore &&
           !(
             hasWholeSegmentOperatorBefore &&

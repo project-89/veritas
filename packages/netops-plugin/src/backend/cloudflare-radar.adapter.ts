@@ -388,9 +388,6 @@ export function mapCloudflareAnomalies(
 
     const rawUuid =
       typeof item.uuid === 'string' || typeof item.uuid === 'number' ? String(item.uuid).trim() : '';
-    const anomalyTypeSlug =
-      anomalyType.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || 'anomaly';
-    const id = `cf-anomaly-${rawUuid || `${anomalyTypeSlug}-${centroid.code}-${effectiveAsn ?? 'loc'}-${observedAt}`}`;
     const rawLocName =
       typeof item.locationDetails?.name === 'string' && item.locationDetails.name.trim()
         ? item.locationDetails.name.trim()
@@ -400,6 +397,23 @@ export function mapCloudflareAnomalies(
       rawLocName && (!locNameCentroid || locNameCentroid.code === centroid.code)
         ? rawLocName
         : undefined;
+    const normalizeIdSlug = (raw: string): string => {
+      const ascii = raw.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '');
+      if (ascii) return ascii;
+      return Array.from(raw.toLowerCase())
+        .map((ch) => ch.codePointAt(0)?.toString(16) ?? '')
+        .filter(Boolean)
+        .join('')
+        .slice(0, 32);
+    };
+    const locSlug =
+      locName && locName.toLowerCase() !== centroid.name.toLowerCase()
+        ? normalizeIdSlug(locName)
+        : '';
+    const anomalyTypeSlug = normalizeIdSlug(anomalyType) || 'anomaly';
+    const locIdPart = locSlug ? `${centroid.code}-${locSlug}` : centroid.code;
+    const asnIdPart = effectiveAsn ?? (asn ? `rawas${asn}` : 'loc');
+    const id = `cf-anomaly-${rawUuid || `${anomalyTypeSlug}-${locIdPart}-${asnIdPart}-${observedAt}`}`;
     const statusStr =
       typeof item.status === 'string' && item.status.trim() ? item.status.trim() : undefined;
     const place =
