@@ -243,11 +243,20 @@ export function mapCloudflareOutages(
     const multiCountry = targets.size > 1;
 
     for (const centroid of targets.values()) {
-      const matchedAsn = parsedAsns.find((entry) => entry.centroid?.code === centroid.code);
-      const fallbackAsn = !multiCountry
+      const explicitMatch = parsedAsns.find(
+        (entry) => entry.hasExplicitLocation && entry.centroid?.code === centroid.code,
+      );
+      const inferredMatch = parsedAsns.find(
+        (entry) => !entry.hasExplicitLocation && entry.centroid?.code === centroid.code,
+      );
+      const unlocatedFallback = !multiCountry
+        ? parsedAsns.find((entry) => !entry.hasExplicitLocation && entry.centroid === null)
+        : undefined;
+      const inferredFallback = !multiCountry
         ? parsedAsns.find((entry) => !entry.hasExplicitLocation)
         : undefined;
-      const selectedAsn = matchedAsn ?? fallbackAsn;
+      const selectedAsn =
+        explicitMatch ?? inferredMatch ?? unlocatedFallback ?? inferredFallback;
       const countryAsn = selectedAsn?.asn;
       const countryAsnName = selectedAsn?.name;
       const baseId = rawId || `${centroid.code}-${countryAsn ?? 'region'}-${observedAt}`;

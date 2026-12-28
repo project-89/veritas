@@ -8097,6 +8097,167 @@ describe('ClaimVerificationService', () => {
         });
         expect((await svc.verifySingleClaim(makeClaim({ claim: 'Case 49b accept generic colon headline' }))).status).toBe('verified');
       }
+
+      // Case 50 (R37): binds ±/∓ signs, preserves ≔/≕ direction, normalizes small/fullwidth/supplemental operators, allows ~ approx non-truncation, and tightens ASN/headline rules.
+      // ± / ∓ binding (Codex P2-1), ≔ / ≕ and := / =: direction (Codex P2-4),
+      // small/fullwidth/supplemental operators (Claude P2-2), and ~ approx truncation (Claude P2-3).
+      for (const [idx, [snippet, cited]] of ([
+        ['Traffic change \u00b15% since noon', '5% since noon'],
+        ['Traffic change \u22135% since noon', '5% since noon'],
+        ['Loss \u00b15%', 'Loss'],
+        ['Latency 10\u00b12 ms', 'Latency 10'],
+        ['AS13335 announced \u2254 false', 'AS13335 announced \u2255 false'],
+        ['AS13335 announced := false', 'AS13335 announced =: false'],
+        ['AS13335 announced \u2255 false', 'AS13335 announced'],
+        ['Latency \ufe64 5 ms', 'Latency \ufe65 5 ms'],
+        ['announced \ufe66 false', 'announced'],
+        ['Latency \u2af9 5 ms', 'Latency \u2afa 5 ms'],
+        ['Latency \uff5e5 ms', 'Latency 5 ms'],
+        ['Traffic fell ~80% today', 'Traffic fell 80% today'],
+        ['Traffic fell ~80% today', 'Traffic fell ~'],
+      ] as const).entries()) {
+        const svc = new ClaimVerificationService(makeConfigService('test-key'), undefined, undefined, [
+          makeSingleAdapter('Observer', snippet),
+        ]);
+        const cap: { calls?: number } = {};
+        installMockLlm(
+          svc,
+          {
+            status: 'verified',
+            confidence: 0.9,
+            supporting: [{ source: 'Observer', excerpt: cited, credibility: 'high' }],
+            contradicting: [],
+            reasoning: `Case 50a reject #${idx}`,
+            caveats: [],
+          },
+          cap,
+        );
+        expect((await svc.verifySingleClaim(makeClaim({ claim: `Case 50a reject #${idx}` }))).status).toBe('unverified');
+        expect(cap.calls).toBe(1);
+      }
+
+      for (const [idx, [snippet, cited]] of ([
+        ['Traffic change \u00b15% since noon', '\u00b15% since noon'],
+        ['Traffic change \u00b15% since noon', '\u00b1 5% since noon'],
+        ['Traffic change \u22135% since noon', '\u22135% since noon'],
+        ['Traffic change \u22135% since noon', '\u2213 5% since noon'],
+        ['AS13335 announced \u2254 false', 'AS13335 announced := false'],
+        ['Latency \uff5e5 ms', 'Latency ~5 ms'],
+        ['Traffic fell ~80% today', 'Traffic fell'],
+      ] as const).entries()) {
+        const svc = new ClaimVerificationService(makeConfigService('test-key'), undefined, undefined, [
+          makeSingleAdapter('Observer', snippet),
+        ]);
+        installMockLlm(svc, {
+          status: 'verified',
+          confidence: 0.9,
+          supporting: [{ source: 'Observer', excerpt: cited, credibility: 'high' }],
+          contradicting: [],
+          reasoning: `Case 50a accept #${idx}`,
+          caveats: [],
+        });
+        expect((await svc.verifySingleClaim(makeClaim({ claim: `Case 50a accept #${idx}` }))).status).toBe('verified');
+      }
+
+      // 3-word ASN holder (Codex P2-2), explicit ASN header year suppression (Codex P2-3),
+      // and all-caps start-of-label / <HOLDER> AS <n> rejects (Claude P1-1 & P2-1).
+      const r37AsnRejects: Array<{ source: string; url?: string }> = [
+        { source: 'RIPEstat: AS13335 Cloudflare Europe Ltd, as 15169 Google' },
+        { source: 'ASN: AS 2025 REPORT' },
+        { source: 'ASN: AS 2025 DATA' },
+      ];
+      for (const label of [
+        'AS 15169 PREFIXES VANISH',
+        'AS 15169 ROUTES DOWN',
+        'AS 15169 GOOGLE NETWORKS OFFLINE',
+        'AS 15169 PREFIXES VISIBLE',
+        'AS 15169 MISSING FROM BGP',
+        'GOOGLE AS 15169 PREFIXES VANISH',
+        'GOOGLE AS 15169 ROUTES DROPPED',
+        'GOOGLE AS 15169 ROUTERS OFFLINE',
+        'GOOGLE AS 15169 USERS OFFLINE',
+      ]) {
+        r37AsnRejects.push(
+          { source: 'RIPEstat: AS13335', url: `[${label}](https://stat.ripe.net/AS13335)` },
+          { source: `RIPESTAT: AS13335; ${label}` },
+        );
+      }
+      for (const [idx, citation] of r37AsnRejects.entries()) {
+        const svc = new ClaimVerificationService(makeConfigService('test-key'), undefined, undefined, [
+          makeSingleAdapter('RIPEstat: AS13335', '300 visible originating prefixes in RIPE RIS', 'https://stat.ripe.net/AS13335'),
+        ]);
+        const cap: { calls?: number } = {};
+        installMockLlm(
+          svc,
+          {
+            status: 'verified',
+            confidence: 0.9,
+            supporting: [
+              {
+                source: citation.source,
+                ...(citation.url ? { url: citation.url } : {}),
+                excerpt: '300 visible originating prefixes in RIPE RIS',
+                credibility: 'high',
+              },
+            ],
+            contradicting: [],
+            reasoning: `Case 50b reject ASN #${idx}`,
+            caveats: [],
+          },
+          cap,
+        );
+        expect((await svc.verifySingleClaim(makeClaim({ claim: `Case 50b reject ASN #${idx}` }))).status).toBe('unverified');
+        expect(cap.calls).toBe(1);
+      }
+
+      // Count-noun headline accepts (Claude P1-2).
+      for (const [idx, [adapterSource, adapterUrl, citation]] of ([
+        [
+          'RIPEstat: AS13335',
+          'https://stat.ripe.net/AS13335',
+          { source: 'AS13335 traffic falls, as 40 countries lose access' },
+        ],
+        [
+          'RIPEstat: AS13335',
+          'https://stat.ripe.net/AS13335',
+          { source: 'AS13335 traffic declines, as 40 countries lose access' },
+        ],
+        [
+          'RIPEstat: AS13335',
+          'https://stat.ripe.net/AS13335',
+          { source: 'RIPEstat: AS13335 Cloudflare, as 40 countries go dark' },
+        ],
+        [
+          'GDELT: reuters.com',
+          'https://reuters.com/a',
+          { source: 'GDELT: reuters.com', url: '[GDELT: As 40 countries go dark](https://reuters.com/a)' },
+        ],
+        [
+          'Wikipedia: Outage',
+          'https://en.wikipedia.org/wiki/Outage',
+          { source: 'Wikipedia: Outage', url: '[Wikipedia: As 40 countries go dark](https://en.wikipedia.org/wiki/Outage)' },
+        ],
+      ] as ReadonlyArray<readonly [string, string, { source: string; url?: string }]>).entries()) {
+        const svc = new ClaimVerificationService(makeConfigService('test-key'), undefined, undefined, [
+          makeSingleAdapter(adapterSource, 'Global outage coverage report.', adapterUrl),
+        ]);
+        installMockLlm(svc, {
+          status: 'verified',
+          confidence: 0.9,
+          supporting: [
+            {
+              source: citation.source,
+              ...(citation.url ? { url: citation.url } : {}),
+              excerpt: 'Global outage coverage report.',
+              credibility: 'high',
+            },
+          ],
+          contradicting: [],
+          reasoning: `Case 50b accept headline #${idx}`,
+          caveats: [],
+        });
+        expect((await svc.verifySingleClaim(makeClaim({ claim: `Case 50b accept headline #${idx}` }))).status).toBe('verified');
+      }
     });
   });
 });

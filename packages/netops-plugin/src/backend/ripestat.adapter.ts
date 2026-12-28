@@ -537,6 +537,22 @@ export function analyzeCountryRoutingHealth(
           : rawDurs;
       const significantDeltas = [...significantRawDurs, ...significantInterGaps];
       const allGcdMs = gcdMinutes(significantDeltas);
+      let corroboratedFineStepMs: number | null = null;
+      if (
+        allGcdMs !== null &&
+        allGcdMs >= 5 * 60_000 &&
+        allGcdMs < 15 * 60_000 &&
+        allGcdMs % (5 * 60_000) === 0
+      ) {
+        const exactHits = significantInterGaps.filter((g) => g === allGcdMs).length;
+        if (
+          exactHits >= 2 &&
+          rawDurs.every((d) => d % allGcdMs === 0) &&
+          significantInterGaps.every((g) => g % allGcdMs === 0)
+        ) {
+          corroboratedFineStepMs = allGcdMs;
+        }
+      }
       const sigRawDurGcdMs = gcdMinutes(significantRawDurs);
       const minSigRawDur = significantRawDurs.length > 0 ? Math.min(...significantRawDurs) : null;
       const minInterGap = sortedInterGaps.length > 0 ? sortedInterGaps[0]! : null;
@@ -575,7 +591,9 @@ export function analyzeCountryRoutingHealth(
         if (!medianDividesSpans && gcdMs >= 15 * 60_000) return true;
         return false;
       };
-      if (isTrustableGcd(allGcdMs)) {
+      if (corroboratedFineStepMs !== null) {
+        sampleStepMs = corroboratedFineStepMs;
+      } else if (isTrustableGcd(allGcdMs)) {
         sampleStepMs = Math.max(60_000, Math.min(maxInferredStepMs, allGcdMs));
       } else if (isTrustableGcd(roundedHourlyGcdMs)) {
         sampleStepMs = Math.max(60_000, Math.min(maxInferredStepMs, roundedHourlyGcdMs));

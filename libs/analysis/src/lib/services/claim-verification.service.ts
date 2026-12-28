@@ -283,19 +283,19 @@ const KNOWN_PROVIDER_DOMAINS: ReadonlyArray<{ match: RegExp; domains: ReadonlyAr
 ];
 
 const UNICODE_RELATIONAL_OP_CLASS =
-  '\\u00b1\\u2208-\\u220d\\u2213\\u2223-\\u2226\\u223c-\\u2292\\u22a2-\\u22b5\\u22cd-\\u22ed\\u22f2-\\u22ff\\u2a66-\\u2af8';
+  '\\u2208-\\u220d\\u2223-\\u2226\\u223c-\\u2292\\u22a2-\\u22b5\\u22cd-\\u22ed\\u22f2-\\u22ff\\u2a66-\\u2afa';
 
 const UNICODE_RELATIONAL_OP_TOKEN_SRC = `[${UNICODE_RELATIONAL_OP_CLASS}]\\u0338?`;
 
 const UNICODE_RELATIONAL_OP_RE = new RegExp(`^${UNICODE_RELATIONAL_OP_TOKEN_SRC}$`);
 
 const GROUNDING_TOKEN_RE = new RegExp(
-  `<->|-+>|=>|<-(?!(?:(?:[a-z]{1,3})?\\p{Sc})?(?:\\p{Nd}|\\.\\p{Nd}))|[\\u2190-\\u2194\\u21d0-\\u21d4\\u27f5-\\u27fa]|!=|<=|>=|<>|${UNICODE_RELATIONAL_OP_TOKEN_SRC}|<|>|=|~|\\d{4}-\\d{2}-\\d{2}(?:t\\d{2}:\\d{2}(?::\\d{2}(?:\\.\\d+)?)?(?:z|[+-]\\d{2}:?\\d{2})?)?|0x[0-9a-f]+|(?:(?:[0-9a-f]{1,4}:){2,}(?:[0-9a-f:.]*[0-9a-f]|:)?|[0-9a-f]{1,4}::(?:[0-9a-f:.]*[0-9a-f])?|::(?:[0-9a-f:.]*[0-9a-f])?)(?:\\/\\d{1,3})?|(?:\\d{1,3}\\.){3}\\d{1,3}(?:\\/\\d{1,2})?|(?:(?<=^|[\\s([,:";=<>!/'{^*\`_~\\u2013\\u2014\\u201c\\u201d\\u2190-\\u2194\\u21d0-\\u21d4\\u27f5-\\u27fa\\uff08\\uff0c\\uff1a\\uff1b\\uff01\\uff0f\\uff3b\\u3001\\u300c\\u300e\\u3010]|${UNICODE_RELATIONAL_OP_TOKEN_SRC})[-+])?(?:(?:[a-z]{1,3})?\\p{Sc})?(?:\\p{Nd}+(?:,\\p{Nd}{3})*(?:\\.\\p{Nd}+)?|\\.\\p{Nd}+)(?:(?:e|\\^)[+-]?\\p{Nd}+|x10\\^[+-]?\\p{Nd}+)?(?:%|[\\p{L}]+)?|[%\\p{Sc}]|[\\p{L}][\\p{L}\\p{N}\\p{M}]*(?:['./-][\\p{L}\\p{N}\\p{M}]+)*`,
+  `<->|-+>|=>|<-(?!(?:(?:[a-z]{1,3})?\\p{Sc})?(?:\\p{Nd}|\\.\\p{Nd}))|(?:[\\u00b1\\u2213](?!(?:(?:[a-z]{1,3})?\\p{Sc})?(?:\\p{Nd}|\\.\\p{Nd})))|[\\u2190-\\u2194\\u21d0-\\u21d4\\u27f5-\\u27fa]|:=|=:|!=|<=|>=|<>|${UNICODE_RELATIONAL_OP_TOKEN_SRC}|<|>|=|~|\\d{4}-\\d{2}-\\d{2}(?:t\\d{2}:\\d{2}(?::\\d{2}(?:\\.\\d+)?)?(?:z|[+-]\\d{2}:?\\d{2})?)?|0x[0-9a-f]+|(?:(?:[0-9a-f]{1,4}:){2,}(?:[0-9a-f:.]*[0-9a-f]|:)?|[0-9a-f]{1,4}::(?:[0-9a-f:.]*[0-9a-f])?|::(?:[0-9a-f:.]*[0-9a-f])?)(?:\\/\\d{1,3})?|(?:\\d{1,3}\\.){3}\\d{1,3}(?:\\/\\d{1,2})?|(?:[\\u00b1\\u2213]|(?<=^|[\\s([,:";=<>!/'{^*\`_~\\u2013\\u2014\\u201c\\u201d\\u2190-\\u2194\\u21d0-\\u21d4\\u27f5-\\u27fa\\uff08\\uff0c\\uff1a\\uff1b\\uff01\\uff0f\\uff3b\\u3001\\u300c\\u300e\\u3010]|${UNICODE_RELATIONAL_OP_TOKEN_SRC})[-+])?(?:(?:[a-z]{1,3})?\\p{Sc})?(?:\\p{Nd}+(?:,\\p{Nd}{3})*(?:\\.\\p{Nd}+)?|\\.\\p{Nd}+)(?:(?:e|\\^)[+-]?\\p{Nd}+|x10\\^[+-]?\\p{Nd}+)?(?:%|[\\p{L}]+)?|[%\\p{Sc}]|[\\p{L}][\\p{L}\\p{N}\\p{M}]*(?:['./-][\\p{L}\\p{N}\\p{M}]+)*`,
   'giu',
 );
 
 const CURRENCY_BEFORE_SIGN_RE = new RegExp(
-  `(?<=^|[\\s([,:";=<>!/'{^*\`_~\\u2013\\u2014\\u201c\\u201d\\u2190-\\u2194\\u21d0-\\u21d4\\u27f5-\\u27fa\\uff08\\uff0c\\uff1a\\uff1b\\uff01\\uff0f\\uff3b\\u3001\\u300c\\u300e\\u3010]|${UNICODE_RELATIONAL_OP_TOKEN_SRC})((?:[a-z]{1,3})?\\p{Sc})\\s*([-+])\\s*(?=\\p{Nd}|\\.\\p{Nd})`,
+  `(?<=^|[\\s([,:";=<>!/'{^*\`_~\\u2013\\u2014\\u201c\\u201d\\u2190-\\u2194\\u21d0-\\u21d4\\u27f5-\\u27fa\\uff08\\uff0c\\uff1a\\uff1b\\uff01\\uff0f\\uff3b\\u3001\\u300c\\u300e\\u3010]|${UNICODE_RELATIONAL_OP_TOKEN_SRC})((?:[a-z]{1,3})?\\p{Sc})\\s*([-+\\u00b1\\u2213])\\s*(?=\\p{Nd}|\\.\\p{Nd})`,
   'giu',
 );
 
@@ -309,7 +309,20 @@ const SPACED_MINUS_AFTER_OP_RE = new RegExp(
   'giu',
 );
 
-const COMPARISON_OPERATOR_TOKENS = new Set(['=', '!=', '<', '>', '<=', '>=', '<>', '~']);
+const COMPARISON_OPERATOR_TOKENS = new Set([
+  '=',
+  '!=',
+  '<',
+  '>',
+  '<=',
+  '>=',
+  '<>',
+  '~',
+  ':=',
+  '=:',
+  '\u00b1',
+  '\u2213',
+]);
 
 const isComparisonOperatorToken = (tok: string): boolean =>
   COMPARISON_OPERATOR_TOKENS.has(tok) || UNICODE_RELATIONAL_OP_RE.test(tok);
@@ -1872,21 +1885,26 @@ Rules:
         .replace(/\u00b3/g, '3')
         .replace(/[\u2074-\u2079]/g, (ch) => String(ch.charCodeAt(0) - 0x2070));
     const preNormalized = text
-      .replace(/\uff1c/g, '<')
-      .replace(/\uff1e/g, '>')
-      .replace(/\uff1d/g, '=')
+      .replace(/[\uff1c\ufe64]/g, '<')
+      .replace(/[\uff1e\ufe65]/g, '>')
+      .replace(/[\uff1d\ufe66]/g, '=')
       .replace(/[\u2266\u2a7d]/g, '\u2264')
       .replace(/[\u2267\u2a7e]/g, '\u2265')
       .normalize('NFC');
     const normalized = this.stripMarkdownEmphasis(preNormalized)
       .replace(/<(https?:\/\/[^\s<>]+)>/gi, ' $1 ')
-      .replace(/\u223c/g, '~')
+      .replace(/[\u223c\uff5e]/g, '~')
       .replace(/\uff01=/g, '!=')
       .replace(/[\u2260\u2262]/g, '!=')
       .replace(/\u2264/g, '<=')
       .replace(/\u2265/g, '>=')
       .replace(/\u2261/g, '=')
-      .replace(/[\u2254\u2255]/g, ':=')
+      .replace(/\u2254/g, ':=')
+      .replace(/\u2255/g, '=:')
+      .replace(
+        /([\u00b1\u2213])[\t\p{Zs}]+(?=(?:[a-z]{1,3})?\p{Sc}?[\t\p{Zs}]*(?:\p{Nd}|\.\p{Nd}))/giu,
+        '$1',
+      )
       .replace(/[\u2212\uff0d\ufe63][\t\p{Zs}]*(?=(?:[a-z]{1,3})?\p{Sc}?[\t\p{Zs}]*(?:\p{Nd}|\.\p{Nd}))/giu, '-')
       .replace(/[\u2212\uff0d\ufe63]/g, '-')
       .replace(/[\u2013\u2011](?=(?:[a-z]{1,3})?\p{Sc}?[\t\p{Zs}]*(?:\p{Nd}|\.\p{Nd}))/giu, '-')
@@ -2147,10 +2165,22 @@ Rules:
   ): boolean {
     const last = snippetTokens[endIdx]!;
     const after = snippetTokens[endIdx + 1];
+    const afterAfter = snippetTokens[endIdx + 2];
+    const isApproxNumericPrefix =
+      after?.value === '~' &&
+      Boolean(
+        afterAfter &&
+          afterAfter.sentenceIdx === last.sentenceIdx &&
+          /^[-+\u00b1\u2213]?(?:(?:[a-z]{1,3})?\p{Sc})?(?:\p{Nd}|\.\p{Nd})/iu.test(
+            afterAfter.value,
+          ),
+      );
     return Boolean(
       after &&
         after.sentenceIdx === last.sentenceIdx &&
-        (isComparisonOperatorToken(after.value) ||
+        ((isComparisonOperatorToken(after.value) && !isApproxNumericPrefix) ||
+          after.value.startsWith('\u00b1') ||
+          after.value.startsWith('\u2213') ||
           isComparisonOperatorToken(last.value) ||
           LEFT_ASSIGNMENT_ARROW_TOKENS.has(after.value) ||
           TRAILING_ARROW_TOKENS.has(last.value) ||
@@ -2540,13 +2570,15 @@ Rules:
           before,
         );
         const beforeDelimAsnMatch =
-          /\basn?\s*\d{1,10}(?:\s*\([^()]{1,40}\)|((?:\s+[a-z0-9][a-z0-9.&-]{0,24}){1,2}))?\s*$/i.exec(
+          /\basn?\s*\d{1,10}(?:\s*\([^()]{1,40}\)|((?:\s+[a-z0-9][a-z0-9.&-]{0,24}){1,4}))?\s*$/i.exec(
             beforeDelimHead,
           );
         const beforeDelimAsnWords = (beforeDelimAsnMatch?.[1] ?? '')
           .trim()
           .split(/\s+/)
           .filter(Boolean);
+        const isTrafficClausePrefix =
+          beforeDelimAsnWords.length >= 2 && /^traffic$/i.test(beforeDelimAsnWords[0]!);
         const hasStatusEventWord = beforeDelimAsnWords.some((w) =>
           /^(?:outages?|offline|online|down|up|fails?|failed|falling|fell|drops?|dropped|dips?|dipped|stalls?|stalled|halts?|halted|fades?|faded|tanks?|tanked|sinks?|sank|erodes?|eroded|shrinks?|grows?|vanish(?:es|ed)?|disrupt(?:ed|ion)?|degraded|unreachable|blackout|goes|went|cut|dark|loses|lost|hit|faces|reacts|leak(?:s|ed|ing)?|hijack(?:s|ed|ing)?|collaps(?:es?|ed|ing)|plung(?:es?|ed|ing)|surg(?:es?|ed|ing)|spik(?:es?|ed|ing)|crash(?:es|ed|ing)?|slump(?:s|ed|ing)?|tumbl(?:es?|ed|ing)|sever(?:s|ed|ing)?|affect(?:s|ed|ing)?|impact(?:s|ed|ing)?)$/i.test(
             w,
@@ -2554,7 +2586,7 @@ Rules:
         );
         const hasStructuredIdBeforeDelim =
           Boolean(beforeDelimHead) &&
-          ((Boolean(beforeDelimAsnMatch) && !hasStatusEventWord) ||
+          ((Boolean(beforeDelimAsnMatch) && !hasStatusEventWord && !isTrafficClausePrefix) ||
             /\b(?:\d{1,3}\.){3}\d{1,3}\s*$/i.test(beforeDelimHead) ||
             knownProviders.some((kp) => kp && beforeDelimHead.endsWith(kp.toLowerCase())) ||
             RESERVED_PROVIDER_PHRASES.some((rp) => beforeDelimHead.endsWith(rp)));
@@ -2566,20 +2598,12 @@ Rules:
             before,
           );
         const hasDirectPrepositionBefore = /\b(?:from|of|by|at|to|via)\s*$/i.test(before);
-        const matchesProviderPrefixBefore = (phrase: string): boolean => {
-          if (!phrase) return false;
-          const esc = phrase.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-          return new RegExp(`(?<![a-z0-9])${esc}\\s*[:/\\-\\u2013\\u2014]?\\s*$`, 'i').test(before);
-        };
         const hasExplicitTechnicalPrefixBefore =
           hasExplicitAsnPrefixBefore ||
           hasNetOpsHeaderBefore ||
-          hasStructuredIdBeforeDelim ||
-          /(?:^|[\s,;|&+\-\u2013\u2014([/])(?:ripestat|ioda|cloudflare\s+radar|rdap|crt\.sh|bgp|rpki|whois|asn|autonomous\s+system)\s*[:/\-\u2013\u2014]?\s*$/i.test(
+          /(?:^|[\s,;|&+\-\u2013\u2014([/])(?:ripestat(?:\s+country\s+routing)?|ioda|cloudflare\s+radar|rdap|crt\.sh|infra\s+pivot(?:\s*\([^()]{1,32}\))?|bgp|rpki|whois|asn|autonomous\s+system)\s*[:/\-\u2013\u2014]?\s*$/i.test(
             before,
-          ) ||
-          knownProviders.some((kp) => matchesProviderPrefixBefore(kp)) ||
-          RESERVED_PROVIDER_PHRASES.some((rp) => matchesProviderPrefixBefore(rp));
+          );
         const hasStrictAsnContextBefore =
           (assumeStructuredIdentifier && /^\s*$/.test(before)) ||
           hasStructuredIdBeforeDelim ||
@@ -2606,24 +2630,39 @@ Rules:
           !hasExplicitTechnicalPrefixBefore &&
           !hasDirectPrepositionBefore
         ) {
+          const localTrim = localClauseBefore.trim();
+          const isBlankClauseBefore = localTrim.length === 0;
+          const isSingleNonEventHolderBefore =
+            /^[a-z0-9][a-z0-9.&-]*$/i.test(localTrim) &&
+            !/^(?:outage|outages|blackout|blackouts|panic|chaos|crisis|disruption|down|offline|blast|quake|storm|flood|floods|fire|fires|war|riot|riots|protest|protests|strike|strikes|clash|clashes|alert|warning|breaking|urgent|update|report)$/i.test(
+              localTrim,
+            );
+          const hasCorpSuffixBefore =
+            /\b(?:llc|inc|corp|ltd|gmbh|plc|telecom|communications)\s*$/i.test(localTrim);
           const isAllCapsHeadlineNonNetOpsCount =
             /^\s*(?:(?:more|other|new|additional|at\s+least|over|nearly|about|around|major|local|regional|national|global|foreign|critical|undersea|submarine)\s+)?(?:people|users|citizens|subscribers|residents|victims|provinces?|regions?|districts?|countries|nations?|states|cities|homes|sites|companies|firms|banks|workers|troops|soldiers|ships|planes|vessels|protesters|officials|stations?|plants?|ports?|airports?|hospitals?|schools?|bridges?|roads?|buildings?|bases?|drones?|missiles?|rockets?|tanks?|boats?|satellites?|points|shares)\b/i.test(
               after,
             );
           const isAllCapsHeadlineInfraClause =
-            /^\s*(?:(?:[a-z-]+\s+){0,2})?(?:cables|operators|links|fibers|lines|towers|servers|nodes|routers|networks|carriers|providers|isps|prefixes|routes)\s+(?!$|[,;:|)\]]|(?:overview|summary|report|reports|data|stats|statistics|info|status|health|lookup|list|lists|table|map|graph|chart|telemetry|analysis|details|metrics|count|counts|history|log|logs|feed|records|alert|alerts|monitor|monitoring|ris|bgp|rpki|whois|rdap|announced|withdrawn|unannounced|advertised|originated|originating|hijacked|leaked|routed|rerouted|filtered|blocked|in\s+ripe)\b)[a-z]{2,}\b/i.test(
+            /^\s*(?:(?:more|other|new|additional|at\s+least|over|nearly|about|around|major|minor|local|regional|national|global|foreign|critical|undersea|submarine|fiber|backbone|core|mobile|cellular|domestic|international|key|main|primary)\s+){0,2}(?:cables|operators|links|fibers|lines|towers|servers|nodes|routers|networks|carriers|providers|isps|prefixes|routes)\s+(?!$|[,;:|)\]]|(?:overview|summary|report|reports|data|stats|statistics|info|status|health|lookup|list|lists|table|map|graph|chart|telemetry|analysis|details|metrics|count|counts|history|log|logs|feed|records|alert|alerts|monitor|monitoring|ris|bgp|rpki|whois|rdap|announced|withdrawn|unannounced|advertised|originated|originating|hijacked|leaked|routed|rerouted|filtered|blocked|in\s+ripe)\b)[a-z]{2,}\b/i.test(
               after,
             );
           const isAllCapsHeadlineBareVerb =
             /^\s*(?:flee|fled|evacuate|evacuated|protest|protested|march|marched|rally|rallied|gather|gathered|strike|struck|vote|voted|die|died|dead|killed|injured|wounded|arrested|detained|missing|trapped|stranded|displaced|hospitalized|perish|perished|surrender|surrendered|riot|clash|clashed|wait|queue)\b/i.test(
               after,
             );
-          if (
-            isAllCapsHeadlineNonNetOpsCount ||
-            isAllCapsHeadlineInfraClause ||
-            isAllCapsHeadlineBareVerb
-          ) {
-            continue;
+          if (!isSingleNonEventHolderBefore && !hasCorpSuffixBefore) {
+            if (isBlankClauseBefore) {
+              if (isAllCapsHeadlineNonNetOpsCount) {
+                continue;
+              }
+            } else if (
+              isAllCapsHeadlineNonNetOpsCount ||
+              isAllCapsHeadlineInfraClause ||
+              isAllCapsHeadlineBareVerb
+            ) {
+              continue;
+            }
           }
         }
         if (
@@ -2646,6 +2685,8 @@ Rules:
           continue;
         }
         if (
+          !hasExplicitTechnicalPrefixBefore &&
+          !hasDirectPrepositionBefore &&
           num >= 1900 &&
           num <= 2100 &&
           /^\s*(?:ends?|begins?|starts?|approaches?|nears?|closes?|draws?|comes?|wraps?|opens?|looms?|rolls?|hits?|marks?|saw|sees?|brought|brings?|data\b|elections?\b|budget\b|season\b|report\b)/i.test(

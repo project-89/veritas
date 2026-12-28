@@ -2352,6 +2352,37 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
       const onlyForeign = singleCountryOrder.find((x) => x.id === 'cf-outage-ir-only-foreign')!;
       expect(onlyForeign.metadata['asn']).toBeUndefined();
       expect(onlyForeign.metadata['place']).toBe('Iran');
+
+      // Round 37: 4-tier ASN selection (explicit match > inferred match > unlocated > inferred-foreign) (Claude P2-4).
+      const tieredOrder = mapCloudflareOutages(
+        [
+          {
+            id: 'de-explicit-beats-inferred',
+            startDate: '2026-01-01T00:00:00Z',
+            locations: ['DE'],
+            asnsDetails: [
+              { asn: 3320, name: 'DTAG' },
+              { asn: 64512, name: 'Explicit DE', location: { code: 'DE' } },
+            ],
+          },
+          {
+            id: 'ir-unlocated-beats-inferred-foreign',
+            startDate: '2026-01-01T00:00:00Z',
+            locations: ['IR'],
+            asnsDetails: [
+              { asn: 3320, name: 'DTAG' },
+              { asn: 64512, name: 'Local ISP' },
+            ],
+          },
+        ],
+        '2026-01-01T00:10:00.000Z',
+      );
+      const deExplicit = tieredOrder.find((x) => x.id === 'cf-outage-de-explicit-beats-inferred')!;
+      expect(deExplicit.metadata['asn']).toBe('64512');
+      expect(deExplicit.metadata['place']).toBe('Explicit DE (AS64512, Germany)');
+      const irUnlocated = tieredOrder.find((x) => x.id === 'cf-outage-ir-unlocated-beats-inferred-foreign')!;
+      expect(irUnlocated.metadata['asn']).toBe('64512');
+      expect(irUnlocated.metadata['place']).toBe('Local ISP (AS64512, Iran)');
     });
 
     it('sends bearer auth and redacts token in Logger warnings', async () => {
@@ -5727,6 +5758,23 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
       for (const [rows, stepM, res] of [
         [[[0, 55, 1000], [60, 115, 900], [120, 235, 100], [295, 295, 100]], 5, '5m'],
         [[[0, 50, 1000], [60, 110, 900], [120, 230, 100], [290, 290, 100]], 10, '10m'],
+      ] as const) {
+        const inf = analyzeCountryRoutingHealth('IR', spanSeries(rows), {})!;
+        const exp = analyzeCountryRoutingHealth('IR', spanSeries(rows), { resolution: res })!;
+        const pts = analyzeCountryRoutingHealth('IR', expandRange(rows, stepM), {})!;
+        expect(inf.baselineV4Prefixes).toBe(500);
+        expect(inf.prefixDropPct).toBe(80);
+        expect(inf.isAnomaly).toBe(true);
+        expect(inf).toEqual(exp);
+        expect(inf.baselineV4Prefixes).toBe(pts.baselineV4Prefixes);
+        expect(inf.prefixDropPct).toBe(pts.prefixDropPct);
+        expect(inf.isAnomaly).toBe(pts.isAnomaly);
+      }
+
+      // Round 37: corroborated repeated 5m/10m sampling gaps survive even when missing-data intervals outnumber them (Codex P1).
+      for (const [rows, stepM, res] of [
+        [[[0, 55, 1000], [60, 115, 900], [120, 235, 100], [295, 295, 100], [355, 355, 1000], [415, 415, 100]], 5, '5m'],
+        [[[0, 50, 1000], [60, 110, 900], [120, 230, 100], [290, 290, 100], [350, 350, 1000], [410, 410, 100]], 10, '10m'],
       ] as const) {
         const inf = analyzeCountryRoutingHealth('IR', spanSeries(rows), {})!;
         const exp = analyzeCountryRoutingHealth('IR', spanSeries(rows), { resolution: res })!;
