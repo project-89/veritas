@@ -6392,6 +6392,156 @@ describe('ClaimVerificationService', () => {
         });
         expect((await svc.verifySingleClaim(makeClaim({ claim: `Case 35c accept #${idx}` }))).status).toBe('verified');
       }
+
+      // Case 36 (R23 — Codex R22 P1-1..P1-4, P2-6, P2-7; Claude R22 P1-1..P1-3, P2-1..P2-5).
+      // 36a: Rejections — wrapped denials with determiners, fact-check & styled verdict lines,
+      // syntactic U.S. fail-closed negation preservation (including unlisted institutions),
+      // service/access disruption predicates, and modified negative headline ("Not at all true:").
+      for (const [idx, [snippet, cited]] of ([
+        ['Officials denied the claim\nIran lost connectivity', 'Iran lost connectivity'],
+        ['Officials denied a rumor\nIran lost connectivity', 'Iran lost connectivity'],
+        ['Iran lost connectivity.\nFact check: False', 'Iran lost connectivity'],
+        ['Iran lost connectivity.\nFactcheck: False', 'Iran lost connectivity'],
+        ['Iran lost connectivity.\nFact check: Not true', 'Iran lost connectivity'],
+        ['Iran lost connectivity\n**False**', 'Iran lost connectivity'],
+        ['Iran lost connectivity\nFalse, officials say', 'Iran lost connectivity'],
+        ['Iran lost connectivity\nDenied by officials', 'Iran lost connectivity'],
+        ['Iran lost connectivity\nDebunked by Reuters', 'Iran lost connectivity'],
+        ['Officials denied reports of the U.S. Internet shutdown in Texas', 'Internet shutdown in Texas'],
+        ['Officials denied reports of the U.S. Border Patrol shooting migrants', 'Border Patrol shooting migrants'],
+        ['No attack against the U.S. Postal Service was detected', 'Postal Service was detected'],
+        ['There is no evidence of the U.S. Internet blackout spreading', 'Internet blackout spreading'],
+        ['No attack against the U.S. Census Bureau was detected', 'Census Bureau was detected'],
+        ['Officials denied rumors about the U.S. Geological Survey falsifying data', 'Geological Survey falsifying data'],
+        ['Iran lost connectivity but officials denied access to the internet had been disrupted', 'Iran lost connectivity'],
+        ['Iran lost connectivity but officials denied service to customers had been interrupted', 'Iran lost connectivity'],
+        ['Not at all true: Iran lost connectivity', 'Iran lost connectivity'],
+      ] as const).entries()) {
+        const svc = new ClaimVerificationService(makeConfigService('test-key'), undefined, undefined, [
+          makeSingleAdapter('Observer', snippet),
+        ]);
+        const cap: { calls?: number } = {};
+        installMockLlm(
+          svc,
+          {
+            status: 'verified',
+            confidence: 0.9,
+            supporting: [{ source: 'Observer', excerpt: cited, credibility: 'high' }],
+            contradicting: [],
+            reasoning: `Case 36a reject #${idx}`,
+            caveats: [],
+          },
+          cap,
+        );
+        expect((await svc.verifySingleClaim(makeClaim({ claim: `Case 36a reject #${idx}` }))).status).toBe('unverified');
+        expect(cap.calls).toBe(1);
+      }
+
+      // 36b: Acceptances — unrelated denials after "but"/comma, action rejection + affirmative verb "that",
+      // syntactic U.S. splits (including unlisted words), non-disruption access/service denials,
+      // non-verdict label prefixes/inline prose, and contradicting newline-to-space quote.
+      for (const [idx, [snippet, cited]] of ([
+        ['Iran lost connectivity but officials denied a cyberattack', 'Iran lost connectivity'],
+        ['Iran lost connectivity, but officials denied a cyberattack', 'Iran lost connectivity'],
+        ['Iran lost connectivity but officials have not confirmed the cause', 'Iran lost connectivity'],
+        ['Protesters were killed but the government denied using live ammunition', 'Protesters were killed'],
+        ['Officials rejected the proposal and confirmed that Iran lost connectivity', 'Iran lost connectivity'],
+        ['The court dismissed the appeal and ruled that Iran violated sanctions', 'Iran violated sanctions'],
+        ['The outage did not affect the U.S. Iran lost connectivity', 'Iran lost connectivity'],
+        ['No outages were seen in U.S. Iran lost connectivity', 'Iran lost connectivity'],
+        ['The blackout did not reach the U.S. Monitors confirmed Iran lost connectivity', 'Monitors confirmed Iran lost connectivity'],
+        ['Iran lost connectivity, authorities denied access during protests', 'Iran lost connectivity'],
+        ['Iran lost connectivity, authorities denied services in Tehran', 'Iran lost connectivity'],
+        ['Iran lost connectivity, authorities denied access by foreign journalists', 'Iran lost connectivity'],
+        ['Iran lost connectivity, officials denied responsibility for the outage', 'Iran lost connectivity'],
+        ['Cause not confirmed: Iran lost connectivity', 'Iran lost connectivity'],
+        ['Iran lost connectivity status not updated since Monday', 'Iran lost connectivity'],
+      ] as const).entries()) {
+        const svc = new ClaimVerificationService(makeConfigService('test-key'), undefined, undefined, [
+          makeSingleAdapter('Observer', snippet),
+        ]);
+        installMockLlm(svc, {
+          status: 'verified',
+          confidence: 0.9,
+          supporting: [{ source: 'Observer', excerpt: cited, credibility: 'high' }],
+          contradicting: [],
+          reasoning: `Case 36b accept #${idx}`,
+          caveats: [],
+        });
+        expect((await svc.verifySingleClaim(makeClaim({ claim: `Case 36b accept #${idx}` }))).status).toBe('verified');
+      }
+
+      const contraNlSvc = new ClaimVerificationService(makeConfigService('test-key'), undefined, undefined, [
+        makeSingleAdapter('Observer', 'Iran lost connectivity.\nFalse'),
+      ]);
+      installMockLlm(contraNlSvc, {
+        status: 'false',
+        confidence: 0.9,
+        supporting: [],
+        contradicting: [{ source: 'Observer', excerpt: 'Iran lost connectivity. False', credibility: 'high' }],
+        reasoning: 'Case 36b contradicting newline-to-space quote',
+        caveats: [],
+      });
+      expect((await contraNlSvc.verifySingleClaim(makeClaim({ claim: 'Case 36b contradicting quote' }))).status).toBe('false');
+
+      // 36c: Lowercase "as <digits>" URL label ASN checks (Codex P2-6, Claude P2-5).
+      for (const [idx, [sentSrc, sentUrl, itemUrl, excerpt]] of ([
+        [
+          'RIPEstat: AS13335',
+          'https://stat.ripe.net/AS13335',
+          '[RIPEstat data for as 15169 shows routing changes](https://stat.ripe.net/AS13335)',
+          'AS13335 routing report.',
+        ],
+        [
+          'RIPEstat: AS13335',
+          'https://stat.ripe.net/AS13335',
+          '[RIPEstat network as 64500 dropped routes](https://stat.ripe.net/AS13335)',
+          'AS13335 routing report.',
+        ],
+      ] as const).entries()) {
+        const svc = new ClaimVerificationService(makeConfigService('test-key'), undefined, undefined, [
+          makeSingleAdapter(sentSrc, excerpt, sentUrl),
+        ]);
+        const cap: { calls?: number } = {};
+        installMockLlm(
+          svc,
+          {
+            status: 'verified',
+            confidence: 0.9,
+            supporting: [{ source: sentSrc, url: itemUrl, excerpt, credibility: 'high' }],
+            contradicting: [],
+            reasoning: `Case 36c reject #${idx}`,
+            caveats: [],
+          },
+          cap,
+        );
+        expect((await svc.verifySingleClaim(makeClaim({ claim: `Case 36c reject #${idx}` }))).status).toBe('unverified');
+        expect(cap.calls).toBe(1);
+      }
+
+      const proseAsnSvc = new ClaimVerificationService(makeConfigService('test-key'), undefined, undefined, [
+        makeSingleAdapter(
+          'RIPEstat: AS13335',
+          'Outage worsens as 14 provinces go dark overnight.',
+          'https://stat.ripe.net/AS13335',
+        ),
+      ]);
+      installMockLlm(proseAsnSvc, {
+        status: 'verified',
+        confidence: 0.9,
+        supporting: [
+          {
+            source: 'RIPEstat: AS13335',
+            url: '[RIPEstat says outage worsens as 14 provinces go dark](https://stat.ripe.net/AS13335)',
+            excerpt: 'Outage worsens as 14 provinces go dark overnight.',
+            credibility: 'high',
+          },
+        ],
+        contradicting: [],
+        reasoning: 'Case 36c accept prose as 14 provinces',
+        caveats: [],
+      });
+      expect((await proseAsnSvc.verifySingleClaim(makeClaim({ claim: 'Case 36c accept prose' }))).status).toBe('verified');
     });
   });
 });

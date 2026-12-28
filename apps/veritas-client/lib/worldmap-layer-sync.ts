@@ -52,7 +52,8 @@ export function applyFiltersToEventBackedLayer(
 ): GlobeLayerDefinition {
   if (!isEventBackedNetworkLayer(layer)) return layer;
 
-  const rawPoints = Array.isArray(layer.points) ? layer.points : [];
+  const hasArrayPoints = Array.isArray(layer.points);
+  const rawPoints = hasArrayPoints ? layer.points : [];
   if (!filters.categories.has('network')) {
     return { ...layer, points: [], itemCount: 0 };
   }
@@ -84,7 +85,13 @@ export function applyFiltersToEventBackedLayer(
     return true;
   });
 
-  if (filteredPoints.length === rawPoints.length) return layer;
+  if (
+    hasArrayPoints &&
+    filteredPoints.length === rawPoints.length &&
+    layer.itemCount === filteredPoints.length
+  ) {
+    return layer;
+  }
   return { ...layer, points: filteredPoints, itemCount: filteredPoints.length };
 }
 

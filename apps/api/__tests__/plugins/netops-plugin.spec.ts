@@ -62,6 +62,9 @@ import {
   GENERATED_PLUGIN_SIGNAL_ADAPTERS,
 } from '../../src/app/generated-plugin-backend';
 
+const FIXED_NOW_MS = Date.parse('2026-12-28T05:40:00.000Z');
+const fixedNowFn = () => FIXED_NOW_MS;
+
 function jsonResponse(body: unknown, status = 200, headers: Record<string, string> = {}): Response {
   const text = typeof body === 'string' ? body : JSON.stringify(body);
   const cancelSpy = jest.fn().mockResolvedValue(undefined);
@@ -1265,7 +1268,9 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
 
       // Total failure throws and sets degraded health.
       const failAdapter = new IodaSignalAdapter({
+        nowFn: fixedNowFn,
         http: new NetOpsHttpClient({
+          nowFn: fixedNowFn,
           fetchFn: jest.fn(async () => jsonResponse({}, 503)) as unknown as typeof fetch,
           rateLimiter: fastLimiter(),
         }),
@@ -1282,7 +1287,9 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
       // HTTP 200 application-level error envelope fails validation, is not cached, and degrades health.
       const appErrCache = new NetOpsTtlCache(16);
       const appErrAdapter = new IodaSignalAdapter({
+        nowFn: fixedNowFn,
         http: new NetOpsHttpClient({
+          nowFn: fixedNowFn,
           cache: appErrCache,
           fetchFn: jest.fn(async () =>
             jsonResponse({ error: 'upstream failed', data: null }, 200),
@@ -1481,7 +1488,9 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
       ]) {
         let badCalls = 0;
         const badAsnAdapter = new IodaSignalAdapter({
+          nowFn: fixedNowFn,
           http: new NetOpsHttpClient({
+            nowFn: fixedNowFn,
             rateLimiter: fastLimiter(),
             fetchFn: jest.fn(async (url: string | URL | Request) => {
               const u = new URL(String(url));
@@ -1524,8 +1533,10 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
       // Persistently failing ASNs are deprioritized so fresh ASNs still get resolved.
       const deprioCalls: string[] = [];
       const deprioAdapter = new IodaSignalAdapter({
+        nowFn: fixedNowFn,
         maxAsnLookups: 1,
         http: new NetOpsHttpClient({
+          nowFn: fixedNowFn,
           rateLimiter: fastLimiter(),
           fetchFn: jest.fn(async (url: string | URL | Request) => {
             const u = new URL(String(url));
@@ -1561,8 +1572,10 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
 
       // pollBudgetMs bounds slow alert pagination and preserves already-fetched country alerts.
       const slowPageAdapter = new IodaSignalAdapter({
+        nowFn: fixedNowFn,
         pollBudgetMs: 30,
         http: new NetOpsHttpClient({
+          nowFn: fixedNowFn,
           rateLimiter: fastLimiter(),
           fetchFn: jest.fn(async (url: string | URL | Request, init?: RequestInit) => {
             const u = new URL(String(url));
@@ -1591,9 +1604,11 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
       // Healthy backfill keeps degraded=false when >=1 ASN resolves before budget, and backgroundBackfill drains remainder.
       const backfillAsns = ['61001', '61002', '61003'];
       const backfillAdapter = new IodaSignalAdapter({
+        nowFn: fixedNowFn,
         maxAsnLookups: 1,
         backgroundBackfill: true,
         http: new NetOpsHttpClient({
+          nowFn: fixedNowFn,
           rateLimiter: fastLimiter(),
           fetchFn: jest.fn(async (url: string | URL | Request) => {
             const u = new URL(String(url));
@@ -1642,9 +1657,11 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
 
       // Background backfill failure marks degraded=true, sets lastError, and clears backfillPending.
       const bfFailAdapter = new IodaSignalAdapter({
+        nowFn: fixedNowFn,
         maxAsnLookups: 1,
         backgroundBackfill: true,
         http: new NetOpsHttpClient({
+          nowFn: fixedNowFn,
           rateLimiter: fastLimiter(),
           fetchFn: jest.fn(async (url: string | URL | Request) => {
             const u = new URL(String(url));
@@ -1685,8 +1702,10 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
       // Parent abort during ASN enrichment preserves already-located country alerts and marks health degraded.
       const enrichAbortController = new AbortController();
       const enrichAbortAdapter = new IodaSignalAdapter({
+        nowFn: fixedNowFn,
         enrichmentBudgetMs: 5_000,
         http: new NetOpsHttpClient({
+          nowFn: fixedNowFn,
           rateLimiter: fastLimiter(),
           fetchFn: jest.fn(async (url: string | URL | Request, init?: RequestInit) => {
             const u = new URL(String(url));
@@ -1717,8 +1736,10 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
       // Individual ASN TimeoutError before enrichment budget expires marks health degraded and continues.
       let timeoutAsnCalls = 0;
       const singleTimeoutAdapter = new IodaSignalAdapter({
+        nowFn: fixedNowFn,
         enrichmentBudgetMs: 5_000,
         http: new NetOpsHttpClient({
+          nowFn: fixedNowFn,
           rateLimiter: fastLimiter(),
           fetchFn: jest.fn(async (url: string | URL | Request) => {
             const u = new URL(String(url));
@@ -1765,7 +1786,9 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
       // Invalid/empty IODA attrs ({ country: '' } / { cc: 'ZZ' }) must fall through to RIPEstat enrichment.
       for (const badAttrs of [{ country: '' }, { cc: 'ZZ' }]) {
         const attrFallbackAdapter = new IodaSignalAdapter({
+          nowFn: fixedNowFn,
           http: new NetOpsHttpClient({
+            nowFn: fixedNowFn,
             rateLimiter: fastLimiter(),
             fetchFn: jest.fn(async (url: string | URL | Request) => {
               const u = new URL(String(url));
@@ -1806,7 +1829,9 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
       // Official RIR regional codes EU and AP stay healthy and use the 1h negative cache.
       const regionalCalls: string[] = [];
       const regionalAdapter = new IodaSignalAdapter({
+        nowFn: fixedNowFn,
         http: new NetOpsHttpClient({
+          nowFn: fixedNowFn,
           rateLimiter: fastLimiter(),
           fetchFn: jest.fn(async (url: string | URL | Request) => {
             const u = new URL(String(url));
@@ -1849,7 +1874,9 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
       // Live RIPEstat empty location "" (e.g. AS1017) stays healthy and uses the 1h negative cache across 4 polls.
       const emptyLocCalls: string[] = [];
       const emptyLocAdapter = new IodaSignalAdapter({
+        nowFn: fixedNowFn,
         http: new NetOpsHttpClient({
+          nowFn: fixedNowFn,
           rateLimiter: fastLimiter(),
           fetchFn: jest.fn(async (url: string | URL | Request) => {
             const u = new URL(String(url));
@@ -1892,7 +1919,9 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
       // Missing or non-string location remains rejected as malformed.
       for (const badLoc of [undefined, 42]) {
         const badLocAdapter = new IodaSignalAdapter({
+          nowFn: fixedNowFn,
           http: new NetOpsHttpClient({
+            nowFn: fixedNowFn,
             rateLimiter: fastLimiter(),
             fetchFn: jest.fn(async (url: string | URL | Request) => {
               const u = new URL(String(url));
@@ -2087,8 +2116,9 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
 
       // Configured adapter aborted before start marks health degraded.
       const configured = new CloudflareRadarSignalAdapter({
+        nowFn: fixedNowFn,
         getToken: () => 'cf-secret-token-xyz123',
-        http: new NetOpsHttpClient({ fetchFn, rateLimiter: fastLimiter() }),
+        http: new NetOpsHttpClient({ nowFn: fixedNowFn, fetchFn, rateLimiter: fastLimiter() }),
       });
       const preAborted = new AbortController();
       preAborted.abort();
@@ -2198,8 +2228,10 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
       // HTTP 200 { success: false } envelope marks degraded and throws without caching.
       const cfBadCache = new NetOpsTtlCache(16);
       const cfBad = new CloudflareRadarSignalAdapter({
+        nowFn: fixedNowFn,
         getToken: () => secret,
         http: new NetOpsHttpClient({
+          nowFn: fixedNowFn,
           cache: cfBadCache,
           rateLimiter: fastLimiter(),
           fetchFn: jest.fn(async () => jsonResponse({ success: false, errors: [{}] })) as unknown as typeof fetch,
@@ -2419,7 +2451,8 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         throw new DOMException('aborted', 'AbortError');
       }) as unknown as typeof fetch;
       const sigAdapter = new RipeStatSignalAdapter({
-        http: new NetOpsHttpClient({ fetchFn: sigFetch, rateLimiter: fastLimiter() }),
+        nowFn: fixedNowFn,
+        http: new NetOpsHttpClient({ nowFn: fixedNowFn, fetchFn: sigFetch, rateLimiter: fastLimiter() }),
         watchlist: () => ['IR', 'UA', 'DE'],
       });
       const ac = new AbortController();
@@ -2496,7 +2529,9 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
 
       // Total upstream HTTP 500 failure on evidence adapter reports degraded=true with lastError.
       const totalFailRipe = new RipeStatEvidenceAdapter({
+        nowFn: fixedNowFn,
         http: new NetOpsHttpClient({
+          nowFn: fixedNowFn,
           rateLimiter: fastLimiter(),
           fetchFn: jest.fn(async () => jsonResponse({}, 500)) as unknown as typeof fetch,
         }),
@@ -2507,7 +2542,9 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
 
       // Legitimate empty HTTP 200 (IP & ASN) stays healthy with no placeholder evidence.
       const emptyOkRipe = new RipeStatEvidenceAdapter({
+        nowFn: fixedNowFn,
         http: new NetOpsHttpClient({
+          nowFn: fixedNowFn,
           rateLimiter: fastLimiter(),
           fetchFn: jest.fn(async () => jsonResponse({ status: 'ok', status_code: 200, data: {} })) as unknown as typeof fetch,
         }),
@@ -3240,7 +3277,9 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
 
         // Cooperative two-stage timeout preserves completed partial evidence from real RipeStatEvidenceAdapter.
         const partialRipe = new RipeStatEvidenceAdapter({
+          nowFn: fixedNowFn,
           http: new NetOpsHttpClient({
+            nowFn: fixedNowFn,
             rateLimiter: fastLimiter(),
             fetchFn: jest.fn(async (url: string | URL | Request, init?: RequestInit) => {
               const s = String(url);
@@ -3363,19 +3402,23 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         return jsonResponse({}, 404);
       }) as unknown as typeof fetch;
       const mismatchRipe = new RipeStatEvidenceAdapter({
-        http: new NetOpsHttpClient({ fetchFn: mismatchFetch, rateLimiter: fastLimiter() }),
+        nowFn: fixedNowFn,
+        http: new NetOpsHttpClient({ nowFn: fixedNowFn, fetchFn: mismatchFetch, rateLimiter: fastLimiter() }),
       });
       expect(await mismatchRipe.fetchEvidence({ claim: 'Check AS14593', entities: [] })).toEqual([]);
       expect(mismatchRipe.getHealth().degraded).toBe(true);
 
       const mismatchPivot = new InfraPivotEvidenceAdapter({
-        http: new NetOpsHttpClient({ fetchFn: mismatchFetch, rateLimiter: fastLimiter() }),
+        nowFn: fixedNowFn,
+        http: new NetOpsHttpClient({ nowFn: fixedNowFn, fetchFn: mismatchFetch, rateLimiter: fastLimiter() }),
       });
       expect(await mismatchPivot.fetchEvidence({ claim: 'Check AS14593', entities: [] })).toEqual([]);
       expect(mismatchPivot.getHealth().degraded).toBe(true);
 
       const partialPrefixAdapter = new RipeStatEvidenceAdapter({
+        nowFn: fixedNowFn,
         http: new NetOpsHttpClient({
+          nowFn: fixedNowFn,
           rateLimiter: fastLimiter(),
           fetchFn: jest.fn(async (url: string | URL | Request) => {
             const s = String(url);
@@ -3396,7 +3439,9 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
       expect(partialPrefixAdapter.getHealth().degraded).toBe(true);
 
       const invalidPrefixAdapter = new RipeStatEvidenceAdapter({
+        nowFn: fixedNowFn,
         http: new NetOpsHttpClient({
+          nowFn: fixedNowFn,
           rateLimiter: fastLimiter(),
           fetchFn: jest.fn(async (url: string | URL | Request) => {
             const s = String(url);
@@ -3538,13 +3583,15 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         jsonResponse({ status: 'ok', status_code: 200, data: { resource: '1.1.1.1', prefix: '1.1.1.0/24', asns: ['13335'] } }),
       ) as unknown as typeof fetch;
       const ripeIpMismatch = new RipeStatEvidenceAdapter({
-        http: new NetOpsHttpClient({ fetchFn: mismatchedIpFetch, rateLimiter: fastLimiter() }),
+        nowFn: fixedNowFn,
+        http: new NetOpsHttpClient({ nowFn: fixedNowFn, fetchFn: mismatchedIpFetch, rateLimiter: fastLimiter() }),
       });
       expect(await ripeIpMismatch.fetchEvidence({ claim: 'Check 8.8.8.8', entities: [] })).toEqual([]);
       expect(ripeIpMismatch.getHealth().degraded).toBe(true);
 
       const pivotIpMismatch = new InfraPivotEvidenceAdapter({
-        http: new NetOpsHttpClient({ fetchFn: mismatchedIpFetch, rateLimiter: fastLimiter() }),
+        nowFn: fixedNowFn,
+        http: new NetOpsHttpClient({ nowFn: fixedNowFn, fetchFn: mismatchedIpFetch, rateLimiter: fastLimiter() }),
       });
       expect(await pivotIpMismatch.fetchEvidence({ claim: 'Check 8.8.8.8', entities: [] })).toEqual([]);
       expect(pivotIpMismatch.getHealth().degraded).toBe(true);
@@ -3560,7 +3607,8 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
           jsonResponse({ status: 'ok', status_code: 200, data: { resource: badResource, stats: sampleStats } }),
         ) as unknown as typeof fetch;
         const badCcSig = new RipeStatSignalAdapter({
-          http: new NetOpsHttpClient({ fetchFn: badCcFetch, rateLimiter: fastLimiter() }),
+          nowFn: fixedNowFn,
+          http: new NetOpsHttpClient({ nowFn: fixedNowFn, fetchFn: badCcFetch, rateLimiter: fastLimiter() }),
           watchlist: () => ['IR'],
         });
         await expect(
@@ -3569,7 +3617,8 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         expect(badCcSig.getHealth().degraded).toBe(true);
 
         const badCcEv = new RipeStatEvidenceAdapter({
-          http: new NetOpsHttpClient({ fetchFn: badCcFetch, rateLimiter: fastLimiter() }),
+          nowFn: fixedNowFn,
+          http: new NetOpsHttpClient({ nowFn: fixedNowFn, fetchFn: badCcFetch, rateLimiter: fastLimiter() }),
         });
         expect(await badCcEv.fetchEvidence({ claim: 'Internet outage in Iran', entities: [] })).toEqual([]);
         expect(badCcEv.getHealth().degraded).toBe(true);
@@ -3577,7 +3626,9 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
 
       // 5. Empty { status: 'ok', data: {} } for ris-prefixes reports "not reported" (never "lookup degraded") with degradedMode=false (Claude P2-10).
       const emptyCountsRipe = new RipeStatEvidenceAdapter({
+        nowFn: fixedNowFn,
         http: new NetOpsHttpClient({
+          nowFn: fixedNowFn,
           rateLimiter: fastLimiter(),
           fetchFn: jest.fn(async (url: string | URL | Request) => {
             if (String(url).includes('as-overview')) {
@@ -3594,7 +3645,9 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
 
       // 6. RDAP domain / autnum / IP mismatches rejected before caching (Claude P2-11).
       const badRdapAll = new InfraPivotEvidenceAdapter({
+        nowFn: fixedNowFn,
         http: new NetOpsHttpClient({
+          nowFn: fixedNowFn,
           rateLimiter: fastLimiter(),
           fetchFn: jest.fn(async (url: string | URL | Request) => {
             const s = String(url);
@@ -3677,13 +3730,15 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         jsonResponse({ status: 'ok', status_code: 200, data: { resource: '1.1.1.1', prefix: '8.8.8.0/24', asns: ['13335'] } }),
       ) as unknown as typeof fetch;
       const ripePrefixMismatch = new RipeStatEvidenceAdapter({
-        http: new NetOpsHttpClient({ fetchFn: prefixOnlyMismatchFetch, rateLimiter: fastLimiter() }),
+        nowFn: fixedNowFn,
+        http: new NetOpsHttpClient({ nowFn: fixedNowFn, fetchFn: prefixOnlyMismatchFetch, rateLimiter: fastLimiter() }),
       });
       expect(await ripePrefixMismatch.fetchEvidence({ claim: 'Check 1.1.1.1', entities: [] })).toEqual([]);
       expect(ripePrefixMismatch.getHealth().degraded).toBe(true);
 
       const pivotPrefixMismatch = new InfraPivotEvidenceAdapter({
-        http: new NetOpsHttpClient({ fetchFn: prefixOnlyMismatchFetch, rateLimiter: fastLimiter() }),
+        nowFn: fixedNowFn,
+        http: new NetOpsHttpClient({ nowFn: fixedNowFn, fetchFn: prefixOnlyMismatchFetch, rateLimiter: fastLimiter() }),
       });
       expect(await pivotPrefixMismatch.fetchEvidence({ claim: 'Check 1.1.1.1', entities: [] })).toEqual([]);
       expect(pivotPrefixMismatch.getHealth().degraded).toBe(true);
@@ -3762,7 +3817,9 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
       ];
       for (const tc of rdapRejectCases) {
         const adp = new InfraPivotEvidenceAdapter({
+          nowFn: fixedNowFn,
           http: new NetOpsHttpClient({
+            nowFn: fixedNowFn,
             rateLimiter: fastLimiter(),
             fetchFn: jest.fn(async (url: string | URL | Request) => {
               if (String(url).includes('rdap.org/')) return jsonResponse(tc.body);
@@ -3892,7 +3949,9 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
       ];
       for (const tc of realRdapCases) {
         const adp = new InfraPivotEvidenceAdapter({
+          nowFn: fixedNowFn,
           http: new NetOpsHttpClient({
+            nowFn: fixedNowFn,
             rateLimiter: fastLimiter(),
             fetchFn: jest.fn(async (url: string | URL | Request) => {
               if (String(url).includes('rdap.org/')) return jsonResponse(tc.body);
@@ -3920,7 +3979,9 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
       });
       expect(abuseOnlySummary.registrarOrOrg).toBeNull();
       const abusePivot = new InfraPivotEvidenceAdapter({
+        nowFn: fixedNowFn,
         http: new NetOpsHttpClient({
+          nowFn: fixedNowFn,
           rateLimiter: fastLimiter(),
           fetchFn: jest.fn(async (url: string | URL | Request) => {
             if (String(url).includes('rdap.org/')) {
@@ -4198,7 +4259,9 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         },
       };
       const ripeIpEv = new RipeStatEvidenceAdapter({
+        nowFn: fixedNowFn,
         http: new NetOpsHttpClient({
+          nowFn: fixedNowFn,
           rateLimiter: fastLimiter(),
           fetchFn: jest.fn(async () => jsonResponse(netInfoPayload)) as unknown as typeof fetch,
         }),
@@ -4218,7 +4281,9 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
       expect(rdapSummary.registrarOrOrg).toBe('Example Org');
 
       const badSelfPivot = new InfraPivotEvidenceAdapter({
+        nowFn: fixedNowFn,
         http: new NetOpsHttpClient({
+          nowFn: fixedNowFn,
           rateLimiter: fastLimiter(),
           fetchFn: jest.fn(async (url: string | URL | Request) => {
             if (String(url).includes('stat.ripe.net')) {
@@ -4245,7 +4310,9 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
       expect(badSelfOut.some((e) => e.source.includes('RDAP'))).toBe(false);
 
       const goodSelfPivot = new InfraPivotEvidenceAdapter({
+        nowFn: fixedNowFn,
         http: new NetOpsHttpClient({
+          nowFn: fixedNowFn,
           rateLimiter: fastLimiter(),
           fetchFn: jest.fn(async (url: string | URL | Request) => {
             if (String(url).includes('stat.ripe.net')) {
@@ -4551,6 +4618,53 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
       expect(compressedHealth.baselineV4Prefixes).toBe(100);
       expect(compressedHealth.prefixDropPct).toBe(0);
       expect(compressedHealth.isAnomaly).toBe(false);
+      // Round 23: compression invariance without explicit resolution (Codex P2-5) & clipped window.
+      const expanded5NoRes = [1000, 1000, 100, 100, 100].map((v4, h) => ({
+        v4_prefixes_ris: v4,
+        asns_ris: Math.round(v4 / 10),
+        timeline: [
+          {
+            starttime: new Date(baseMs + h * 3_600_000).toISOString(),
+            endtime: new Date(baseMs + h * 3_600_000).toISOString(),
+          },
+        ],
+      }));
+      const compressed2NoRes = [
+        {
+          v4_prefixes_ris: 1000,
+          asns_ris: 100,
+          timeline: [
+            {
+              starttime: new Date(baseMs).toISOString(),
+              endtime: new Date(baseMs + 1 * 3_600_000).toISOString(),
+            },
+          ],
+        },
+        {
+          v4_prefixes_ris: 100,
+          asns_ris: 10,
+          timeline: [
+            {
+              starttime: new Date(baseMs + 2 * 3_600_000).toISOString(),
+              endtime: new Date(baseMs + 4 * 3_600_000).toISOString(),
+            },
+          ],
+        },
+      ];
+      const expanded5Health = analyzeCountryRoutingHealth('IR', expanded5NoRes)!;
+      const compressed2Health = analyzeCountryRoutingHealth('IR', compressed2NoRes)!;
+      expect(expanded5Health.baselineV4Prefixes).toBe(550);
+      expect(expanded5Health.prefixDropPct).toBe(81.8);
+      expect(expanded5Health.isAnomaly).toBe(true);
+      expect(compressed2Health.baselineV4Prefixes).toBe(550);
+      expect(compressed2Health.prefixDropPct).toBe(81.8);
+      expect(compressed2Health.isAnomaly).toBe(true);
+      const clippedNoRes = analyzeCountryRoutingHealth('IR', compressed2NoRes, {
+        minObservedMs: baseMs + 30 * 60_000,
+        maxObservedMs: baseMs + 4 * 3_600_000,
+      })!;
+      expect(clippedNoRes.baselineV4Prefixes).toBe(100);
+      expect(clippedNoRes.isAnomaly).toBe(false);
       expect(extractNetOpsTargets('Internet outage cost 50 million U.S. dollars', []).countryCodes).toEqual([]);
     });
   });

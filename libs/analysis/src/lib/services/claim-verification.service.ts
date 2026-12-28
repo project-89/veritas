@@ -497,11 +497,6 @@ const POST_PREDICATE_BRIDGE_TOKENS = new Set([
   'termed',
   'that',
   'which',
-  'verdict',
-  'status',
-  'rating',
-  'assessment',
-  'finding',
   'soon',
   'quickly',
   'subsequently',
@@ -510,6 +505,280 @@ const POST_PREDICATE_BRIDGE_TOKENS = new Set([
   'strongly',
   'flatly',
   'emphatically',
+]);
+
+const HEADLINE_VERDICT_LABEL_TOKENS = new Set([
+  'verdict',
+  'status',
+  'rating',
+  'assessment',
+  'finding',
+  'factcheck',
+  'fact-check',
+  'claim',
+  'report',
+]);
+
+const CLAIM_WRAP_DETERMINERS = new Set([
+  'the',
+  'a',
+  'an',
+  'this',
+  'that',
+  'these',
+  'those',
+  'any',
+  'all',
+  'such',
+  'their',
+  'its',
+  'his',
+  'her',
+  'our',
+]);
+
+const CLAIM_WRAP_SKIP_TOKENS = new Set([
+  ...CLAIM_WRAP_DETERMINERS,
+  'false',
+  'unverified',
+  'unconfirmed',
+  'viral',
+  'online',
+  'recent',
+  'latest',
+  'widespread',
+  'media',
+  'social',
+  'press',
+  'news',
+  'baseless',
+  'unfounded',
+]);
+
+const ATTITUDE_COMPLEMENT_NOUNS = new Set([
+  'warning',
+  'warnings',
+  'fear',
+  'fears',
+  'concern',
+  'concerns',
+  'notion',
+  'notions',
+  'idea',
+  'ideas',
+  'belief',
+  'beliefs',
+  'view',
+  'views',
+  'suspicion',
+  'suspicions',
+  'doubt',
+  'doubts',
+  'argument',
+  'arguments',
+  'charge',
+  'charges',
+  'threat',
+  'threats',
+  'hope',
+  'hopes',
+  'premise',
+  'premises',
+  'hypothesis',
+  'hypotheses',
+  'assumption',
+  'assumptions',
+  'impression',
+  'impressions',
+  'perception',
+  'perceptions',
+  'contention',
+  'contentions',
+  'insinuation',
+  'insinuations',
+  'implication',
+  'implications',
+  'finding',
+  'findings',
+]);
+
+const POST_DELIM_TRANSITIVE_TRUTH_TOKENS = new Set([
+  'confirmed',
+  'verified',
+  'substantiated',
+  'corroborated',
+  'supported',
+  'proven',
+  'proved',
+]);
+
+const DISRUPTION_SYNONYM_NOUNS = new Set([
+  'outage',
+  'outages',
+  'disruption',
+  'disruptions',
+  'shutdown',
+  'shutdowns',
+  'blackout',
+  'blackouts',
+  'interruption',
+  'interruptions',
+  'failure',
+  'failures',
+]);
+
+const COMPLEMENT_FINITE_AUX_VERBS = new Set([
+  'was',
+  'were',
+  'is',
+  'are',
+  'has',
+  'have',
+  'had',
+  'did',
+  'does',
+  'do',
+  'will',
+  'would',
+  'could',
+  'should',
+]);
+
+const DISRUPTION_PREDICATE_TOKENS = new Set([
+  'disrupted',
+  'interrupted',
+  'cut',
+  'shut',
+  'blocked',
+  'lost',
+  'down',
+  'offline',
+  'failed',
+  'occurred',
+  'happened',
+  'dropped',
+  'severed',
+  'degraded',
+  'suspended',
+  'halted',
+  'terminated',
+]);
+
+const INITIALISM_DENIAL_OR_EPISTEMIC_VERBS = new Set([
+  'deny',
+  'denies',
+  'denied',
+  'denying',
+  'reject',
+  'rejects',
+  'rejected',
+  'rejecting',
+  'dismiss',
+  'dismisses',
+  'dismissed',
+  'dismissing',
+  'refute',
+  'refutes',
+  'refuted',
+  'refuting',
+  'dispute',
+  'disputes',
+  'disputed',
+  'disputing',
+  'debunk',
+  'debunks',
+  'debunked',
+  'debunking',
+  'retract',
+  'retracts',
+  'retracted',
+  'claim',
+  'claims',
+  'claimed',
+  'allege',
+  'alleges',
+  'alleged',
+  'say',
+  'says',
+  'said',
+  'state',
+  'states',
+  'stated',
+]);
+
+const INITIALISM_AUX_VERBS = new Set([
+  'is',
+  'was',
+  'were',
+  'are',
+  'has',
+  'have',
+  'had',
+  'did',
+  'does',
+  'do',
+  'will',
+  'would',
+  'could',
+  'should',
+  'can',
+  'may',
+  'might',
+  'must',
+  "didn't",
+  "doesn't",
+  "don't",
+  "wasn't",
+  "weren't",
+  "isn't",
+  "aren't",
+  "hasn't",
+  "haven't",
+  "hadn't",
+  "won't",
+  "couldn't",
+  "wouldn't",
+  "shouldn't",
+  'cannot',
+  "can't",
+]);
+
+const INITIALISM_IRREGULAR_FINITE_VERBS = new Set([
+  'hit',
+  'struck',
+  'left',
+  'cut',
+  'shut',
+  'lost',
+  'saw',
+  'seen',
+  'went',
+  'came',
+  'fell',
+  'rose',
+  'began',
+  'took',
+  'made',
+  'kept',
+  'held',
+  'led',
+  'sent',
+  'met',
+  'set',
+  'put',
+  'ran',
+  'got',
+  'gave',
+  'found',
+  'told',
+  'knew',
+  'brought',
+  'caught',
+  'sought',
+  'fought',
+  'bought',
+  'thought',
+  'spread',
 ]);
 
 const ACTION_REJECTION_VERBS = new Set([
@@ -560,7 +829,7 @@ const HEADLINE_DENIAL_LABELS = new Set([
 ]);
 
 const STANDALONE_VERDICT_LINE_RE =
-  /^(?:(?:verdict|status|rating|fact\s*check|claim|report)\s*:\s*)?(?:(?:not|never)\s+(?:at\s+all\s+)?(?:true|accurate|correct|verified|confirmed|real|valid|factual|substantiated|corroborated|proven|proved)|false|untrue|incorrect|inaccurate|denied|disputed|refuted|rejected|dismissed|retracted|debunked|unverified|unconfirmed|unfounded|baseless|fabricated|hoax|falsehood|unlikely)[.!]?$/i;
+  /^(?:(?:verdict|status|rating|assessment|finding|fact[\s-]*check|claim|report)\s*[:\u2014-]\s*)?(?:(?:not|never)\s+(?:(?:at\s+all|really|actually|even|remotely|wholly|entirely|completely|yet|officially|independently)\s+)?(?:true|accurate|correct|verified|confirmed|real|valid|factual|substantiated|corroborated|proven|proved)(?:\s*(?:[.!,;:\u2014(].*)?)?|(?:false|untrue|incorrect|inaccurate|unfounded|baseless|fabricated|hoax|falsehood|unlikely|unverified|unconfirmed|denied|disputed|refuted|rejected|dismissed|retracted|debunked)(?:\s*(?:[.!,;:\u2014(].*)?)?|(?:denied|disputed|refuted|rejected|dismissed|retracted|debunked)\s+by\b.*)$/i;
 
 const CLAUSE_TAKING_CLAIM_NOUNS = new Set([
   'claim',
@@ -751,51 +1020,6 @@ const MONTH_ABBREVIATIONS = new Set([
   'dec',
 ]);
 
-const INITIALISM_MODIFIED_INSTITUTIONS = new Set([
-  'navy',
-  'army',
-  'marines',
-  'air',
-  'cyber',
-  'state',
-  'treasury',
-  'commerce',
-  'defense',
-  'justice',
-  'energy',
-  'homeland',
-  'central',
-  'congress',
-  'senate',
-  'house',
-  'supreme',
-  'pentagon',
-  'embassy',
-  'consulate',
-  'military',
-  'forces',
-  'government',
-  'administration',
-  'intelligence',
-  'security',
-  'command',
-  'department',
-  'agency',
-  'bureau',
-  'president',
-  'secretary',
-  'coast',
-  'national',
-  'federal',
-  'capitol',
-  'ambassador',
-  'special',
-  'senator',
-  'marshals',
-  'airlines',
-  'banks',
-]);
-
 const INITIALISM_END_PREPOSITIONS = new Set([
   'in',
   'across',
@@ -892,9 +1116,9 @@ const NON_REFUTING_DENIAL_OBJECTS = new Set([
   'permission',
   'authorization',
   'approval',
+  'cause',
+  'motive',
 ]);
-
-const CLAUSE_END_NON_REFUTING_OBJECTS = new Set(['service', 'services', 'access']);
 
 const POST_DELIM_WEAK_NEGATORS = new Set([
   'not',
@@ -2343,16 +2567,6 @@ Rules:
         const prevVal = tokens[tokens.length - 1]!.value;
         const nextStartsLower = /^\p{Ll}/u.test(normalized.slice(start, start + 2));
         const isHardBoundary = /[!?;|\u3002\uff01\uff1f\uff1b\u0964\u061f]|\r?\n\s*\r?\n/.test(between);
-        const isSingleNewline =
-          /\r?\n/.test(between) &&
-          !/\r?\n\s*\r?\n/.test(between) &&
-          !/\r?\n[ \t]*[-*\u2022]\s+/.test(between);
-        const lineEndIdx = isSingleNewline ? normalized.indexOf('\n', start) : -1;
-        const lineText = isSingleNewline
-          ? (lineEndIdx === -1 ? normalized.slice(start) : normalized.slice(start, lineEndIdx)).trim()
-          : '';
-        const isStandaloneVerdictLine =
-          isSingleNewline && STANDALONE_VERDICT_LINE_RE.test(lineText);
         let isNonBreakingPeriod = false;
         let isPeriodBoundary = false;
         if (between.includes('.')) {
@@ -2368,40 +2582,122 @@ Rules:
             } else if (DISCOURSE_SENTENCE_STARTERS.has(value)) {
               isInitialismContinuation = false;
             } else {
+              // Syntactic initialism boundary rule (explicit fail direction):
+              // - Fail-closed (keep merged) whenever the clause opens with a denial/epistemic verb
+              //   or epistemic noun (e.g. "denied reports of the U.S. <NP>", "evidence of the U.S. <NP>")
+              //   so negation can never be stripped from an embedded complement.
+              // - Split after a complete main predicate ending at "the U.S." or "<prep> U.S."
+              //   (e.g. "The outage did not affect the U.S. Iran ..."), or after a verbless locative
+              //   phrase followed by a country name (e.g. "No outage in the U.S. Iran ...").
+              // - Fail-closed (keep merged) on ambiguous verbless fragments and bare adjectival "U.S.".
               const curSentence = tokens[tokens.length - 1]!.sentenceIdx;
-              const prev1 = tokens.length >= 2 ? tokens[tokens.length - 2] : undefined;
-              const prev2 = tokens.length >= 3 ? tokens[tokens.length - 3] : undefined;
+              const clauseTokens: string[] = [];
+              for (let ci = tokens.length - 2; ci >= 0; ci--) {
+                const ct = tokens[ci]!;
+                if (ct.sentenceIdx !== curSentence) break;
+                const gap = normalized.slice(ct.end, tokens[ci + 1]!.start);
+                if (/[,:\u2014]/.test(gap)) break;
+                if (ct.value === 'that' || ct.value === 'whether' || ct.value === 'if') break;
+                clauseTokens.push(ct.value);
+              }
+              clauseTokens.reverse();
+              const prev1 = clauseTokens[clauseTokens.length - 1];
+              const prev2 = clauseTokens[clauseTokens.length - 2];
+              let npAnchorEnd = clauseTokens.length;
+              if (npAnchorEnd > 0 && clauseTokens[npAnchorEnd - 1] === 'the') npAnchorEnd -= 1;
+              if (npAnchorEnd > 0 && INITIALISM_END_PREPOSITIONS.has(clauseTokens[npAnchorEnd - 1]!)) {
+                npAnchorEnd -= 1;
+              }
+              const hasNegationOrEpistemicOpening =
+                clauseTokens
+                  .slice(Math.max(0, npAnchorEnd - 3), npAnchorEnd)
+                  .some((t) => EPISTEMIC_CLAIM_NOUNS.has(t)) ||
+                clauseTokens.some((t) => INITIALISM_DENIAL_OR_EPISTEMIC_VERBS.has(t));
               const isEndPrepPhrase =
-                prev1 !== undefined &&
-                prev2 !== undefined &&
-                prev1.sentenceIdx === curSentence &&
-                prev2.sentenceIdx === curSentence &&
-                prev1.value === 'the' &&
-                INITIALISM_END_PREPOSITIONS.has(prev2.value);
-              isInitialismContinuation = isEndPrepPhrase
-                ? INITIALISM_MODIFIED_INSTITUTIONS.has(value)
-                : true;
+                !hasNegationOrEpistemicOpening &&
+                (INITIALISM_END_PREPOSITIONS.has(prev1 ?? '') ||
+                  (prev1 === 'the' && INITIALISM_END_PREPOSITIONS.has(prev2 ?? '')));
+              let hasCompleteMainPredicate = false;
+              if (!hasNegationOrEpistemicOpening) {
+                for (let ci = 0; ci < clauseTokens.length; ci++) {
+                  const t = clauseTokens[ci]!;
+                  if (INITIALISM_AUX_VERBS.has(t)) {
+                    const isBareExistentialNeg =
+                      (t === 'is' || t === 'was' || t === 'are' || t === 'were') &&
+                      ci > 0 &&
+                      clauseTokens[ci - 1] === 'there' &&
+                      ci + 1 < clauseTokens.length &&
+                      (clauseTokens[ci + 1] === 'no' || clauseTokens[ci + 1] === 'not') &&
+                      !clauseTokens
+                        .slice(ci + 2)
+                        .some(
+                          (later) =>
+                            /^[a-z]{3,}ed$/.test(later) ||
+                            INITIALISM_IRREGULAR_FINITE_VERBS.has(later),
+                        );
+                    if (!isBareExistentialNeg) {
+                      hasCompleteMainPredicate = true;
+                      break;
+                    }
+                  } else if (INITIALISM_IRREGULAR_FINITE_VERBS.has(t)) {
+                    hasCompleteMainPredicate = true;
+                    break;
+                  } else if (
+                    ci < clauseTokens.length - 1 &&
+                    /^[a-z]{3,}ed$/.test(t) &&
+                    !INITIALISM_DENIAL_OR_EPISTEMIC_VERBS.has(t)
+                  ) {
+                    hasCompleteMainPredicate = true;
+                    break;
+                  }
+                }
+              }
+              if (hasNegationOrEpistemicOpening) {
+                isInitialismContinuation = true;
+              } else if (
+                hasCompleteMainPredicate &&
+                (prev1 === 'the' || INITIALISM_END_PREPOSITIONS.has(prev1 ?? ''))
+              ) {
+                isInitialismContinuation = false;
+              } else if (
+                isEndPrepPhrase &&
+                resolveCountryIso2Candidates(value, { includeDemonyms: false }) !== null
+              ) {
+                isInitialismContinuation = false;
+              } else {
+                isInitialismContinuation = true;
+              }
             }
           }
           isNonBreakingPeriod =
             /^\.\s+$/.test(between) &&
             (isTitleAbbr || isCompanyAbbr || isMonthAbbr || isInitialismContinuation);
-          if (!isNonBreakingPeriod && !isStandaloneVerdictLine) {
+          if (!isNonBreakingPeriod) {
             isPeriodBoundary = true;
           }
         }
-        const prevBefore = tokens.length >= 2 ? tokens[tokens.length - 2] : undefined;
-        const isClaimNounWrap =
-          CLAUSE_TAKING_CLAIM_NOUNS.has(prevVal) &&
-          prevBefore !== undefined &&
-          prevBefore.sentenceIdx === tokens[tokens.length - 1]!.sentenceIdx &&
-          LEADING_NEGATION_TOKENS.has(prevBefore.value) &&
-          prevBefore.value !== 'no' &&
-          prevBefore.value !== 'none' &&
-          prevBefore.value !== 'without';
+        let isClaimNounWrap = false;
+        if (CLAUSE_TAKING_CLAIM_NOUNS.has(prevVal)) {
+          const curSentence = tokens[tokens.length - 1]!.sentenceIdx;
+          for (let back = 1; back <= 3; back++) {
+            const bi = tokens.length - 1 - back;
+            if (bi < 0) break;
+            const bt = tokens[bi]!;
+            if (bt.sentenceIdx !== curSentence) break;
+            if (/[,:;\u2014]/.test(normalized.slice(bt.end, tokens[bi + 1]!.start))) break;
+            if (bt.value === 'no' || bt.value === 'none' || bt.value === 'without') {
+              isClaimNounWrap = false;
+              break;
+            }
+            if (LEADING_NEGATION_TOKENS.has(bt.value)) {
+              isClaimNounWrap = true;
+              break;
+            }
+            if (!CLAIM_WRAP_SKIP_TOKENS.has(bt.value)) break;
+          }
+        }
         const isLineBreakBoundary =
           /\r?\n/.test(between) &&
-          !isStandaloneVerdictLine &&
           (/[!?;]|\r?\n[ \t]*[-*\u2022]\s+/.test(between) ||
             isPeriodBoundary ||
             (!isNonBreakingPeriod &&
@@ -2499,14 +2795,57 @@ Rules:
     if (HEADLINE_DENIAL_LABELS.has(tok.value)) {
       return !isNegatedByIdiom(idx);
     }
-    if (
-      POST_DELIM_NEGATED_TRUTH_TOKENS.has(tok.value) &&
-      idx > 0 &&
-      snippetTokens[idx - 1]!.sentenceIdx === sentenceIdx &&
-      !/[,:;\u2014]/.test(normalizedText.slice(snippetTokens[idx - 1]!.end, tok.start)) &&
-      POST_DELIM_WEAK_NEGATORS.has(snippetTokens[idx - 1]!.value)
-    ) {
-      return true;
+    if (POST_DELIM_NEGATED_TRUTH_TOKENS.has(tok.value)) {
+      let negIdx = -1;
+      for (let k = 1; k <= 4; k++) {
+        const earlierIdx = idx - k;
+        if (earlierIdx < 0) break;
+        const earlier = snippetTokens[earlierIdx]!;
+        if (earlier.sentenceIdx !== sentenceIdx) break;
+        if (/[,:;\u2014]/.test(normalizedText.slice(earlier.end, snippetTokens[earlierIdx + 1]!.start))) {
+          break;
+        }
+        if (POST_DELIM_WEAK_NEGATORS.has(earlier.value)) {
+          negIdx = earlierIdx;
+          break;
+        }
+        if (!POST_DELIM_SKIP_TOKENS.has(earlier.value) || k > 3) break;
+      }
+      if (negIdx !== -1) {
+        const allowedPrefix = new Set([
+          'is',
+          'was',
+          'are',
+          'were',
+          'has',
+          'have',
+          'had',
+          'does',
+          'did',
+          'it',
+          'this',
+          'that',
+          'the',
+          'a',
+          'an',
+          'fact',
+          'check',
+          ...HEADLINE_LABEL_BRIDGE_TOKENS,
+          ...CLAUSE_TAKING_CLAIM_NOUNS,
+          ...HEADLINE_VERDICT_LABEL_TOKENS,
+        ]);
+        let prefixOk = true;
+        for (let pi = negIdx - 1; pi >= 0; pi--) {
+          const pt = snippetTokens[pi]!;
+          if (pt.sentenceIdx !== sentenceIdx) break;
+          if (/[,:;\u2014]/.test(normalizedText.slice(pt.end, snippetTokens[pi + 1]!.start))) break;
+          if (!allowedPrefix.has(pt.value)) {
+            prefixOk = false;
+            break;
+          }
+        }
+        if (prefixOk) return true;
+      }
     }
     if (!HEADLINE_LABEL_BRIDGE_TOKENS.has(tok.value)) return false;
     for (let k = 1; k <= 3; k++) {
@@ -2595,7 +2934,19 @@ Rules:
       if (evalTok.value === 'and') {
         sawAnd = true;
       } else if (!sawAnd && evalTok.value === 'that') {
-        sawThatAfterAnd = true;
+        const beforeThat = evalIdx > 0 ? snippetTokens[evalIdx - 1] : undefined;
+        const beforeBeforeThat = evalIdx > 1 ? snippetTokens[evalIdx - 2] : undefined;
+        if (
+          beforeThat &&
+          beforeThat.sentenceIdx === target.sentenceIdx &&
+          (EPISTEMIC_CLAIM_NOUNS.has(beforeThat.value) ||
+            ATTITUDE_COMPLEMENT_NOUNS.has(beforeThat.value) ||
+            (beforeBeforeThat !== undefined &&
+              beforeBeforeThat.sentenceIdx === target.sentenceIdx &&
+              CLAIM_WRAP_DETERMINERS.has(beforeBeforeThat.value)))
+        ) {
+          sawThatAfterAnd = true;
+        }
       } else if (sawAnd && (evalTok.value === 'that' || EPISTEMIC_CLAIM_NOUNS.has(evalTok.value))) {
         sawEpistemicBeforeAnd = true;
       }
@@ -2634,16 +2985,140 @@ Rules:
     normalizedText: string,
     snippetTokens: ReadonlyArray<{ value: string; start: number; end: number; sentenceIdx: number }>,
     endIdx: number,
+    citedContentTokens?: ReadonlySet<string>,
   ): boolean {
     const last = snippetTokens[endIdx]!;
     const after = snippetTokens[endIdx + 1];
-    if (!after || after.sentenceIdx !== last.sentenceIdx) return false;
-    if (COMPARISON_OPERATOR_TOKENS.has(after.value)) return true;
+    if (!after) return false;
     const firstBetween = normalizedText.slice(last.end, after.start);
+    if (after.sentenceIdx !== last.sentenceIdx) {
+      if (
+        after.sentenceIdx === last.sentenceIdx + 1 &&
+        /\r?\n/.test(firstBetween) &&
+        !/\r?\n\s*\r?\n/.test(firstBetween) &&
+        !/\r?\n[ \t]*[-*\u2022]\s+/.test(firstBetween) &&
+        !/[!;\u3002\uff01\uff1b\u0964]/.test(firstBetween)
+      ) {
+        const lineEndIdx = normalizedText.indexOf('\n', after.start);
+        const rawLine = (
+          lineEndIdx === -1
+            ? normalizedText.slice(after.start)
+            : normalizedText.slice(after.start, lineEndIdx)
+        ).trim();
+        const cleanedLine = rawLine.replace(/[*_`~]+/g, '').trim();
+        return STANDALONE_VERDICT_LINE_RE.test(cleanedLine);
+      }
+      return false;
+    }
+    if (COMPARISON_OPERATOR_TOKENS.has(after.value)) return true;
     if (firstBetween.includes(';')) return false;
 
     const isColonOrDash = firstBetween.includes(':') || firstBetween.includes('\u2014');
     const afterClauseDelim = isColonOrDash || firstBetween.includes(',');
+
+    const objStopPreps = new Set([
+      'for', 'of', 'in', 'on', 'during', 'by', 'with', 'from', 'over', 'about', 'at', 'against', 'to',
+    ]);
+    const trailingAdverbs = new Set([
+      'yet', 'either', 'publicly', 'officially', 'independently', 'completely', 'fully',
+      'categorically', 'flatly', 'strongly', 'immediately',
+    ]);
+    const clauseStopTokens = new Set([
+      'who', 'whom', 'whose', 'which', 'where', 'when', 'while', 'because', 'although',
+      'though', 'if', 'since', 'after', 'before', 'until', 'unless', 'as',
+    ]);
+
+    const doesTransitiveDenialRefuteClause = (verbIdx: number): boolean => {
+      const tok1 = snippetTokens[verbIdx + 1];
+      if (!tok1 || tok1.sentenceIdx !== last.sentenceIdx) return true;
+      const gap1 = normalizedText.slice(snippetTokens[verbIdx]!.end, tok1.start);
+      if (/[,:;\u2014]/.test(gap1)) return true;
+      if (tok1.value === 'by') return true;
+      if (trailingAdverbs.has(tok1.value)) {
+        const tok2 = snippetTokens[verbIdx + 2];
+        if (
+          !tok2 ||
+          tok2.sentenceIdx !== last.sentenceIdx ||
+          /[,:;\u2014]/.test(normalizedText.slice(tok1.end, tok2.start))
+        ) {
+          return true;
+        }
+      }
+      if (
+        tok1.value === 'it' ||
+        tok1.value === 'so' ||
+        tok1.value === 'them' ||
+        tok1.value === 'everything'
+      ) {
+        return true;
+      }
+      if (tok1.value === 'this' || tok1.value === 'these' || tok1.value === 'those') {
+        const tok2 = snippetTokens[verbIdx + 2];
+        if (
+          !tok2 ||
+          tok2.sentenceIdx !== last.sentenceIdx ||
+          /[,:;\u2014]/.test(normalizedText.slice(tok1.end, tok2.start)) ||
+          objStopPreps.has(tok2.value) ||
+          CLAUSE_BREAK_TOKENS.has(tok2.value) ||
+          trailingAdverbs.has(tok2.value) ||
+          EPISTEMIC_CLAIM_NOUNS.has(tok2.value) ||
+          DISRUPTION_SYNONYM_NOUNS.has(tok2.value)
+        ) {
+          return true;
+        }
+      }
+      if (tok1.value === 'that') {
+        const tok2 = snippetTokens[verbIdx + 2];
+        if (!tok2 || tok2.sentenceIdx !== last.sentenceIdx) return true;
+        if (NON_REFUTING_DENIAL_OBJECTS.has(tok2.value)) {
+          let hasLaterPred = false;
+          for (let f = 3; f <= 8; f++) {
+            const ft = snippetTokens[verbIdx + f];
+            if (!ft || ft.sentenceIdx !== last.sentenceIdx) break;
+            if (/[,:;\u2014]/.test(normalizedText.slice(snippetTokens[verbIdx + f - 1]!.end, ft.start))) break;
+            if (COMPLEMENT_FINITE_AUX_VERBS.has(ft.value)) {
+              hasLaterPred = true;
+              break;
+            }
+          }
+          if (!hasLaterPred) return false;
+        }
+        return true;
+      }
+      for (let k = 1; k <= 4; k++) {
+        const objTok = snippetTokens[verbIdx + k];
+        if (!objTok || objTok.sentenceIdx !== last.sentenceIdx) break;
+        const gap = normalizedText.slice(snippetTokens[verbIdx + k - 1]!.end, objTok.start);
+        if (/[,:;\u2014]/.test(gap)) break;
+        if (objStopPreps.has(objTok.value) || CLAUSE_BREAK_TOKENS.has(objTok.value) || clauseStopTokens.has(objTok.value)) {
+          break;
+        }
+        if (NON_REFUTING_DENIAL_OBJECTS.has(objTok.value)) return false;
+        if (EPISTEMIC_CLAIM_NOUNS.has(objTok.value) || DISRUPTION_SYNONYM_NOUNS.has(objTok.value)) {
+          return true;
+        }
+        if (citedContentTokens?.has(objTok.value)) return true;
+      }
+      let sawFiniteAux = false;
+      for (let k = 1; k <= 9; k++) {
+        const scanTok = snippetTokens[verbIdx + k];
+        if (!scanTok || scanTok.sentenceIdx !== last.sentenceIdx) break;
+        const gap = normalizedText.slice(snippetTokens[verbIdx + k - 1]!.end, scanTok.start);
+        if (/[,:;\u2014]/.test(gap)) break;
+        if (clauseStopTokens.has(scanTok.value)) break;
+        if (COMPLEMENT_FINITE_AUX_VERBS.has(scanTok.value)) {
+          sawFiniteAux = true;
+          continue;
+        }
+        if (
+          sawFiniteAux &&
+          (DISRUPTION_PREDICATE_TOKENS.has(scanTok.value) || citedContentTokens?.has(scanTok.value))
+        ) {
+          return true;
+        }
+      }
+      return false;
+    };
 
     const isWeakNegatorDenial = (negIdx: number): boolean => {
       for (let k = 1; k <= 4; k++) {
@@ -2655,7 +3130,12 @@ Rules:
         if (/[,:;\u2014]/.test(gap)) {
           return isColonOrDash && k === 1;
         }
-        if (POST_DELIM_NEGATED_TRUTH_TOKENS.has(la.value)) return true;
+        if (POST_DELIM_NEGATED_TRUTH_TOKENS.has(la.value)) {
+          if (POST_DELIM_TRANSITIVE_TRUTH_TOKENS.has(la.value)) {
+            return doesTransitiveDenialRefuteClause(negIdx + k);
+          }
+          return true;
+        }
         if (la.value === 'take' || la.value === 'taken') {
           const placeTok = snippetTokens[negIdx + k + 1];
           return Boolean(
@@ -2670,32 +3150,14 @@ Rules:
       return false;
     };
 
-    const isNonRefutingDenialVerb = (verbIdx: number): boolean => {
-      const verbTok = snippetTokens[verbIdx]!;
-      if (!POST_DENIAL_VERB_TOKENS.has(verbTok.value)) return false;
-      for (let k = 1; k <= 3; k++) {
-        const objTok = snippetTokens[verbIdx + k];
-        if (!objTok || objTok.sentenceIdx !== last.sentenceIdx) return false;
-        const gap = normalizedText.slice(snippetTokens[verbIdx + k - 1]!.end, objTok.start);
-        if (/[,:;\u2014]/.test(gap)) return false;
-        if (NON_REFUTING_DENIAL_OBJECTS.has(objTok.value)) return true;
-        if (CLAUSE_END_NON_REFUTING_OBJECTS.has(objTok.value)) {
-          const afterObj = snippetTokens[verbIdx + k + 1];
-          if (!afterObj || afterObj.sentenceIdx !== last.sentenceIdx) return true;
-          const afterGap = normalizedText.slice(objTok.end, afterObj.start);
-          return /[,:;\u2014]/.test(afterGap) || afterObj.value === 'to' || afterObj.value === 'for';
-        }
-        if (!NON_REFUTING_DENIAL_OBJECT_SKIP.has(objTok.value)) return false;
-      }
-      return false;
-    };
-
     if (
       isColonOrDash &&
       TRAILING_DENIAL_VALUES.has(after.value) &&
       !this.isAffirmativeNegationIdiom(after.value, snippetTokens[endIdx + 2]?.value)
     ) {
-      if (isNonRefutingDenialVerb(endIdx + 1)) return false;
+      if (POST_DENIAL_VERB_TOKENS.has(after.value) && !doesTransitiveDenialRefuteClause(endIdx + 1)) {
+        return false;
+      }
       if (!POST_DELIM_WEAK_NEGATORS.has(after.value)) return true;
       return isWeakNegatorDenial(endIdx + 1);
     }
@@ -2703,6 +3165,7 @@ Rules:
     let prev = last;
     let justSkippedAffirmativeIdiom = false;
     let sawContrastBridge = false;
+    let afterLabelColon = false;
     for (let step = 1; step <= 7; step++) {
       const tok = snippetTokens[endIdx + step];
       if (!tok || tok.sentenceIdx !== last.sentenceIdx) return false;
@@ -2719,11 +3182,58 @@ Rules:
         continue;
       }
       justSkippedAffirmativeIdiom = false;
+      const allowSingleLabelPrefix =
+        (afterClauseDelim || /\r?\n/.test(firstBetween)) &&
+        step === 1 &&
+        HEADLINE_VERDICT_LABEL_TOKENS.has(tok.value) &&
+        (() => {
+          const next = snippetTokens[endIdx + 2];
+          if (!next || next.sentenceIdx !== last.sentenceIdx) return false;
+          const ng = normalizedText.slice(tok.end, next.start);
+          return /[:\u2014]/.test(ng) && !ng.includes(';');
+        })();
+      const allowFactCheckPrefix =
+        (afterClauseDelim || /\r?\n/.test(firstBetween)) &&
+        ((step === 1 &&
+          tok.value === 'fact' &&
+          (() => {
+            const c = snippetTokens[endIdx + 2];
+            const v = snippetTokens[endIdx + 3];
+            return Boolean(
+              c &&
+                v &&
+                c.sentenceIdx === last.sentenceIdx &&
+                v.sentenceIdx === last.sentenceIdx &&
+                c.value === 'check' &&
+                !/[,:;\u2014]/.test(normalizedText.slice(tok.end, c.start)) &&
+                /[:\u2014]/.test(normalizedText.slice(c.end, v.start)) &&
+                !normalizedText.slice(c.end, v.start).includes(';'),
+            );
+          })()) ||
+          (step === 2 &&
+            prev.value === 'fact' &&
+            tok.value === 'check' &&
+            !/[,:;\u2014]/.test(between) &&
+            (() => {
+              const v = snippetTokens[endIdx + 3];
+              return Boolean(
+                v &&
+                  v.sentenceIdx === last.sentenceIdx &&
+                  /[:\u2014]/.test(normalizedText.slice(tok.end, v.start)) &&
+                  !normalizedText.slice(tok.end, v.start).includes(';'),
+              );
+            })()));
       const allowLabelColon =
-        step === 2 &&
-        (HEADLINE_LABEL_BRIDGE_TOKENS.has(prev.value) || prev.value === 'rating') &&
+        (afterClauseDelim || /\r?\n/.test(firstBetween)) &&
+        ((step === 2 && HEADLINE_VERDICT_LABEL_TOKENS.has(prev.value)) ||
+          (step === 3 &&
+            prev.value === 'check' &&
+            snippetTokens[endIdx + 1]?.value === 'fact')) &&
         /[:\u2014]/.test(between) &&
         !between.includes(';');
+      if (allowLabelColon) {
+        afterLabelColon = true;
+      }
       if (!allowLabelColon && (step === 1 ? /;/.test(between) : /[,:;\u2014]/.test(between))) {
         return false;
       }
@@ -2735,13 +3245,17 @@ Rules:
           justSkippedAffirmativeIdiom = true;
           continue;
         }
-        if (isNonRefutingDenialVerb(endIdx + step)) return false;
-        if ((afterClauseDelim || sawContrastBridge) && POST_DELIM_WEAK_NEGATORS.has(tok.value)) {
+        if (POST_DENIAL_VERB_TOKENS.has(tok.value) && !doesTransitiveDenialRefuteClause(endIdx + step)) {
+          return false;
+        }
+        if ((afterClauseDelim || sawContrastBridge || afterLabelColon) && POST_DELIM_WEAK_NEGATORS.has(tok.value)) {
           return isWeakNegatorDenial(endIdx + step);
         }
         return true;
       }
-      if (!POST_PREDICATE_BRIDGE_TOKENS.has(tok.value)) return false;
+      if (!allowSingleLabelPrefix && !allowFactCheckPrefix && !POST_PREDICATE_BRIDGE_TOKENS.has(tok.value)) {
+        return false;
+      }
       prev = tok;
     }
     return false;
@@ -2763,6 +3277,25 @@ Rules:
     if (citedTokens.length === 0 || citedTokens.length > snippetTokens.length) {
       return null;
     }
+    const citedContentStopWords = new Set([
+      'that', 'this', 'with', 'from', 'into', 'onto', 'over', 'under', 'about',
+      'after', 'before', 'between', 'during', 'through', 'against', 'their',
+      'there', 'these', 'those', 'have', 'been', 'were', 'will', 'would',
+      'could', 'should', 'what', 'when', 'where', 'which', 'while', 'they',
+      'them', 'then', 'than', 'also', 'more', 'most', 'some', 'such', 'only',
+      'very', 'just', 'like', 'said', 'says', 'state', 'states', 'official',
+      'officials', 'government', 'authorities', 'ministry', 'spokesperson',
+    ]);
+    const citedContentTokens = new Set<string>(
+      citedTokens
+        .map((t) => t.value)
+        .filter(
+          (v) =>
+            v.length >= 4 &&
+            !citedContentStopWords.has(v) &&
+            resolveCountryIso2Candidates(v, { includeDemonyms: false }) === null,
+        ),
+    );
 
     // Pass 1: exact contiguous token-sequence match preserving sentence boundaries, operators, signs, currencies, and digits.
     const maxStart = snippetTokens.length - citedTokens.length;
@@ -2785,7 +3318,12 @@ Rules:
       if (
         allMatch &&
         !this.hasLeadingNegation(normalizedSnippet, snippetTokens, s) &&
-        !this.hasTrailingTruncation(normalizedSnippet, snippetTokens, s + citedTokens.length - 1)
+        !this.hasTrailingTruncation(
+          normalizedSnippet,
+          snippetTokens,
+          s + citedTokens.length - 1,
+          citedContentTokens,
+        )
       ) {
         return { verbatim: true, overlap: 1 };
       }
@@ -2824,7 +3362,7 @@ Rules:
         }
         cur = found;
       }
-      if (matched && !this.hasTrailingTruncation(normalizedSnippet, snippetTokens, cur)) {
+      if (matched && !this.hasTrailingTruncation(normalizedSnippet, snippetTokens, cur, citedContentTokens)) {
         const spanLen = cur - s + 1;
         const compactness = citedTokens.length / spanLen;
         if (compactness > bestCompactness) bestCompactness = compactness;
@@ -3097,7 +3635,7 @@ Rules:
         if (digits.length <= 3 && /^(?:,\d{3})+(?!,?\d)/.test(after)) continue;
         const num = Number(digits);
         if (
-          /^\s*(?:%|percent\b|million\b|billion\b|thousand\b|hundred\b|k\b|m\b|people\b|users\b|customers\b|citizens\b|subscribers\b|residents\b|victims\b|hours\b|days\b|weeks\b|months\b|years\b|minutes\b|seconds\b|points\b|shares\b|tons\b|miles\b|km\b|gb\b|tb\b|mb\b)/i.test(
+          /^\s*(?:%|percent\b|million\b|billion\b|thousand\b|hundred\b|k\b|m\b|people\b|users\b|customers\b|citizens\b|subscribers\b|residents\b|victims\b|provinces?\b|regions?\b|districts?\b|countries\b|states\b|cities\b|homes\b|sites\b|companies\b|firms\b|banks\b|workers\b|troops\b|soldiers\b|ships\b|planes\b|vessels\b|protesters\b|officials\b|dead\b|died\b|killed\b|injured\b|arrested\b|hours\b|days\b|weeks\b|months\b|years\b|minutes\b|seconds\b|points\b|shares\b|tons\b|miles\b|km\b|gb\b|tb\b|mb\b)/i.test(
             after,
           )
         ) {
@@ -3114,15 +3652,30 @@ Rules:
         }
         const isLowercaseProseFollowing =
           /^\s+[a-z]{2,}\b/.test(after) &&
-          !/^\s+(?:outages?|routing|routes?|bgp|rpki|prefix(?:es)?|peering|peers?|transit|network|isp|hijack(?:ed|ing|s)?|leak(?:ed|ing|s)?|down|offline|online|degraded|disrupted|unreachable|telemetry|report|data|overview|status|info|lookup|health|alerts?|originat(?:es?|ed|ing)|announc(?:es?|ed|ing)|withdr(?:ew|awn|aw(?:s|ing)?))\b/i.test(
+          !/^\s+(?:outages?|routing|routes?|bgp|rpki|prefix(?:es)?|peering|peers?|transit|network|isp|hijack(?:ed|ing|s)?|leak(?:ed|ing|s)?|down|offline|online|degraded|disrupted|unreachable|telemetry|report|data|overview|status|info|lookup|health|alerts?|originat(?:es?|ed|ing)|announc(?:es?|ed|ing)|unannounced|advertis(?:es?|ed|ing)|withdr(?:ew|awn|aw(?:s|ing)?)|drop(?:s|ped|ping)?|lost|blocked|filtered|went|goes|became|remains?|is|was)\b/i.test(
             after,
           );
-        const beforeTrimmed = before.trimEnd().toLowerCase();
+        let clauseStart = matchStart;
+        while (clauseStart > 0 && !/[\n.!?;|\u2013\u2014]/.test(before[clauseStart - 1]!)) {
+          clauseStart--;
+        }
+        const localClauseBefore = before.slice(clauseStart).toLowerCase();
+        const hasBoundedMatch = (haystack: string, needle: string): boolean => {
+          if (!needle) return false;
+          const esc = needle.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+          return new RegExp(`(?<![a-z0-9])${esc}(?![a-z0-9])`).test(haystack);
+        };
         const hasAsnContextBefore =
-          /^\s*$/.test(before) ||
-          /[:([,/\-\u2013\u2014]\s*$/.test(before) ||
-          knownProviders.some((kp) => kp && beforeTrimmed.endsWith(kp.toLowerCase())) ||
-          RESERVED_PROVIDER_PHRASES.some((rp) => beforeTrimmed.endsWith(rp));
+          !/(?:\b(?:worsens?|grows?|rises?|falls?|escalates?|continues?|spreads?|deepens?|intensifies?|surges?|plunges?))\s*$/i.test(
+            before,
+          ) &&
+          (/^\s*$/.test(before) ||
+            /[:([,/\-\u2013\u2014]\s*$/.test(before) ||
+            /\b(?:ripestat|ioda|cloudflare\s+radar|rdap|crt\.sh|bgp|rpki|asn|autonomous\s+system|peering|transit|routing|prefixes?|network|isp)\b/i.test(
+              localClauseBefore,
+            ) ||
+            knownProviders.some((kp) => hasBoundedMatch(localClauseBefore, kp.toLowerCase())) ||
+            RESERVED_PROVIDER_PHRASES.some((rp) => hasBoundedMatch(localClauseBefore, rp)));
         if (/^as\s+/.test(fullTok) && isLowercaseProseFollowing && !hasAsnContextBefore) {
           continue;
         }

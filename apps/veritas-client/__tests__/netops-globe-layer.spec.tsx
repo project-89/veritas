@@ -967,7 +967,7 @@ describe('VF-07 NetOpsGlobeLayer', () => {
     });
     expect(filteredOther.points?.map((p) => p.id)).toEqual(['valid-net-pt']);
 
-    // 5. Non-array points collections never throw in filtering, rendered-ID collection, or live selection (Codex P2-7, Claude P2-8).
+    // 5. Non-array points collections never throw and normalize stale itemCount to [] / 0 (Codex P2-7, P2-9, Claude P2-8).
     const malformedCollectionLayer: GlobeLayerDefinition = {
       id: 'netops-outages',
       name: 'Network Outages (24h)',
@@ -975,17 +975,17 @@ describe('VF-07 NetOpsGlobeLayer', () => {
       enabled: true,
       accentColor: '#FF1744',
       capability: { status: 'available' },
-      itemCount: 0,
+      itemCount: 7,
       points: {} as unknown as GlobeLayerDefinition['points'],
     };
-    expect(() =>
-      applyFiltersToEventBackedLayer(malformedCollectionLayer, {
-        categories: new Set(['network']),
-        severities: new Set(['critical']),
-        cutoffMs: Date.parse('2026-12-28T00:00:00Z'),
-        search: '',
-      }),
-    ).not.toThrow();
+    const normalizedMalformed = applyFiltersToEventBackedLayer(malformedCollectionLayer, {
+      categories: new Set(['network']),
+      severities: new Set(['critical']),
+      cutoffMs: Date.parse('2026-12-28T00:00:00Z'),
+      search: '',
+    });
+    expect(normalizedMalformed.points).toEqual([]);
+    expect(normalizedMalformed.itemCount).toBe(0);
     expect(() => collectRenderedOverlayObjectIds([malformedCollectionLayer])).not.toThrow();
     expect(() =>
       collectRenderedOverlayObjectIds([{ ...malformedCollectionLayer, id: 'other-plugin' }]),

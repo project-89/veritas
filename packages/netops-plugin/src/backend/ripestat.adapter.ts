@@ -210,6 +210,8 @@ function expandStatObservations(
 ): Array<{
   observedMs: number;
   observedAt: string;
+  rawStartMs: number;
+  rawEndMs: number;
   durationMs: number;
   hasSpan: boolean;
   v4: number;
@@ -220,6 +222,8 @@ function expandStatObservations(
   const out: Array<{
     observedMs: number;
     observedAt: string;
+    rawStartMs: number;
+    rawEndMs: number;
     durationMs: number;
     hasSpan: boolean;
     v4: number;
@@ -264,6 +268,8 @@ function expandStatObservations(
         out.push({
           observedMs: clippedEndMs,
           observedAt: new Date(clippedEndMs).toISOString(),
+          rawStartMs: startMs,
+          rawEndMs: endMs,
           durationMs,
           hasSpan: durationMs > 0,
           v4,
@@ -279,7 +285,16 @@ function expandStatObservations(
       if (hasMax && observedMs > maxObservedMs!) continue;
       if (hasMaxFuture && observedMs > maxFutureMs!) continue;
 
-      out.push({ observedMs, observedAt, durationMs: 0, hasSpan: false, v4, asns });
+      out.push({
+        observedMs,
+        observedAt,
+        rawStartMs: observedMs,
+        rawEndMs: observedMs,
+        durationMs: 0,
+        hasSpan: false,
+        v4,
+        asns,
+      });
     }
     return out;
   }
@@ -291,7 +306,16 @@ function expandStatObservations(
   if (hasMin && fallbackMs < minObservedMs!) return out;
   if (hasMax && fallbackMs > maxObservedMs!) return out;
   if (hasMaxFuture && fallbackMs > maxFutureMs!) return out;
-  out.push({ observedMs: fallbackMs, observedAt: fallbackIso, durationMs: 0, hasSpan: false, v4, asns });
+  out.push({
+    observedMs: fallbackMs,
+    observedAt: fallbackIso,
+    rawStartMs: fallbackMs,
+    rawEndMs: fallbackMs,
+    durationMs: 0,
+    hasSpan: false,
+    v4,
+    asns,
+  });
   return out;
 }
 
@@ -320,6 +344,8 @@ export function analyzeCountryRoutingHealth(
     {
       observedMs: number;
       observedAt: string;
+      rawStartMs: number;
+      rawEndMs: number;
       durationMs: number;
       hasSpan: boolean;
       v4: number;
@@ -374,16 +400,46 @@ export function analyzeCountryRoutingHealth(
     if (explicitResMs !== null) {
       sampleStepMs = explicitResMs;
     } else {
-      let minGap = Number.POSITIVE_INFINITY;
-      for (let i = 1; i < ordered.length; i++) {
-        const gap = ordered[i]!.observedMs - ordered[i - 1]!.observedMs;
-        if (gap > 0 && gap < minGap) {
-          minGap = gap;
+      const positiveDeltas: number[] = [];
+      let minInterSpanGap = Number.POSITIVE_INFINITY;
+      let minObservedGap = Number.POSITIVE_INFINITY;
+      for (let i = 0; i < ordered.length; i++) {
+        const rawDur = ordered[i]!.rawEndMs - ordered[i]!.rawStartMs;
+        if (rawDur > 0) positiveDeltas.push(rawDur);
+        if (i > 0) {
+          const interGap = ordered[i]!.rawStartMs - ordered[i - 1]!.rawEndMs;
+          if (interGap > 0) {
+            positiveDeltas.push(interGap);
+            if (interGap < minInterSpanGap) minInterSpanGap = interGap;
+          }
+          const obsGap = ordered[i]!.observedMs - ordered[i - 1]!.observedMs;
+          if (obsGap > 0 && obsGap < minObservedGap) minObservedGap = obsGap;
         }
       }
-      sampleStepMs = Number.isFinite(minGap)
-        ? Math.max(60_000, Math.min(86_400_000, minGap))
-        : 3_600_000;
+      const allWholeMinutes =
+        positiveDeltas.length > 0 && positiveDeltas.every((d) => d % 60_000 === 0);
+      if (allWholeMinutes) {
+        const gcd = (a: number, b: number): number => {
+          let x = Math.abs(a);
+          let y = Math.abs(b);
+          while (y !== 0) {
+            const t = x % y;
+            x = y;
+            y = t;
+          }
+          return x;
+        };
+        let stepMinutes = Math.round(positiveDeltas[0]! / 60_000);
+        for (let i = 1; i < positiveDeltas.length; i++) {
+          stepMinutes = gcd(stepMinutes, Math.round(positiveDeltas[i]! / 60_000));
+        }
+        sampleStepMs = Math.max(60_000, Math.min(86_400_000, stepMinutes * 60_000));
+      } else {
+        const fallbackGap = Number.isFinite(minInterSpanGap) ? minInterSpanGap : minObservedGap;
+        sampleStepMs = Number.isFinite(fallbackGap)
+          ? Math.max(60_000, Math.min(86_400_000, fallbackGap))
+          : 3_600_000;
+      }
     }
   }
   const weightOf = (item: { durationMs: number }): number =>
