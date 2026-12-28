@@ -64,9 +64,11 @@ function normalizeEntryPath(entry, context) {
   return normalized;
 }
 
-function getDefaultPaths(rootDir = DEFAULT_ROOT) {
+function getDefaultPaths(rootDir = DEFAULT_ROOT, { publicOnly = false } = {}) {
   return {
-    pluginRoots: [path.join(rootDir, 'packages'), path.join(rootDir, 'private-plugins', 'packages')],
+    pluginRoots: publicOnly
+      ? [path.join(rootDir, 'packages')]
+      : [path.join(rootDir, 'packages'), path.join(rootDir, 'private-plugins', 'packages')],
     sharedOutput: path.join(rootDir, 'libs/shared/src/lib/plugins/generated-plugin-manifests.ts'),
     clientOutput: path.join(rootDir, 'apps/veritas-client/lib/generated-plugin-components.ts'),
     apiOutput: path.join(rootDir, 'apps/api/src/app/generated-plugin-backend.ts'),
@@ -360,12 +362,19 @@ function buildClientOutput(plugins) {
     routeEntries.length > 0
       ? "import type { ComponentProps, ComponentType } from 'react';"
       : "import type { ComponentType } from 'react';";
-  const pageRouteType =
+  const pageRouteDecl =
     routeEntries.length > 0
-      ? `{\n${routeTypeEntries.join('\n')}\n  readonly [route: string]:\n    | ComponentType<VeritasPluginPageProps>\n${routeValueTypes
-          .map((t) => `    | ${t}`)
-          .join('\n')}\n    | undefined;\n}`
-      : 'Record<string, ComponentType<VeritasPluginPageProps> | undefined>';
+      ? `export const GENERATED_PAGE_ROUTE_COMPONENTS = {
+${routeEntries.join('\n')}
+} as {
+${routeTypeEntries.join('\n')}
+} & {
+  readonly [route: string]: ComponentType<VeritasPluginFallbackPageProps> | undefined;
+};`
+      : `export const GENERATED_PAGE_ROUTE_COMPONENTS: Record<
+  string,
+  ComponentType<VeritasPluginFallbackPageProps> | undefined
+> = {};`;
 
   return `/* eslint-disable @nx/enforce-module-boundaries -- generated plugin imports are intentionally resolved from installed plugin packages */
 ${imports.join('\n')}
@@ -381,6 +390,7 @@ import type {
 import type { IdentityRecord, Investigation, InvestigationEvidenceSeed, MagiProfileMode, MentalModel } from './api';
 
 export type VeritasPluginPageProps = VeritasPluginContext<typeof import('./api')>;
+export type VeritasPluginFallbackPageProps = VeritasPluginContext<Partial<typeof import('./api')>>;
 
 type GeneratedInvestigationPanelProps = {
   investigationRecord?: Investigation | null;
@@ -400,9 +410,7 @@ type GeneratedIdentityPanelProps = {
   onGenerateProfile?: (id: string, mode: MagiProfileMode) => void;
 };
 
-export const GENERATED_PAGE_ROUTE_COMPONENTS: ${pageRouteType} = {
-${routeEntries.join('\n')}
-};
+${pageRouteDecl}
 
 export const GENERATED_INVESTIGATION_PANEL_COMPONENTS: Record<string, ComponentType<GeneratedInvestigationPanelProps>> = {
 ${investigationPanelEntries.join('\n')}
@@ -515,7 +523,7 @@ function writeFile(filePath, content) {
 }
 
 function generatePluginRegistries(options = {}) {
-  const defaults = getDefaultPaths(options.rootDir);
+  const defaults = getDefaultPaths(options.rootDir, { publicOnly: Boolean(options.publicOnly) });
   const pluginRoots = options.pluginRoots ?? defaults.pluginRoots;
   const sharedOutput = options.sharedOutput ?? defaults.sharedOutput;
   const clientOutput = options.clientOutput ?? defaults.clientOutput;
@@ -534,8 +542,11 @@ function generatePluginRegistries(options = {}) {
 }
 
 if (require.main === module) {
-  const plugins = generatePluginRegistries();
-  console.log(`Generated plugin registries for ${plugins.length} plugin(s).`);
+  const publicOnly = process.argv.includes('--public-only');
+  const plugins = generatePluginRegistries({ publicOnly });
+  console.log(
+    `Generated plugin registries for ${plugins.length} plugin(s)${publicOnly ? ' (public only)' : ''}.`,
+  );
 }
 
 module.exports = {

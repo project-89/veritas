@@ -1,23 +1,29 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { Logger } from '@nestjs/common';
 import type { ModuleRef } from '@nestjs/core';
 import { Test } from '@nestjs/testing';
 import {
   AnalysisModule,
+  CORE_EVENT_CATEGORIES,
   GlobalEventAggregationService,
+  resolvePluginFetchTimeoutMs,
   resolvePluginInitialDelayMs,
   resolvePluginIntervalMs,
   type GlobalEvent,
   type PluginSignalAdapterRegistration,
 } from '@veritas/analysis';
 import { IngestionService, WebSearchService } from '@veritas/ingestion';
+import { GlobalEventModel } from '../../../../libs/ingestion/src/lib/schemas/global-event.schema';
 import {
   PLUGIN_CAPABILITY_PROVIDERS,
   PLUGIN_SIGNAL_ADAPTERS,
   type VeritasPluginCapabilityEntry,
   type VeritasPluginCapabilityProvider,
 } from '@veritas/shared/types';
+import mongoose from 'mongoose';
+import ts from 'typescript';
 import {
   CAPABILITY_PROVIDER_TIMEOUT_MS,
   CapabilitiesController,
@@ -242,9 +248,11 @@ describe('VF-03 generalized plugin SDK', () => {
 
     const clientCode = fs.readFileSync(clientOutput, 'utf8');
     expect(clientCode).not.toContain('GeneratedAtlasPageProps');
-    expect(clientCode).not.toContain('Partial<typeof import');
     expect(clientCode).toContain(
       "export type VeritasPluginPageProps = VeritasPluginContext<typeof import('./api')>;",
+    );
+    expect(clientCode).toContain(
+      "export type VeritasPluginFallbackPageProps = VeritasPluginContext<Partial<typeof import('./api')>>;",
     );
     expect(clientCode).toContain(
       'readonly ["/alpha"]?: ComponentType<ComponentProps<typeof pluginRoute0_0>>;',
@@ -433,7 +441,7 @@ describe('VF-03 generalized plugin SDK', () => {
     }
   });
 
-  it('keeps checked-in generated plugin registries in sync with plugin.json files', () => {
+  it('keeps checked-in generated plugin registries in sync with tracked public baseline and merges private fixtures', () => {
     const repoRoot = path.resolve(__dirname, '../../../..');
     const sharedPath = path.join(
       repoRoot,
@@ -445,23 +453,123 @@ describe('VF-03 generalized plugin SDK', () => {
     );
     const apiPath = path.join(repoRoot, 'apps/api/src/app/generated-plugin-backend.ts');
 
-    const plugins = registry.readPluginConfigs([
-      path.join(repoRoot, 'packages'),
-      path.join(repoRoot, 'private-plugins', 'packages'),
-    ]);
+    const renderTriple = (roots: string[]) => {
+      const plugins = registry.readPluginConfigs(roots);
+      return {
+        shared: `${registry.buildSharedOutput(plugins, sharedPath).trim()}\n`,
+        client: `${registry.buildClientOutput(plugins).trim()}\n`,
+        api: `${registry.buildApiOutput(plugins).trim()}\n`,
+      };
+    };
 
-    expect(fs.readFileSync(sharedPath, 'utf8')).toBe(
-      `${registry.buildSharedOutput(plugins, sharedPath).trim()}\n`,
-    );
-    expect(fs.readFileSync(clientPath, 'utf8')).toBe(
-      `${registry.buildClientOutput(plugins).trim()}\n`,
-    );
-    expect(fs.readFileSync(apiPath, 'utf8')).toBe(
-      `${registry.buildApiOutput(plugins).trim()}\n`,
-    );
+    const actual = {
+      shared: fs.readFileSync(sharedPath, 'utf8'),
+      client: fs.readFileSync(clientPath, 'utf8'),
+      api: fs.readFileSync(apiPath, 'utf8'),
+    };
+    const publicRoot = path.join(repoRoot, 'packages');
+    const privateRoot = path.join(repoRoot, 'private-plugins', 'packages');
+    const publicExpected = renderTriple([publicRoot]);
+
+    if (fs.existsSync(privateRoot)) {
+      const fullExpected = renderTriple([publicRoot, privateRoot]);
+      const matchesPublic =
+        actual.shared === publicExpected.shared &&
+        actual.client === publicExpected.client &&
+        actual.api === publicExpected.api;
+      const matchesFull =
+        actual.shared === fullExpected.shared &&
+        actual.client === fullExpected.client &&
+        actual.api === fullExpected.api;
+      expect(matchesPublic || matchesFull).toBe(true);
+    } else {
+      expect(actual).toEqual(publicExpected);
+    }
+
+    // Separate fixture test confirming public + private plugin roots merge and sort deterministically.
+    const { tmp, packagesDir } = makeTempPluginWorkspace();
+    const privateFixturesDir = path.join(tmp, 'private-plugins', 'packages');
+    fs.mkdirSync(privateFixturesDir, { recursive: true });
+    writePluginFixture(packagesDir, 'pub-plugin', '@veritas/plugin-pub', {
+      id: 'veritas.plugin.zeta',
+      manifest: { entry: 'src/manifest.ts', symbol: 'zetaManifest' },
+    });
+    writePluginFixture(privateFixturesDir, 'priv-plugin', '@veritas/plugin-priv', {
+      id: 'veritas.plugin.alpha',
+      manifest: { entry: 'src/manifest.ts', symbol: 'alphaManifest' },
+      backend: {
+        entry: 'src/backend/index.ts',
+        providersSymbol: 'ALPHA_PROVIDERS',
+      },
+    });
+    const merged = registry.readPluginConfigs([packagesDir, privateFixturesDir]);
+    expect(merged.map((p) => p.id)).toEqual(['veritas.plugin.alpha', 'veritas.plugin.zeta']);
   });
 
-  it('namespaces cross-plugin event IDs and stamps authoritative pluginId/sourceEventId', async () => {
+  it('keeps client Atlas route compiling with 0 routes or other routes and enforces required props when installed', () => {
+    const repoRoot = path.resolve(__dirname, '../../../..');
+    const configPath = path.join(repoRoot, 'apps/veritas-client/tsconfig.json');
+    const configFile = ts.readConfigFile(configPath, ts.sys.readFile);
+    const parsed = ts.parseJsonConfigFileContent(configFile.config, ts.sys, path.dirname(configPath));
+    const atlasPagePath = path.join(repoRoot, 'apps/veritas-client/app/atlas/page.tsx');
+    const generatedClientPath = path.join(
+      repoRoot,
+      'apps/veritas-client/lib/generated-plugin-components.ts',
+    );
+    const origAtlasSource = fs.readFileSync(atlasPagePath, 'utf8');
+    const strippedAtlasSource = origAtlasSource.replace(/\s*buildMentalModel,\n/g, '\n');
+
+    const runTypeCheck = (overrides: Map<string, string>) => {
+      const host = ts.createCompilerHost(parsed.options);
+      const origGetSourceFile = host.getSourceFile.bind(host);
+      host.getSourceFile = (fileName, languageVersion, onError, shouldCreate) => {
+        const key = path.resolve(fileName);
+        const override = overrides.get(key);
+        if (override !== undefined) {
+          return ts.createSourceFile(fileName, override, languageVersion, true);
+        }
+        return origGetSourceFile(fileName, languageVersion, onError, shouldCreate);
+      };
+      const program = ts.createProgram([atlasPagePath], { ...parsed.options, noEmit: true }, host);
+      return ts
+        .getPreEmitDiagnostics(program)
+        .filter((d) => d.file && path.resolve(d.file.fileName) === atlasPagePath);
+    };
+
+    // 1. Zero route plugins installed (ATLAS removed).
+    const emptyClientCode = registry.buildClientOutput([]);
+    expect(runTypeCheck(new Map([[generatedClientPath, emptyClientCode]]))).toEqual([]);
+
+    // 2. Non-ATLAS route plugin installed (ATLAS removed).
+    const { packagesDir } = makeTempPluginWorkspace();
+    writePluginFixture(packagesDir, 'beta-plugin', '@veritas/plugin-beta', {
+      id: 'veritas.plugin.beta',
+      manifest: { entry: 'src/manifest.ts', symbol: 'betaManifest' },
+      client: {
+        routes: [{ path: '/beta', entry: 'src/index.ts', symbol: 'BetaPage' }],
+      },
+    });
+    const betaPlugins = registry.readPluginConfigs([packagesDir]);
+    const betaClientCode = registry
+      .buildClientOutput(betaPlugins)
+      .replace(
+        'import { BetaPage as pluginRoute0_0 } from "@veritas/plugin-beta";',
+        'const pluginRoute0_0 = (_props: { api: { onlyBeta(): void } }) => null;',
+      );
+    expect(runTypeCheck(new Map([[generatedClientPath, betaClientCode]]))).toEqual([]);
+
+    // 3. ATLAS installed with a required api prop removed -> compile error.
+    expect(strippedAtlasSource).not.toBe(origAtlasSource);
+    const diags = runTypeCheck(new Map([[atlasPagePath, strippedAtlasSource]]));
+    expect(diags.length).toBeGreaterThan(0);
+    expect(
+      diags.some((d) =>
+        ts.flattenDiagnosticMessageText(d.messageText, ' ').includes('buildMentalModel'),
+      ),
+    ).toBe(true);
+  });
+
+  it('namespaces event IDs injectively, disambiguates duplicate registrations, and stamps authoritative pluginId/sourceEventId', async () => {
     jest.useFakeTimers();
     const emitted: GlobalEvent[] = [];
     const upsertEvent = jest.fn().mockResolvedValue(undefined);
@@ -469,12 +577,14 @@ describe('VF-03 generalized plugin SDK', () => {
 
     const makeAdapter = (
       pluginId: string,
+      regName: string,
       adapterName: string,
+      ids: string[],
       title: string,
       custom: boolean,
     ): PluginSignalAdapterRegistration => ({
       pluginId,
-      name: `${adapterName} Feed`,
+      name: regName,
       kind: 'network',
       intervalMinutes: 5,
       initialDelayMs: 100,
@@ -483,22 +593,23 @@ describe('VF-03 generalized plugin SDK', () => {
         name: adapterName,
         scope: 'global',
         maxAgeMs: 60_000,
-        fetchSignals: jest.fn().mockResolvedValue([
-          {
-            id: '1',
+        fetchSignals: jest.fn().mockResolvedValue(
+          ids.map((id, i) => ({
+            id,
             domain: 'economic',
             source: adapterName,
-            title,
-            description: `${title} desc`,
+            title: `${title} #${i}`,
+            description: `${title} desc ${i}`,
             timestamp: nowIso,
             magnitude: 0.7,
             metadata: {
-              coordinates: { latitude: 10, longitude: 20 },
-              place: `${adapterName} Place`,
+              coordinates: { latitude: 10 + i * 5, longitude: 20 + i * 5 },
+              place: `${regName} Place ${i}`,
               pluginId: 'spoofed.plugin',
+              sourceEventId: 'spoofed',
             },
-          },
-        ]),
+          })),
+        ),
       },
       ...(custom
         ? {
@@ -521,8 +632,46 @@ describe('VF-03 generalized plugin SDK', () => {
 
     const svc = makeService(
       [
-        makeAdapter('veritas.plugin.alpha', 'Shared', 'Alpha Distinct Event', false),
-        makeAdapter('veritas.plugin.beta', 'Shared', 'Beta Unrelated Signal', true),
+        makeAdapter(
+          'veritas.plugin.alpha',
+          'Shared Feed',
+          'Shared',
+          ['1', 'veritas.plugin.alpha:Shared%20Feed:1'],
+          'Alpha Distinct Event',
+          false,
+        ),
+        makeAdapter(
+          'veritas.plugin.beta',
+          'North',
+          'Shared',
+          ['1'],
+          'Beta North Signal',
+          true,
+        ),
+        makeAdapter(
+          'veritas.plugin.beta',
+          'South',
+          'Shared',
+          ['1'],
+          'Beta South Signal',
+          false,
+        ),
+        makeAdapter(
+          'veritas.plugin.dup',
+          'DupFeed',
+          'Shared',
+          ['1'],
+          'Dup First Signal',
+          false,
+        ),
+        makeAdapter(
+          'veritas.plugin.dup',
+          'DupFeed',
+          'Shared',
+          ['1'],
+          'Dup Second Signal',
+          false,
+        ),
       ],
       { upsertEvent },
     );
@@ -530,15 +679,263 @@ describe('VF-03 generalized plugin SDK', () => {
     svc.onModuleInit();
 
     await jest.advanceTimersByTimeAsync(150);
-    expect(emitted).toHaveLength(2);
-    expect(upsertEvent).toHaveBeenCalledTimes(2);
+    expect(emitted).toHaveLength(6);
+    expect(upsertEvent).toHaveBeenCalledTimes(6);
 
-    const alpha = emitted.find((e) => e.metadata['pluginId'] === 'veritas.plugin.alpha');
-    const beta = emitted.find((e) => e.metadata['pluginId'] === 'veritas.plugin.beta');
-    expect(alpha?.id).toBe('veritas.plugin.alpha:Shared:1');
-    expect(alpha?.metadata['sourceEventId']).toBe('1');
-    expect(beta?.id).toBe('veritas.plugin.beta:Shared:1');
-    expect(beta?.metadata['sourceEventId']).toBe('1');
+    const byId = new Map(emitted.map((e) => [e.id, e]));
+    expect(byId.get('veritas.plugin.alpha:Shared%20Feed:1')?.metadata).toMatchObject({
+      pluginId: 'veritas.plugin.alpha',
+      sourceEventId: '1',
+      pluginSourceEventId: 'spoofed',
+    });
+    expect(
+      byId.get('veritas.plugin.alpha:Shared%20Feed:veritas.plugin.alpha:Shared%20Feed:1')
+        ?.metadata,
+    ).toMatchObject({
+      pluginId: 'veritas.plugin.alpha',
+      sourceEventId: 'veritas.plugin.alpha:Shared%20Feed:1',
+      pluginSourceEventId: 'spoofed',
+    });
+    expect(byId.get('veritas.plugin.beta:North:1')?.metadata).toMatchObject({
+      pluginId: 'veritas.plugin.beta',
+      sourceEventId: '1',
+      pluginSourceEventId: 'spoofed',
+    });
+    expect(byId.get('veritas.plugin.beta:South:1')?.metadata).toMatchObject({
+      pluginId: 'veritas.plugin.beta',
+      sourceEventId: '1',
+      pluginSourceEventId: 'spoofed',
+    });
+    expect(byId.has('veritas.plugin.dup:DupFeed:1')).toBe(true);
+    expect(byId.has('veritas.plugin.dup:DupFeed#2:1')).toBe(true);
+
+    svc.onModuleDestroy();
+    sub.unsubscribe();
+  });
+
+  it('times out a hung fetchSignals call, discards the late result, and recovers on the next scheduled poll', async () => {
+    jest.useFakeTimers();
+    const emitted: GlobalEvent[] = [];
+    const upsertEvent = jest.fn().mockResolvedValue(undefined);
+    const warnSpy = jest.spyOn(Logger.prototype, 'warn').mockImplementation(() => undefined);
+
+    let resolveFirstFetch!: (val: unknown[]) => void;
+    let callCount = 0;
+    const fetchSignals = jest.fn(() => {
+      callCount += 1;
+      if (callCount === 1) {
+        return new Promise<unknown[]>((resolve) => {
+          resolveFirstFetch = resolve;
+        });
+      }
+      return Promise.resolve([
+        {
+          id: 'recovered-1',
+          domain: 'political',
+          source: 'RecoverableFetch',
+          title: 'Recovered Event',
+          description: 'Fetched after timeout recovery',
+          timestamp: new Date().toISOString(),
+          magnitude: 0.6,
+          metadata: { coordinates: { latitude: 20, longitude: 30 }, place: 'Recovered Port' },
+        },
+      ]);
+    });
+
+    expect(resolvePluginFetchTimeoutMs(undefined)).toBe(30_000);
+    expect(resolvePluginFetchTimeoutMs(0)).toBe(30_000);
+    expect(resolvePluginFetchTimeoutMs(50)).toBe(50);
+
+    const svc = makeService(
+      [
+        {
+          pluginId: 'veritas.plugin.hang',
+          name: 'HangFeed',
+          kind: 'network',
+          intervalMinutes: 1,
+          initialDelayMs: 100,
+          fetchTimeoutMs: 50,
+          adapter: {
+            domain: 'political',
+            name: 'HangAdapter',
+            scope: 'global',
+            maxAgeMs: 60_000,
+            fetchSignals:
+              fetchSignals as unknown as PluginSignalAdapterRegistration['adapter']['fetchSignals'],
+          },
+        },
+      ],
+      { upsertEvent },
+    );
+
+    const sub = svc.events$.subscribe((e) => emitted.push(e));
+    svc.onModuleInit();
+
+    await jest.advanceTimersByTimeAsync(160);
+    expect(fetchSignals).toHaveBeenCalledTimes(1);
+    expect(warnSpy).toHaveBeenCalledWith(expect.stringContaining('timed out after 50ms'));
+
+    // Late resolution of timed-out fetch must be ignored.
+    resolveFirstFetch([
+      {
+        id: 'late-1',
+        domain: 'political',
+        source: 'RecoverableFetch',
+        title: 'Late Timed Out Event',
+        description: 'Should be discarded',
+        timestamp: new Date().toISOString(),
+        magnitude: 0.5,
+        metadata: { coordinates: { latitude: 10, longitude: 10 } },
+      },
+    ]);
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(emitted).toHaveLength(0);
+    expect(upsertEvent).not.toHaveBeenCalled();
+
+    // Next scheduled tick recovers automatically.
+    await jest.advanceTimersByTimeAsync(60_000);
+    expect(fetchSignals).toHaveBeenCalledTimes(2);
+    expect(emitted).toHaveLength(1);
+    expect(emitted[0]?.metadata['sourceEventId']).toBe('recovered-1');
+    expect(upsertEvent).toHaveBeenCalledTimes(1);
+
+    warnSpy.mockRestore();
+    svc.onModuleDestroy();
+    sub.unsubscribe();
+  });
+
+  it('validates every CORE_EVENT_CATEGORIES value (including maritime) against the real Mongoose GlobalEvent schema', async () => {
+    jest.useFakeTimers();
+    const emitted: GlobalEvent[] = [];
+    const nowIso = new Date().toISOString();
+
+    const TestModel =
+      mongoose.models['GlobalEventSchemaValidationTest'] ??
+      mongoose.model('GlobalEventSchemaValidationTest', GlobalEventModel);
+
+    const svc = makeService([
+      {
+        pluginId: 'veritas.plugin.categories',
+        name: 'AllCategories',
+        kind: 'geoint',
+        intervalMinutes: 1,
+        initialDelayMs: 50,
+        adapter: {
+          domain: 'political',
+          name: 'Categories',
+          scope: 'global',
+          maxAgeMs: 60_000,
+          fetchSignals: jest.fn().mockResolvedValue(
+            CORE_EVENT_CATEGORIES.map((category, idx) => ({
+              id: `cat-${category}`,
+              domain: 'political',
+              source: 'Categories',
+              title: `Event for ${category}`,
+              description: `Schema validation check for ${category}`,
+              timestamp: nowIso,
+              magnitude: 0.5,
+              metadata: {
+                category,
+                coordinates: { latitude: idx * 5, longitude: idx * 10 },
+                place: `Place ${category}`,
+              },
+            })),
+          ),
+        },
+      },
+    ]);
+
+    const sub = svc.events$.subscribe((e) => emitted.push(e));
+    svc.onModuleInit();
+    await jest.advanceTimersByTimeAsync(100);
+
+    expect(emitted).toHaveLength(CORE_EVENT_CATEGORIES.length);
+    for (const ev of emitted) {
+      const doc = new TestModel({
+        eventId: ev.id,
+        source: ev.source,
+        category: ev.category,
+        severity: ev.severity,
+        title: ev.title,
+        description: ev.description,
+        timestamp: new Date(ev.timestamp),
+        location: ev.location,
+        magnitude: ev.magnitude,
+        metadata: ev.metadata,
+        expiresAt: new Date(ev.expiresAt),
+      });
+      expect(doc.validateSync()).toBeUndefined();
+    }
+
+    svc.onModuleDestroy();
+    sub.unsubscribe();
+  });
+
+  it('drops plugin events with unserializable metadata (BigInt / circular) without affecting healthy siblings', async () => {
+    jest.useFakeTimers();
+    const emitted: GlobalEvent[] = [];
+    const nowIso = new Date().toISOString();
+    const circular: Record<string, unknown> = {
+      coordinates: { latitude: 10, longitude: 20 },
+    };
+    circular['self'] = circular;
+
+    const svc = makeService([
+      {
+        pluginId: 'veritas.plugin.serialization',
+        name: 'SerFeed',
+        kind: 'network',
+        intervalMinutes: 1,
+        initialDelayMs: 50,
+        adapter: {
+          domain: 'political',
+          name: 'SerAdapter',
+          scope: 'global',
+          maxAgeMs: 60_000,
+          fetchSignals: jest.fn().mockResolvedValue([
+            {
+              id: 'bigint-ev',
+              domain: 'political',
+              source: 'SerAdapter',
+              title: 'BigInt Event',
+              description: 'Has BigInt',
+              timestamp: nowIso,
+              magnitude: 0.4,
+              metadata: { coordinates: { latitude: 10, longitude: 20 }, count: BigInt(3) },
+            },
+            {
+              id: 'circ-ev',
+              domain: 'political',
+              source: 'SerAdapter',
+              title: 'Circular Event',
+              description: 'Has cycle',
+              timestamp: nowIso,
+              magnitude: 0.4,
+              metadata: circular,
+            },
+            {
+              id: 'healthy-ev',
+              domain: 'political',
+              source: 'SerAdapter',
+              title: 'Healthy Event',
+              description: 'JSON safe',
+              timestamp: nowIso,
+              magnitude: 0.4,
+              metadata: { coordinates: { latitude: 12, longitude: 22 }, ok: true },
+            },
+          ]),
+        },
+      },
+    ]);
+
+    const sub = svc.events$.subscribe((e) => emitted.push(e));
+    svc.onModuleInit();
+    await jest.advanceTimersByTimeAsync(100);
+
+    expect(emitted).toHaveLength(1);
+    expect(emitted[0]?.metadata['sourceEventId']).toBe('healthy-ev');
+    expect(() => JSON.stringify(emitted[0])).not.toThrow();
 
     svc.onModuleDestroy();
     sub.unsubscribe();
@@ -713,6 +1110,7 @@ describe('VF-03 generalized plugin SDK', () => {
           kind: 'geoint',
           intervalMinutes: 1,
           initialDelayMs: 100,
+          fetchTimeoutMs: 300_000,
           adapter: {
             domain: 'political',
             name: 'Slow',
@@ -1075,5 +1473,96 @@ describe('VF-03 generalized plugin SDK', () => {
     });
 
     expect(caps.signals.some((s) => s.name === 'Plugin Feed')).toBe(true);
+  });
+
+  it('isolates unserializable metadata, invalid returns, and logs warnings in CapabilitiesController', async () => {
+    const { ingestion, webSearch } = makeMockServices();
+    const warnSpy = jest.spyOn(Logger.prototype, 'warn').mockImplementation(() => undefined);
+
+    const circularMeta: Record<string, unknown> = {};
+    circularMeta['self'] = circularMeta;
+
+    const providers: VeritasPluginCapabilityProvider[] = [
+      {
+        pluginId: 'veritas.plugin.bigint',
+        getCapabilities: () => ({
+          pluginId: 'veritas.plugin.bigint',
+          key: 'big',
+          available: true,
+          status: 'live',
+          metadata: { value: BigInt(3) },
+        }),
+      },
+      {
+        pluginId: 'veritas.plugin.circular',
+        getCapabilities: () => ({
+          pluginId: 'veritas.plugin.circular',
+          key: 'circ',
+          available: true,
+          status: 'live',
+          metadata: circularMeta,
+        }),
+      },
+      {
+        pluginId: 'veritas.plugin.undefined-return',
+        getCapabilities: () => undefined as unknown as VeritasPluginCapabilityEntry,
+      },
+      {
+        pluginId: 'veritas.plugin.invalid-array',
+        getCapabilities: () => [
+          { bad: true } as unknown as VeritasPluginCapabilityEntry,
+        ],
+      },
+      {
+        pluginId: 'veritas.plugin.empty-ok',
+        getCapabilities: () => [],
+      },
+      {
+        pluginId: 'veritas.plugin.healthy',
+        getCapabilities: () => ({
+          pluginId: 'veritas.plugin.healthy',
+          key: 'healthy-cap',
+          available: true,
+          status: 'live',
+        }),
+      },
+    ];
+
+    const ctrl = new CapabilitiesController(ingestion, webSearch, providers);
+    const caps = await ctrl.getCapabilities();
+
+    expect(() => JSON.stringify(caps)).not.toThrow();
+    expect(caps.plugins['healthy-cap']).toMatchObject({
+      pluginId: 'veritas.plugin.healthy',
+      available: true,
+      status: 'live',
+    });
+    expect(caps.plugins['veritas.plugin.bigint']).toMatchObject({
+      pluginId: 'veritas.plugin.bigint',
+      available: false,
+      status: 'unavailable',
+      detail: 'Capability payload not JSON-serializable',
+    });
+    expect(caps.plugins['veritas.plugin.circular']).toMatchObject({
+      pluginId: 'veritas.plugin.circular',
+      available: false,
+      status: 'unavailable',
+      detail: 'Capability payload not JSON-serializable',
+    });
+    expect(caps.plugins['veritas.plugin.undefined-return']).toMatchObject({
+      pluginId: 'veritas.plugin.undefined-return',
+      available: false,
+      status: 'unavailable',
+      detail: 'Capability check returned invalid entry',
+    });
+    expect(caps.plugins['veritas.plugin.invalid-array']).toMatchObject({
+      pluginId: 'veritas.plugin.invalid-array',
+      available: false,
+      status: 'unavailable',
+      detail: 'Capability check returned invalid entries',
+    });
+    expect(caps.plugins['veritas.plugin.empty-ok']).toBeUndefined();
+    expect(warnSpy).toHaveBeenCalledTimes(4);
+    warnSpy.mockRestore();
   });
 });

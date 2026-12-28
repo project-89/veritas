@@ -1,4 +1,3 @@
-import { MAGI_PLUGIN_CONTROLLERS as pluginControllers1, MAGI_PLUGIN_APP_PROVIDERS as pluginProviders1 } from "@veritas/plugin-magi/backend";
 import type { EvidenceAdapter, PluginSignalAdapterRegistration } from '@veritas/analysis';
 import type {
   VeritasPluginCapabilityProvider,
@@ -6,9 +5,9 @@ import type {
   VeritasPluginMcpToolDescriptor,
 } from '@veritas/shared/types';
 
-export const GENERATED_PLUGIN_APP_PROVIDERS = [...pluginProviders1];
+export const GENERATED_PLUGIN_APP_PROVIDERS = [];
 
-export const GENERATED_PLUGIN_CONTROLLERS = [...pluginControllers1];
+export const GENERATED_PLUGIN_CONTROLLERS = [];
 
 export const GENERATED_PLUGIN_SIGNAL_ADAPTERS: PluginSignalAdapterRegistration[] = [];
 

@@ -1,7 +1,6 @@
 /* eslint-disable @nx/enforce-module-boundaries -- generated plugin imports are intentionally resolved from installed plugin packages */
 import { AtlasPage as pluginRoute0_0 } from "@veritas/plugin-atlas";
 import { AtlasInvestigationPanel as pluginInvestigationPanel0_0 } from "@veritas/plugin-atlas";
-import { MagiIdentityPanel as pluginIdentityPanel1_0 } from "@veritas/plugin-magi";
 
 import type { ComponentProps, ComponentType } from 'react';
 import type {
@@ -14,6 +13,7 @@ import type {
 import type { IdentityRecord, Investigation, InvestigationEvidenceSeed, MagiProfileMode, MentalModel } from './api';
 
 export type VeritasPluginPageProps = VeritasPluginContext<typeof import('./api')>;
+export type VeritasPluginFallbackPageProps = VeritasPluginContext<Partial<typeof import('./api')>>;
 
 type GeneratedInvestigationPanelProps = {
   investigationRecord?: Investigation | null;
@@ -33,14 +33,12 @@ type GeneratedIdentityPanelProps = {
   onGenerateProfile?: (id: string, mode: MagiProfileMode) => void;
 };
 
-export const GENERATED_PAGE_ROUTE_COMPONENTS: {
-  readonly ["/atlas"]?: ComponentType<ComponentProps<typeof pluginRoute0_0>>;
-  readonly [route: string]:
-    | ComponentType<VeritasPluginPageProps>
-    | ComponentType<ComponentProps<typeof pluginRoute0_0>>
-    | undefined;
-} = {
+export const GENERATED_PAGE_ROUTE_COMPONENTS = {
   ["/atlas"]: pluginRoute0_0,
+} as {
+  readonly ["/atlas"]?: ComponentType<ComponentProps<typeof pluginRoute0_0>>;
+} & {
+  readonly [route: string]: ComponentType<VeritasPluginFallbackPageProps> | undefined;
 };
 
 export const GENERATED_INVESTIGATION_PANEL_COMPONENTS: Record<string, ComponentType<GeneratedInvestigationPanelProps>> = {
@@ -48,7 +46,7 @@ export const GENERATED_INVESTIGATION_PANEL_COMPONENTS: Record<string, ComponentT
 };
 
 export const GENERATED_IDENTITY_PANEL_COMPONENTS: Record<string, ComponentType<GeneratedIdentityPanelProps>> = {
-  ["magi-profiles"]: pluginIdentityPanel1_0 as ComponentType<GeneratedIdentityPanelProps>,
+
 };
 
 export const GENERATED_GLOBE_LAYER_COMPONENTS: Record<string, ComponentType<VeritasPluginGlobeLayerSlotProps>> = {

@@ -127,9 +127,10 @@ Plugins attach through compile-time generated arrays bound via NestJS `useValue`
 - `providersSymbol` → `GENERATED_PLUGIN_APP_PROVIDERS` (mounted in `AppModule.providers`)
 - `signalAdaptersSymbol` → `PLUGIN_SIGNAL_ADAPTERS` (passed to `AnalysisModule.forRoot({ pluginSignalAdapters })` and polled by `GlobalEventAggregationService`):
   - Every registered adapter is scheduled unconditionally via non-overlapping recursive timeouts; `available()` is checked on each tick so adapters that come online after boot recover automatically without restarting the API.
+  - Each `fetchSignals()` call is bounded by `fetchTimeoutMs` (default `30000 ms`) so a hung fetch logs a warning, discards any late result, and lets the next poll reschedule cleanly.
   - Polling intervals are clamped to `[1, 35791]` minutes (default `30` when non-finite) to stay within Node.js's 32-bit timer ceiling, and `initialDelayMs` is clamped to `[0, 2_147_483_647]` ms. The effective cadence is reported in `GET /capabilities` under `signals`.
-  - Event IDs from both the default normalizer and custom `normalize` hooks are namespaced as `<encodeURIComponent(pluginId)>:<encodeURIComponent(adapterName)>:<rawId>`, with `metadata.pluginId` and `metadata.sourceEventId` stamped authoritatively so independent plugins cannot collide.
-  - The default normalizer requires finite numeric `metadata.coordinates.latitude` (`[-90, 90]`) and `metadata.coordinates.longitude` (`[-180, 180]`), maps `signal.domain` (`economic`/`market` → `economic`, `media` → `media`, else `political`) when `metadata.category` is absent, and clamps non-finite `magnitude` to `0` (`[0, 1]`). Signals failing validation or normalization are isolated per signal, dropped, and logged with a dropped count.
+  - Event IDs from both the default normalizer and custom `normalize` hooks are unconditionally namespaced as `<encodeURIComponent(pluginId)>:<encodeURIComponent(registrationName)>:<rawId>` (with `#N` disambiguation if duplicate `(pluginId, registrationName)` registrations exist), and `metadata.pluginId` and `metadata.sourceEventId` are stamped authoritatively so independent plugins cannot collide or spoof identifiers (any conflicting incoming `sourceEventId` is preserved under `metadata.pluginSourceEventId`).
+  - The default normalizer requires finite numeric `metadata.coordinates.latitude` (`[-90, 90]`) and `metadata.coordinates.longitude` (`[-180, 180]`), maps `signal.domain` (`economic`/`market` → `economic`, `media` → `media`, else `political`) when `metadata.category` is absent, and clamps non-finite `magnitude` to `0` (`[0, 1]`). Signal and capability `metadata` must be JSON-serializable (`BigInt` / circular references are isolated per item and dropped or turned into `unavailable` entries). Signals failing validation or normalization are isolated per signal, dropped, and logged with a dropped count.
 - `capabilityProviderSymbol` → `PLUGIN_CAPABILITY_PROVIDERS` (single provider or array, evaluated in parallel by `CapabilitiesController` with a `1500 ms` timeout per provider and merged into `GET /capabilities` under `plugins`). `plugins` and `signals` are populated independently: capability providers populate `plugins`, while signal adapter registrations populate `signals`.
 
 ### Registration infrastructure (reserved for upcoming waves)
@@ -176,11 +177,14 @@ These tokens are generated and bound in `AppModule`, but no core runtime service
    - `tsconfig.base.json`
    - `apps/api/tsconfig.json`
    - `apps/api/webpack.config.js`
-3. If the plugin contributes client UI, add its package name to `transpilePackages` in `apps/veritas-client/next.config.ts` and add a Next.js App Router wrapper page (`apps/veritas-client/app/<route>/page.tsx`) for any `client.routes` entry (for example `/example` would 404 until its wrapper page exists).
-4. Run `pnpm plugins:sync` to regenerate:
-   - `libs/shared/src/lib/plugins/generated-plugin-manifests.ts`
-   - `apps/veritas-client/lib/generated-plugin-components.ts`
-   - `apps/api/src/app/generated-plugin-backend.ts`
+3. For client UI routes, `apps/veritas-client/project.json` runs `next dev --webpack` and `next build --webpack` directly (resolving workspace aliases from `tsconfig.base.json`; no `next.config.ts` exists by default, and one is only needed if a plugin requires custom Next/webpack options). Add a Next.js App Router wrapper page (`apps/veritas-client/app/<route>/page.tsx`) for any `client.routes` entry (for example `/example` would 404 until its wrapper page exists).
+4. Regenerate registries:
+   - Run `pnpm plugins:sync` to include locally mounted `private-plugins/` alongside public `packages/`.
+   - Run `node scripts/generate-plugin-registry.js --public-only` to reproduce the tracked public-repo baseline from `packages/` only.
+   - Generated outputs:
+     - `libs/shared/src/lib/plugins/generated-plugin-manifests.ts`
+     - `apps/veritas-client/lib/generated-plugin-components.ts`
+     - `apps/api/src/app/generated-plugin-backend.ts`
 
 ## Packaging Model
 

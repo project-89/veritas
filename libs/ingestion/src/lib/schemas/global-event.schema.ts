@@ -1,4 +1,5 @@
 import { Prop, Schema, SchemaFactory } from '@nestjs/mongoose';
+import { CORE_EVENT_CATEGORIES } from '@veritas/shared/types';
 
 // ---------------------------------------------------------------------------
 // GeoLocation sub-document
@@ -48,7 +49,7 @@ export class GlobalEventSchema {
   @Prop({
     type: String,
     required: true,
-    enum: ['environmental', 'political', 'economic', 'media'],
+    enum: [...CORE_EVENT_CATEGORIES],
   })
   category!: string;
 

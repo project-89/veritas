@@ -1,3 +1,13 @@
+export const CORE_EVENT_CATEGORIES = [
+  'environmental',
+  'political',
+  'economic',
+  'media',
+  'maritime',
+] as const;
+
+export type CoreEventCategory = (typeof CORE_EVENT_CATEGORIES)[number];
+
 export type VeritasPluginKind = 'core' | 'public-plugin' | 'private-plugin';
 
 export type VeritasPluginStatus = 'installed' | 'not-installed' | 'disabled';

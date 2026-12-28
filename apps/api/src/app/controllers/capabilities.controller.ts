@@ -1,4 +1,4 @@
-import { Controller, Get, Inject, Optional } from '@nestjs/common';
+import { Controller, Get, Inject, Logger, Optional } from '@nestjs/common';
 import {
   geminiChatModel,
   geminiReasoningModel,
@@ -47,6 +47,8 @@ function allocateUniqueKey(
  */
 @Controller('capabilities')
 export class CapabilitiesController {
+  private readonly logger = new Logger(CapabilitiesController.name);
+
   constructor(
     private readonly ingestionService: IngestionService,
     private readonly webSearch: WebSearchService,
@@ -91,6 +93,9 @@ export class CapabilitiesController {
           typeof provider !== 'object' ||
           typeof provider.getCapabilities !== 'function'
         ) {
+          this.logger.warn(
+            `Capability provider "${pluginId}" is invalid (expected object with getCapabilities())`,
+          );
           return { kind: 'error' as const, pluginId, detail: 'Capability check failed' };
         }
 
@@ -105,13 +110,21 @@ export class CapabilitiesController {
           const raw = await Promise.race([invoke, timeoutPromise]);
           return { kind: 'ok' as const, pluginId, raw };
         } catch (err) {
+          if (err instanceof CapabilityTimeoutError) {
+            this.logger.warn(
+              `Capability provider "${pluginId}" timed out after ${timeoutMs}ms`,
+            );
+            return {
+              kind: 'error' as const,
+              pluginId,
+              detail: 'Capability check timed out',
+            };
+          }
+          this.logger.warn(`Capability provider "${pluginId}" failed: ${err}`);
           return {
             kind: 'error' as const,
             pluginId,
-            detail:
-              err instanceof CapabilityTimeoutError
-                ? 'Capability check timed out'
-                : 'Capability check failed',
+            detail: 'Capability check failed',
           };
         } finally {
           if (timer) clearTimeout(timer);
@@ -120,40 +133,80 @@ export class CapabilitiesController {
     );
 
     const pluginMap = new Map<string, VeritasPluginCapabilityEntry>();
+    const recordError = (pluginId: string, detail: string) => {
+      const fallbackKey = allocateUniqueKey(pluginMap, pluginId, `${pluginId}:error`);
+      pluginMap.set(fallbackKey, {
+        pluginId,
+        key: pluginId,
+        available: false,
+        status: 'unavailable',
+        detail,
+      });
+    };
+
+    const serializeAndStore = (
+      pluginId: string,
+      entry: VeritasPluginCapabilityEntry,
+    ): 'ok' | 'unserializable' | 'invalid' => {
+      if (
+        !entry ||
+        typeof entry !== 'object' ||
+        typeof entry.key !== 'string' ||
+        !entry.key.trim()
+      ) {
+        return 'invalid';
+      }
+      const entryKey = entry.key.trim();
+      const normalized: VeritasPluginCapabilityEntry = {
+        ...entry,
+        key: entryKey,
+        pluginId,
+      };
+      let serialized: VeritasPluginCapabilityEntry;
+      try {
+        serialized = JSON.parse(JSON.stringify(normalized)) as VeritasPluginCapabilityEntry;
+      } catch (err) {
+        this.logger.warn(
+          `Capability entry "${pluginId}:${entryKey}" is not JSON-serializable: ${err}`,
+        );
+        recordError(pluginId, 'Capability payload not JSON-serializable');
+        return 'unserializable';
+      }
+      const mapKey = allocateUniqueKey(pluginMap, entryKey, `${pluginId}:${entryKey}`);
+      pluginMap.set(mapKey, serialized);
+      return 'ok';
+    };
+
     for (const result of results) {
       if (result.kind === 'error') {
-        const fallbackKey = allocateUniqueKey(
-          pluginMap,
-          result.pluginId,
-          `${result.pluginId}:error`,
-        );
-        pluginMap.set(fallbackKey, {
-          pluginId: result.pluginId,
-          key: result.pluginId,
-          available: false,
-          status: 'unavailable',
-          detail: result.detail,
-        });
+        recordError(result.pluginId, result.detail);
         continue;
       }
 
-      const entries = Array.isArray(result.raw) ? result.raw : [result.raw];
-      for (const entry of entries) {
-        if (
-          !entry ||
-          typeof entry !== 'object' ||
-          typeof entry.key !== 'string' ||
-          !entry.key.trim()
-        ) {
-          continue;
+      if (Array.isArray(result.raw)) {
+        if (result.raw.length === 0) continue;
+        let validCount = 0;
+        let errorCount = 0;
+        for (const entry of result.raw) {
+          const outcome = serializeAndStore(result.pluginId, entry);
+          if (outcome === 'ok') validCount += 1;
+          else if (outcome === 'unserializable') errorCount += 1;
         }
-        const entryKey = entry.key.trim();
-        const mapKey = allocateUniqueKey(pluginMap, entryKey, `${result.pluginId}:${entryKey}`);
-        pluginMap.set(mapKey, {
-          ...entry,
-          key: entryKey,
-          pluginId: result.pluginId,
-        });
+        if (validCount === 0 && errorCount === 0) {
+          this.logger.warn(
+            `Capability provider "${result.pluginId}" returned no valid capability entries`,
+          );
+          recordError(result.pluginId, 'Capability check returned invalid entries');
+        }
+        continue;
+      }
+
+      const outcome = serializeAndStore(result.pluginId, result.raw);
+      if (outcome === 'invalid') {
+        this.logger.warn(
+          `Capability provider "${result.pluginId}" returned an invalid capability entry`,
+        );
+        recordError(result.pluginId, 'Capability check returned invalid entry');
       }
     }
     const plugins: Record<string, VeritasPluginCapabilityEntry> = Object.fromEntries(pluginMap);
