@@ -257,6 +257,10 @@ export class GlobalEventFoldOutboxSchema {
   @Prop({ type: Object, required: true })
   event!: Record<string, unknown>;
 
+  /** Serialized UTF-8 byte length of `event` for budget-bounded projected paging. */
+  @Prop({ type: Number, default: 0 })
+  payloadBytes?: number;
+
   @Prop({
     type: String,
     required: true,
@@ -288,6 +292,7 @@ export interface GlobalEventFoldOutboxDoc {
   fingerprint: string;
   emitTs: number;
   event: Record<string, unknown>;
+  payloadBytes?: number;
   status: GlobalEventFoldOutboxStatus;
   attemptCount?: number;
   nextAttemptAt?: Date;

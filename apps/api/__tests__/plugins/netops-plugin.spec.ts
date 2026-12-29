@@ -9,11 +9,16 @@ import {
   type EvidenceAdapter,
 } from '@veritas/analysis';
 import {
+  EventPayloadTooLargeError,
   FoldJournalRepository,
   GlobalEventFoldOutboxModel,
   GlobalEventModel,
   GlobalEventRepository,
   IngestionService,
+  MAX_PERSISTED_EVENT_BSON_BYTES,
+  MAX_SIDECAR_EVENT_BYTES,
+  MAX_SIDECAR_METADATA_BYTES,
+  sidecarEventItemSchema,
   WebSearchService,
 } from '@veritas/ingestion';
 import {
@@ -13338,7 +13343,7 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
           await repo.upsertEvent(mkEvent('cf-r59-paged', baseMs + i * 1000, { title: `P${i}` }));
         }
         const getLsSpy = jest.spyOn(repo, 'getLifecycleState');
-        const getRowsSpy = jest.spyOn(repo, 'getPendingFoldOutboxRows');
+        const getRowsSpy = jest.spyOn(repo, 'getPendingFoldOutboxIndex');
         const res = await agg.drainPendingFoldOutbox();
         expect(res).toEqual({ drainedEvents: 1, publishedRevisions: 30 });
         expect(getLsSpy).toHaveBeenCalledWith('cf-r59-paged', { includeSnapshots: false });
@@ -13422,6 +13427,481 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         await repo.upsertEvent(newerLowSeq);
         const recent = await repo.getRecentEvents({ limit: 10 });
         expect(recent.filter((e) => e.title === 'Outage IR').map((e) => e.id)).toEqual(['sidecar:node-b:ev1']);
+      }
+    });
+
+    it('fences stalled writes, keeps rejected revisionSeq live-authoritative, pre-validates BSON and sidecar sizes, repairs missing-ledger orphans, and pages outbox by projected UTF-8 byte budget', async () => {
+      const baseMs = Date.now() - 2 * 60 * 60 * 1000;
+      const tStartIso = new Date(baseMs).toISOString();
+      const tEndIso = new Date(baseMs + 30 * 60 * 1000).toISOString();
+      const ttlIso = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000).toISOString();
+
+      const mkEvent = (id: string, ingestedMs: number, overrides: Record<string, unknown> = {}) => ({
+        id,
+        source: 'IODA',
+        category: 'network' as const,
+        severity: 'high' as const,
+        title: 'Outage IR',
+        description: 'BGP drop',
+        timestamp: tStartIso,
+        expiresAt: ttlIso,
+        magnitude: 0.8,
+        location: { lat: 32, lng: 53, label: 'Iran', countryCode: 'IR' },
+        metadata: { ongoing: true, endDate: null },
+        provenance: {
+          sourceTier: 'tier-2' as const,
+          observationType: 'sensor' as const,
+          observedAt: tStartIso,
+          ingestedAt: new Date(ingestedMs).toISOString(),
+          degradedMode: false,
+        },
+        ...overrides,
+      });
+
+      const OutboxValidator =
+        mongoose.models['GlobalEventFoldOutboxValidate'] ||
+        mongoose.model('GlobalEventFoldOutboxValidate', GlobalEventFoldOutboxModel);
+      const validateOutboxDoc = (doc: Record<string, unknown>) => {
+        const rest = { ...doc };
+        delete rest['_id'];
+        const err = new OutboxValidator(rest).validateSync();
+        if (err) throw err;
+      };
+
+      const makeValidatedDb = () => {
+        const docs: Array<Record<string, unknown>> = [];
+        const closures: Array<Record<string, unknown>> = [];
+        const outboxRows: Array<Record<string, unknown>> = [];
+        const foldRows: Array<Record<string, unknown>> = [];
+        const foldCursors: Array<Record<string, unknown>> = [];
+        let nextId = 1;
+        const matchFilter = (row: Record<string, unknown>, filter: Record<string, unknown>): boolean => {
+          for (const [k, cond] of Object.entries(filter)) {
+            if (k === '$or' && Array.isArray(cond)) {
+              if (!cond.some((sub) => matchFilter(row, sub as Record<string, unknown>))) return false;
+              continue;
+            }
+            const val = k.includes('.')
+              ? k.split('.').reduce<unknown>((acc, p) => (acc && typeof acc === 'object' ? (acc as Record<string, unknown>)[p] : undefined), row)
+              : row[k];
+            if (cond && typeof cond === 'object' && !(cond instanceof Date)) {
+              const c = cond as Record<string, unknown>;
+              if ('$in' in c && Array.isArray(c['$in'])) {
+                const ok = c['$in'].some((item) =>
+                  item === null ? val === null || val === undefined : val === item,
+                );
+                if (!ok) return false;
+              }
+              if ('$nin' in c && Array.isArray(c['$nin'])) {
+                const bad = c['$nin'].some((item) =>
+                  item === null ? val === null || val === undefined : val === item,
+                );
+                if (bad) return false;
+              }
+              if ('$ne' in c && val === c['$ne']) return false;
+              if ('$gt' in c) {
+                const cmp = c['$gt'];
+                const a = val instanceof Date ? val.getTime() : val;
+                const b = cmp instanceof Date ? cmp.getTime() : cmp;
+                if (!(typeof a === 'number' && typeof b === 'number' ? a > b : String(a ?? '') > String(b ?? ''))) return false;
+              }
+              if ('$gte' in c) {
+                const cmp = c['$gte'];
+                const a = val instanceof Date ? val.getTime() : val;
+                const b = cmp instanceof Date ? cmp.getTime() : cmp;
+                if (!(typeof a === 'number' && typeof b === 'number' ? a >= b : String(a ?? '') >= String(b ?? ''))) return false;
+              }
+              if ('$lt' in c) {
+                const cmp = c['$lt'];
+                const a = val instanceof Date ? val.getTime() : val;
+                const b = cmp instanceof Date ? cmp.getTime() : cmp;
+                if (!(typeof a === 'number' && typeof b === 'number' ? a < b : String(a ?? '') < String(b ?? ''))) return false;
+              }
+              if ('$lte' in c) {
+                const cmp = c['$lte'];
+                const a = val instanceof Date ? val.getTime() : val;
+                const b = cmp instanceof Date ? cmp.getTime() : cmp;
+                if (!(typeof a === 'number' && typeof b === 'number' ? a <= b : String(a ?? '') <= String(b ?? ''))) return false;
+              }
+              continue;
+            }
+            if (cond === null) {
+              if (val !== null && val !== undefined) return false;
+            } else if (cond instanceof Date) {
+              if (!(val instanceof Date) || val.getTime() !== cond.getTime()) return false;
+            } else if (val !== cond) {
+              return false;
+            }
+          }
+          return true;
+        };
+        const makeCol = (
+          rows: Array<Record<string, unknown>>,
+          uniqueField?: string,
+          validate?: (doc: Record<string, unknown>) => void,
+        ) => ({
+          findOne: jest.fn(async (filter: Record<string, unknown>) => {
+            const hit = rows.find((r) => matchFilter(r, filter));
+            return hit ? { ...hit } : null;
+          }),
+          create: jest.fn(async (doc: Record<string, unknown>) => {
+            if (uniqueField && rows.some((r) => r[uniqueField] === doc[uniqueField])) {
+              throw Object.assign(new Error(`E11000 duplicate key on ${uniqueField}`), { code: 11000 });
+            }
+            const created = { _id: `r60-${nextId++}`, createdAt: new Date(), ...doc };
+            if (validate) validate(created);
+            rows.push(created);
+            return { ...created };
+          }),
+          createMany: jest.fn(async (items: Array<Record<string, unknown>>) => items),
+          updateById: jest.fn(async (id: string, doc: Record<string, unknown>) => {
+            const idx = rows.findIndex((r) => r['_id'] === id);
+            if (idx === -1) return null;
+            const merged = { ...rows[idx], ...doc };
+            if (validate) validate(merged);
+            rows[idx] = merged;
+            return { ...merged };
+          }),
+          updateMany: jest.fn(async (filter: Record<string, unknown>, doc: Record<string, unknown>) => {
+            let modified = 0;
+            for (let i = 0; i < rows.length; i += 1) {
+              if (!matchFilter(rows[i]!, filter)) continue;
+              const merged = { ...rows[i], ...doc };
+              if (validate) validate(merged);
+              rows[i] = merged;
+              modified += 1;
+            }
+            return modified;
+          }),
+          deleteMany: jest.fn(async (filter: Record<string, unknown>) => {
+            let deleted = 0;
+            for (let i = rows.length - 1; i >= 0; i -= 1) {
+              if (!matchFilter(rows[i]!, filter)) continue;
+              rows.splice(i, 1);
+              deleted += 1;
+            }
+            return deleted;
+          }),
+          find: jest.fn(
+            async (
+              filter: Record<string, unknown>,
+              opts?: { limit?: number; sort?: Record<string, number>; projection?: Record<string, 0 | 1> },
+            ) => {
+              let res = rows.filter((r) => matchFilter(r, filter));
+              if (opts?.sort) {
+                const keys = Object.entries(opts.sort);
+                res = [...res].sort((a, b) => {
+                  for (const [k, dir] of keys) {
+                    const av = a[k] instanceof Date ? (a[k] as Date).getTime() : a[k];
+                    const bv = b[k] instanceof Date ? (b[k] as Date).getTime() : b[k];
+                    if (av === bv) continue;
+                    const lt = typeof av === 'number' && typeof bv === 'number' ? av < bv : String(av ?? '') < String(bv ?? '');
+                    return (lt ? -1 : 1) * dir;
+                  }
+                  return 0;
+                });
+              }
+              if (typeof opts?.limit === 'number') res = res.slice(0, opts.limit);
+              return res.map((r) => {
+                if (!opts?.projection) return { ...r };
+                const projected: Record<string, unknown> = { _id: r['_id'] };
+                for (const [pk, flag] of Object.entries(opts.projection)) {
+                  if (flag === 1 && pk in r) projected[pk] = r[pk];
+                }
+                return projected;
+              });
+            },
+          ),
+        });
+        const eventCol = makeCol(docs, 'eventId');
+        const closureCol = makeCol(closures, 'eventId');
+        const outboxCol = makeCol(outboxRows, 'outboxKey', validateOutboxDoc);
+        const foldCol = makeCol(foldRows, 'eventId');
+        const foldCursorCol = makeCol(foldCursors, 'key');
+        const noopCol = makeCol([]);
+        const dbService = {
+          registerModel: jest.fn(),
+          getRepository: jest.fn((name: string) => {
+            if (name === 'GlobalEvent') return eventCol;
+            if (name === 'GlobalEventClosure') return closureCol;
+            if (name === 'GlobalEventFoldOutbox') return outboxCol;
+            if (name === 'FoldJournal') return foldCol;
+            if (name === 'FoldJournalCursor') return foldCursorCol;
+            return noopCol;
+          }),
+        };
+        return { docs, closures, outboxRows, foldRows, eventCol, closureCol, outboxCol, dbService };
+      };
+
+      // 1. Pre-write and post-write fences reallocate fresh seq when sweep abandons a delayed live write.
+      {
+        const { docs, closures, outboxRows, eventCol, dbService } = makeValidatedDb();
+        const repo = new GlobalEventRepository(dbService as never);
+        await repo.onModuleInit();
+        const foldRepo = new FoldJournalRepository(dbService as never);
+        await foldRepo.onModuleInit();
+        const agg = new GlobalEventAggregationService({ get: jest.fn() } as unknown as ModuleRef, repo as never, foldRepo, [], undefined, []);
+
+        // Pre-write fence: abandon seq 1 right before repo.create executes.
+        const origCreate = eventCol.create.getMockImplementation()!;
+        let interceptedPre = false;
+        eventCol.create.mockImplementationOnce(async (doc: Record<string, unknown>) => {
+          interceptedPre = true;
+          return origCreate(doc);
+        });
+        const origFindOne = eventCol.findOne.getMockImplementation()!;
+        let findCount = 0;
+        eventCol.findOne.mockImplementation(async (filter: Record<string, unknown>) => {
+          const hit = await origFindOne(filter);
+          if (filter['eventId'] === 'cf-r60-pre-fence' && ++findCount === 2) {
+            // Wait — sweep fires after ledger+outbox staging (right before pre-write check).
+          }
+          return hit;
+        });
+        // Abandon deterministically via spy on closureCol.create after staging via hook on outboxCol.create.
+        const origOutboxCreate = (dbService.getRepository('GlobalEventFoldOutbox') as ReturnType<typeof makeValidatedDb>['outboxCol']).create;
+        const outboxCreateImpl = origOutboxCreate.getMockImplementation()!;
+        let preAbandonedOnce = false;
+        origOutboxCreate.mockImplementation(async (doc: Record<string, unknown>) => {
+          const res = await outboxCreateImpl(doc);
+          if (!preAbandonedOnce && doc['outboxKey'] === 'cf-r60-pre-fence#1') {
+            preAbandonedOnce = true;
+            await repo.markFoldPublished('cf-r60-pre-fence', 1, { abandoned: true });
+          }
+          return res;
+        });
+        const resPre = await repo.upsertEvent(mkEvent('cf-r60-pre-fence', baseMs, { title: 'Pre Fence' }));
+        expect(resPre.accepted).toBe(true);
+        expect(resPre.revisionSeq).toBe(2);
+        expect(docs.find((d) => d['eventId'] === 'cf-r60-pre-fence')?.['revisionSeq']).toBe(2);
+        expect(outboxRows.some((r) => r['outboxKey'] === 'cf-r60-pre-fence#2' && r['status'] === 'committed')).toBe(true);
+        expect(interceptedPre).toBe(true);
+        await agg.drainPendingFoldOutbox();
+        expect((await foldRepo.read({ limit: 10 })).some((r) => r.eventId.includes('cf-r60-pre-fence'))).toBe(true);
+
+        // Post-write fence: abandon seq 1 during repo.create RTT itself.
+        let postAbandonedOnce = false;
+        eventCol.create.mockImplementationOnce(async (doc: Record<string, unknown>) => {
+          const created = await origCreate(doc);
+          if (!postAbandonedOnce && doc['eventId'] === 'cf-r60-post-fence') {
+            postAbandonedOnce = true;
+            await repo.markFoldPublished('cf-r60-post-fence', 1, { abandoned: true });
+          }
+          return created;
+        });
+        const resPost = await repo.upsertEvent(mkEvent('cf-r60-post-fence', baseMs + 1000, { title: 'Post Fence' }));
+        expect(resPost.accepted).toBe(true);
+        expect(resPost.revisionSeq).toBe(2);
+        expect(closures.find((c) => c['eventId'] === 'cf-r60-post-fence')?.['revisionSeq']).toBe(2);
+        expect(outboxRows.some((r) => r['outboxKey'] === 'cf-r60-post-fence#2' && r['status'] === 'committed')).toBe(true);
+
+        // reconcileStagingOutboxRow repairs fingerprint mismatch when live.revisionSeq === row.seq instead of abandoning.
+        await repo.upsertEvent(mkEvent('cf-r60-fp-repair', baseMs + 2000, { title: 'Repaired Live' }));
+        const repairRow = outboxRows.find((r) => r['outboxKey'] === 'cf-r60-fp-repair#1')!;
+        repairRow['status'] = 'staging';
+        repairRow['fingerprint'] = 'f'.repeat(64);
+        repairRow['event'] = { ...mkEvent('cf-r60-fp-repair', baseMs + 2000, { title: 'Stale Staged' }) };
+        const recStatus = await repo.reconcileStagingOutboxRow('cf-r60-fp-repair', repairRow as never);
+        expect(recStatus).toBe('committed');
+        expect((repairRow['event'] as Record<string, unknown>)['title']).toBe('Repaired Live');
+        expect(repairRow['fingerprint']).not.toBe('f'.repeat(64));
+        await agg.onModuleDestroy();
+      }
+
+      // 2. Rejected refresh returns live revisionSeq (not uncommitted ledger seq) and blocks empty-outbox fallback spoofing.
+      {
+        const { closures, outboxRows, dbService } = makeValidatedDb();
+        const repo = new GlobalEventRepository(dbService as never);
+        await repo.onModuleInit();
+        const foldRepo = new FoldJournalRepository(dbService as never);
+        await foldRepo.onModuleInit();
+        const agg = new GlobalEventAggregationService({ get: jest.fn() } as unknown as ModuleRef, repo as never, foldRepo, [], undefined, []);
+
+        const ev1 = mkEvent('cf-r60-live-seq', baseMs, { title: 'Rev1' });
+        const ev2 = mkEvent('cf-r60-live-seq', baseMs + 20_000, { title: 'Rev2' });
+        const ev1Refresh = mkEvent('cf-r60-live-seq', baseMs + 10_000, { title: 'Rev1 Refresh' });
+        await repo.upsertEvent(ev1);
+        await repo.upsertEvent(ev2);
+        // Simulate uncommitted rev 3 allocated on ledger without updating live doc (still rev 2).
+        const ledger = closures.find((c) => c['eventId'] === 'cf-r60-live-seq')!;
+        ledger['revisionSeq'] = 3;
+        ledger['foldPublishedSeq'] = 2;
+        ledger['liveCommittedSeq'] = 2;
+        const rej = await repo.upsertEvent(ev1Refresh);
+        expect(rej.accepted).toBe(false);
+        expect(rej.current?.revisionSeq).toBe(2);
+        expect(rej.revisionSeq).toBe(2);
+        expect(rej.ledgerRevisionSeq).toBe(3);
+
+        // Drain with empty outbox and spoofed fallback rev2@seq3 must NOT emit rev2 under seq 3.
+        for (let i = outboxRows.length - 1; i >= 0; i -= 1) {
+          if (outboxRows[i]!['eventId'] === 'cf-r60-live-seq') outboxRows.splice(i, 1);
+        }
+        const broadcasted: Array<{ id: string; revisionSeq?: number }> = [];
+        const sub = agg.events$.subscribe((ev) => broadcasted.push({ id: ev.id, revisionSeq: ev.revisionSeq }));
+        await agg.ingestExternalEvents([ev1Refresh]);
+        await agg.drainPendingFoldOutbox();
+        const foldEntries = await foldRepo.read({ limit: 20 });
+        expect(foldEntries.some((r) => r.eventId.includes('cf-r60-live-seq:rev:3'))).toBe(false);
+        for (const b of broadcasted.filter((x) => x.id === 'cf-r60-live-seq')) {
+          expect(b.revisionSeq).toBe(2);
+        }
+        sub.unsubscribe();
+        await agg.onModuleDestroy();
+      }
+
+      // 3. Oversized event throws EventPayloadTooLargeError before any ledger/outbox/live mutation; sidecar Zod caps metadata & event size.
+      {
+        const { eventCol, closureCol, outboxCol, dbService } = makeValidatedDb();
+        const repo = new GlobalEventRepository(dbService as never);
+        await repo.onModuleInit();
+        const huge = mkEvent('cf-r60-oversized', baseMs, {
+          metadata: { blob: 'x'.repeat(MAX_PERSISTED_EVENT_BSON_BYTES + 1024) },
+        });
+        await expect(repo.upsertEvent(huge)).rejects.toBeInstanceOf(EventPayloadTooLargeError);
+        expect(closureCol.create).not.toHaveBeenCalled();
+        expect(outboxCol.create).not.toHaveBeenCalled();
+        expect(eventCol.create).not.toHaveBeenCalled();
+
+        const oversizedMeta = sidecarEventItemSchema.safeParse({
+          id: 'sc-huge-meta',
+          category: 'network',
+          severity: 'high',
+          title: 'Oversized metadata',
+          timestamp: tStartIso,
+          location: { lat: 0, lng: 0, label: 'Origin' },
+          metadata: { blob: 'a'.repeat(MAX_SIDECAR_METADATA_BYTES + 100) },
+        });
+        expect(oversizedMeta.success).toBe(false);
+
+        const oversizedEvent = sidecarEventItemSchema.safeParse({
+          id: 'sc-huge-ev',
+          category: 'network',
+          severity: 'high',
+          title: 'Oversized event',
+          timestamp: tStartIso,
+          location: { lat: 0, lng: 0, label: 'Origin' },
+          metadata: { blob: 'a'.repeat(MAX_SIDECAR_EVENT_BYTES) },
+        });
+        expect(oversizedEvent.success).toBe(false);
+      }
+
+      // 4. Orphaned bootstrap outbox rows with missing ledger are bootstrapped (when live exists), deferred (fresh !live), or cleaned (stale !live).
+      {
+        const { docs, closures, outboxRows, dbService } = makeValidatedDb();
+        const repo = new GlobalEventRepository(dbService as never);
+        await repo.onModuleInit();
+        const foldRepo = new FoldJournalRepository(dbService as never);
+        await foldRepo.onModuleInit();
+        const agg = new GlobalEventAggregationService({ get: jest.fn() } as unknown as ModuleRef, repo as never, foldRepo, [], undefined, []);
+
+        // Case A: live exists, ledger missing -> bootstraps and drains immediately.
+        const liveEv = mkEvent('cf-r60-orphan-live', baseMs, { title: 'Orphan Live' });
+        await repo.upsertEvent(liveEv);
+        closures.splice(closures.findIndex((c) => c['eventId'] === 'cf-r60-orphan-live'), 1);
+        expect(closures.some((c) => c['eventId'] === 'cf-r60-orphan-live')).toBe(false);
+        expect(docs.some((d) => d['eventId'] === 'cf-r60-orphan-live')).toBe(true);
+        const drainedLive = await agg.drainPendingFoldOutbox(50);
+        expect(drainedLive.publishedRevisions).toBe(1);
+        expect(closures.some((c) => c['eventId'] === 'cf-r60-orphan-live')).toBe(true);
+
+        // Case B: no live, fresh outbox row -> deferred (not deleted).
+        outboxRows.push({
+          outboxKey: 'cf-r60-orphan-fresh#1',
+          eventId: 'cf-r60-orphan-fresh',
+          seq: 1,
+          fingerprint: 'a'.repeat(64),
+          emitTs: Date.now(),
+          event: mkEvent('cf-r60-orphan-fresh', Date.now()),
+          payloadBytes: 256,
+          status: 'committed',
+          attemptCount: 0,
+          nextAttemptAt: new Date(Date.now() - 1000),
+        });
+        await agg.drainPendingFoldOutbox(50);
+        const freshRow = outboxRows.find((r) => r['eventId'] === 'cf-r60-orphan-fresh');
+        expect(freshRow).toBeDefined();
+        expect((freshRow!['nextAttemptAt'] as Date).getTime()).toBeGreaterThan(Date.now());
+
+        // Case C: no live, stale (>60s) outbox row -> deleted.
+        outboxRows.push({
+          outboxKey: 'cf-r60-orphan-stale#1',
+          eventId: 'cf-r60-orphan-stale',
+          seq: 1,
+          fingerprint: 'b'.repeat(64),
+          emitTs: Date.now() - 120_000,
+          event: mkEvent('cf-r60-orphan-stale', Date.now() - 120_000),
+          payloadBytes: 256,
+          status: 'committed',
+          attemptCount: 0,
+          nextAttemptAt: new Date(Date.now() - 1000),
+          createdAt: new Date(Date.now() - 120_000),
+        });
+        await agg.drainPendingFoldOutbox(50);
+        expect(outboxRows.some((r) => r['eventId'] === 'cf-r60-orphan-stale')).toBe(false);
+        await agg.onModuleDestroy();
+      }
+
+      // 5. Projected index paging fetches ONLY prefix fitting within 4 MiB UTF-8 byte budget (and validates payloadBytes schema field).
+      {
+        const { outboxRows, outboxCol, dbService } = makeValidatedDb();
+        const repo = new GlobalEventRepository(dbService as never);
+        await repo.onModuleInit();
+        const foldRepo = new FoldJournalRepository(dbService as never);
+        await foldRepo.onModuleInit();
+        const agg = new GlobalEventAggregationService({ get: jest.fn() } as unknown as ModuleRef, repo as never, foldRepo, [], undefined, []);
+
+        const twoMiB = 2 * 1024 * 1024;
+        const evBase = mkEvent('cf-r60-budget', baseMs, { title: 'Budget 1' });
+        await repo.upsertEvent(evBase);
+        const firstRow = outboxRows.find((r) => r['eventId'] === 'cf-r60-budget')!;
+        firstRow['payloadBytes'] = twoMiB;
+        firstRow['status'] = 'committed';
+        const closureDoc = await repo.getLifecycleState('cf-r60-budget', { includeSnapshots: false });
+        expect(closureDoc).not.toBeNull();
+        // Inject 9 more committed rows of 2 MiB each directly (updating ledger revisionSeq to 10).
+        await (dbService.getRepository('GlobalEventClosure') as ReturnType<typeof makeValidatedDb>['closureCol']).updateMany(
+          { eventId: 'cf-r60-budget' },
+          { revisionSeq: 10 },
+        );
+        for (let seq = 2; seq <= 10; seq += 1) {
+          await outboxCol.create({
+            outboxKey: `cf-r60-budget#${seq}`,
+            eventId: 'cf-r60-budget',
+            seq,
+            fingerprint: String(seq).padStart(64, '0'),
+            emitTs: baseMs + seq * 1000,
+            event: mkEvent('cf-r60-budget', baseMs + seq * 1000, { title: `Budget ${seq}` }),
+            payloadBytes: twoMiB,
+            status: 'committed',
+            attemptCount: 0,
+            nextAttemptAt: new Date(baseMs),
+          });
+        }
+        const byKeysSpy = jest.spyOn(repo, 'getFoldOutboxRowsByKeys');
+        const drainRes = await agg.drainPendingFoldOutbox(50);
+        expect(drainRes.publishedRevisions).toBe(2);
+        expect(byKeysSpy).toHaveBeenCalledTimes(1);
+        expect(byKeysSpy.mock.calls[0]![0]).toEqual(['cf-r60-budget#1', 'cf-r60-budget#2']);
+        await agg.onModuleDestroy();
+      }
+
+      // 6. End-date-only closure metadata normalizes ongoing=false in shared types and repository persistence.
+      {
+        const normalized = normalizeEventLifecycleMetadata(tStartIso, { endDate: tEndIso });
+        expect(normalized).toEqual({ endDate: tEndIso, ongoing: false });
+        const { docs, dbService } = makeValidatedDb();
+        const repo = new GlobalEventRepository(dbService as never);
+        await repo.onModuleInit();
+        await repo.upsertEvent(mkEvent('cf-r60-enddate-only', baseMs, { metadata: { ongoing: true, endDate: null } }));
+        await repo.upsertEvent(
+          mkEvent('cf-r60-enddate-only', baseMs + 60_000, {
+            metadata: { endDate: tEndIso },
+          }),
+        );
+        const stored = docs.find((d) => d['eventId'] === 'cf-r60-enddate-only')!;
+        expect(stored['ongoing']).toBe(false);
+        expect((stored['metadata'] as Record<string, unknown>)['ongoing']).toBe(false);
       }
     });
   });

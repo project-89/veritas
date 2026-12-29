@@ -1,3 +1,4 @@
+import { readEventLifecycleState } from '@veritas/shared/types';
 import {
   type FoldChange,
   type FoldEvent,
@@ -159,12 +160,18 @@ export function globalEventToFold(
     });
   }
 
-  if (typeof event.metadata?.['ongoing'] === 'boolean') {
+  const lifecycleState = readEventLifecycleState(event);
+  const ongoingVal = lifecycleState.isClosed
+    ? false
+    : typeof event.metadata?.['ongoing'] === 'boolean'
+      ? event.metadata['ongoing']
+      : undefined;
+  if (typeof ongoingVal === 'boolean') {
     changes.push({
       verb: 'set',
       subject,
       component: 'x.veritas.ongoing',
-      value: event.metadata['ongoing'],
+      value: ongoingVal,
       provenance: observed,
     });
   }

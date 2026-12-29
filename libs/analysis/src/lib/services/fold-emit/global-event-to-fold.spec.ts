@@ -101,4 +101,23 @@ describe('globalEventToFold', () => {
     // must be able to tell that apart from a successful translation.
     expect(mark?.provenance?.basis).toBe('estimated');
   });
+
+  it('emits x.veritas.ongoing=false when endDate closes an event without explicit ongoing flag', () => {
+    const endDate = '2026-07-02T00:00:00.000Z';
+    const out = globalEventToFold(
+      makeEvent({
+        timestamp: '2026-07-01T00:00:00.000Z',
+        metadata: { endDate },
+      }),
+    );
+    const ongoingChange = out.changes.find(
+      (c) => 'component' in c && c.component === 'x.veritas.ongoing',
+    ) as { value?: unknown } | undefined;
+    const endDateChange = out.changes.find(
+      (c) => 'component' in c && c.component === 'x.veritas.end-date',
+    ) as { value?: unknown } | undefined;
+
+    expect(ongoingChange?.value).toBe(false);
+    expect(endDateChange?.value).toBe(endDate);
+  });
 });

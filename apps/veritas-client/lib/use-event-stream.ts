@@ -1,16 +1,18 @@
 import {
   buildNetworkEventSignatureSuffix,
   isOngoingEventActive,
+  readEventLifecycleState,
   selectBoundedEventsWithOngoingReserve,
   shouldAcceptEventRevision,
   shouldPreferCrossIdDuplicateEvent,
   validateTelemetryProvenance,
 } from '@veritas/shared/types';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { buildEventStreamUrl, fetchRecentEventsApi } from './api';
+import { buildEventStreamUrl, fetchEventByIdApi, fetchRecentEventsApi } from './api';
 import type { GlobalEvent } from './global-event.types';
 
 const MAX_EVENTS = 500;
+const MAX_MISSING_ONGOING_PROBES = 25;
 export const MAX_KNOWN_REVISIONS = 1000;
 const RECENT_EVENTS_CACHE_PREFIX = 'veritas:worldmap:recent-events:';
 const RECENT_EVENTS_CACHE_TTL_MS = 5 * 60 * 1000;
@@ -581,6 +583,17 @@ export function useEventStream(options?: { categories?: string[]; regions?: stri
     const cached = readRecentEventsCache(scopeKey);
     return isCacheFresh(cached) ? cached!.events : [];
   });
+  const eventsRef = useRef<GlobalEvent[]>(events);
+  const updateEventsState = useCallback(
+    (updater: GlobalEvent[] | ((prev: GlobalEvent[]) => GlobalEvent[])) => {
+      setEvents((prev) => {
+        const next = typeof updater === 'function' ? updater(prev) : updater;
+        eventsRef.current = next;
+        return next;
+      });
+    },
+    [],
+  );
   const initialLedger = () => {
     const cached = readRecentEventsCache(scopeKey);
     return isCacheFresh(cached)
@@ -617,44 +630,102 @@ export function useEventStream(options?: { categories?: string[]; regions?: stri
             const k = next.get(ev.id);
             return Boolean(k && k !== ev && !shouldAcceptEventRevision(k, ev, true));
           });
-        setEvents((prev) => (supersedesAny(prev) ? mergeEvents(prev, [], next) : prev));
+        updateEventsState((prev) => (supersedesAny(prev) ? mergeEvents(prev, [], next) : prev));
         const cached = readRecentEventsCache(scopeKey);
         if (cached && supersedesAny(cached.events)) {
           writeRecentEventsCache(scopeKey, mergeEvents(cached.events, [], next), cached.fetchedAt);
         }
       }
     },
-    [scopeKey],
+    [scopeKey, updateEventsState],
   );
 
   useEffect(() => {
     let cancelled = false;
+    let needsReconnectRefresh = false;
+
+    const reconcileMissingOngoing = (
+      prevEvents: GlobalEvent[],
+      observedRevisions: GlobalEvent[],
+    ) => {
+      if (prevEvents.length === 0) return;
+      const observedIds = new Set(observedRevisions.map((ev) => ev.id));
+      const ledger = knownRevisionsRef.current;
+      const nowMs = Date.now();
+      const missingIds: string[] = [];
+      for (const ev of prevEvents) {
+        if (!isOngoingEventActive(ev, nowMs)) continue;
+        if (observedIds.has(ev.id)) continue;
+        const known = ledger.get(ev.id);
+        if (known && readEventLifecycleState(known).isClosed) continue;
+        missingIds.push(ev.id);
+        if (missingIds.length >= MAX_MISSING_ONGOING_PROBES) break;
+      }
+      if (missingIds.length === 0) return;
+
+      void Promise.allSettled(
+        missingIds.map(async (id) => ({ id, event: await fetchEventByIdApi(id) })),
+      ).then((results) => {
+        if (cancelled) return;
+        const reconciledUpdates: GlobalEvent[] = [];
+        const deletedIds = new Set<string>();
+        for (const r of results) {
+          if (r.status !== 'fulfilled') continue;
+          const { id, event } = r.value;
+          if (event === null) {
+            deletedIds.add(id);
+          } else if (isValidEvent(event)) {
+            reconciledUpdates.push(event);
+          }
+        }
+        if (reconciledUpdates.length === 0 && deletedIds.size === 0) return;
+        recordRevisions(reconciledUpdates);
+        const updatedLedger = knownRevisionsRef.current;
+        updateEventsState((prev) => {
+          const filtered =
+            deletedIds.size > 0 ? prev.filter((ev) => !deletedIds.has(ev.id)) : prev;
+          const merged = mergeEvents(filtered, reconciledUpdates, updatedLedger);
+          const existingFetchedAt = readRecentEventsCache(scopeKey)?.fetchedAt ?? 0;
+          writeRecentEventsCache(scopeKey, merged, existingFetchedAt);
+          return merged;
+        });
+      });
+    };
+
+    const applyFreshSnapshot = (
+      freshEvents: GlobalEvent[],
+      observedRevisions: GlobalEvent[],
+    ) => {
+      const prevSnapshot = eventsRef.current;
+      setRecentError(null);
+      recordRevisions(observedRevisions);
+      const ledger = knownRevisionsRef.current;
+      const superseded = freshEvents.some((ev) => {
+        const k = ledger.get(ev.id);
+        return Boolean(k && k !== ev && !shouldAcceptEventRevision(k, ev, true));
+      });
+      if (superseded) {
+        const reconciled = mergeEvents(freshEvents, [], ledger);
+        const existingFetchedAt = readRecentEventsCache(scopeKey)?.fetchedAt ?? 0;
+        writeRecentEventsCache(scopeKey, reconciled, existingFetchedAt);
+      }
+      updateEventsState((prev) => mergeEvents(prev, freshEvents, ledger));
+      reconcileMissingOngoing(prevSnapshot, observedRevisions);
+    };
 
     // 1. Hydrate from fresh scoped cache only; stale cache must not masquerade as live data.
     const cached = readRecentEventsCache(scopeKey);
     if (isCacheFresh(cached)) {
       recordRevisions(cached!.events);
-      setEvents(mergeEvents([], cached!.events, knownRevisionsRef.current));
+      updateEventsState(mergeEvents([], cached!.events, knownRevisionsRef.current));
     } else {
-      setEvents([]);
+      updateEventsState([]);
     }
 
     void fetchRecentEventsWithRevisions(false, scopeKey, categoriesKey, regionsKey)
       .then(({ events: freshEvents, observedRevisions }) => {
         if (cancelled) return;
-        setRecentError(null);
-        recordRevisions(observedRevisions);
-        const ledger = knownRevisionsRef.current;
-        const superseded = freshEvents.some((ev) => {
-          const k = ledger.get(ev.id);
-          return Boolean(k && k !== ev && !shouldAcceptEventRevision(k, ev, true));
-        });
-        if (superseded) {
-          const reconciled = mergeEvents(freshEvents, [], ledger);
-          const existingFetchedAt = readRecentEventsCache(scopeKey)?.fetchedAt ?? 0;
-          writeRecentEventsCache(scopeKey, reconciled, existingFetchedAt);
-        }
-        setEvents((prev) => mergeEvents(prev, freshEvents, ledger));
+        applyFreshSnapshot(freshEvents, observedRevisions);
       })
       .catch((err) => {
         if (cancelled) return;
@@ -679,7 +750,7 @@ export function useEventStream(options?: { categories?: string[]; regions?: stri
         }
         if (!matchesScope(parsed, categoriesKey, regionsKey)) return;
         recordRevisions([parsed]);
-        setEvents((prev) => {
+        updateEventsState((prev) => {
           const merged = mergeEvents(prev, [parsed], knownRevisionsRef.current);
           // Preserve existing fetchedAt — a single streamed event does NOT prove
           // the full recent-events cache is fresh.
@@ -695,8 +766,20 @@ export function useEventStream(options?: { categories?: string[]; regions?: stri
     es.onopen = () => {
       setConnected(true);
       setStreamError(null);
+      if (needsReconnectRefresh && !cancelled) {
+        needsReconnectRefresh = false;
+        void fetchRecentEventsWithRevisions(true, scopeKey, categoriesKey, regionsKey)
+          .then(({ events: freshEvents, observedRevisions }) => {
+            if (cancelled) return;
+            applyFreshSnapshot(freshEvents, observedRevisions);
+          })
+          .catch(() => {
+            // Keep existing state during transient reconnect refresh errors.
+          });
+      }
     };
     es.onerror = () => {
+      needsReconnectRefresh = true;
       setConnected(false);
       setStreamError(
         es.readyState === EventSource.CLOSED
@@ -710,19 +793,7 @@ export function useEventStream(options?: { categories?: string[]; regions?: stri
       void fetchRecentEventsWithRevisions(true, scopeKey, categoriesKey, regionsKey)
         .then(({ events: freshEvents, observedRevisions }) => {
           if (cancelled) return;
-          setRecentError(null);
-          recordRevisions(observedRevisions);
-          const ledger = knownRevisionsRef.current;
-          const superseded = freshEvents.some((ev) => {
-            const k = ledger.get(ev.id);
-            return Boolean(k && k !== ev && !shouldAcceptEventRevision(k, ev, true));
-          });
-          if (superseded) {
-            const reconciled = mergeEvents(freshEvents, [], ledger);
-            const existingFetchedAt = readRecentEventsCache(scopeKey)?.fetchedAt ?? 0;
-            writeRecentEventsCache(scopeKey, reconciled, existingFetchedAt);
-          }
-          setEvents((prev) => mergeEvents(prev, freshEvents, ledger));
+          applyFreshSnapshot(freshEvents, observedRevisions);
         })
         .catch(() => {
           // Keep existing state during transient background refresh errors.
@@ -734,7 +805,7 @@ export function useEventStream(options?: { categories?: string[]; regions?: stri
       clearInterval(refreshInterval);
       es.close();
     };
-  }, [scopeKey, categoriesKey, regionsKey, recordRevisions]);
+  }, [scopeKey, categoriesKey, regionsKey, recordRevisions, updateEventsState]);
 
   const knownRevisions = useMemo(() => Array.from(knownRevisionsMap.values()), [knownRevisionsMap]);
   return {

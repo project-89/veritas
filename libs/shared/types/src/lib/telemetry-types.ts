@@ -356,10 +356,10 @@ export function normalizeEventLifecycleMetadata(
     delete rest['ongoingUntil'];
     base = rest;
   }
-  if (base['ongoing'] === true && typeof base['endDate'] === 'string') {
+  if (typeof base['endDate'] === 'string' && base['ongoing'] !== false) {
     const startMs = parseRevisionMs(timestamp);
     const endMs = Date.parse(base['endDate']);
-    if (Number.isFinite(endMs) && Number.isFinite(startMs) && endMs >= startMs) {
+    if (Number.isFinite(endMs) && (!Number.isFinite(startMs) || endMs >= startMs)) {
       return { ...base, ongoing: false };
     }
   }

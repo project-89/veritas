@@ -43,7 +43,11 @@ export { AnalysisJobRepository } from './lib/repositories/analysis-job.repositor
 // Embedding cache
 export { EmbeddingCacheRepository, hashText } from './lib/repositories/embedding-cache.repository';
 export type { GlobalEventQueryOptions } from './lib/repositories/global-event.repository';
-export { GlobalEventRepository } from './lib/repositories/global-event.repository';
+export {
+  EventPayloadTooLargeError,
+  GlobalEventRepository,
+  MAX_PERSISTED_EVENT_BSON_BYTES,
+} from './lib/repositories/global-event.repository';
 // Identity records
 export { IdentityRecordRepository } from './lib/repositories/identity-record.repository';
 export { InvestigationRepository } from './lib/repositories/investigation.repository';
@@ -111,6 +115,9 @@ export {
 
 export { BaseRateRepository } from './lib/repositories/base-rate.repository';
 export {
+  MAX_SIDECAR_EVENT_BYTES,
+  MAX_SIDECAR_HEARTBEAT_METRICS_BYTES,
+  MAX_SIDECAR_METADATA_BYTES,
   SIDECAR_NODES_CONFIG,
   SidecarIngestService,
   sidecarEventItemSchema,

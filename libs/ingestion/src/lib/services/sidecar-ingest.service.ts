@@ -42,6 +42,53 @@ const RATE_LIMIT_WINDOW_MS = 60 * 1000;
 const ONLINE_THRESHOLD_MS = 5 * 60 * 1000;
 const REPLAY_TTL_MS = 24 * 60 * 60 * 1000;
 const MAX_REPLAY_KEYS = 50_000;
+export const MAX_SIDECAR_METADATA_BYTES = 256 * 1024;
+export const MAX_SIDECAR_EVENT_BYTES = 512 * 1024;
+export const MAX_SIDECAR_HEARTBEAT_METRICS_BYTES = 64 * 1024;
+const MAX_SIDECAR_METADATA_DEPTH = 12;
+
+function measureSerializedUtf8Bytes(value: unknown, maxDepth: number): number | null {
+  const seen = new WeakSet<object>();
+  const checkDepth = (node: unknown, depth: number): boolean => {
+    if (node === null || typeof node !== 'object') return true;
+    if (depth > maxDepth) return false;
+    if (seen.has(node)) return false;
+    seen.add(node);
+    if (Array.isArray(node)) {
+      for (const item of node) {
+        if (!checkDepth(item, depth + 1)) return false;
+      }
+      return true;
+    }
+    for (const v of Object.values(node as Record<string, unknown>)) {
+      if (!checkDepth(v, depth + 1)) return false;
+    }
+    return true;
+  };
+  if (!checkDepth(value, 0)) return null;
+  try {
+    const serialized = JSON.stringify(value);
+    if (serialized === undefined) return null;
+    return Buffer.byteLength(serialized, 'utf8');
+  } catch {
+    return null;
+  }
+}
+
+function boundedSidecarMetadataSchema(
+  maxBytes: number,
+  maxDepth = MAX_SIDECAR_METADATA_DEPTH,
+) {
+  return z.record(z.string(), z.unknown()).refine(
+    (val) => {
+      const size = measureSerializedUtf8Bytes(val, maxDepth);
+      return size !== null && size <= maxBytes;
+    },
+    {
+      message: `Object must be JSON-serializable, nesting <= ${maxDepth}, and serialized UTF-8 size <= ${maxBytes} bytes`,
+    },
+  );
+}
 
 const isoTimestampSchema = z
   .string()
@@ -90,14 +137,23 @@ export const sidecarEventItemSchema = z
       })
       .strict(),
     magnitude: z.number().finite().min(0).max(1).optional(),
-    metadata: z.record(z.string(), z.unknown()).optional(),
+    metadata: boundedSidecarMetadataSchema(MAX_SIDECAR_METADATA_BYTES).optional(),
     expiresAt: isoTimestampSchema.optional(),
     privacyScope: z.enum(PRIVACY_SCOPES).optional(),
     collectorGeo: sidecarGeoSchema.optional(),
     provenance: sidecarProvenanceInputSchema.optional(),
     idempotencyKey: z.string().trim().min(1).max(200).optional(),
   })
-  .strict();
+  .strict()
+  .superRefine((item, ctx) => {
+    const totalBytes = measureSerializedUtf8Bytes(item, MAX_SIDECAR_METADATA_DEPTH + 4);
+    if (totalBytes === null || totalBytes > MAX_SIDECAR_EVENT_BYTES) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: `Sidecar event item exceeds maximum serialized UTF-8 size of ${MAX_SIDECAR_EVENT_BYTES} bytes or nesting depth`,
+      });
+    }
+  });
 
 export const sidecarEventsBatchSchema = z
   .object({
@@ -113,7 +169,7 @@ export const sidecarEvidenceSeedItemSchema = z
     value: z.string().trim().min(1).max(4000),
     label: z.string().max(300).optional(),
     notes: z.string().max(4000).nullable().optional(),
-    metadata: z.record(z.string(), z.unknown()).optional(),
+    metadata: boundedSidecarMetadataSchema(MAX_SIDECAR_METADATA_BYTES).optional(),
     extractedEntities: z
       .array(
         z
@@ -145,7 +201,7 @@ export const sidecarHeartbeatSchema = z
     status: z.enum(['ok', 'degraded']).optional(),
     collectorGeo: sidecarGeoSchema.optional(),
     detail: z.string().trim().max(500).optional(),
-    metrics: z.record(z.string(), z.unknown()).optional(),
+    metrics: boundedSidecarMetadataSchema(MAX_SIDECAR_HEARTBEAT_METRICS_BYTES, 8).optional(),
   })
   .strict();
 

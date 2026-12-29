@@ -10981,5 +10981,100 @@ describe('ClaimVerificationService', () => {
         expect({ snip, ex, status: res.status }).toEqual({ snip, ex, status: 'verified' });
       }
     });
+
+    it('Case 73 (R60): protects raw JSON strings from prose normalization, enforces strict types on unquoted JSON fragments, preserves SemVer prerelease/build case, handles ampere-hour units, and rejects attached identifier/negation/wildcard/subscript truncation', async () => {
+      const fetchSpy = jest.spyOn(globalThis, 'fetch');
+      mockEvidenceFetch(fetchSpy, [], []);
+
+      const makeSingleAdapter = (source: string, excerpt: string): EvidenceAdapter => ({
+        name: source,
+        sourceType: 'network',
+        claimDomains: ['network'],
+        canVerify: () => true,
+        fetchEvidence: async () => [
+          {
+            source,
+            sourceType: 'network',
+            excerpt,
+            stance: 'neutral',
+            credibilityScore: 0.9,
+            relevance: 0.9,
+            freshness: 1,
+            retrievedAt: '2026-01-01T00:00:00.000Z',
+            data: {},
+          },
+        ],
+      });
+
+      let pairIdx = 0;
+      const runGroundingPair = async (snippet: string, excerpt: string) => {
+        const svc = new ClaimVerificationService(makeConfigService('test-key'), undefined, undefined, [
+          makeSingleAdapter('Observer', snippet),
+        ]);
+        installMockLlm(svc, {
+          status: 'verified',
+          confidence: 0.9,
+          supporting: [{ source: 'Observer', excerpt, credibility: 'high' }],
+          contradicting: [],
+          reasoning: `Case 73 check ${pairIdx}`,
+          caveats: [],
+        });
+        return svc.verifySingleClaim(makeClaim({ claim: `Case 73 check ${++pairIdx}` }));
+      };
+
+      const rejectPairs: ReadonlyArray<[string, string]> = [
+        ['{"id":"10MW"}', '{"id":"10 MW"}'],
+        ['{"id":"**foo**"}', '{"id":"foo"}'],
+        ['{"id":"A-B"}', '{"id":"A\u2212B"}'],
+        ['{"id":"A-B","x":1}', '"id":"A\u2212B"'],
+        ['{"rpki_valid":"false"}', 'rpki_valid: false'],
+        ['{"active":false}', 'active: "false"'],
+        ['{"count":"5"}', 'count: 5'],
+        ['{"count":5}', 'count: "5"'],
+        ['Release 1.2.3-RC.1 deployed', 'Release 1.2.3-rc.1 deployed'],
+        ['Build v1.2.3+sha.ABC ready', 'Build v1.2.3+sha.abc ready'],
+        ['Battery capacity: 5000 mAh', 'Battery capacity: 5000 MAh'],
+        ['Battery capacity: 5000 mAh', 'Battery capacity: 5000'],
+        ['Pack rated 5000mAh nominal', 'Pack rated 5000MAh nominal'],
+        ['!active flag set', 'active flag set'],
+        ['Status: !active flag set', 'Status: active flag set'],
+        ['\u00acactive flag set', 'active flag set'],
+        ['not_valid flag', 'valid flag'],
+        ['rpki_invalid_count 5', 'count 5'],
+        ['foo_bar.example.com resolved', 'bar.example.com resolved'],
+        ['_dmarc.example.com TXT found', 'dmarc.example.com TXT found'],
+        ['*.example.com cert', 'example.com cert'],
+        ['CO\u2082 level elevated', 'CO level elevated'],
+        ['foo_bar baz', 'foo'],
+        ['foo_bar', '_bar'],
+      ];
+      for (const [snip, ex] of rejectPairs) {
+        const res = await runGroundingPair(snip, ex);
+        expect({ snip, ex, status: res.status }).toEqual({ snip, ex, status: 'unverified' });
+      }
+
+      const acceptPairs: ReadonlyArray<[string, string]> = [
+        ['{"id":"10MW"}', '{"id":"10MW"}'],
+        ['{"id":"**foo**"}', '{"id":"**foo**"}'],
+        ['{"rpki_valid": false, "asn": 13335}', '"rpki_valid": false'],
+        ['{"rpki_valid": false}', 'rpki_valid: false'],
+        ['{"summary":"outage affected AS13335"}', 'outage affected AS13335'],
+        ['Release 1.2.3-RC.1 deployed', 'Release 1.2.3-RC.1 deployed'],
+        ['Build v1.2.3+sha.ABC ready', 'Build v1.2.3+sha.ABC ready'],
+        ['Battery capacity: 5000mAh', 'Battery capacity: 5000 mAh'],
+        ['In 2020 ah yes', 'In 2020'],
+        ['!active flag set', '!active flag set'],
+        ['not_valid flag', 'not_valid flag'],
+        ['rpki_invalid_count 5', 'rpki_invalid_count 5'],
+        ['foo_bar.example.com resolved', 'foo_bar.example.com resolved'],
+        ['_dmarc.example.com TXT found', '_dmarc.example.com TXT found'],
+        ['*.example.com cert', '*.example.com cert'],
+        ['CO\u2082 level elevated', 'CO\u2082 level elevated'],
+      ];
+      for (const [snip, ex] of acceptPairs) {
+        const res = await runGroundingPair(snip, ex);
+        expect({ snip, ex, status: res.status }).toEqual({ snip, ex, status: 'verified' });
+      }
+    });
   });
 });

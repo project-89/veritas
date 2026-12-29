@@ -1242,6 +1242,24 @@ export async function fetchRecentEventsApi(
   return data as GlobalEvent[];
 }
 
+export async function fetchEventByIdApi(
+  id: string,
+  signal?: AbortSignal,
+): Promise<GlobalEvent | null> {
+  try {
+    const data = await request<unknown>(`/api/events/${encodeURIComponent(id)}`, { signal });
+    if (!data || typeof data !== 'object' || Array.isArray(data)) {
+      throw new ApiError('Unexpected response from /api/events/:id', 502);
+    }
+    return data as GlobalEvent;
+  } catch (err) {
+    if (err instanceof ApiError && err.status === 404) {
+      return null;
+    }
+    throw err;
+  }
+}
+
 export type PerspectiveClass =
   | 'state-domestic'
   | 'state-international'

@@ -2,6 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { Injectable, Logger, OnModuleInit } from '@nestjs/common';
 import type { GlobalEvent } from '@veritas/analysis';
 import { DatabaseService, Repository } from '@veritas/database';
+import { mongo } from 'mongoose';
 import {
   buildNetworkEventSignatureSuffix,
   isRevisionAwareEvent,
@@ -277,10 +278,30 @@ export interface GlobalEventQueryOptions {
   now?: string;
 }
 
+export const MAX_PERSISTED_EVENT_BSON_BYTES = 12 * 1024 * 1024;
+
+export class EventPayloadTooLargeError extends Error {
+  readonly isPermanentValidationError = true;
+  readonly eventId: string;
+  readonly byteLength: number;
+  readonly maxBytes: number;
+
+  constructor(eventId: string, byteLength: number, maxBytes = MAX_PERSISTED_EVENT_BSON_BYTES) {
+    super(
+      `Event ${eventId} exceeds maximum persisted BSON size (${byteLength} > ${maxBytes} bytes)`,
+    );
+    this.name = 'EventPayloadTooLargeError';
+    this.eventId = eventId;
+    this.byteLength = byteLength;
+    this.maxBytes = maxBytes;
+  }
+}
+
 export interface GlobalEventUpsertResult {
   accepted: boolean;
   current?: GlobalEvent;
   revisionSeq?: number;
+  ledgerRevisionSeq?: number;
   contentChanged?: boolean;
 }
 
@@ -481,6 +502,42 @@ export class GlobalEventRepository implements OnModuleInit {
     }));
   }
 
+  private measureBsonBytes(doc: Record<string, unknown>): number {
+    try {
+      return mongo.BSON.calculateObjectSize(doc);
+    } catch {
+      return Buffer.byteLength(JSON.stringify(doc), 'utf8');
+    }
+  }
+
+  private async isAllocationStillLive(eventId: string, seq: number): Promise<boolean> {
+    if (!this.closureRepo || typeof this.closureRepo.findOne !== 'function') {
+      return true;
+    }
+    const ledger = await this.closureRepo.findOne({
+      eventId,
+    } as Partial<GlobalEventClosureDoc> & Record<string, unknown>);
+    if (!ledger) {
+      return true;
+    }
+    if (
+      (ledger.lastAbandonedSeq ?? 0) >= seq ||
+      (ledger.foldPublishedSeq ?? 0) >= seq ||
+      (ledger.outboxCompactedThroughSeq ?? 0) >= seq
+    ) {
+      return false;
+    }
+    if (this.outboxRepo && typeof this.outboxRepo.findOne === 'function') {
+      const row = await this.outboxRepo.findOne({
+        outboxKey: `${eventId}#${seq}`,
+      } as Partial<GlobalEventFoldOutboxDoc> & Record<string, unknown>);
+      if (!row || row.status === 'abandoned') {
+        return false;
+      }
+    }
+    return true;
+  }
+
   /**
    * Upsert a GlobalEvent by its unique event id using a per-event mutex and
    * atomic conditional update (CAS) when `updateMany` is available.
@@ -510,7 +567,39 @@ export class GlobalEventRepository implements OnModuleInit {
           endTimestamp: doc.endTimestamp,
         });
         const candIngestedMs = this.toComparableMs(doc.provenance?.ingestedAt);
+        const liveBsonBytes = this.measureBsonBytes({
+          ...doc,
+          revisionSeq: 1,
+        } as Record<string, unknown>);
+        const previewSnap = this.buildRevisionSnapshot(
+          canonicalEvent,
+          doc,
+          999999,
+          '0'.repeat(64),
+          candIngestedMs,
+        );
+        const outboxBsonBytes = this.measureBsonBytes({
+          outboxKey: `${canonicalEvent.id}#999999`,
+          eventId: canonicalEvent.id,
+          seq: 999999,
+          fingerprint: '0'.repeat(64),
+          emitTs: previewSnap.emitTs,
+          event: previewSnap.event,
+          payloadBytes: 0,
+          status: 'staging',
+          attemptCount: 0,
+          nextAttemptAt: new Date(),
+        });
+        const maxMeasuredBytes = Math.max(liveBsonBytes, outboxBsonBytes);
+        if (maxMeasuredBytes > MAX_PERSISTED_EVENT_BSON_BYTES) {
+          throw new EventPayloadTooLargeError(
+            canonicalEvent.id,
+            maxMeasuredBytes,
+            MAX_PERSISTED_EVENT_BSON_BYTES,
+          );
+        }
         let allocatedByThisCallSeq: number | null = null;
+        let needsReallocationAfterAbandon = false;
         for (let attempt = 0; attempt < 6; attempt++) {
           const existing = await this.repo.findOne({ eventId: canonicalEvent.id } as Partial<GlobalEventDoc> &
             Record<string, unknown>);
@@ -529,21 +618,27 @@ export class GlobalEventRepository implements OnModuleInit {
               ((existing.revisionSeq ?? 1) > allocatedByThisCallSeq ||
                 (existingLifecycle?.revisionSeq ?? 0) > allocatedByThisCallSeq)
             ) {
+              const liveSeq = existing.revisionSeq ?? 1;
               return {
                 accepted: false,
                 current: this.toGlobalEvent(existing, Date.now(), true),
-                revisionSeq: Math.max(existing.revisionSeq ?? 1, existingLifecycle?.revisionSeq ?? 1),
+                revisionSeq: liveSeq,
+                ...(existingLifecycle
+                  ? { ledgerRevisionSeq: Math.max(liveSeq, existingLifecycle.revisionSeq ?? 1) }
+                  : {}),
                 contentChanged: false,
               };
             }
             if (existingLifecycle) {
               const ledgerClosed = this.isLedgerClosed(existingLifecycle);
-              const ledgerSeq = Math.max(existing.revisionSeq ?? 1, existingLifecycle.revisionSeq ?? 1);
+              const liveSeq = existing.revisionSeq ?? 1;
+              const ledgerSeq = Math.max(liveSeq, existingLifecycle.revisionSeq ?? 1);
               if (ledgerClosed && !candClosed) {
                 return {
                   accepted: false,
                   current: this.toGlobalEvent(existing, Date.now(), true),
-                  revisionSeq: ledgerSeq,
+                  revisionSeq: liveSeq,
+                  ledgerRevisionSeq: ledgerSeq,
                   contentChanged: false,
                 };
               }
@@ -553,7 +648,8 @@ export class GlobalEventRepository implements OnModuleInit {
                   return {
                     accepted: false,
                     current: this.toGlobalEvent(existing, Date.now(), true),
-                    revisionSeq: ledgerSeq,
+                    revisionSeq: liveSeq,
+                    ledgerRevisionSeq: ledgerSeq,
                     contentChanged: false,
                   };
                 }
@@ -563,17 +659,22 @@ export class GlobalEventRepository implements OnModuleInit {
                   return {
                     accepted: false,
                     current: this.toGlobalEvent(existing, Date.now(), true),
-                    revisionSeq: ledgerSeq,
+                    revisionSeq: liveSeq,
+                    ledgerRevisionSeq: ledgerSeq,
                     contentChanged: false,
                   };
                 }
               }
             }
             if (!shouldAcceptEventRevision(existing, canonicalEvent, true)) {
+              const liveSeq = existing.revisionSeq ?? 1;
               return {
                 accepted: false,
                 current: this.toGlobalEvent(existing, Date.now(), true),
-                revisionSeq: existing.revisionSeq ?? 1,
+                revisionSeq: liveSeq,
+                ...(existingLifecycle
+                  ? { ledgerRevisionSeq: Math.max(liveSeq, existingLifecycle.revisionSeq ?? 1) }
+                  : {}),
                 contentChanged: false,
               };
             }
@@ -647,10 +748,13 @@ export class GlobalEventRepository implements OnModuleInit {
                 const latest = await this.repo.findOne({
                   eventId: canonicalEvent.id,
                 } as Partial<GlobalEventDoc> & Record<string, unknown>);
+                const liveSeq = latest ? (latest.revisionSeq ?? 1) : (ledgerRes.ledger.revisionSeq ?? 1);
+                const ledgerSeq = Math.max(liveSeq, ledgerRes.ledger.revisionSeq ?? 1);
                 return {
                   accepted: false,
                   current: latest ? this.toGlobalEvent(latest, Date.now(), true) : undefined,
-                  revisionSeq: ledgerRes.ledger.revisionSeq ?? 1,
+                  revisionSeq: liveSeq,
+                  ledgerRevisionSeq: ledgerSeq,
                   contentChanged: false,
                 };
               }
@@ -667,6 +771,17 @@ export class GlobalEventRepository implements OnModuleInit {
               ...doc,
               revisionSeq: authoritativeSeq,
             };
+
+            if (
+              allocatedByThisCallSeq !== null &&
+              authoritativeSeq === allocatedByThisCallSeq &&
+              hasDurableLedger &&
+              !(await this.isAllocationStillLive(canonicalEvent.id, authoritativeSeq))
+            ) {
+              allocatedByThisCallSeq = null;
+              needsReallocationAfterAbandon = true;
+              continue;
+            }
 
             if (typeof this.repo.updateMany === 'function') {
               const existingIngested = existing.provenance?.ingestedAt;
@@ -747,8 +862,25 @@ export class GlobalEventRepository implements OnModuleInit {
             }
 
             if (isLifecycleRelevant) {
+              const isNewlyAllocated =
+                allocatedByThisCallSeq !== null && authoritativeSeq === allocatedByThisCallSeq;
+              let commitOutcome: 'committed' | 'abandoned_lost' = 'committed';
               try {
-                await this.markRevisionLiveCommitted(canonicalEvent.id, authoritativeSeq);
+                commitOutcome = await this.markRevisionLiveCommitted(
+                  canonicalEvent.id,
+                  authoritativeSeq,
+                  isNewlyAllocated ? { requireOutbox: true } : undefined,
+                );
+              } catch (err) {
+                this.logger.warn(`Failed to mark live commit for ${canonicalEvent.id}: ${err}`);
+              }
+              if (commitOutcome === 'abandoned_lost') {
+                allocatedByThisCallSeq = null;
+                needsReallocationAfterAbandon = true;
+                continue;
+              }
+              needsReallocationAfterAbandon = false;
+              try {
                 if (authoritativeSeq > existingSeq + 1) {
                   await this.abandonStagingRevisionsBetween(
                     canonicalEvent.id,
@@ -851,7 +983,10 @@ export class GlobalEventRepository implements OnModuleInit {
             }
             createSeq = ledgerRes.allocatedSeq;
             createContentChanged = ledgerRes.contentChanged;
-            if (allocatedByThisCallSeq === null) {
+            if (
+              allocatedByThisCallSeq === null &&
+              (!lifecycle || ledgerRes.contentChanged)
+            ) {
               allocatedByThisCallSeq = createSeq;
             }
           }
@@ -859,6 +994,16 @@ export class GlobalEventRepository implements OnModuleInit {
             ...doc,
             revisionSeq: createSeq,
           };
+          if (
+            allocatedByThisCallSeq !== null &&
+            createSeq === allocatedByThisCallSeq &&
+            hasDurableLedgerCreate &&
+            !(await this.isAllocationStillLive(canonicalEvent.id, createSeq))
+          ) {
+            allocatedByThisCallSeq = null;
+            needsReallocationAfterAbandon = true;
+            continue;
+          }
           try {
             await this.repo.create(docToCreate);
           } catch (createErr) {
@@ -872,11 +1017,24 @@ export class GlobalEventRepository implements OnModuleInit {
           }
 
           if (hasDurableLedgerCreate) {
+            const isNewlyAllocated =
+              allocatedByThisCallSeq !== null && createSeq === allocatedByThisCallSeq;
+            let commitOutcome: 'committed' | 'abandoned_lost' = 'committed';
             try {
-              await this.markRevisionLiveCommitted(canonicalEvent.id, createSeq);
+              commitOutcome = await this.markRevisionLiveCommitted(
+                canonicalEvent.id,
+                createSeq,
+                isNewlyAllocated ? { requireOutbox: true } : undefined,
+              );
             } catch (err) {
               this.logger.warn(`Failed to mark live commit for ${canonicalEvent.id}: ${err}`);
             }
+            if (commitOutcome === 'abandoned_lost') {
+              allocatedByThisCallSeq = null;
+              needsReallocationAfterAbandon = true;
+              continue;
+            }
+            needsReallocationAfterAbandon = false;
           }
 
           if (createContentChanged) {
@@ -927,7 +1085,8 @@ export class GlobalEventRepository implements OnModuleInit {
                 Record<string, unknown>)
             : null;
         if (latest) {
-          const latestSeq = Math.max(latest.revisionSeq ?? 1, latestLifecycle?.revisionSeq ?? 1);
+          const liveLatestSeq = latest.revisionSeq ?? 1;
+          const latestSeq = Math.max(liveLatestSeq, latestLifecycle?.revisionSeq ?? 1);
           const latestClosedWm =
             latestLifecycle && this.isLedgerClosed(latestLifecycle) && candClosed
               ? this.readClosedWatermarkMs(latestLifecycle)
@@ -943,22 +1102,24 @@ export class GlobalEventRepository implements OnModuleInit {
             return {
               accepted: false,
               current: this.toGlobalEvent(latest, Date.now(), true),
-              revisionSeq: latestSeq,
+              revisionSeq: liveLatestSeq,
+              ...(latestLifecycle ? { ledgerRevisionSeq: latestSeq } : {}),
               contentChanged: false,
             };
           }
           const docToCheck: Partial<GlobalEventDoc> = {
             ...doc,
-            revisionSeq: allocatedByThisCallSeq ?? latest.revisionSeq ?? 1,
+            revisionSeq: allocatedByThisCallSeq ?? liveLatestSeq,
           };
           if (
+            !needsReallocationAfterAbandon &&
             this.isDocEquivalent(latest, docToCheck) &&
-            (allocatedByThisCallSeq === null || (latest.revisionSeq ?? 1) >= allocatedByThisCallSeq)
+            (allocatedByThisCallSeq === null || liveLatestSeq >= allocatedByThisCallSeq)
           ) {
             return {
               accepted: true,
               current: this.toGlobalEvent(latest, Date.now(), true),
-              revisionSeq: latest.revisionSeq ?? 1,
+              revisionSeq: liveLatestSeq,
               contentChanged: false,
             };
           }
@@ -1092,6 +1253,7 @@ export class GlobalEventRepository implements OnModuleInit {
     }
     const snap = this.buildRevisionSnapshot(event, doc, seq, fingerprint, ingestedMs);
     const outboxKey = `${event.id}#${seq}`;
+    const payloadBytes = Buffer.byteLength(JSON.stringify(snap.event), 'utf8');
     try {
       await this.outboxRepo.create({
         outboxKey,
@@ -1100,6 +1262,7 @@ export class GlobalEventRepository implements OnModuleInit {
         fingerprint: snap.fingerprint,
         emitTs: snap.emitTs,
         event: snap.event,
+        payloadBytes,
         status,
         attemptCount: 0,
         nextAttemptAt: new Date(),
@@ -1113,8 +1276,12 @@ export class GlobalEventRepository implements OnModuleInit {
     }
   }
 
-  private async markRevisionLiveCommitted(eventId: string, revisionSeq: number): Promise<void> {
-    if (revisionSeq <= 0) return;
+  private async markRevisionLiveCommitted(
+    eventId: string,
+    revisionSeq: number,
+    options?: { requireOutbox?: boolean },
+  ): Promise<'committed' | 'abandoned_lost'> {
+    if (revisionSeq <= 0) return 'committed';
     if (this.outboxRepo && typeof this.outboxRepo.updateMany === 'function') {
       const outboxKey = `${eventId}#${revisionSeq}`;
       const modified = await this.outboxRepo.updateMany(
@@ -1126,28 +1293,54 @@ export class GlobalEventRepository implements OnModuleInit {
         const row = await this.outboxRepo.findOne({
           outboxKey,
         } as Partial<GlobalEventFoldOutboxDoc> & Record<string, unknown>);
+        const ledger =
+          this.closureRepo && typeof this.closureRepo.findOne === 'function'
+            ? await this.closureRepo.findOne({
+                eventId,
+              } as Partial<GlobalEventClosureDoc> & Record<string, unknown>)
+            : null;
         if (row && row.status === 'staging') {
           this.logger.warn(
             `Failed to promote outbox row ${outboxKey} from staging to committed; sweep will reconcile`,
           );
-        } else if (
-          row &&
-          row.status === 'abandoned' &&
-          row.fingerprint !== ABANDONED_OUTBOX_FINGERPRINT
-        ) {
-          const ledger =
-            this.closureRepo && typeof this.closureRepo.findOne === 'function'
-              ? await this.closureRepo.findOne({
-                  eventId,
-                } as Partial<GlobalEventClosureDoc> & Record<string, unknown>)
-              : null;
-          if (!ledger || (ledger.foldPublishedSeq ?? 0) < revisionSeq) {
-            await this.outboxRepo.updateMany(
-              { outboxKey, status: 'abandoned' } as Partial<GlobalEventFoldOutboxDoc> &
-                Record<string, unknown>,
-              { status: 'committed', nextAttemptAt: new Date() },
-            );
+        } else if (row && row.status === 'abandoned') {
+          if (
+            ledger &&
+            ((ledger.foldPublishedSeq ?? 0) >= revisionSeq ||
+              (ledger.lastAbandonedSeq ?? 0) >= revisionSeq)
+          ) {
+            return 'abandoned_lost';
           }
+          if (row.fingerprint === ABANDONED_OUTBOX_FINGERPRINT) {
+            return 'abandoned_lost';
+          }
+          const promoted = await this.outboxRepo.updateMany(
+            { outboxKey, status: 'abandoned' } as Partial<GlobalEventFoldOutboxDoc> &
+              Record<string, unknown>,
+            { status: 'committed', nextAttemptAt: new Date() },
+          );
+          if (promoted === 0) {
+            const freshLedger =
+              this.closureRepo && typeof this.closureRepo.findOne === 'function'
+                ? await this.closureRepo.findOne({
+                    eventId,
+                  } as Partial<GlobalEventClosureDoc> & Record<string, unknown>)
+                : ledger;
+            if (
+              freshLedger &&
+              ((freshLedger.foldPublishedSeq ?? 0) >= revisionSeq ||
+                (freshLedger.lastAbandonedSeq ?? 0) >= revisionSeq)
+            ) {
+              return 'abandoned_lost';
+            }
+          }
+        } else if (
+          !row &&
+          options?.requireOutbox &&
+          ledger &&
+          (ledger.lastAbandonedSeq ?? 0) >= revisionSeq
+        ) {
+          return 'abandoned_lost';
         }
       }
     }
@@ -1157,9 +1350,9 @@ export class GlobalEventRepository implements OnModuleInit {
         const existing = await this.closureRepo.findOne({
           eventId,
         } as Partial<GlobalEventClosureDoc> & Record<string, unknown>);
-        if (!existing) return;
+        if (!existing) return 'committed';
         const prevCommitted = existing.liveCommittedSeq ?? 0;
-        if (prevCommitted >= revisionSeq) return;
+        if (prevCommitted >= revisionSeq) return 'committed';
         if (typeof this.closureRepo.updateMany === 'function') {
           const modified = await this.closureRepo.updateMany(
             {
@@ -1168,7 +1361,7 @@ export class GlobalEventRepository implements OnModuleInit {
             } as Partial<GlobalEventClosureDoc> & Record<string, unknown>,
             { liveCommittedSeq: revisionSeq },
           );
-          if (modified > 0) return;
+          if (modified > 0) return 'committed';
           continue;
         }
         const tombId =
@@ -1177,12 +1370,13 @@ export class GlobalEventRepository implements OnModuleInit {
         if (tombId && typeof this.closureRepo.updateById === 'function') {
           await this.closureRepo.updateById(tombId, { liveCommittedSeq: revisionSeq });
         }
-        return;
+        return 'committed';
       }
       this.logger.warn(
         `Exhausted CAS retries updating liveCommittedSeq for ${eventId}#${revisionSeq}; outbox staging reconciliation will recover`,
       );
     }
+    return 'committed';
   }
 
   private async abandonStagingRevisionsBetween(
@@ -1219,6 +1413,7 @@ export class GlobalEventRepository implements OnModuleInit {
               fingerprint: ABANDONED_OUTBOX_FINGERPRINT,
               emitTs: Date.now(),
               event: {},
+              payloadBytes: 2,
               status: 'abandoned',
               attemptCount: 0,
               nextAttemptAt: new Date(),
@@ -1493,8 +1688,7 @@ export class GlobalEventRepository implements OnModuleInit {
         ? existing.contentFingerprint === nextFp
         : false;
       const lifecycleClosedTransition = !existingClosed && isClosed;
-      let tipWasAbandoned =
-        (existing.lastAbandonedSeq ?? 0) >= prevSeq && (existing.liveCommittedSeq ?? 0) < prevSeq;
+      let tipWasAbandoned = (existing.lastAbandonedSeq ?? 0) >= prevSeq;
       if (
         !tipWasAbandoned &&
         fpMatchesTip &&
@@ -1748,6 +1942,153 @@ export class GlobalEventRepository implements OnModuleInit {
     return [];
   }
 
+  async getPendingFoldOutboxIndex(
+    eventId: string,
+    afterSeq: number,
+    options?: { upToSeq?: number; limit?: number },
+  ): Promise<
+    Array<{
+      outboxKey: string;
+      eventId: string;
+      seq: number;
+      status: GlobalEventFoldOutboxDoc['status'];
+      payloadBytes?: number;
+      createdAt?: Date;
+    }>
+  > {
+    this.ensureInitialized();
+    if (this.outboxRepo && typeof this.outboxRepo.find === 'function') {
+      const seqCond: Record<string, number> = { $gt: afterSeq };
+      if (typeof options?.upToSeq === 'number' && Number.isFinite(options.upToSeq)) {
+        seqCond['$lte'] = options.upToSeq;
+      }
+      const safeLimit = Math.max(1, Math.min(MAX_UNPUBLISHED_SNAPSHOTS + 5, options?.limit ?? 25));
+      return this.outboxRepo.find(
+        { eventId, seq: seqCond } as unknown as Partial<GlobalEventFoldOutboxDoc> &
+          Record<string, unknown>,
+        {
+          sort: { seq: 1 },
+          limit: safeLimit,
+          projection: {
+            outboxKey: 1,
+            eventId: 1,
+            seq: 1,
+            status: 1,
+            payloadBytes: 1,
+            createdAt: 1,
+          },
+        },
+      );
+    }
+    return [];
+  }
+
+  async getFoldOutboxRowsByKeys(outboxKeys: string[]): Promise<GlobalEventFoldOutboxDoc[]> {
+    this.ensureInitialized();
+    if (
+      outboxKeys.length === 0 ||
+      !this.outboxRepo ||
+      typeof this.outboxRepo.find !== 'function'
+    ) {
+      return [];
+    }
+    return this.outboxRepo.find(
+      { outboxKey: { $in: outboxKeys } } as unknown as Partial<GlobalEventFoldOutboxDoc> &
+        Record<string, unknown>,
+      { sort: { seq: 1 }, limit: outboxKeys.length },
+    );
+  }
+
+  async repairOrDeferMissingLedgerOutbox(
+    eventId: string,
+    nowMs = Date.now(),
+  ): Promise<'bootstrapped' | 'cleaned' | 'deferred' | 'noop'> {
+    this.ensureInitialized();
+    if (!this.outboxRepo || typeof this.outboxRepo.find !== 'function') {
+      return 'noop';
+    }
+    if (this.closureRepo && typeof this.closureRepo.findOne === 'function') {
+      const existingLedger = await this.closureRepo.findOne({
+        eventId,
+      } as Partial<GlobalEventClosureDoc> & Record<string, unknown>);
+      if (existingLedger) {
+        return 'bootstrapped';
+      }
+    }
+    const live = await this.repo.findOne({ eventId } as Partial<GlobalEventDoc> &
+      Record<string, unknown>);
+    const oldestRows = await this.outboxRepo.find(
+      { eventId } as Partial<GlobalEventFoldOutboxDoc> & Record<string, unknown>,
+      { sort: { seq: 1 }, limit: 1, projection: { seq: 1, createdAt: 1, emitTs: 1, outboxKey: 1 } },
+    );
+    const oldest = oldestRows[0];
+    if (live && this.closureRepo && typeof this.closureRepo.create === 'function') {
+      const liveSeq = Math.max(1, live.revisionSeq ?? 1);
+      const minOutboxSeq = oldest?.seq ?? liveSeq;
+      const initialFoldPublishedSeq = Math.max(0, Math.min(liveSeq, minOutboxSeq) - 1);
+      const liveState = readEventLifecycleState({
+        timestamp: live.timestamp,
+        ongoing: live.ongoing,
+        endTimestamp: live.endTimestamp,
+        metadata: live.metadata,
+      });
+      const liveIngestedMs =
+        this.toComparableMs(live.provenance?.ingestedAt) ??
+        this.toComparableMs(live.createdAt) ??
+        this.toComparableMs(live.timestamp);
+      const liveIngestedDate = liveIngestedMs !== null ? new Date(liveIngestedMs) : null;
+      const now = new Date(nowMs);
+      try {
+        await this.closureRepo.create({
+          eventId,
+          closed: liveState.isClosed,
+          endTimestamp: liveState.isClosed ? (live.endTimestamp ?? null) : null,
+          ingestedAt: liveIngestedDate,
+          closedIngestedAt: liveState.isClosed ? liveIngestedDate : null,
+          closedAt: liveState.isClosed ? now : null,
+          revisionSeq: liveSeq,
+          foldPublishedSeq: initialFoldPublishedSeq,
+          lastAbandonedSeq: 0,
+          liveCommittedSeq: liveSeq,
+          hasPendingFoldSnapshots: Boolean(oldest),
+          outboxCompactedThroughSeq: 0,
+          drainLeaseOwner: null,
+          drainLeaseExpiresAt: 0,
+          drainLeaseEpoch: 0,
+          contentPersistedAt: now,
+          contentFingerprint: this.computeSubstantiveFingerprint(live),
+          source: live.source,
+        });
+      } catch (err) {
+        const errCode = (err as { code?: unknown } | null)?.code;
+        const isDuplicate = errCode === 11000 || /E11000|duplicate key/i.test(String(err));
+        if (!isDuplicate) {
+          throw err;
+        }
+      }
+      if (typeof this.closureRepo.findOne === 'function') {
+        const persisted = await this.closureRepo.findOne({
+          eventId,
+        } as Partial<GlobalEventClosureDoc> & Record<string, unknown>);
+        if (persisted) {
+          return 'bootstrapped';
+        }
+      }
+    }
+    if (!oldest) {
+      return 'cleaned';
+    }
+    const oldestMs = this.toComparableMs(oldest.createdAt) ?? oldest.emitTs ?? nowMs;
+    if (!live && nowMs - oldestMs > 60_000 && typeof this.outboxRepo.deleteMany === 'function') {
+      await this.outboxRepo.deleteMany({
+        eventId,
+      } as Partial<GlobalEventFoldOutboxDoc> & Record<string, unknown>);
+      return 'cleaned';
+    }
+    await this.deferFoldOutboxRetry(eventId, undefined, 5_000);
+    return 'deferred';
+  }
+
   async reconcileOutboxGap(
     eventId: string,
     missingSeq: number,
@@ -1802,6 +2143,7 @@ export class GlobalEventRepository implements OnModuleInit {
           fingerprint: ABANDONED_OUTBOX_FINGERPRINT,
           emitTs: nowMs,
           event: {},
+          payloadBytes: 2,
           status: 'abandoned',
           attemptCount: 0,
           nextAttemptAt: new Date(nowMs),
@@ -1845,15 +2187,61 @@ export class GlobalEventRepository implements OnModuleInit {
         const fresh = await this.outboxRepo.findOne({
           outboxKey: row.outboxKey,
         } as Partial<GlobalEventFoldOutboxDoc> & Record<string, unknown>);
-        if (fresh?.status === 'committed') return 'committed';
+        if (fresh?.status === 'committed') {
+          row.fingerprint = fresh.fingerprint;
+          row.emitTs = fresh.emitTs;
+          row.event = fresh.event;
+          row.payloadBytes = fresh.payloadBytes;
+          row.status = 'committed';
+          return 'committed';
+        }
         if (fresh?.status === 'abandoned') return 'abandoned';
       }
       return 'in_flight';
     };
     if (live) {
       const liveSeq = live.revisionSeq ?? 1;
-      if (liveSeq === row.seq && this.computeSubstantiveFingerprint(live) === row.fingerprint) {
-        return (await markStatus('committed')) ? 'committed' : resolveLostCas();
+      if (liveSeq === row.seq) {
+        const liveFp = this.computeSubstantiveFingerprint(live);
+        if (liveFp === row.fingerprint) {
+          return (await markStatus('committed')) ? 'committed' : resolveLostCas();
+        }
+        const liveEv = this.toGlobalEvent(live, nowMs, true);
+        const ingestedMs =
+          this.toComparableMs(live.provenance?.ingestedAt) ??
+          this.toComparableMs(live.createdAt) ??
+          this.toComparableMs(live.timestamp);
+        const snap = this.buildRevisionSnapshot(liveEv, live, row.seq, liveFp, ingestedMs);
+        const payloadBytes = Buffer.byteLength(JSON.stringify(snap.event), 'utf8');
+        if (!this.outboxRepo || typeof this.outboxRepo.updateMany !== 'function') {
+          row.fingerprint = snap.fingerprint;
+          row.emitTs = snap.emitTs;
+          row.event = snap.event;
+          row.payloadBytes = payloadBytes;
+          row.status = 'committed';
+          return 'committed';
+        }
+        const modified = await this.outboxRepo.updateMany(
+          { outboxKey: row.outboxKey, status: 'staging' } as Partial<GlobalEventFoldOutboxDoc> &
+            Record<string, unknown>,
+          {
+            fingerprint: snap.fingerprint,
+            emitTs: snap.emitTs,
+            event: snap.event,
+            payloadBytes,
+            status: 'committed',
+            nextAttemptAt: new Date(nowMs),
+          },
+        );
+        if (modified > 0) {
+          row.fingerprint = snap.fingerprint;
+          row.emitTs = snap.emitTs;
+          row.event = snap.event;
+          row.payloadBytes = payloadBytes;
+          row.status = 'committed';
+          return 'committed';
+        }
+        return resolveLostCas();
       }
       if (liveSeq > row.seq) {
         return (await markStatus('abandoned')) ? 'abandoned' : resolveLostCas();
@@ -2294,7 +2682,23 @@ export class GlobalEventRepository implements OnModuleInit {
               },
             )
           : [];
-      const mergedDocs = ongoingDocs.length > 0 ? [...docs, ...ongoingDocs] : docs;
+      const recentlyClosedDocs =
+        sinceDate && ongoingReserve > 0
+          ? await this.repo.find(
+              {
+                ...baseFilter,
+                endTimestamp: { $gte: sinceDate },
+              } as unknown as Partial<GlobalEventDoc> & Record<string, unknown>,
+              {
+                limit: ongoingReserve,
+                sort: { endTimestamp: -1 },
+              },
+            )
+          : [];
+      const mergedDocs =
+        ongoingDocs.length > 0 || recentlyClosedDocs.length > 0
+          ? [...docs, ...ongoingDocs, ...recentlyClosedDocs]
+          : docs;
 
       const dedupedDocs = this.dedupeDocs(mergedDocs);
       const boundedDocs = selectBoundedEventsWithOngoingReserve(
@@ -2304,7 +2708,13 @@ export class GlobalEventRepository implements OnModuleInit {
           d.ongoing === true &&
           d.ongoingUntil instanceof Date &&
           d.ongoingUntil.getTime() > nowMs,
-        (d) => d.timestamp.getTime(),
+        (d) =>
+          sinceDate
+            ? Math.max(
+                d.timestamp.getTime(),
+                d.endTimestamp instanceof Date ? d.endTimestamp.getTime() : 0,
+              )
+            : d.timestamp.getTime(),
       );
       return boundedDocs.map((d) => this.toGlobalEvent(d, nowMs));
     } catch (error: unknown) {
