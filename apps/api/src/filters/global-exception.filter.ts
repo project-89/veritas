@@ -51,14 +51,25 @@ export class GlobalExceptionFilter implements ExceptionFilter {
       safeStack,
     );
 
+    const safeObj =
+      safeMessage && typeof safeMessage === 'object' && !Array.isArray(safeMessage)
+        ? (safeMessage as Record<string, unknown>)
+        : null;
+    const failedEventIds = Array.isArray(safeObj?.['failedEventIds'])
+      ? safeObj['failedEventIds'].filter((id): id is string => typeof id === 'string')
+      : undefined;
+    const permanentFailedEventIds = Array.isArray(safeObj?.['permanentFailedEventIds'])
+      ? safeObj['permanentFailedEventIds'].filter((id): id is string => typeof id === 'string')
+      : undefined;
+
     response.status(status).json({
       statusCode: status,
       timestamp: new Date().toISOString(),
       path: safeUrl,
       message:
-        typeof safeMessage === 'string'
-          ? safeMessage
-          : ((safeMessage as Record<string, unknown>).message ?? safeMessage),
+        typeof safeMessage === 'string' ? safeMessage : (safeObj?.['message'] ?? safeMessage),
+      ...(failedEventIds !== undefined ? { failedEventIds } : {}),
+      ...(permanentFailedEventIds !== undefined ? { permanentFailedEventIds } : {}),
     });
   }
 }

@@ -22,6 +22,7 @@ import {
   readEventLifecycleState,
   readRevisionIngestedAtMs,
   readSidecarCollectorNodeId,
+  readSidecarCollectorOrderMs,
   shouldAcceptEventRevision,
   validateTelemetryProvenance,
   type TelemetryProvenance,
@@ -2803,6 +2804,10 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
               }
             }
             const prevIngestedMs = this.readEventIngestedAtMs(prevSeen.event);
+            const collectorWatermarkAdvanced = this.hasNewerCollectorOrder(
+              prevSeen.event,
+              normalizedEvent,
+            );
             const isSidecarDurableCheck =
               this.eventRepo !== undefined &&
               typeof this.eventRepo.getLifecycleState === 'function' &&
@@ -2811,14 +2816,16 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
               this.eventRepo !== undefined &&
               (typeof this.eventRepo.getLifecycleState === 'function' ||
                 typeof this.eventRepo.getEventById === 'function');
-            const shouldRefreshRepo = isSidecarDurableCheck
-              ? Number.isFinite(candIngestedMs) &&
-                (!Number.isFinite(prevIngestedMs) || candIngestedMs >= prevIngestedMs)
-              : Number.isFinite(candIngestedMs) &&
-                (!Number.isFinite(prevIngestedMs) || candIngestedMs > prevIngestedMs) &&
-                (isDurableRepo ||
-                  readEventLifecycleState(normalizedEvent).isOngoing ||
-                  typeof normalizedEvent.metadata?.['collectorIngestedAt'] === 'string');
+            const shouldRefreshRepo =
+              collectorWatermarkAdvanced ||
+              (isSidecarDurableCheck
+                ? Number.isFinite(candIngestedMs) &&
+                  (!Number.isFinite(prevIngestedMs) || candIngestedMs >= prevIngestedMs)
+                : Number.isFinite(candIngestedMs) &&
+                  (!Number.isFinite(prevIngestedMs) || candIngestedMs > prevIngestedMs) &&
+                  (isDurableRepo ||
+                    readEventLifecycleState(normalizedEvent).isOngoing ||
+                    typeof normalizedEvent.metadata?.['collectorIngestedAt'] === 'string'));
             if (shouldRefreshRepo) {
               // Persist newer ingestion watermarks for ALL revision-aware events BEFORE advancing
               // in-memory state or emitting 6h heartbeats so failures remain retryable.
@@ -3141,13 +3148,15 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
               let refreshedSeq = durableSeq;
               let remoteContentChanged = false;
               let acceptedEvent = normalizedEvent;
-              // Persist newer ingestion watermarks for ALL revision-aware events (including closed ones).
-              if (
-                this.eventRepo &&
-                !this.destroyed &&
+              const coldCollectorAdvanced = this.hasNewerCollectorOrder(
+                existingInDb,
+                normalizedEvent,
+              );
+              const coldServerAdvanced =
                 Number.isFinite(candIngestedMs) &&
-                (!Number.isFinite(existingIngested) || candIngestedMs > existingIngested)
-              ) {
+                (!Number.isFinite(existingIngested) || candIngestedMs > existingIngested);
+              // Persist newer collector or ingestion watermarks for ALL revision-aware events (including closed ones).
+              if (this.eventRepo && !this.destroyed && (coldCollectorAdvanced || coldServerAdvanced)) {
                 try {
                   const res = this.parseUpsertResult(
                     await this.eventRepo.upsertEvent(normalizedEvent),
@@ -3686,6 +3695,17 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
       metadata: signal.metadata,
       expiresAt: new Date(Date.now() + DEFAULT_EVENT_TTL_MS).toISOString(),
     };
+  }
+
+  private hasNewerCollectorOrder(prev: GlobalEvent, candidate: GlobalEvent): boolean {
+    const candNode = readSidecarCollectorNodeId(candidate);
+    if (!candNode) return false;
+    const prevNode = readSidecarCollectorNodeId(prev);
+    if (prevNode !== candNode) return false;
+    const candColMs = readSidecarCollectorOrderMs(candidate);
+    if (!Number.isFinite(candColMs)) return false;
+    const prevColMs = readSidecarCollectorOrderMs(prev);
+    return !Number.isFinite(prevColMs) || candColMs > prevColMs;
   }
 
   private gdeltSeverity(absTone: number): EventSeverity {

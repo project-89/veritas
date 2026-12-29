@@ -646,39 +646,33 @@ const RECENT_CANDIDATE_AGGREGATE_PROJECT: Record<string, unknown> = {
                 {
                   $regexMatch: {
                     input: {
-                      $cond: [
-                        { $eq: [{ $type: '$title' }, 'string'] },
-                        { $substrCP: ['$title', 0, 512] },
-                        '',
+                      $concat: [
+                        {
+                          $cond: [
+                            { $eq: [{ $type: '$title' }, 'string'] },
+                            { $substrCP: ['$title', 0, 512] },
+                            '',
+                          ],
+                        },
+                        ' ',
+                        {
+                          $cond: [
+                            { $eq: [{ $type: '$description' }, 'string'] },
+                            { $substrCP: ['$description', 0, 512] },
+                            '',
+                          ],
+                        },
+                        ' ',
+                        {
+                          $cond: [
+                            { $eq: [{ $type: '$location.label' }, 'string'] },
+                            { $substrCP: ['$location.label', 0, 512] },
+                            '',
+                          ],
+                        },
                       ],
                     },
-                    regex: 'earthquake|seismic',
-                    options: 'i',
-                  },
-                },
-                {
-                  $regexMatch: {
-                    input: {
-                      $cond: [
-                        { $eq: [{ $type: '$description' }, 'string'] },
-                        { $substrCP: ['$description', 0, 512] },
-                        '',
-                      ],
-                    },
-                    regex: 'earthquake|seismic',
-                    options: 'i',
-                  },
-                },
-                {
-                  $regexMatch: {
-                    input: {
-                      $cond: [
-                        { $eq: [{ $type: '$location.label' }, 'string'] },
-                        { $substrCP: ['$location.label', 0, 512] },
-                        '',
-                      ],
-                    },
-                    regex: 'earthquake|seismic',
+                    regex: 'earthquake|[^a-z0-9,-]seismic[^a-z0-9,-]',
                     options: 'i',
                   },
                 },
@@ -1174,34 +1168,72 @@ export class GlobalEventRepository implements OnModuleInit {
     }
   }
 
-  private async isAllocationStillLive(eventId: string, seq: number): Promise<boolean> {
+  private async abandonStagingOutboxRowIfUncommitted(eventId: string, seq: number): Promise<void> {
+    if (!this.outboxRepo || typeof this.outboxRepo.updateMany !== 'function' || seq <= 0) {
+      return;
+    }
+    try {
+      await this.outboxRepo.updateMany(
+        { outboxKey: `${eventId}#${seq}`, status: 'staging' } as Partial<GlobalEventFoldOutboxDoc> &
+          Record<string, unknown>,
+        {
+          status: 'abandoned',
+          event: {},
+          payloadBytes: 2,
+          fingerprint: ABANDONED_OUTBOX_FINGERPRINT,
+          nextAttemptAt: new Date(),
+        },
+      );
+    } catch (err) {
+      this.logger.warn(`Failed to abandon superseded staging row ${eventId}#${seq}: ${err}`);
+    }
+  }
+
+  private async isAllocationStillLive(
+    eventId: string,
+    seq: number,
+    check?: { closed?: boolean; contentFingerprint?: string },
+  ): Promise<'live' | 'abandoned' | 'superseded'> {
     if (!this.closureRepo || typeof this.closureRepo.findOne !== 'function') {
-      return true;
+      return 'live';
     }
     const ledger = await this.closureRepo.findOne({
       eventId,
     } as Partial<GlobalEventClosureDoc> & Record<string, unknown>);
     if (!ledger) {
-      return true;
+      return 'live';
+    }
+    if (
+      (ledger.revisionSeq ?? 0) > seq ||
+      (ledger.liveCommittedSeq ?? 0) > seq ||
+      (check?.closed === false && this.isLedgerClosed(ledger)) ||
+      Boolean(
+        check?.contentFingerprint &&
+          ledger.contentFingerprint &&
+          ledger.contentFingerprint !== check.contentFingerprint &&
+          (ledger.revisionSeq ?? 0) >= seq,
+      )
+    ) {
+      return 'superseded';
     }
     if (
       (ledger.lastAbandonedSeq ?? 0) >= seq ||
       (ledger.outboxCompactedThroughSeq ?? 0) >= seq
     ) {
-      return false;
+      return 'abandoned';
     }
     if ((ledger.foldPublishedSeq ?? 0) >= seq) {
-      return true;
+      return 'live';
     }
     if (this.outboxRepo && typeof this.outboxRepo.findOne === 'function') {
       const row = await this.outboxRepo.findOne({
         outboxKey: `${eventId}#${seq}`,
       } as Partial<GlobalEventFoldOutboxDoc> & Record<string, unknown>);
       if (!row || row.status === 'abandoned') {
-        return false;
+        return 'abandoned';
       }
     }
-    return true;
+    return 'live';
   }
 
   /**
@@ -1498,12 +1530,24 @@ export class GlobalEventRepository implements OnModuleInit {
             if (
               allocatedByThisCallSeq !== null &&
               authoritativeSeq === allocatedByThisCallSeq &&
-              hasDurableLedger &&
-              !(await this.isAllocationStillLive(canonicalEvent.id, authoritativeSeq))
+              hasDurableLedger
             ) {
-              allocatedByThisCallSeq = null;
-              needsReallocationAfterAbandon = true;
-              continue;
+              const allocStatus = await this.isAllocationStillLive(
+                canonicalEvent.id,
+                authoritativeSeq,
+                { closed: candClosed, contentFingerprint: docFp },
+              );
+              if (allocStatus !== 'live') {
+                if (allocStatus === 'superseded') {
+                  await this.abandonStagingOutboxRowIfUncommitted(
+                    canonicalEvent.id,
+                    authoritativeSeq,
+                  );
+                }
+                allocatedByThisCallSeq = null;
+                needsReallocationAfterAbandon = true;
+                continue;
+              }
             }
 
             if (typeof this.repo.updateMany === 'function') {
@@ -1565,7 +1609,13 @@ export class GlobalEventRepository implements OnModuleInit {
                     const commitOutcome = await this.markRevisionLiveCommitted(
                       canonicalEvent.id,
                       matchedSeq,
-                      isAllocatedMatch ? { requireOutbox: true } : undefined,
+                      isAllocatedMatch
+                        ? {
+                            requireOutbox: true,
+                            expectUnclosed: !candClosed,
+                            expectedFingerprint: docFp,
+                          }
+                        : undefined,
                     );
                     if (commitOutcome === 'committed' && matchedSeq > existingSeq + 1) {
                       try {
@@ -1584,7 +1634,7 @@ export class GlobalEventRepository implements OnModuleInit {
                         );
                       }
                     }
-                    if (commitOutcome === 'abandoned_lost') {
+                    if (commitOutcome === 'abandoned_lost' || commitOutcome === 'superseded_lost') {
                       allocatedByThisCallSeq = null;
                       needsReallocationAfterAbandon = true;
                       continue;
@@ -1609,9 +1659,15 @@ export class GlobalEventRepository implements OnModuleInit {
               const commitOutcome = await this.markRevisionLiveCommitted(
                 canonicalEvent.id,
                 authoritativeSeq,
-                isNewlyAllocated ? { requireOutbox: true } : undefined,
+                isNewlyAllocated
+                  ? {
+                      requireOutbox: true,
+                      expectUnclosed: !candClosed,
+                      expectedFingerprint: docFp,
+                    }
+                  : undefined,
               );
-              if (commitOutcome === 'abandoned_lost') {
+              if (commitOutcome === 'abandoned_lost' || commitOutcome === 'superseded_lost') {
                 allocatedByThisCallSeq = null;
                 needsReallocationAfterAbandon = true;
                 continue;
@@ -1733,15 +1789,24 @@ export class GlobalEventRepository implements OnModuleInit {
           if (
             allocatedByThisCallSeq !== null &&
             createSeq === allocatedByThisCallSeq &&
-            hasDurableLedgerCreate &&
-            !(await this.isAllocationStillLive(canonicalEvent.id, createSeq))
+            hasDurableLedgerCreate
           ) {
-            allocatedByThisCallSeq = null;
-            needsReallocationAfterAbandon = true;
-            continue;
+            const allocStatus = await this.isAllocationStillLive(canonicalEvent.id, createSeq, {
+              closed: candClosed,
+              contentFingerprint: docFp,
+            });
+            if (allocStatus !== 'live') {
+              if (allocStatus === 'superseded') {
+                await this.abandonStagingOutboxRowIfUncommitted(canonicalEvent.id, createSeq);
+              }
+              allocatedByThisCallSeq = null;
+              needsReallocationAfterAbandon = true;
+              continue;
+            }
           }
+          let createdDoc: GlobalEventDoc;
           try {
-            await this.repo.create(docToCreate);
+            createdDoc = await this.repo.create(docToCreate);
           } catch (createErr) {
             const errCode = (createErr as { code?: unknown } | null)?.code;
             const isDuplicate =
@@ -1758,12 +1823,64 @@ export class GlobalEventRepository implements OnModuleInit {
             const commitOutcome = await this.markRevisionLiveCommitted(
               canonicalEvent.id,
               createSeq,
-              isNewlyAllocated ? { requireOutbox: true } : undefined,
+              isNewlyAllocated
+                ? {
+                    requireOutbox: true,
+                    expectUnclosed: !candClosed,
+                    expectedFingerprint: docFp,
+                  }
+                : undefined,
             );
-            if (commitOutcome === 'abandoned_lost') {
+            if (commitOutcome === 'abandoned_lost' || commitOutcome === 'superseded_lost') {
+              const createdId =
+                (createdDoc as unknown as { _id?: unknown; id?: unknown } | null)?._id ??
+                (createdDoc as unknown as { id?: unknown } | null)?.id;
+              if (typeof this.repo.deleteMany === 'function') {
+                await this.repo.deleteMany({
+                  ...(createdId !== undefined ? { _id: createdId } : {}),
+                  eventId: canonicalEvent.id,
+                  revisionSeq: createSeq,
+                } as Partial<GlobalEventDoc> & Record<string, unknown>);
+              } else if (
+                createdId !== undefined &&
+                typeof this.repo.deleteById === 'function' &&
+                typeof this.repo.findOne === 'function'
+              ) {
+                const liveNow = await this.repo.findOne({
+                  eventId: canonicalEvent.id,
+                } as Partial<GlobalEventDoc> & Record<string, unknown>);
+                if (
+                  liveNow &&
+                  String(liveNow._id ?? '') === String(createdId) &&
+                  (liveNow.revisionSeq ?? 1) === createSeq
+                ) {
+                  await this.repo.deleteById(String(createdId));
+                }
+              }
               allocatedByThisCallSeq = null;
               needsReallocationAfterAbandon = true;
               continue;
+            }
+            if (commitOutcome === 'committed' && createSeq > 1) {
+              try {
+                await this.abandonStagingRevisionsBetween(
+                  canonicalEvent.id,
+                  Math.max(
+                    lifecycle?.liveCommittedSeq ?? 0,
+                    lifecycle?.foldPublishedSeq ?? 0,
+                    lifecycle?.outboxCompactedThroughSeq ?? 0,
+                  ),
+                  createSeq,
+                  Math.max(
+                    lifecycle?.foldPublishedSeq ?? 0,
+                    lifecycle?.outboxCompactedThroughSeq ?? 0,
+                  ),
+                );
+              } catch (err) {
+                this.logger.warn(
+                  `Failed to abandon skipped staging rows on create for ${canonicalEvent.id}: ${err}`,
+                );
+              }
             }
             needsReallocationAfterAbandon = false;
           }
@@ -1999,72 +2116,121 @@ export class GlobalEventRepository implements OnModuleInit {
   private async markRevisionLiveCommitted(
     eventId: string,
     revisionSeq: number,
-    options?: { requireOutbox?: boolean },
-  ): Promise<'committed' | 'abandoned_lost'> {
+    options?: {
+      requireOutbox?: boolean;
+      expectUnclosed?: boolean;
+      expectedFingerprint?: string;
+    },
+  ): Promise<'committed' | 'abandoned_lost' | 'superseded_lost'> {
     if (revisionSeq <= 0) return 'committed';
     let outboxConfirmed = false;
     if (this.outboxRepo && typeof this.outboxRepo.updateMany === 'function') {
       const outboxKey = `${eventId}#${revisionSeq}`;
-      const modified = await this.outboxRepo.updateMany(
-        { outboxKey, status: 'staging' } as Partial<GlobalEventFoldOutboxDoc> &
-          Record<string, unknown>,
-        { status: 'committed', nextAttemptAt: new Date() },
-      );
-      if (modified > 0) {
-        outboxConfirmed = true;
-      } else if (typeof this.outboxRepo.findOne === 'function') {
-        let row = await this.outboxRepo.findOne({
+      if (options?.requireOutbox && typeof this.outboxRepo.findOne === 'function') {
+        const preRow = await this.outboxRepo.findOne({
           outboxKey,
         } as Partial<GlobalEventFoldOutboxDoc> & Record<string, unknown>);
-        const ledger =
+        const preLedger =
           this.closureRepo && typeof this.closureRepo.findOne === 'function'
             ? await this.closureRepo.findOne({
                 eventId,
               } as Partial<GlobalEventClosureDoc> & Record<string, unknown>)
             : null;
-        if (row && row.status === 'committed') {
+        if (preRow && preRow.status === 'committed') {
           outboxConfirmed = true;
-        } else if (row && row.status === 'abandoned') {
-          // Abandonment is irreversible for a given allocation so delayed writers always
-          // allocate a fresh revision instead of racing recovery's markFoldPublished cleanup.
+        } else if (preRow && preRow.status === 'abandoned') {
           return 'abandoned_lost';
-        } else if (row && row.status === 'staging') {
-          const retried = await this.outboxRepo.updateMany(
-            { outboxKey, status: 'staging' } as Partial<GlobalEventFoldOutboxDoc> &
-              Record<string, unknown>,
-            { status: 'committed', nextAttemptAt: new Date() },
-          );
-          if (retried > 0) {
-            outboxConfirmed = true;
-          } else {
-            row = await this.outboxRepo.findOne({
-              outboxKey,
-            } as Partial<GlobalEventFoldOutboxDoc> & Record<string, unknown>);
-            if (row && row.status === 'committed') {
-              outboxConfirmed = true;
-            } else if (row && row.status === 'abandoned') {
-              return 'abandoned_lost';
+        } else {
+          const ledgerSuperseded =
+            preLedger !== null &&
+            ((preLedger.revisionSeq ?? 0) > revisionSeq ||
+              (preLedger.liveCommittedSeq ?? 0) > revisionSeq ||
+              (options.expectUnclosed === true && this.isLedgerClosed(preLedger)) ||
+              Boolean(
+                options.expectedFingerprint &&
+                  preLedger.contentFingerprint &&
+                  preLedger.contentFingerprint !== options.expectedFingerprint &&
+                  (preLedger.revisionSeq ?? 0) >= revisionSeq,
+              ));
+          if (ledgerSuperseded) {
+            if (!preRow && preLedger && (preLedger.foldPublishedSeq ?? 0) >= revisionSeq) {
+              const liveDoc = await this.repo.findOne({
+                eventId,
+              } as Partial<GlobalEventDoc> & Record<string, unknown>);
+              if (liveDoc && (liveDoc.revisionSeq ?? 1) > revisionSeq) {
+                outboxConfirmed = true;
+              } else {
+                return 'superseded_lost';
+              }
             } else {
-              throw new Error(
-                `Failed to promote outbox row ${outboxKey} from staging to committed`,
-              );
+              await this.abandonStagingOutboxRowIfUncommitted(eventId, revisionSeq);
+              return 'superseded_lost';
             }
           }
-        } else if (!row) {
-          if (ledger && (ledger.lastAbandonedSeq ?? 0) >= revisionSeq) {
-            return 'abandoned_lost';
-          }
-          if (
-            ledger &&
-            ((ledger.foldPublishedSeq ?? 0) >= revisionSeq ||
-              (ledger.outboxCompactedThroughSeq ?? 0) >= revisionSeq)
-          ) {
+        }
+      }
+      if (!outboxConfirmed) {
+        const modified = await this.outboxRepo.updateMany(
+          { outboxKey, status: 'staging' } as Partial<GlobalEventFoldOutboxDoc> &
+            Record<string, unknown>,
+          { status: 'committed', nextAttemptAt: new Date() },
+        );
+        if (modified > 0) {
+          outboxConfirmed = true;
+        } else if (typeof this.outboxRepo.findOne === 'function') {
+          let row = await this.outboxRepo.findOne({
+            outboxKey,
+          } as Partial<GlobalEventFoldOutboxDoc> & Record<string, unknown>);
+          const ledger =
+            this.closureRepo && typeof this.closureRepo.findOne === 'function'
+              ? await this.closureRepo.findOne({
+                  eventId,
+                } as Partial<GlobalEventClosureDoc> & Record<string, unknown>)
+              : null;
+          if (row && row.status === 'committed') {
             outboxConfirmed = true;
-          } else if (options?.requireOutbox) {
-            if (ledger) {
+          } else if (row && row.status === 'abandoned') {
+            // Abandonment is irreversible for a given allocation so delayed writers always
+            // allocate a fresh revision instead of racing recovery's markFoldPublished cleanup.
+            return 'abandoned_lost';
+          } else if (row && row.status === 'staging') {
+            const retried = await this.outboxRepo.updateMany(
+              { outboxKey, status: 'staging' } as Partial<GlobalEventFoldOutboxDoc> &
+                Record<string, unknown>,
+              { status: 'committed', nextAttemptAt: new Date() },
+            );
+            if (retried > 0) {
+              outboxConfirmed = true;
+            } else {
+              row = await this.outboxRepo.findOne({
+                outboxKey,
+              } as Partial<GlobalEventFoldOutboxDoc> & Record<string, unknown>);
+              if (row && row.status === 'committed') {
+                outboxConfirmed = true;
+              } else if (row && row.status === 'abandoned') {
+                return 'abandoned_lost';
+              } else {
+                throw new Error(
+                  `Failed to promote outbox row ${outboxKey} from staging to committed`,
+                );
+              }
+            }
+          } else if (!row) {
+            if (ledger && (ledger.lastAbandonedSeq ?? 0) >= revisionSeq) {
               return 'abandoned_lost';
             }
-            throw new Error(`Cannot verify durable outbox commitment for ${outboxKey}`);
+            if (
+              ledger &&
+              ((ledger.foldPublishedSeq ?? 0) >= revisionSeq ||
+                (ledger.outboxCompactedThroughSeq ?? 0) >= revisionSeq)
+            ) {
+              outboxConfirmed = true;
+            } else if (options?.requireOutbox) {
+              if (ledger) {
+                return 'abandoned_lost';
+              }
+              throw new Error(`Cannot verify durable outbox commitment for ${outboxKey}`);
+            }
           }
         }
       }
@@ -2489,19 +2655,27 @@ export class GlobalEventRepository implements OnModuleInit {
       let nextClosedAt: Date | null;
       const nextFp = state.contentFingerprint;
 
+      const maxDate = (a: Date | null | undefined, b: Date | null | undefined): Date | null => {
+        const aMs = this.toComparableMs(a);
+        const bMs = this.toComparableMs(b);
+        if (aMs !== null && bMs !== null) {
+          return bMs >= aMs ? (b ?? null) : (a ?? null);
+        }
+        return b ?? a ?? null;
+      };
       if (!existingClosed && state.closed) {
         nextClosedIngested = ingestedDate;
         nextIngested = existing.ingestedAt ?? ingestedDate;
         nextEnd = doc.endTimestamp ?? existing.endTimestamp ?? null;
         nextClosedAt = existing.closedAt ?? new Date();
       } else if (existingClosed && state.closed) {
-        nextClosedIngested = ingestedDate ?? existing.closedIngestedAt ?? null;
-        nextIngested = ingestedDate ?? existing.ingestedAt ?? null;
+        nextClosedIngested = maxDate(existing.closedIngestedAt, ingestedDate);
+        nextIngested = maxDate(existing.ingestedAt, ingestedDate);
         nextEnd = doc.endTimestamp ?? existing.endTimestamp ?? null;
         nextClosedAt = existing.closedAt ?? new Date();
       } else {
         nextClosedIngested = null;
-        nextIngested = ingestedDate ?? existing.ingestedAt ?? null;
+        nextIngested = maxDate(existing.ingestedAt, ingestedDate);
         nextEnd = null;
         nextClosedAt = null;
       }
@@ -4219,6 +4393,9 @@ export class GlobalEventRepository implements OnModuleInit {
               chunkKnownMode = true;
               chunkStoredMode = entry.hasStoredBytes;
               cursor += 1;
+              if (entry.knownBytes > chunkCap) {
+                break;
+              }
               continue;
             }
             if (!chunkKnownMode) break;
@@ -4236,37 +4413,14 @@ export class GlobalEventRepository implements OnModuleInit {
 
           const perDocCap =
             chunkKnownMode && (useAggregateProjection || chunkStoredMode)
-              ? Math.floor(chunkCap / chunkEntries.length)
+              ? chunkEntries.length === 1
+                ? remainingBudget
+                : Math.floor(chunkCap / chunkEntries.length)
               : null;
           const fullDocs = await executeSizeFencedQuery(chunkEntries, perDocCap);
-          const fullByLookup = new Map<string, GlobalEventDoc>();
-          for (const fd of fullDocs) {
-            if (!fd) continue;
-            const key = chunkIsTruncated ? String(fd._id ?? '') : fd.eventId;
-            if (typeof key === 'string' && key) {
-              fullByLookup.set(key, fd);
-            }
-          }
-
-          for (const entry of chunkEntries) {
-            if (budgetExhausted) break;
-            const key = chunkIsTruncated ? String(entry.lookupKey ?? '') : String(entry.lookupKey);
-            let fd = fullByLookup.get(key);
-            const remainingNow = maxHydratedBytes - fetchedBytes;
-            if (
-              !fd &&
-              chunkEntries.length > 1 &&
-              perDocCap !== null &&
-              remainingNow > perDocCap
-            ) {
-              const retryDocs = await executeSizeFencedQuery([entry], remainingNow);
-              fd = retryDocs[0];
-            }
-            if (!fd) {
-              droppedCandKeys.add(entry.candKey);
-              passDrifted = true;
-              continue;
-            }
+          type MaterializedDoc = { fd: GlobalEventDoc; ev: GlobalEvent; evBytes: number };
+          const fullByLookup = new Map<string, MaterializedDoc>();
+          const chargeMaterialized = (fd: GlobalEventDoc): MaterializedDoc => {
             const rawDocBytes = measureRawDocBytes(fd);
             const ev = this.toGlobalEvent(fd, nowMs);
             let evBytes = 0;
@@ -4275,12 +4429,49 @@ export class GlobalEventRepository implements OnModuleInit {
             } catch {
               evBytes = 1024;
             }
-            const accountedBytes = Math.max(evBytes, rawDocBytes);
-            const remainingBeforeDoc = maxHydratedBytes - fetchedBytes;
-            fetchedBytes += accountedBytes;
+            fetchedBytes += Math.max(evBytes, rawDocBytes);
             if (fetchedBytes >= maxHydratedBytes) {
               budgetExhausted = true;
             }
+            return { fd, ev, evBytes };
+          };
+          for (const fd of fullDocs) {
+            if (!fd) continue;
+            const materialized = chargeMaterialized(fd);
+            const key = chunkIsTruncated ? String(fd._id ?? '') : fd.eventId;
+            if (typeof key === 'string' && key) {
+              fullByLookup.set(key, materialized);
+            }
+          }
+
+          for (const entry of chunkEntries) {
+            const key = chunkIsTruncated ? String(entry.lookupKey ?? '') : String(entry.lookupKey);
+            let materialized = fullByLookup.get(key);
+            if (!materialized) {
+              const remainingNow = maxHydratedBytes - fetchedBytes;
+              if (
+                !budgetExhausted &&
+                chunkEntries.length > 1 &&
+                perDocCap !== null &&
+                remainingNow > perDocCap
+              ) {
+                const retryDocs = await executeSizeFencedQuery([entry], remainingNow);
+                for (const rfd of retryDocs) {
+                  if (!rfd) continue;
+                  const charged = chargeMaterialized(rfd);
+                  const rKey = chunkIsTruncated ? String(rfd._id ?? '') : rfd.eventId;
+                  if (rKey === key) {
+                    materialized = charged;
+                  }
+                }
+              }
+            }
+            if (!materialized) {
+              droppedCandKeys.add(entry.candKey);
+              passDrifted = true;
+              continue;
+            }
+            const { fd, ev, evBytes } = materialized;
             if (!matchesRecentQueryFilter(fd)) {
               droppedCandKeys.add(entry.candKey);
               passDrifted = true;
@@ -4290,10 +4481,6 @@ export class GlobalEventRepository implements OnModuleInit {
               droppedCandKeys.add(entry.candKey);
               passDrifted = true;
               continue;
-            }
-            if (evBytes > remainingBeforeDoc) {
-              budgetExhausted = true;
-              break;
             }
             const snap = projectedById.get(entry.candKey);
             if (snap && hasSelectionFieldDrift(snap, ev, entry.doc, fd)) {
