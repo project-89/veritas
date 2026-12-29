@@ -9,6 +9,7 @@ import {
   applyFiltersToEventBackedLayer,
   excludeOverlayOwnedEvents,
   reconcileEventBackedLayerWithEvents,
+  reconcileEventsWithPluginLayers,
 } from '../lib/worldmap-layer-sync';
 import type { GlobeLayerDefinition } from '@veritas/shared/types';
 
@@ -1119,5 +1120,99 @@ describe('VF-01 launch hygiene', () => {
     expect(excludeOverlayOwnedEvents([cfClosedBack], [staleLayer]).map((e) => e.id)).toEqual([
       activeOngoing.id,
     ]);
+  });
+
+  it('prevents stale base resurrection via reconcileEventsWithPluginLayers and enforces 3-step closure permanence in mergeEvents (R51)', () => {
+    const nowMs = Date.now();
+    const staleOpenHigh = {
+      id: 'cf-r51-ui-1',
+      source: 'Cloudflare Radar',
+      category: 'network' as const,
+      severity: 'high' as const,
+      title: 'Outage IR',
+      description: 'Active',
+      timestamp: new Date(nowMs - 2 * 60 * 60 * 1000).toISOString(),
+      location: { lat: 32, lng: 53, label: 'Iran', countryCode: 'IR' },
+      magnitude: 0.8,
+      expiresAt: new Date(nowMs + 7 * 24 * 60 * 60 * 1000).toISOString(),
+      metadata: { ongoing: true },
+      provenance: {
+        sourceTier: 'tier-1' as const,
+        observationType: 'sensor' as const,
+        observedAt: new Date(nowMs - 2 * 60 * 60 * 1000).toISOString(),
+        ingestedAt: new Date(nowMs - 10 * 60 * 1000).toISOString(),
+        degradedMode: false,
+      },
+    };
+    const newerClosedLow = {
+      ...staleOpenHigh,
+      severity: 'low' as const,
+      metadata: { ongoing: false, endDate: new Date(nowMs - 15 * 60 * 1000).toISOString() },
+      provenance: {
+        ...staleOpenHigh.provenance,
+        ingestedAt: new Date(nowMs - 1 * 60 * 1000).toISOString(),
+      },
+    };
+    const overlayLayer: GlobeLayerDefinition = {
+      id: 'netops-outages',
+      name: 'NetOps Outages',
+      kind: 'points',
+      enabled: true,
+      accentColor: '#B388FF',
+      itemCount: 1,
+      capability: { status: 'available', pluginId: 'veritas.plugin.netops' },
+      points: [
+        {
+          id: newerClosedLow.id,
+          lat: 32,
+          lng: 53,
+          altitude: 0.015,
+          color: '#00E676',
+          size: 1.0,
+          label: newerClosedLow.title,
+          data: newerClosedLow,
+        },
+      ],
+    };
+
+    // Codex P1-7: Upgrading base events before filtering stops filtered-out low-severity overlay closure from resurrecting high-severity base marker.
+    const upgradedEvents = reconcileEventsWithPluginLayers([staleOpenHigh], [overlayLayer]);
+    expect(upgradedEvents[0]!.severity).toBe('low');
+    expect(upgradedEvents[0]!.metadata.ongoing).toBe(false);
+    const filteredOverlay = applyFiltersToEventBackedLayer(overlayLayer, {
+      categories: new Set(['network']),
+      severities: new Set(['high', 'critical']),
+      cutoffMs: nowMs - 24 * 60 * 60 * 1000,
+      nowMs,
+      search: '',
+    });
+    expect(filteredOverlay.points).toHaveLength(0);
+    const remainingBase = excludeOverlayOwnedEvents(
+      upgradedEvents.filter((e) => e.severity === 'high' || e.severity === 'critical'),
+      [filteredOverlay],
+    );
+    expect(remainingBase).toHaveLength(0);
+
+    // Codex P1-1: 3-step closed -> omitted -> ongoing refuses to reopen terminal closure.
+    const omittedRev = {
+      ...newerClosedLow,
+      metadata: {},
+      provenance: {
+        ...newerClosedLow.provenance,
+        ingestedAt: new Date(nowMs + 10_000).toISOString(),
+      },
+    };
+    const reopenRev = {
+      ...newerClosedLow,
+      metadata: { ongoing: true },
+      provenance: {
+        ...newerClosedLow.provenance,
+        ingestedAt: new Date(nowMs + 20_000).toISOString(),
+      },
+    };
+    const step2 = mergeEvents([newerClosedLow], [omittedRev]);
+    expect(step2[0]!.metadata.ongoing).toBe(false);
+    const step3 = mergeEvents(step2, [reopenRev]);
+    expect(step3[0]!.metadata.ongoing).toBe(false);
   });
 });

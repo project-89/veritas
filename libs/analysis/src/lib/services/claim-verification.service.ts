@@ -167,12 +167,17 @@ const DOWNGRADED_CONFIDENCE_CAP = 0.3;
 const MAX_GROUNDING_SNIPPET_CHARS = 8_000;
 const MAX_GROUNDING_TOTAL_SNIPPET_CHARS = MAX_PROMPT_SNIPPETS * MAX_GROUNDING_SNIPPET_CHARS;
 const MAX_GROUNDING_CITATIONS_PER_SIDE = 25;
-const GROUNDING_MAX_COMPARE_OPS = 200_000;
+const GROUNDING_PASS1_PER_CITATION_OPS = 50_000;
+const GROUNDING_PASS2_PER_CITATION_OPS = 25_000;
+const GROUNDING_PASS2_GLOBAL_OPS = 250_000;
 const IPV4_EXACT_RE = /^(?:\d{1,3}\.){3}\d{1,3}$/;
 const SLASH_RATE_DENOM_RE =
   /^(?:s|sec|secs|second|seconds|min|mins|minute|minutes|hr|hrs|hour|hours|day|days)$/i;
 const PER_RATE_TIME_UNIT_RE =
   /^(?:ns|us|\u00b5s|\u03bcs|ms|s|sec|secs|second|seconds|min|mins|minute|minutes|hr|hrs|hour|hours|h|d|day|days|wk|wks|week|weeks|mo|mos|month|months|yr|yrs|year|years)$/i;
+const CHANGE_AMOUNT_VERB_RE =
+  /^(?:rose|risen|rises|rising|grew|grown|grows|growing|increased|increases|increasing|jumped|jumps|jumping|surged|surges|surging|climbed|climbs|climbing|gained|gains|gaining|expanded|expands|expanding|fell|fallen|falls|falling|dropped|drops|dropping|decreased|decreases|decreasing|declined|declines|declining|slipped|slips|slipping|plunged|plunges|plunging|tumbled|tumbles|tumbling|shrank|shrunk|shrinks|shrinking|lost|loses|losing|added|adds|adding|cut|cuts|cutting|trimmed|trims|reduced|reduces|reducing|up|down)$/i;
+const SPACED_SLASH_BETWEEN_RE = /^[\t\p{Zs}]*\/[\t\p{Zs}]*$/u;
 const SCHEMELESS_MATCH_URL_RE =
   /(?<![a-z0-9@._/:=-])((?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+(?:xn--[a-z0-9-]{2,59}|[a-z]{2,24})(?::\d{1,5})?(?:\/[^\s<>()"'[\]]*|\?[^\s<>()"'[\]]+|#[^\s<>()"'[\]]+))/gi;
 
@@ -203,6 +208,7 @@ type NormalizedUrlSpan = {
 
 type CachedGroundingSnippet = TokenizedGroundingText & {
   urlSpans?: NormalizedUrlSpan[];
+  combinedUrlSpans?: NormalizedUrlSpan[];
   tokenSet: Set<string>;
   hasSkippableTokens: boolean;
 };
@@ -230,7 +236,7 @@ type PreparedGroundingContext = {
   tokenizedSnippets: Array<CachedGroundingSnippet | undefined>;
   citationResultCache: Map<string, RetrievedSnippet | null>;
   matchCache: Map<string, { verbatim: boolean; overlap: number } | null>;
-  opBudget: { remaining: number };
+  pass2GlobalBudget: { remaining: number };
   getSourceMeta: () => PreparedGroundingSourceMeta;
 };
 
@@ -2208,7 +2214,7 @@ Rules:
   ): VerificationResult {
     const citedCount = result.evidence.supporting.length + result.evidence.contradicting.length;
     const prepared = this.prepareGroundingContext(sentSnippets);
-    prepared.opBudget.remaining = GROUNDING_MAX_COMPARE_OPS;
+    prepared.pass2GlobalBudget.remaining = GROUNDING_PASS2_GLOBAL_OPS;
     const buildGroundedItem = (item: EvidenceItem, matched: RetrievedSnippet): EvidenceItem => ({
       source: matched.source,
       excerpt: item.excerpt,
@@ -2909,7 +2915,10 @@ Rules:
       .replace(CURRENCY_SPACE_NUM_RE, '$1')
       .replace(ISO_CURRENCY_SPACE_NUM_RE, '$1')
       .replace(ETH_CURRENCY_SPACE_NUM_RE, '$1')
-      .replace(/[\u2018\u2019]/g, "'");
+      .replace(/[\u2018\u2019]/g, "'")
+      .replace(/(?<!\p{Nd})(\p{Nd}{1,3}(?:[\u00a0\u202f\u2009]\p{Nd}{3})+)(?!\p{Nd})/gu, (m) =>
+        m.replace(/[\u00a0\u202f\u2009]/g, ','),
+      );
     const tokens: Array<{
       value: string;
       rawValue: string;
@@ -3260,6 +3269,7 @@ Rules:
       unitFactor?: number;
       unitKey?: string;
     } | null;
+    lhsStartIdx: number;
     rhsEndIdx: number;
     postRhs:
       | { value: string; rawValue: string; start: number; end: number; sentenceIdx: number }
@@ -3272,6 +3282,7 @@ Rules:
     const last = snippetTokens[lhsEndIdx]!;
     const prev = snippetTokens[lhsEndIdx - 1];
     const prev2 = snippetTokens[lhsEndIdx - 2];
+    const prev3 = snippetTokens[lhsEndIdx - 3];
     const rhsTok = snippetTokens[rhsStartIdx]!;
     const sameSentence = (idx: number) => {
       const tok = snippetTokens[idx];
@@ -3284,7 +3295,11 @@ Rules:
       unitFactor?: number;
       unitKey?: string;
     } | null = null;
+    let lhsStartIdx = lhsEndIdx;
     const lastNum = /^\d{4}$/.test(last.value) ? Number(last.value) : null;
+    const lastSlashIdx = last.value.indexOf('/');
+    const lastIsCompoundSlashRate =
+      lastSlashIdx > 0 && SLASH_RATE_DENOM_RE.test(last.value.slice(lastSlashIdx + 1));
     if (
       lastNum !== null &&
       lastNum >= 1900 &&
@@ -3301,9 +3316,11 @@ Rules:
       } else if (prev && prev.sentenceIdx === last.sentenceIdx) {
         const prevParsed = parseScalarRangeToken(prev.rawValue);
         const isSlashSec =
-          /^(?:s|sec|second)$/i.test(last.value) &&
-          snippetNormalized.slice(prev.end, last.start) === '/';
-        if (isSlashSec && prevParsed?.dim === 'data') {
+          SLASH_RATE_DENOM_RE.test(last.value) &&
+          SPACED_SLASH_BETWEEN_RE.test(snippetNormalized.slice(prev.end, last.start));
+        const isPerTimeUnit =
+          PER_RATE_TIME_UNIT_RE.test(last.value) && prev.value === 'per';
+        if (lastIsCompoundSlashRate && prevParsed) {
           lhs = {
             dim: 'rate',
             hasScale: prevParsed.hasScale,
@@ -3311,22 +3328,62 @@ Rules:
             unitFactor: prevParsed.unitFactor,
             unitKey: prevParsed.unitKey,
           };
+          lhsStartIdx = lhsEndIdx - 1;
+        } else if (isSlashSec && prevParsed?.dim === 'data') {
+          lhs = {
+            dim: 'rate',
+            hasScale: prevParsed.hasScale,
+            numVal: prevParsed.numVal,
+            unitFactor: prevParsed.unitFactor,
+            unitKey: prevParsed.unitKey,
+          };
+          lhsStartIdx = lhsEndIdx - 1;
         } else if (
           isSlashSec &&
           prev2 &&
           prev2.sentenceIdx === last.sentenceIdx &&
           parseScalarRangeToken(prev2.rawValue)?.dim === 'bare' &&
-          this.parseRangeUnitOrCurrency(prev.rawValue)?.dim === 'data'
+          (this.parseRangeUnitOrCurrency(prev.rawValue)?.dim === 'data' ||
+            /^\p{L}[\p{L}\p{N}_-]*$/u.test(prev.rawValue))
         ) {
           const prev2Parsed = parseScalarRangeToken(prev2.rawValue)!;
-          const prevUnitInfo = this.parseRangeUnitOrCurrency(prev.rawValue)!;
+          const prevUnitInfo = this.parseRangeUnitOrCurrency(prev.rawValue);
           lhs = {
             dim: 'rate',
             hasScale: prev2Parsed.hasScale,
             numVal: prev2Parsed.numVal,
-            unitFactor: prevUnitInfo.unitFactor,
-            unitKey: prevUnitInfo.unitKey,
+            unitFactor: prevUnitInfo?.unitFactor,
+            unitKey: prevUnitInfo?.unitKey,
           };
+          lhsStartIdx = lhsEndIdx - 2;
+        } else if (isPerTimeUnit && prev2 && prev2.sentenceIdx === last.sentenceIdx) {
+          const prev2Parsed = parseScalarRangeToken(prev2.rawValue);
+          if (prev2Parsed) {
+            lhs = {
+              dim: 'rate',
+              hasScale: prev2Parsed.hasScale,
+              numVal: prev2Parsed.numVal,
+              unitFactor: prev2Parsed.unitFactor,
+              unitKey: prev2Parsed.unitKey,
+            };
+            lhsStartIdx = lhsEndIdx - 2;
+          } else if (
+            prev3 &&
+            prev3.sentenceIdx === last.sentenceIdx &&
+            /^\p{L}[\p{L}\p{N}_-]*$/u.test(prev2.rawValue)
+          ) {
+            const prev3Parsed = parseScalarRangeToken(prev3.rawValue);
+            if (prev3Parsed) {
+              lhs = {
+                dim: 'rate',
+                hasScale: prev3Parsed.hasScale,
+                numVal: prev3Parsed.numVal,
+                unitFactor: prev3Parsed.unitFactor,
+                unitKey: prev3Parsed.unitKey,
+              };
+              lhsStartIdx = lhsEndIdx - 3;
+            }
+          }
         } else if (
           prevParsed &&
           !prevParsed.hasScale &&
@@ -3339,6 +3396,7 @@ Rules:
             unitFactor: prevParsed.unitFactor,
             unitKey: prevParsed.unitKey,
           };
+          lhsStartIdx = lhsEndIdx - 1;
         } else if (prevParsed?.dim === 'bare') {
           const unitInfo = this.parseRangeUnitOrCurrency(last.rawValue);
           if (unitInfo) {
@@ -3349,6 +3407,7 @@ Rules:
               unitFactor: unitInfo.unitFactor,
               unitKey: unitInfo.unitKey,
             };
+            lhsStartIdx = lhsEndIdx - 1;
           }
         } else if (prev2 && prev2.sentenceIdx === last.sentenceIdx) {
           const prev2Parsed = parseScalarRangeToken(prev2.rawValue);
@@ -3366,6 +3425,7 @@ Rules:
               unitFactor: unitInfo.unitFactor,
               unitKey: unitInfo.unitKey,
             };
+            lhsStartIdx = lhsEndIdx - 2;
           }
         }
       }
@@ -3406,14 +3466,45 @@ Rules:
           rhs.unitFactor = unitInfo.unitFactor;
           rhs.unitKey = unitInfo.unitKey;
           rhsEndIdx += 1;
+        } else if (unitTok) {
+          const uSlash = unitTok.value.indexOf('/');
+          const uNext = sameSentence(rhsEndIdx + 2);
+          const uNext2 = sameSentence(rhsEndIdx + 3);
+          if (uSlash > 0 && SLASH_RATE_DENOM_RE.test(unitTok.value.slice(uSlash + 1))) {
+            rhs.dim = 'rate';
+            rhsEndIdx += 1;
+          } else if (
+            /^\p{L}[\p{L}\p{N}_-]*$/u.test(unitTok.rawValue) &&
+            uNext &&
+            SLASH_RATE_DENOM_RE.test(uNext.value) &&
+            SPACED_SLASH_BETWEEN_RE.test(snippetNormalized.slice(unitTok.end, uNext.start))
+          ) {
+            rhs.dim = 'rate';
+            rhsEndIdx += 2;
+          } else if (
+            /^\p{L}[\p{L}\p{N}_-]*$/u.test(unitTok.rawValue) &&
+            uNext?.value === 'per' &&
+            uNext2 &&
+            PER_RATE_TIME_UNIT_RE.test(uNext2.value)
+          ) {
+            rhs.dim = 'rate';
+            rhsEndIdx += 2;
+          } else if (
+            unitTok.value === 'per' &&
+            uNext &&
+            PER_RATE_TIME_UNIT_RE.test(uNext.value)
+          ) {
+            rhs.dim = 'rate';
+            rhsEndIdx += 2;
+          }
         }
       }
       if (rhs.dim === 'data') {
         const slashTok = sameSentence(rhsEndIdx + 1);
         if (
           slashTok &&
-          /^(?:s|sec|second)$/i.test(slashTok.value) &&
-          snippetNormalized.slice(snippetTokens[rhsEndIdx]!.end, slashTok.start) === '/'
+          SLASH_RATE_DENOM_RE.test(slashTok.value) &&
+          SPACED_SLASH_BETWEEN_RE.test(snippetNormalized.slice(snippetTokens[rhsEndIdx]!.end, slashTok.start))
         ) {
           rhs.dim = 'rate';
           rhsEndIdx += 1;
@@ -3424,6 +3515,7 @@ Rules:
     return {
       lhs,
       rhs,
+      lhsStartIdx,
       rhsEndIdx,
       postRhs,
       rhsFollowedByRatePrep: Boolean(postRhs && RANGE_RATE_PREPOSITION_RE.test(postRhs.value)),
@@ -3669,6 +3761,7 @@ Rules:
     const {
       lhs,
       rhs,
+      lhsStartIdx,
       postRhs,
       rhsFollowedByRatePrep,
       rhsFollowedByCountNoun,
@@ -3676,6 +3769,15 @@ Rules:
       rhsTokValue,
     } = this.parseRangeSides(snippetTokens, snippetNormalized, idx, idx + 2);
     if (!lhs || !rhs) return false;
+    // Exclude "change amount to target level" phrasing (e.g. `rose by 5 Gbps to 20 Gbps`, `fell 12% to 4,500`).
+    const beforeLhs = lhsStartIdx > 0 ? snippetTokens[lhsStartIdx - 1] : undefined;
+    if (
+      beforeLhs &&
+      beforeLhs.sentenceIdx === last.sentenceIdx &&
+      (beforeLhs.value === 'by' || CHANGE_AMOUNT_VERB_RE.test(beforeLhs.value))
+    ) {
+      return false;
+    }
     if (lhs.dim === 'year') {
       const rhsYearNum = /^\d{4}$/.test(rhsTokValue) ? Number(rhsTokValue) : null;
       const isFourDigitYear = rhsYearNum !== null && rhsYearNum >= 1900 && rhsYearNum <= 2100;
@@ -3691,8 +3793,8 @@ Rules:
       return false;
     }
     let hasPrecedingFrom = false;
-    for (let k = 1; k <= 4 && idx - k >= 0; k++) {
-      const tok = snippetTokens[idx - k]!;
+    for (let k = 1; k <= 3 && lhsStartIdx - k >= 0; k++) {
+      const tok = snippetTokens[lhsStartIdx - k]!;
       if (tok.sentenceIdx !== last.sentenceIdx) break;
       if (tok.value === 'from') {
         hasPrecedingFrom = true;
@@ -3748,6 +3850,47 @@ Rules:
     return false;
   }
 
+  private isBetweenAndNumericRangeAt(
+    snippetTokens: ReadonlyArray<{
+      value: string;
+      rawValue: string;
+      start: number;
+      end: number;
+      sentenceIdx: number;
+      prevNumSep: string;
+    }>,
+    idx: number,
+    snippetNormalized: string,
+  ): boolean {
+    const last = snippetTokens[idx];
+    const andTok = snippetTokens[idx + 1];
+    const rhsTok = snippetTokens[idx + 2];
+    if (
+      !last ||
+      !andTok ||
+      !rhsTok ||
+      andTok.sentenceIdx !== last.sentenceIdx ||
+      rhsTok.sentenceIdx !== last.sentenceIdx ||
+      andTok.value !== 'and' ||
+      !APPROX_OPERAND_RE.test(rhsTok.value)
+    ) {
+      return false;
+    }
+    const { lhs, rhs, lhsStartIdx } = this.parseRangeSides(
+      snippetTokens,
+      snippetNormalized,
+      idx,
+      idx + 2,
+    );
+    if (!lhs || !rhs) return false;
+    const beforeLhs = lhsStartIdx > 0 ? snippetTokens[lhsStartIdx - 1] : undefined;
+    return Boolean(
+      beforeLhs &&
+        beforeLhs.sentenceIdx === last.sentenceIdx &&
+        beforeLhs.value === 'between',
+    );
+  }
+
   private hasLeadingNumericTruncation(
     snippetTokens: ReadonlyArray<{
       value: string;
@@ -3781,6 +3924,14 @@ Rules:
         startIdx >= 2 &&
         snippetTokens[startIdx - 2]!.sentenceIdx === first.sentenceIdx &&
         this.isWordToNumericRangeAt(snippetTokens, startIdx - 2, snippetNormalized)
+      ) {
+        return true;
+      }
+      if (
+        prev.value === 'and' &&
+        startIdx >= 2 &&
+        snippetTokens[startIdx - 2]!.sentenceIdx === first.sentenceIdx &&
+        this.isBetweenAndNumericRangeAt(snippetTokens, startIdx - 2, snippetNormalized)
       ) {
         return true;
       }
@@ -3896,6 +4047,9 @@ Rules:
       if (this.isWordToNumericRangeAt(snippetTokens, idx, snippetNormalized)) {
         return true;
       }
+      if (this.isBetweenAndNumericRangeAt(snippetTokens, idx, snippetNormalized)) {
+        return true;
+      }
       if (
         after &&
         after.sentenceIdx === last.sentenceIdx &&
@@ -3929,6 +4083,44 @@ Rules:
     const wsBetween = (aEnd: number, bStart: number): boolean =>
       /^[\t\p{Zs}]+$/u.test(snippetNormalized.slice(aEnd, bStart));
 
+    // Reject dangling `to`, `per`, or `and` terminating a numeric range or rate (`5% to`, `100 packets per`, `between 5 and`).
+    if (
+      endTok.value === 'to' &&
+      endIdx > 0 &&
+      snippetTokens[endIdx - 1]!.sentenceIdx === endSent &&
+      this.isWordToNumericRangeAt(snippetTokens, endIdx - 1, snippetNormalized)
+    ) {
+      return true;
+    }
+    if (
+      endTok.value === 'and' &&
+      endIdx > 0 &&
+      snippetTokens[endIdx - 1]!.sentenceIdx === endSent &&
+      this.isBetweenAndNumericRangeAt(snippetTokens, endIdx - 1, snippetNormalized)
+    ) {
+      return true;
+    }
+    if (
+      endTok.value === 'per' &&
+      afterEnd &&
+      afterEnd.sentenceIdx === endSent &&
+      PER_RATE_TIME_UNIT_RE.test(afterEnd.value)
+    ) {
+      const prevTok = endIdx > 0 ? snippetTokens[endIdx - 1] : undefined;
+      const prev2Tok = endIdx > 1 ? snippetTokens[endIdx - 2] : undefined;
+      if (
+        (prevTok && prevTok.sentenceIdx === endSent && parseScalarRangeToken(prevTok.rawValue) !== null) ||
+        (prev2Tok &&
+          prev2Tok.sentenceIdx === endSent &&
+          prevTok &&
+          prevTok.sentenceIdx === endSent &&
+          /^\p{L}[\p{L}\p{N}_-]*$/u.test(prevTok.rawValue) &&
+          parseScalarRangeToken(prev2Tok.rawValue) !== null)
+      ) {
+        return true;
+      }
+    }
+
     // Reject dropping `per <time-unit>` rate denominators (e.g. `100 packets per second` -> `100 packets`, `100 per s` -> `100`).
     if (
       afterEnd &&
@@ -3961,7 +4153,7 @@ Rules:
     if (
       afterEnd &&
       afterEnd.sentenceIdx === endSent &&
-      snippetNormalized.slice(endTok.end, afterEnd.start) === '/' &&
+      SPACED_SLASH_BETWEEN_RE.test(snippetNormalized.slice(endTok.end, afterEnd.start)) &&
       SLASH_RATE_DENOM_RE.test(afterEnd.value)
     ) {
       const prevTok = endIdx > 0 ? snippetTokens[endIdx - 1] : undefined;
@@ -4015,7 +4207,7 @@ Rules:
           next2.sentenceIdx === endSent
         ) {
           if (
-            snippetNormalized.slice(next1.end, next2.start) === '/' &&
+            SPACED_SLASH_BETWEEN_RE.test(snippetNormalized.slice(next1.end, next2.start)) &&
             SLASH_RATE_DENOM_RE.test(next2.value)
           ) {
             return true;
@@ -4114,10 +4306,45 @@ Rules:
           curDim = unitInfo.dim;
           operandEndIdx += 1;
         } else if (unitTok && unitTok.sentenceIdx === endSent) {
-          const fusedMatch =
-            /^([\p{L}\u00b5\u03bc%]+(?:\/[\p{L}]+)?)-(\p{Nd}+(?:,\p{Nd}{3})*(?:\.\p{Nd}+)?[\p{L}%]*)$/iu.exec(
-              unitTok.rawValue,
-            );
+          const uSlash = unitTok.value.indexOf('/');
+          const uNext = snippetTokens[operandEndIdx + 2];
+          const uNext2 = snippetTokens[operandEndIdx + 3];
+          if (uSlash > 0 && SLASH_RATE_DENOM_RE.test(unitTok.value.slice(uSlash + 1))) {
+            curDim = 'rate';
+            operandEndIdx += 1;
+          } else if (
+            /^\p{L}[\p{L}\p{N}_-]*$/u.test(unitTok.rawValue) &&
+            uNext &&
+            uNext.sentenceIdx === endSent &&
+            SPACED_SLASH_BETWEEN_RE.test(snippetNormalized.slice(unitTok.end, uNext.start)) &&
+            SLASH_RATE_DENOM_RE.test(uNext.value)
+          ) {
+            curDim = 'rate';
+            operandEndIdx += 2;
+          } else if (
+            /^\p{L}[\p{L}\p{N}_-]*$/u.test(unitTok.rawValue) &&
+            uNext &&
+            uNext.sentenceIdx === endSent &&
+            uNext.value === 'per' &&
+            uNext2 &&
+            uNext2.sentenceIdx === endSent &&
+            PER_RATE_TIME_UNIT_RE.test(uNext2.value)
+          ) {
+            curDim = 'rate';
+            operandEndIdx += 2;
+          } else if (
+            unitTok.value === 'per' &&
+            uNext &&
+            uNext.sentenceIdx === endSent &&
+            PER_RATE_TIME_UNIT_RE.test(uNext.value)
+          ) {
+            curDim = 'rate';
+            operandEndIdx += 2;
+          } else {
+            const fusedMatch =
+              /^([\p{L}\u00b5\u03bc%]+(?:\/[\p{L}]+)?)-(\p{Nd}+(?:,\p{Nd}{3})*(?:\.\p{Nd}+)?[\p{L}%]*)$/iu.exec(
+                unitTok.rawValue,
+              );
           if (fusedMatch) {
             const prefixInfo = this.parseRangeUnitOrCurrency(fusedMatch[1]!);
             const rhsParsed = parseScalarRangeToken(fusedMatch[2]!);
@@ -4133,6 +4360,7 @@ Rules:
             ) {
               return true;
             }
+          }
           }
         }
       }
@@ -4180,19 +4408,58 @@ Rules:
     }
     while (cut > 0 && /\s/.test(text[cut - 1]!)) cut--;
 
+    // Whitespace-less non-ASCII text (e.g., CJK): avoid emptying the entire snippet.
+    let usedNoWhitespaceFallback = false;
+    if (cut === 0 && maxChars > 0) {
+      let cjkCut = 0;
+      const minCjkCut = Math.max(1, maxChars - 500);
+      for (let p = maxChars; p >= minCjkCut; p--) {
+        if (/[。！？；，、：]/.test(text[p - 1]!)) {
+          cjkCut = p;
+          break;
+        }
+      }
+      if (cjkCut > 0) {
+        cut = cjkCut;
+      } else {
+        const isAsciiIdent = (ch: string) => /[A-Za-z0-9_.:/+-]/.test(ch);
+        let fallback = maxChars;
+        if (isAsciiIdent(text[fallback] ?? '')) {
+          while (fallback > 0 && isAsciiIdent(text[fallback - 1]!)) fallback--;
+        }
+        if (fallback > 0) {
+          const prevCode = text.charCodeAt(fallback - 1);
+          const nextCode = text.charCodeAt(fallback);
+          if (
+            prevCode >= 0xd800 &&
+            prevCode <= 0xdbff &&
+            nextCode >= 0xdc00 &&
+            nextCode <= 0xdfff
+          ) {
+            fallback -= 1;
+          }
+        }
+        cut = fallback;
+      }
+      usedNoWhitespaceFallback = true;
+    }
+
     const tailStartsValueContinuation = (tailRaw: string): boolean => {
+      // Narrow/NBSP/thin-space thousands-group continuation (check before trimStart strips it).
+      if (/^[\u00a0\u202f\u2009]\d{3}(?!\d)/.test(tailRaw)) return true;
       const tail = tailRaw.trimStart();
       if (!tail) return false;
       if (
-        /^(?:!=|<=|>=|<>|<->|-+>|=>|<-|[<>=~\u00b1\u2213\u2260\u2262\u2264\u2265\u2261\u2254\u2255\u223c\uff5e\-\u2010-\u2014/])/.test(
+        /^(?:!=|<=|>=|<>|<->|-+>|=>|<-|[<>=~\u00b1\u2213\u2260\u2262\u2264\u2265\u2261\u2254\u2255\u223c\uff5e\-\u2010-\u2014/+*\u00d7\u00b7\u22c5\u00f7\u2044:])/.test(
           tail,
         )
       ) {
         return true;
       }
       if (/^(?:to|per|or)\b/i.test(tail)) return true;
+      if (/^and\s+(?:\p{Sc}\s*)?\d/iu.test(tail)) return true;
       if (
-        /^[a-zA-Z_-]+\/(?:s|sec|secs|second|seconds|min|mins|minute|minutes|hr|hrs|hour|hours|day|days)\b/i.test(
+        /^[a-zA-Z_-]+[\t\p{Zs}]*\/[\t\p{Zs}]*(?:s|sec|secs|second|seconds|min|mins|minute|minutes|hr|hrs|hour|hours|day|days)\b/iu.test(
           tail,
         )
       ) {
@@ -4218,21 +4485,39 @@ Rules:
       );
     };
 
-    for (let step = 0; step < 4 && cut > 0; step++) {
-      const lastTokMatch = /(\S+)$/.exec(text.slice(0, cut));
-      const lastTok = lastTokMatch?.[1]?.toLowerCase() ?? '';
-      const trailingUnfinishedOp =
-        lastTok !== '' &&
-        (lastTok === 'to' ||
-          lastTok === 'per' ||
-          lastTok === '-' ||
-          lastTok === '\u2013' ||
-          lastTok === '\u2014' ||
-          lastTok === '/' ||
-          isComparisonOperatorToken(lastTok));
-      if (!trailingUnfinishedOp && !tailStartsValueContinuation(text.slice(cut))) break;
-      while (cut > 0 && !/\s/.test(text[cut - 1]!)) cut--;
-      while (cut > 0 && /\s/.test(text[cut - 1]!)) cut--;
+    if (!usedNoWhitespaceFallback) {
+      for (let step = 0; step < 8 && cut > 0; step++) {
+        const prefix = text.slice(0, cut);
+        const lastTokMatch = /(\S+)$/.exec(prefix);
+        const lastTok = lastTokMatch?.[1]?.toLowerCase() ?? '';
+        const trailingAndAfterBetween =
+          lastTok === 'and' && /(?:^|\s)between\s+\S+(?:\s+\S+)?\s+and$/i.test(prefix);
+        const trailingUnfinishedOp =
+          lastTok !== '' &&
+          (lastTok === 'to' ||
+            lastTok === 'per' ||
+            lastTok === 'between' ||
+            trailingAndAfterBetween ||
+            lastTok === '-' ||
+            lastTok === '\u2010' ||
+            lastTok === '\u2011' ||
+            lastTok === '\u2012' ||
+            lastTok === '\u2013' ||
+            lastTok === '\u2014' ||
+            lastTok === '/' ||
+            lastTok === '+' ||
+            lastTok === '*' ||
+            lastTok === '\u00d7' ||
+            lastTok === '\u00b7' ||
+            lastTok === '\u22c5' ||
+            lastTok === '\u00f7' ||
+            lastTok === '\u2044' ||
+            lastTok === ':' ||
+            isComparisonOperatorToken(lastTok));
+        if (!trailingUnfinishedOp && !tailStartsValueContinuation(text.slice(cut))) break;
+        while (cut > 0 && !/\s/.test(text[cut - 1]!)) cut--;
+        while (cut > 0 && /\s/.test(text[cut - 1]!)) cut--;
+      }
     }
 
     return text.slice(0, cut);
@@ -4305,6 +4590,11 @@ Rules:
         continue;
       }
       const trimmed = trimTrailingChars(raw, '.,;:!?)]}');
+      const hostMatch = /^([^/?#:\s]+)(?::\d{1,5})?/.exec(trimmed);
+      const host = hostMatch?.[1];
+      if (!host || !parseDomain(host).isIcann) {
+        continue;
+      }
       const normalized =
         this.normalizeCitationUrl(`https://${trimmed}`) ??
         this.normalizeCitationUrl(`https://${raw}`);
@@ -4383,7 +4673,7 @@ Rules:
     );
     const citationResultCache = new Map<string, RetrievedSnippet | null>();
     const matchCache = new Map<string, { verbatim: boolean; overlap: number } | null>();
-    const opBudget = { remaining: GROUNDING_MAX_COMPARE_OPS };
+    const pass2GlobalBudget = { remaining: GROUNDING_PASS2_GLOBAL_OPS };
     let sourceMeta: PreparedGroundingSourceMeta | undefined;
     const getSourceMeta = (): PreparedGroundingSourceMeta => {
       if (sourceMeta) return sourceMeta;
@@ -4481,7 +4771,7 @@ Rules:
       tokenizedSnippets,
       citationResultCache,
       matchCache,
-      opBudget,
+      pass2GlobalBudget,
       getSourceMeta,
     };
   }
@@ -4491,7 +4781,8 @@ Rules:
     snippetText: string,
     preTokenizedCited?: TokenizedGroundingText,
     preTokenizedSnippet?: CachedGroundingSnippet,
-    opBudget: { remaining: number } = { remaining: GROUNDING_MAX_COMPARE_OPS },
+    pass2GlobalBudget: { remaining: number } = { remaining: GROUNDING_PASS2_GLOBAL_OPS },
+    pass2CitBudget: { remaining: number } = { remaining: GROUNDING_PASS2_PER_CITATION_OPS },
   ): { verbatim: boolean; overlap: number } | null {
     if (citedExcerpt.length > MAX_CITATION_EXCERPT_CHARS) {
       return null;
@@ -4514,6 +4805,17 @@ Rules:
         snipTokResult.urlSpans = this.extractNormalizedUrlSpans(snippetNormalized);
       }
       return snipTokResult.urlSpans;
+    };
+    const getSnippetCombinedUrlSpans = (): NormalizedUrlSpan[] => {
+      if (!snipTokResult.combinedUrlSpans) {
+        const explicit = getSnippetUrlSpans();
+        const schemeless = this.extractSchemelessUrlSpans(snippetNormalized, explicit);
+        snipTokResult.combinedUrlSpans =
+          schemeless.length === 0
+            ? explicit
+            : [...explicit, ...schemeless].sort((a, b) => a.start - b.start);
+      }
+      return snipTokResult.combinedUrlSpans;
     };
 
     const unitCaseKeysMatch = (
@@ -4548,7 +4850,7 @@ Rules:
         }
       }
 
-      const snippetUrlSpans = getSnippetUrlSpans();
+      const snippetCombinedUrlSpans = getSnippetCombinedUrlSpans();
       let cachedSchemelessSpans: NormalizedUrlSpan[] | undefined;
       const getCombinedCitedUrlSpans = (): ReadonlyArray<NormalizedUrlSpan> => {
         if (!cachedSchemelessSpans) {
@@ -4564,14 +4866,17 @@ Rules:
         matchEnd: number,
         matchedSnipIndices: ReadonlyArray<number> | number,
       ): boolean => {
-        if (snippetUrlSpans.length === 0) {
-          return cUrlSpans.length === 0;
+        const citedCombined = getCombinedCitedUrlSpans();
+        if (snippetCombinedUrlSpans.length === 0) {
+          return citedCombined.length === 0;
         }
-        const inRange = snippetUrlSpans.filter((su) => su.end > matchStart && su.start < matchEnd);
+        const inRange = snippetCombinedUrlSpans.filter(
+          (su) => su.end > matchStart && su.start < matchEnd,
+        );
         if (inRange.length === 0) {
-          return cUrlSpans.length === 0;
+          return citedCombined.length === 0;
         }
-        if (!this.urlSpansMatchInRange(getCombinedCitedUrlSpans(), inRange, matchStart, matchEnd)) {
+        if (!this.urlSpansMatchInRange(citedCombined, inRange, matchStart, matchEnd)) {
           return false;
         }
         return this.pathCaseMatchesInRange(
@@ -4584,6 +4889,7 @@ Rules:
       };
 
       // Pass 1: linear-time KMP exact contiguous token-sequence match preserving boundaries, units, bullets, operators, signs, currencies, and digits.
+      let pass1Remaining = GROUNDING_PASS1_PER_CITATION_OPS;
       const lps = new Int32Array(m);
       for (let i = 1, len = 0; i < m; ) {
         if (cTokens[i]!.value === cTokens[len]!.value) {
@@ -4600,8 +4906,11 @@ Rules:
           j += 1;
           if (j === m) {
             const s = i - m;
-            opBudget.remaining -= m;
-            if (opBudget.remaining < 0) {
+            pass1Remaining -= m;
+            if (pass1Remaining < 0) {
+              this.logger.debug(
+                `Grounding Pass 1 op budget (${GROUNDING_PASS1_PER_CITATION_OPS}) exhausted for citation excerpt ("${citedExcerpt.slice(0, 60)}")`,
+              );
               return null;
             }
             let allMatch = true;
@@ -4648,12 +4957,19 @@ Rules:
 
       // Pass 2: ordered intra-sentence subsequence match permitting only safe filler or balanced matching country-code parentheticals.
       if (m < 2 || !snipTokResult.hasSkippableTokens) return null;
+      if (pass2CitBudget.remaining <= 0 || pass2GlobalBudget.remaining <= 0) return null;
       const maxStart = n - m;
       let bestCompactness = 0;
       const matchedIndices = new Array<number>(m);
       for (let s = 0; s <= maxStart; s++) {
-        opBudget.remaining -= 1;
-        if (opBudget.remaining < 0) return null;
+        pass2CitBudget.remaining -= 1;
+        pass2GlobalBudget.remaining -= 1;
+        if (pass2CitBudget.remaining < 0 || pass2GlobalBudget.remaining < 0) {
+          this.logger.debug(
+            `Grounding Pass 2 op budget exhausted (${pass2CitBudget.remaining < 0 ? 'per-citation' : 'global'}) for citation excerpt ("${citedExcerpt.slice(0, 60)}")`,
+          );
+          return null;
+        }
         if (
           snippetTokens[s]!.value !== cTokens[0]!.value ||
           !unitCaseKeysMatch(snippetTokens[s]!, cTokens[0]!, true)
@@ -4672,8 +4988,14 @@ Rules:
           const curSent = snippetTokens[cur]!.sentenceIdx;
           let found = -1;
           for (let p = cur + 1; p < n; p++) {
-            opBudget.remaining -= 1;
-            if (opBudget.remaining < 0) return null;
+            pass2CitBudget.remaining -= 1;
+            pass2GlobalBudget.remaining -= 1;
+            if (pass2CitBudget.remaining < 0 || pass2GlobalBudget.remaining < 0) {
+              this.logger.debug(
+                `Grounding Pass 2 op budget exhausted (${pass2CitBudget.remaining < 0 ? 'per-citation' : 'global'}) for citation excerpt ("${citedExcerpt.slice(0, 60)}")`,
+              );
+              return null;
+            }
             const tok = snippetTokens[p]!;
             const snipSameSentence = tok.sentenceIdx === curSent;
             if (p === cur + 1) {
@@ -6451,6 +6773,7 @@ Rules:
       verbatim: boolean;
       overlap: number;
     }> = [];
+    const pass2CitBudget = { remaining: GROUNDING_PASS2_PER_CITATION_OPS };
     for (let i = 0; i < sentSnippets.length; i++) {
       const snippet = sentSnippets[i]!;
       let cachedSnip = ctx.tokenizedSnippets[i];
@@ -6468,7 +6791,8 @@ Rules:
           ctx.boundedSnippetTexts[i]!,
           citedTokenized,
           cachedSnip,
-          ctx.opBudget,
+          ctx.pass2GlobalBudget,
+          pass2CitBudget,
         );
         ctx.matchCache.set(matchKey, matched);
       }

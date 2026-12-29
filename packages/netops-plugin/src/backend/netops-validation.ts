@@ -1025,3 +1025,10 @@ export function assertSafeHttpsUrl(rawUrl: string): URL {
   }
   return parsed;
 }
+
+export function assertPublicIpAddress(ip: string): void {
+  const cleaned = ip.trim().replace(/^\[|\]$/g, '');
+  if (!cleaned || !isPublicIp(cleaned)) {
+    throw new Error(`Blocked non-public resolved IP target: ${ip}`);
+  }
+}

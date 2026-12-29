@@ -8,7 +8,13 @@ import {
   GlobalEventAggregationService,
   type EvidenceAdapter,
 } from '@veritas/analysis';
-import { GlobalEventModel, GlobalEventRepository, IngestionService, WebSearchService } from '@veritas/ingestion';
+import {
+  FoldJournalRepository,
+  GlobalEventModel,
+  GlobalEventRepository,
+  IngestionService,
+  WebSearchService,
+} from '@veritas/ingestion';
 import {
   ISO_COUNTRY_CENTROIDS,
   analyzeCountryRoutingHealth,
@@ -48,6 +54,7 @@ import {
 import {
   PLUGIN_CAPABILITY_PROVIDERS,
   PLUGIN_EVIDENCE_ADAPTERS,
+  shouldAcceptEventRevision,
   validateTelemetryProvenance,
 } from '@veritas/shared/types';
 import { RateLimitCooldownError, resolveCountryIso2, SourceRateLimiter } from '@veritas/shared/utils';
@@ -7754,8 +7761,8 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         expect(docs[0]!['endTimestamp']).toEqual(new Date(t0 + 2 * 60 * 60 * 1000));
         expect(docs[0]!['ongoingUntil']).toBeNull();
 
-        // Unknown transition explicitly clears all three interval fields.
-        await repo.upsertEvent({
+        // Incomplete/unknown revision omitting endDate must NOT clear terminal closure.
+        const omittedAfterClosed = await repo.upsertEvent({
           id: 'life-1',
           source: 'Cloudflare Radar',
           category: 'network',
@@ -7768,9 +7775,44 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
           metadata: {},
           expiresAt: ttlIso,
         });
+        expect(omittedAfterClosed.accepted).toBe(false);
         expect(docs[0]!['ongoing']).toBe(false);
-        expect(docs[0]!['endTimestamp']).toBeNull();
+        expect(docs[0]!['endTimestamp']).toEqual(new Date(t0 + 2 * 60 * 60 * 1000));
         expect(docs[0]!['ongoingUntil']).toBeNull();
+
+        // Unknown transition on a non-closed (ongoing) event explicitly clears all three interval fields.
+        await repo.upsertEvent({
+          id: 'life-2',
+          source: 'Cloudflare Radar',
+          category: 'network',
+          severity: 'high',
+          title: 'Ongoing clear test',
+          description: 'Active',
+          timestamp: t0Iso,
+          location: { lat: 32, lng: 53, label: 'Iran', countryCode: 'IR' },
+          magnitude: 0.8,
+          metadata: { ongoing: true },
+          expiresAt: ttlIso,
+        });
+        const life2Before = docs.find((d) => d['eventId'] === 'life-2');
+        expect(life2Before?.['ongoing']).toBe(true);
+        await repo.upsertEvent({
+          id: 'life-2',
+          source: 'Cloudflare Radar',
+          category: 'network',
+          severity: 'high',
+          title: 'Ongoing clear test',
+          description: 'Unknown',
+          timestamp: t0Iso,
+          location: { lat: 32, lng: 53, label: 'Iran', countryCode: 'IR' },
+          magnitude: 0.8,
+          metadata: {},
+          expiresAt: ttlIso,
+        });
+        const life2After = docs.find((d) => d['eventId'] === 'life-2');
+        expect(life2After?.['ongoing']).toBe(false);
+        expect(life2After?.['endTimestamp']).toBeNull();
+        expect(life2After?.['ongoingUntil']).toBeNull();
 
         // Flood protection: 220 newer point-in-time events must NOT evict an older active ongoing outage.
         const floodBase = Date.parse('2026-12-27T00:00:00.000Z');
@@ -9062,7 +9104,28 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
           startDate: '2026-12-27T05:40:45.000Z',
           endDate: '2026-12-28T05:40:45.000Z',
         });
-        expect(cfCalls).toBe(2);
+        // Cloudflare Radar fetches both /annotations/outages and /anomalies/locations per call.
+        expect(cfCalls).toBe(4);
+        // Identical window hits cache.
+        await cfBucketAdapter.fetchSignals({
+          keywords: [],
+          startDate: '2026-12-27T05:40:45.000Z',
+          endDate: '2026-12-28T05:40:45.000Z',
+        });
+        expect(cfCalls).toBe(4);
+        // Distinct pageLimit uses a distinct cache key.
+        const cfLimitAdapter = new CloudflareRadarSignalAdapter({
+          nowFn: () => Date.parse('2026-12-28T05:40:00.000Z'),
+          getToken: () => 'cf-r50-token-123456',
+          pageLimit: 25,
+          http: cfSharedHttp,
+        });
+        await cfLimitAdapter.fetchSignals({
+          keywords: [],
+          startDate: '2026-12-27T05:40:45.000Z',
+          endDate: '2026-12-28T05:40:45.000Z',
+        });
+        expect(cfCalls).toBe(6);
 
         let iodaCalls = 0;
         const iodaSharedHttp = new NetOpsHttpClient({
@@ -9087,7 +9150,441 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
           startDate: '2026-12-27T05:40:45.000Z',
           endDate: '2026-12-28T05:40:45.000Z',
         });
-        expect(iodaCalls).toBe(2);
+        // IODA queries both country and asn entity types per fetchSignals call.
+        expect(iodaCalls).toBe(4);
+        // Identical window hits cache.
+        await iodaBucketAdapter.fetchSignals({
+          keywords: [],
+          startDate: '2026-12-27T05:40:45.000Z',
+          endDate: '2026-12-28T05:40:45.000Z',
+        });
+        expect(iodaCalls).toBe(4);
+      }
+    });
+
+    it('handles R51 closure permanence, concurrent ingest, 6h ongoing heartbeat, restart content-dedup bypass, Fold revisions, exact-window caching, ID-less CF outages, and SSRF DNS checks', async () => {
+      const baseNow = Date.parse('2026-12-28T05:40:00.000Z');
+      const ttl = new Date(baseNow + 7 * 24 * 60 * 60 * 1000).toISOString();
+      const tStart = new Date(baseNow - 2 * 60 * 60 * 1000).toISOString();
+      const tEnd = new Date(baseNow - 60 * 60 * 1000).toISOString();
+
+      const makeNetEvent = (overrides: Record<string, unknown> = {}) => {
+        const meta = (overrides['metadata'] ?? {}) as Record<string, unknown>;
+        const prov = (overrides['provenance'] ?? {}) as Record<string, unknown>;
+        return {
+          id: 'cf-r51-test',
+          source: 'Cloudflare Radar',
+          category: 'network' as const,
+          severity: 'high' as const,
+          title: 'Outage IR',
+          description: 'Network outage in Iran',
+          timestamp: tStart,
+          location: { lat: 32, lng: 53, label: 'Iran', countryCode: 'IR' },
+          magnitude: 0.8,
+          ...overrides,
+          expiresAt: typeof overrides['expiresAt'] === 'string' ? overrides['expiresAt'] : ttl,
+          metadata: meta,
+          provenance: {
+            sourceTier: 'tier-1' as const,
+            observationType: 'sensor' as const,
+            observedAt: tStart,
+            ingestedAt: new Date(baseNow).toISOString(),
+            degradedMode: false,
+            ...prov,
+          },
+        };
+      };
+
+      // 1. Codex P1-1: 3-step closed -> omitted -> ongoing refuses to reopen terminal closure.
+      {
+        const closed = makeNetEvent({
+          metadata: { ongoing: false, endDate: tEnd },
+          provenance: { ingestedAt: new Date(baseNow).toISOString() },
+        });
+        const omitted = makeNetEvent({
+          metadata: {},
+          provenance: { ingestedAt: new Date(baseNow + 60_000).toISOString() },
+        });
+        const ongoing = makeNetEvent({
+          metadata: { ongoing: true },
+          provenance: { ingestedAt: new Date(baseNow + 120_000).toISOString() },
+        });
+        expect(shouldAcceptEventRevision(closed, omitted, true)).toBe(false);
+        expect(shouldAcceptEventRevision(closed, ongoing, true)).toBe(false);
+      }
+
+      // 2. Codex P1-2: Concurrent ingestExternalEvents on same ID emits only 1 SSE event.
+      {
+        const stored = new Map<string, ReturnType<typeof makeNetEvent>>();
+        const asyncRepo = {
+          getEventById: jest.fn(async (id: string) => stored.get(id) ?? null),
+          upsertEvent: jest.fn(async (ev: ReturnType<typeof makeNetEvent>) => {
+            await new Promise((r) => setTimeout(r, 15));
+            if (stored.has(ev.id)) return { accepted: false, current: stored.get(ev.id) };
+            stored.set(ev.id, ev);
+            return { accepted: true };
+          }),
+        };
+        const agg = new GlobalEventAggregationService(
+          { get: jest.fn() } as unknown as ModuleRef,
+          asyncRepo as never,
+          undefined,
+          [],
+          undefined,
+          [],
+        );
+        const emitted: unknown[] = [];
+        const sub = agg.events$.subscribe((ev) => emitted.push(ev));
+        const ev = makeNetEvent({ id: 'cf-r51-concurrent', metadata: { ongoing: true } });
+        await Promise.all([agg.ingestExternalEvents([ev]), agg.ingestExternalEvents([ev])]);
+        sub.unsubscribe();
+        expect(emitted).toHaveLength(1);
+        expect(asyncRepo.upsertEvent).toHaveBeenCalledTimes(1);
+        await agg.onModuleDestroy();
+      }
+
+      // 3. Codex P1-3 & Claude P2-5: 25 hourly confirmations emit initial + 6h SSE heartbeats.
+      {
+        const stored = new Map<string, ReturnType<typeof makeNetEvent>>();
+        const repo = {
+          getEventById: jest.fn(async (id: string) => stored.get(id) ?? null),
+          upsertEvent: jest.fn(async (ev: ReturnType<typeof makeNetEvent>) => {
+            stored.set(ev.id, ev);
+            return { accepted: true };
+          }),
+        };
+        const agg = new GlobalEventAggregationService(
+          { get: jest.fn() } as unknown as ModuleRef,
+          repo as never,
+          undefined,
+          [],
+          undefined,
+          [],
+        );
+        const emitted: number[] = [];
+        const sub = agg.events$.subscribe((ev) => {
+          emitted.push(Date.parse(ev.provenance?.ingestedAt ?? ''));
+        });
+        for (let h = 0; h < 25; h += 1) {
+          const tsMs = baseNow + h * 60 * 60 * 1000;
+          await agg.ingestExternalEvents([
+            makeNetEvent({
+              id: 'cf-r51-heartbeat',
+              expiresAt: new Date(tsMs + 7 * 24 * 60 * 60 * 1000).toISOString(),
+              metadata: { ongoing: true },
+              provenance: {
+                ingestedAt: new Date(tsMs).toISOString(),
+              },
+            }),
+          ]);
+        }
+        sub.unsubscribe();
+        // Expect emissions at h = 0, 6, 12, 18, 24.
+        expect(emitted).toHaveLength(5);
+        await agg.onModuleDestroy();
+      }
+
+      // 4. Claude P2-6 & Codex P2-11: Post-restart closure bypasses cross-source content dedup and writes :rev:<hash> to real FoldJournalRepository.
+      {
+        const storedEvents = new Map<string, ReturnType<typeof makeNetEvent>>();
+        const foldRows: Array<Record<string, unknown>> = [];
+        const foldDbService = {
+          registerModel: jest.fn(),
+          getRepository: jest.fn(() => ({
+            find: jest.fn(async (filter: Record<string, unknown>) => {
+              if (typeof filter['eventId'] === 'string') {
+                return foldRows.filter((r) => r['eventId'] === filter['eventId']);
+              }
+              return [...foldRows].sort((a, b) => Number(a['t']) - Number(b['t']));
+            }),
+            create: jest.fn(async (doc: Record<string, unknown>) => {
+              foldRows.push(doc);
+              return doc;
+            }),
+          })),
+        };
+        const foldRepo = new FoldJournalRepository(foldDbService as never);
+        await foldRepo.onModuleInit();
+
+        const eventRepo = {
+          getEventById: jest.fn(async (id: string) => storedEvents.get(id) ?? null),
+          upsertEvent: jest.fn(async (ev: ReturnType<typeof makeNetEvent>) => {
+            storedEvents.set(ev.id, ev);
+            return { accepted: true };
+          }),
+        };
+        const agg1 = new GlobalEventAggregationService(
+          { get: jest.fn() } as unknown as ModuleRef,
+          eventRepo as never,
+          foldRepo,
+          [],
+          undefined,
+          [],
+        );
+        const openEv = makeNetEvent({
+          id: 'cf-r51-fold-1',
+          title: 'Major outage in Iran telecom',
+          metadata: { ongoing: true },
+        });
+        expect((await agg1.ingestExternalEvents([openEv])).accepted).toBe(1);
+        await agg1.onModuleDestroy();
+
+        // Simulate restart with fresh GlobalEventAggregationService (empty `seen` and `contentDedup`).
+        const agg2 = new GlobalEventAggregationService(
+          { get: jest.fn() } as unknown as ModuleRef,
+          eventRepo as never,
+          foldRepo,
+          [],
+          undefined,
+          [],
+        );
+        // Polling unchanged open event 2h later (< 6h heartbeat interval) after restart must deduplicate
+        // with 0 SSE emissions and 0 extra Fold rows.
+        const agg2Emitted: unknown[] = [];
+        const agg2Sub = agg2.events$.subscribe((ev) => agg2Emitted.push(ev));
+        const foldCountBefore = (await foldRepo.read({ limit: 20 })).length;
+        const unchangedRefresh = makeNetEvent({
+          id: 'cf-r51-fold-1',
+          title: 'Major outage in Iran telecom',
+          metadata: { ongoing: true },
+          provenance: { ingestedAt: new Date(baseNow + 2 * 60 * 60 * 1000).toISOString() },
+        });
+        expect(await agg2.ingestExternalEvents([unchangedRefresh])).toEqual({
+          accepted: 0,
+          deduplicated: 1,
+        });
+        expect(agg2Emitted).toHaveLength(0);
+        expect((await foldRepo.read({ limit: 20 })).length).toBe(foldCountBefore);
+        agg2Sub.unsubscribe();
+        await agg2.onModuleDestroy();
+
+        // Simulate a fresh restart before closure arrives so Branch B (`seen` empty) is genuinely hit.
+        const agg3 = new GlobalEventAggregationService(
+          { get: jest.fn() } as unknown as ModuleRef,
+          eventRepo as never,
+          foldRepo,
+          [],
+          undefined,
+          [],
+        );
+        const agg3Emitted: unknown[] = [];
+        const agg3Sub = agg3.events$.subscribe((ev) => agg3Emitted.push(ev));
+        // Different-ID event with identical title/location/category seeds `contentDedup` first.
+        const crossSource = makeNetEvent({
+          id: 'ioda-r51-same-title',
+          source: 'IODA',
+          title: 'Major outage in Iran telecom',
+          metadata: { ongoing: true },
+          provenance: { ingestedAt: new Date(baseNow + 2 * 60 * 60 * 1000 + 30_000).toISOString() },
+        });
+        expect((await agg3.ingestExternalEvents([crossSource])).accepted).toBe(1);
+
+        // Now closure arrives for cf-r51-fold-1 after restart: must NOT be dropped by content dedup.
+        const closedEv = makeNetEvent({
+          id: 'cf-r51-fold-1',
+          title: 'Major outage in Iran telecom',
+          metadata: { ongoing: false, endDate: tEnd },
+          provenance: { ingestedAt: new Date(baseNow + 2 * 60 * 60 * 1000 + 60_000).toISOString() },
+        });
+        expect((await agg3.ingestExternalEvents([closedEv])).accepted).toBe(1);
+        expect(agg3Emitted).toHaveLength(2);
+        agg3Sub.unsubscribe();
+        expect(storedEvents.get('cf-r51-fold-1')?.metadata['ongoing']).toBe(false);
+
+        const entries = await foldRepo.read({ limit: 20 });
+        const baseEntry = entries.find((e) => e.eventId === 'urn:veritas:event:cf-r51-fold-1');
+        const revEntry = entries.find((e) =>
+          e.eventId.startsWith('urn:veritas:event:cf-r51-fold-1:rev:'),
+        );
+        expect(baseEntry).toBeDefined();
+        expect(revEntry).toBeDefined();
+        expect(revEntry!.t).toBeGreaterThanOrEqual(baseEntry!.t);
+        const revChanges = (revEntry!.event as { changes?: Array<{ component: string; value: unknown }> })
+          .changes ?? [];
+        expect(revChanges.some((c) => c.component === 'x.veritas.ongoing' && c.value === false)).toBe(
+          true,
+        );
+        expect(revChanges.some((c) => c.component === 'x.veritas.end-date' && c.value === tEnd)).toBe(
+          true,
+        );
+        await agg3.onModuleDestroy();
+      }
+
+      // 5. Codex P2-8: Widened CF and IODA windows re-fetch and catch event at 02:00:15Z.
+      {
+        const obsIso = '2026-12-28T02:00:15.000Z';
+        const cfFetch = jest.fn(async (url: string | URL | Request) => {
+          const u = new URL(String(url));
+          const until = Date.parse(u.searchParams.get('dateEnd') ?? '');
+          const hit = until >= Date.parse(obsIso);
+          return jsonResponse({
+            success: true,
+            result: u.pathname.includes('/annotations/outages')
+              ? {
+                  annotations: hit
+                    ? [
+                        {
+                          id: 'cf-widen-1',
+                          startDate: obsIso,
+                          endDate: '2026-12-28T02:05:00.000Z',
+                          locations: ['IR'],
+                          asns: [13335],
+                          eventType: 'OUTAGE',
+                        },
+                      ]
+                    : [],
+                }
+              : { trafficAnomalies: [] },
+          });
+        });
+        const cfAdapter = new CloudflareRadarSignalAdapter({
+          nowFn: () => Date.parse('2026-12-28T02:10:00.000Z'),
+          getToken: () => 'cf-r51-token-123456',
+          http: new NetOpsHttpClient({
+            nowFn: () => Date.parse('2026-12-28T02:10:00.000Z'),
+            rateLimiter: fastLimiter(),
+            fetchFn: cfFetch as unknown as typeof fetch,
+          }),
+        });
+        const cfNarrow = await cfAdapter.fetchSignals({
+          keywords: [],
+          startDate: '2026-12-28T01:00:00.000Z',
+          endDate: '2026-12-28T02:00:00.000Z',
+        });
+        const cfWide = await cfAdapter.fetchSignals({
+          keywords: [],
+          startDate: '2026-12-28T01:00:00.000Z',
+          endDate: '2026-12-28T02:00:30.000Z',
+        });
+        expect(cfNarrow).toHaveLength(0);
+        expect(cfWide.some((s) => s.id.includes('cf-widen-1'))).toBe(true);
+
+        const obsSec = Math.floor(Date.parse(obsIso) / 1000);
+        const iodaFetch = jest.fn(async (url: string | URL | Request) => {
+          const u = new URL(String(url));
+          const until = Number(u.searchParams.get('until') ?? '0');
+          return jsonResponse({
+            type: 'alerts',
+            data:
+              until >= obsSec
+                ? [
+                    {
+                      datasource: 'bgp',
+                      entity: { code: 'IR', name: 'Iran', type: 'country' },
+                      time: obsSec,
+                      level: 'critical',
+                      condition: 'active',
+                    },
+                  ]
+                : [],
+          });
+        });
+        const iodaAdapter = new IodaSignalAdapter({
+          nowFn: () => Date.parse('2026-12-28T02:10:00.000Z'),
+          http: new NetOpsHttpClient({
+            nowFn: () => Date.parse('2026-12-28T02:10:00.000Z'),
+            rateLimiter: fastLimiter(),
+            fetchFn: iodaFetch as unknown as typeof fetch,
+          }),
+        });
+        const iodaNarrow = await iodaAdapter.fetchSignals({
+          keywords: [],
+          startDate: '2026-12-28T01:00:00.000Z',
+          endDate: '2026-12-28T02:00:00.000Z',
+        });
+        const iodaWide = await iodaAdapter.fetchSignals({
+          keywords: [],
+          startDate: '2026-12-28T01:00:00.000Z',
+          endDate: '2026-12-28T02:00:30.000Z',
+        });
+        expect(iodaNarrow).toHaveLength(0);
+        expect(iodaWide).toHaveLength(1);
+      }
+
+      // 6. Codex P2-9: ID-less CF REGIONAL outages stay distinct per ASN; NATIONWIDE stays ASN-less.
+      {
+        const obs = '2026-12-28T03:00:00.000Z';
+        const regional = mapCloudflareOutages(
+          [
+            {
+              startDate: obs,
+              locations: ['IR'],
+              asns: [13335],
+              outage: { outageType: 'REGIONAL' },
+            },
+            {
+              startDate: obs,
+              locations: ['IR'],
+              asns: [15169],
+              outage: { outageType: 'REGIONAL' },
+            },
+          ],
+          obs,
+        );
+        expect(regional).toHaveLength(2);
+        expect(new Set(regional.map((s) => s.id)).size).toBe(2);
+        expect(regional.some((s) => s.id.includes('as13335'))).toBe(true);
+        expect(regional.some((s) => s.id.includes('as15169'))).toBe(true);
+
+        const nwBare = mapCloudflareOutages(
+          [{ startDate: obs, locations: ['IR'], outage: { outageType: 'NATIONWIDE' } }],
+          obs,
+        );
+        const nwEnriched = mapCloudflareOutages(
+          [
+            {
+              startDate: obs,
+              locations: ['IR'],
+              asns: [13335],
+              outage: { outageType: 'NATIONWIDE' },
+            },
+          ],
+          obs,
+        );
+        expect(nwBare[0]!.id).toBe(`cf-outage-IR-nationwide-${obs}`);
+        expect(nwEnriched[0]!.id).toBe(nwBare[0]!.id);
+      }
+
+      // 7. Claude P2-7: DNS-rebinding SSRF check blocks private IPs on initial request and redirect hops.
+      {
+        const fetchInitial = jest.fn(async () => jsonResponse({ ok: true }));
+        const clientInitial = new NetOpsHttpClient({
+          rateLimiter: fastLimiter(),
+          fetchFn: fetchInitial as unknown as typeof fetch,
+          lookupFn: async () => [{ address: '127.0.0.1' }],
+        });
+        await expect(
+          clientInitial.getJson({
+            platform: 'ioda',
+            url: 'https://api.ioda.inetintel.cc.gatech.edu/v2/alerts',
+          }),
+        ).rejects.toThrow();
+        expect(fetchInitial).not.toHaveBeenCalled();
+
+        const fetchRedirect = jest.fn(async () =>
+          new Response(null, {
+            status: 302,
+            headers: { location: 'https://api.ioda.inetintel.cc.gatech.edu/v2/internal' },
+          }),
+        );
+        let lookupCount = 0;
+        const clientRedirect = new NetOpsHttpClient({
+          rateLimiter: fastLimiter(),
+          fetchFn: fetchRedirect as unknown as typeof fetch,
+          lookupFn: async () => {
+            lookupCount += 1;
+            return lookupCount === 1
+              ? [{ address: '128.61.10.20' }]
+              : [{ address: '169.254.169.254' }];
+          },
+        });
+        await expect(
+          clientRedirect.getJson({
+            platform: 'ioda',
+            url: 'https://api.ioda.inetintel.cc.gatech.edu/v2/alerts',
+          }),
+        ).rejects.toThrow();
+        expect(fetchRedirect).toHaveBeenCalledTimes(1);
       }
     });
   });

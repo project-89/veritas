@@ -12,6 +12,7 @@ import type { GlobalEvent } from './global-event.types';
 const MAX_EVENTS = 500;
 const RECENT_EVENTS_CACHE_PREFIX = 'veritas:worldmap:recent-events:';
 const RECENT_EVENTS_CACHE_TTL_MS = 5 * 60 * 1000;
+const RECENT_EVENTS_REFRESH_INTERVAL_MS = 15 * 60 * 1000;
 
 type RecentEventsCache = {
   events: GlobalEvent[];
@@ -549,8 +550,22 @@ export function useEventStream(options?: { categories?: string[]; regions?: stri
       );
     };
 
+    const refreshInterval = setInterval(() => {
+      if (cancelled) return;
+      void fetchRecentEvents(true, scopeKey, categoriesKey, regionsKey)
+        .then((freshEvents) => {
+          if (cancelled) return;
+          setRecentError(null);
+          setEvents((prev) => mergeEvents(prev, freshEvents));
+        })
+        .catch(() => {
+          // Keep existing state during transient background refresh errors.
+        });
+    }, RECENT_EVENTS_REFRESH_INTERVAL_MS);
+
     return () => {
       cancelled = true;
+      clearInterval(refreshInterval);
       es.close();
     };
   }, [scopeKey, categoriesKey, regionsKey]);

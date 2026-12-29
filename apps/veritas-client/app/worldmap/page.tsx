@@ -39,6 +39,7 @@ import {
   isEventActiveAtCutoff,
   excludeOverlayOwnedEvents,
   reconcileEventBackedLayerWithEvents,
+  reconcileEventsWithPluginLayers,
   resolveLiveObjectSelection,
 } from '../../lib/worldmap-layer-sync';
 
@@ -261,11 +262,18 @@ export default function WorldMapPage() {
   );
   const filterCutoffMs = effectiveNowMs - (TIME_RANGE_MS[filters.timeRange] ?? 86400000);
 
+  // Reconcile revisions across base stream and overlays BEFORE filtering so
+  // hiding a newer low-severity revision in an overlay never resurrects a stale marker.
+  const reconciledEvents = useMemo(
+    () => reconcileEventsWithPluginLayers(events, Object.values(pluginLayers)),
+    [events, pluginLayers],
+  );
+
   // Apply filters client-side using one shared cutoff across base events and overlays.
   const filteredEvents = useMemo(() => {
     const q = search.trim().toLowerCase();
 
-    return events.filter((ev) => {
+    return reconciledEvents.filter((ev) => {
       if (!isWorldMapEvent(ev)) return false;
       if (!filters.categories.has(ev.category)) return false;
       if (!filters.severities.has(ev.severity)) return false;
@@ -279,7 +287,7 @@ export default function WorldMapPage() {
       }
       return true;
     });
-  }, [events, filterCutoffMs, filters, search]);
+  }, [reconciledEvents, filterCutoffMs, filters, search]);
 
   // Live per-category counts (everything but the category filter) for the chip bar.
   const categoryCounts = useMemo(() => {
@@ -295,14 +303,14 @@ export default function WorldMapPage() {
       orbital: 0,
       'rf-comms': 0,
     };
-    for (const ev of events) {
+    for (const ev of reconciledEvents) {
       if (!isWorldMapEvent(ev)) continue;
       if (!filters.severities.has(ev.severity)) continue;
       if (!isEventActiveAtCutoff(ev, filterCutoffMs)) continue;
       if (counts[ev.category] !== undefined) counts[ev.category] += 1;
     }
     return counts;
-  }, [events, filterCutoffMs, filters.severities]);
+  }, [reconciledEvents, filterCutoffMs, filters.severities]);
 
   const toggleCategory = useCallback((cat: EventCategory) => {
     setFilters((f) => {
@@ -365,14 +373,14 @@ export default function WorldMapPage() {
 
   const handleTickerClick = useCallback(
     (id: string) => {
-      const ev = events.find((event) => event.id === id);
+      const ev = reconciledEvents.find((event) => event.id === id);
       if (ev) {
         setSelectedVesselSnapshot(null);
         setSelectedObject(null);
         setSelectedEvent(ev);
       }
     },
-    [events],
+    [reconciledEvents],
   );
 
   const handleFetchPluginEvents = useCallback(
@@ -417,7 +425,7 @@ export default function WorldMapPage() {
       seenIds.add(layer.id);
       const override = layerEnabledOverrides[layer.id];
       const withEnabled = override === undefined ? layer : { ...layer, enabled: override };
-      const reconciled = reconcileEventBackedLayerWithEvents(withEnabled, events);
+      const reconciled = reconcileEventBackedLayerWithEvents(withEnabled, reconciledEvents);
       combined.push(
         applyFiltersToEventBackedLayer(reconciled, {
           categories: filters.categories,
@@ -437,7 +445,7 @@ export default function WorldMapPage() {
     return combined;
   }, [
     capabilitiesSnapshot,
-    events,
+    reconciledEvents,
     filterCutoffMs,
     filters.categories,
     filters.severities,

@@ -1,5 +1,7 @@
+import { lookup as dnsLookup } from 'node:dns/promises';
+import { isIP } from 'node:net';
 import { SourceRateLimiter } from '@veritas/shared/utils';
-import { assertSafeHttpsUrl } from './netops-validation';
+import { assertPublicIpAddress, assertSafeHttpsUrl } from './netops-validation';
 
 export type NetOpsPlatform = 'ioda' | 'cloudflare-radar' | 'ripestat' | 'crtsh' | 'rdap';
 
@@ -122,6 +124,7 @@ export interface NetOpsHttpClientDeps {
   rateLimiter?: SourceRateLimiter;
   cache?: NetOpsTtlCache;
   nowFn?: () => number;
+  lookupFn?: (hostname: string) => Promise<ReadonlyArray<{ address: string }>>;
 }
 
 export class NetOpsHttpError extends Error {
@@ -282,12 +285,60 @@ export class NetOpsHttpClient {
   private readonly fetchFn: typeof fetch;
   private readonly rateLimiter: SourceRateLimiter;
   private readonly cache: NetOpsTtlCache;
+  private readonly lookupFn?: (hostname: string) => Promise<ReadonlyArray<{ address: string }>>;
   private readonly inFlight = new Map<string, InFlightEntry>();
 
   constructor(deps: NetOpsHttpClientDeps = {}) {
     this.fetchFn = deps.fetchFn ?? ((input, init) => globalThis.fetch(input, init));
     this.rateLimiter = deps.rateLimiter ?? SourceRateLimiter.instance;
     this.cache = deps.cache ?? new NetOpsTtlCache(DEFAULT_CACHE_MAX_ENTRIES, deps.nowFn);
+    this.lookupFn =
+      deps.lookupFn ?? (deps.fetchFn ? undefined : (host) => dnsLookup(host, { all: true }));
+  }
+
+  private async assertSafeResolvedHost(url: URL, platform: NetOpsPlatform): Promise<void> {
+    if (!this.lookupFn) return;
+    const bareHost = url.hostname.replace(/^\[|\]$/g, '').replace(/\.+$/, '');
+    if (isIP(bareHost) !== 0) {
+      try {
+        assertPublicIpAddress(bareHost);
+      } catch (err) {
+        throw new NetOpsHttpError(
+          err instanceof Error ? err.message : String(err),
+          undefined,
+          platform,
+        );
+      }
+      return;
+    }
+    let addrs: ReadonlyArray<{ address: string }>;
+    try {
+      addrs = await this.lookupFn(bareHost);
+    } catch (err) {
+      throw new NetOpsHttpError(
+        `${platform} DNS lookup failed for ${bareHost}: ${err instanceof Error ? err.message : String(err)}`,
+        undefined,
+        platform,
+      );
+    }
+    if (!Array.isArray(addrs) || addrs.length === 0) {
+      throw new NetOpsHttpError(
+        `${platform} DNS lookup returned no addresses for ${bareHost}`,
+        undefined,
+        platform,
+      );
+    }
+    for (const entry of addrs) {
+      try {
+        assertPublicIpAddress(entry?.address ?? '');
+      } catch (err) {
+        throw new NetOpsHttpError(
+          err instanceof Error ? err.message : String(err),
+          undefined,
+          platform,
+        );
+      }
+    }
   }
 
   getCacheSize(): number {
@@ -433,6 +484,7 @@ export class NetOpsHttpClient {
           const combined = createCombinedSignal(sharedSignal, timeoutMs);
           let response: Response | undefined;
           try {
+            await this.assertSafeResolvedHost(currentUrl, options.platform);
             response = await this.fetchFn(currentUrl.toString(), {
               method: 'GET',
               headers: currentHeaders,

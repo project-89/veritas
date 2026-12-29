@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import {
   Inject,
   Injectable,
@@ -117,7 +118,10 @@ interface PolledFeedItem {
 
 interface EventRepository {
   upsertEvent(event: GlobalEvent): Promise<unknown>;
+  getEventById?(eventId: string): Promise<GlobalEvent | null>;
 }
+
+const ONGOING_REFRESH_EMIT_INTERVAL_MS = 6 * 60 * 60 * 1000;
 
 // ---------------------------------------------------------------------------
 // Constants
@@ -377,9 +381,11 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
       ts: number;
       fingerprint: string;
       persistedFingerprint: string | null;
+      lastEmittedAtMs: number;
       event: GlobalEvent;
     }
   >();
+  private readonly ingestLocks = new Map<string, Promise<void>>();
 
   // Content-level dedup: signatures of recently accepted events, so the SAME
   // real-world happening arriving from a different source (a distinct id) is
@@ -1583,6 +1589,25 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
     return { accepted: true };
   }
 
+  private async withIngestLock<T>(eventId: string, fn: () => Promise<T>): Promise<T> {
+    const prev = this.ingestLocks.get(eventId) ?? Promise.resolve();
+    let release!: () => void;
+    const next = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const chained = prev.catch(() => undefined).then(() => next);
+    this.ingestLocks.set(eventId, chained);
+    await prev.catch(() => undefined);
+    try {
+      return await fn();
+    } finally {
+      release();
+      if (this.ingestLocks.get(eventId) === chained) {
+        this.ingestLocks.delete(eventId);
+      }
+    }
+  }
+
   /**
    * Public ingest entry point for authenticated external push sources (e.g.
    * sidecar webhooks) so they share identical sanitization, dedup, live SSE
@@ -1603,11 +1628,94 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
     for (const normalizedEvent of reconciled) {
       if (this.destroyed) break;
 
-      const fingerprint = this.eventUpdateFingerprint(normalizedEvent);
-      const prevSeen = this.seen.get(normalizedEvent.id);
-      if (prevSeen) {
-        if (!this.supportsRevisionUpdates(normalizedEvent)) {
-          if (this.eventRepo && prevSeen.persistedFingerprint === null && !this.destroyed) {
+      await this.withIngestLock(normalizedEvent.id, async () => {
+        if (this.destroyed) return;
+
+        const fingerprint = this.eventUpdateFingerprint(normalizedEvent);
+        const candIngestedMs = this.readEventIngestedAtMs(normalizedEvent);
+        const nowWall = Date.now();
+        const prevSeen = this.seen.get(normalizedEvent.id);
+
+        if (prevSeen) {
+          if (!this.supportsRevisionUpdates(normalizedEvent)) {
+            if (this.eventRepo && prevSeen.persistedFingerprint === null && !this.destroyed) {
+              try {
+                const res = this.parseUpsertResult(await this.eventRepo.upsertEvent(normalizedEvent));
+                if (!res.accepted) {
+                  if (res.current) {
+                    const cf = this.eventUpdateFingerprint(res.current);
+                    this.seen.set(normalizedEvent.id, {
+                      ts: Date.now(),
+                      fingerprint: cf,
+                      persistedFingerprint: cf,
+                      lastEmittedAtMs: prevSeen.lastEmittedAtMs,
+                      event: res.current,
+                    });
+                  }
+                  deduplicated += 1;
+                  return;
+                }
+                prevSeen.persistedFingerprint = prevSeen.fingerprint;
+                prevSeen.ts = Date.now();
+                accepted += 1;
+              } catch (err) {
+                this.logger.warn(`Failed to persist event ${normalizedEvent.id}: ${err}`);
+                deduplicated += 1;
+              }
+              return;
+            }
+            deduplicated += 1;
+            return;
+          }
+
+          if (!shouldAcceptEventRevision(prevSeen.event, normalizedEvent, true)) {
+            deduplicated += 1;
+            return;
+          }
+
+          const alreadyEmitted = prevSeen.fingerprint === fingerprint;
+          const alreadyPersisted = !this.eventRepo || prevSeen.persistedFingerprint === fingerprint;
+          if (alreadyEmitted && alreadyPersisted) {
+            const prevIngestedMs = this.readEventIngestedAtMs(prevSeen.event);
+            if (
+              Number.isFinite(candIngestedMs) &&
+              (!Number.isFinite(prevIngestedMs) || candIngestedMs > prevIngestedMs)
+            ) {
+              prevSeen.event = normalizedEvent;
+              prevSeen.ts = nowWall;
+              if (this.eventRepo && !this.destroyed && isOngoingEventActive(normalizedEvent, candIngestedMs)) {
+                try {
+                  const res = this.parseUpsertResult(
+                    await this.eventRepo.upsertEvent(normalizedEvent),
+                  );
+                  if (!res.accepted && res.current) {
+                    const cf = this.eventUpdateFingerprint(res.current);
+                    prevSeen.event = res.current;
+                    prevSeen.fingerprint = cf;
+                    prevSeen.persistedFingerprint = cf;
+                    deduplicated += 1;
+                    return;
+                  }
+                } catch (err) {
+                  this.logger.warn(`Failed to refresh ongoing event ${normalizedEvent.id}: ${err}`);
+                }
+              }
+              if (
+                !this.destroyed &&
+                isOngoingEventActive(normalizedEvent, candIngestedMs) &&
+                candIngestedMs - prevSeen.lastEmittedAtMs >= ONGOING_REFRESH_EMIT_INTERVAL_MS
+              ) {
+                prevSeen.lastEmittedAtMs = candIngestedMs;
+                this.subject.next(normalizedEvent);
+              }
+            }
+            deduplicated += 1;
+            return;
+          }
+
+          // Persist BEFORE emitting so repository rejections never leak stale state to SSE/Fold.
+          let persistedNow = alreadyPersisted;
+          if (this.eventRepo && !alreadyPersisted && !this.destroyed) {
             try {
               const res = this.parseUpsertResult(await this.eventRepo.upsertEvent(normalizedEvent));
               if (!res.accepted) {
@@ -1617,155 +1725,197 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
                     ts: Date.now(),
                     fingerprint: cf,
                     persistedFingerprint: cf,
+                    lastEmittedAtMs: prevSeen.lastEmittedAtMs,
                     event: res.current,
                   });
                 }
                 deduplicated += 1;
-                continue;
+                return;
               }
-              prevSeen.persistedFingerprint = prevSeen.fingerprint;
-              prevSeen.ts = Date.now();
-              accepted += 1;
+              persistedNow = true;
             } catch (err) {
               this.logger.warn(`Failed to persist event ${normalizedEvent.id}: ${err}`);
+            }
+          }
+          if (this.destroyed) return;
+
+          const emitTs = Number.isFinite(candIngestedMs) ? candIngestedMs : Date.now();
+          this.seen.set(normalizedEvent.id, {
+            ts: Date.now(),
+            fingerprint,
+            persistedFingerprint: persistedNow ? fingerprint : prevSeen.persistedFingerprint,
+            lastEmittedAtMs: alreadyEmitted ? prevSeen.lastEmittedAtMs : emitTs,
+            event: normalizedEvent,
+          });
+          if (!alreadyEmitted) {
+            this.subject.next(normalizedEvent);
+          }
+          accepted += 1;
+
+          if (!alreadyEmitted && this.foldJournal?.enabled && !this.destroyed) {
+            try {
+              const revisionHash = createHash('sha256')
+                .update(fingerprint)
+                .digest('hex')
+                .slice(0, 12);
+              await this.foldJournal.append([
+                globalEventToFold(normalizedEvent, {
+                  revisionHash,
+                  revisedAtMs: emitTs,
+                }),
+              ]);
+            } catch (err) {
+              this.logger.debug(`Fold emit failed for ${normalizedEvent.id}: ${err}`);
+            }
+          }
+          return;
+        }
+
+        // Branch B: not in `seen` (first sight or post-restart / post-1h expiry).
+        // Check DB before cross-source content dedup for lifecycle-aware events so
+        // a closure for an already-persisted event is never dropped as a duplicate.
+        let isRevisionOfExisting = false;
+        if (
+          this.supportsRevisionUpdates(normalizedEvent) &&
+          typeof this.eventRepo?.getEventById === 'function'
+        ) {
+          let existingInDb: GlobalEvent | null = null;
+          try {
+            existingInDb = await this.eventRepo.getEventById(normalizedEvent.id);
+          } catch (err) {
+            this.logger.debug(`getEventById failed for ${normalizedEvent.id}: ${err}`);
+          }
+          if (existingInDb) {
+            const existingIngested = this.readEventIngestedAtMs(existingInDb);
+            if (!shouldAcceptEventRevision(existingInDb, normalizedEvent, true)) {
+              const cf = this.eventUpdateFingerprint(existingInDb);
+              this.seen.set(normalizedEvent.id, {
+                ts: Date.now(),
+                fingerprint: cf,
+                persistedFingerprint: cf,
+                lastEmittedAtMs: Number.isFinite(existingIngested) ? existingIngested : Date.now(),
+                event: existingInDb,
+              });
               deduplicated += 1;
+              return;
             }
-            continue;
-          }
-          deduplicated += 1;
-          continue;
-        }
-
-        if (!shouldAcceptEventRevision(prevSeen.event, normalizedEvent, true)) {
-          deduplicated += 1;
-          continue;
-        }
-
-        const alreadyEmitted = prevSeen.fingerprint === fingerprint;
-        const alreadyPersisted = !this.eventRepo || prevSeen.persistedFingerprint === fingerprint;
-        if (alreadyEmitted && alreadyPersisted) {
-          const candIngestedMs = this.readEventIngestedAtMs(normalizedEvent);
-          const prevIngestedMs = this.readEventIngestedAtMs(prevSeen.event);
-          if (
-            Number.isFinite(candIngestedMs) &&
-            (!Number.isFinite(prevIngestedMs) || candIngestedMs > prevIngestedMs)
-          ) {
-            prevSeen.event = normalizedEvent;
-            prevSeen.ts = Date.now();
-            if (this.eventRepo && !this.destroyed && isOngoingEventActive(normalizedEvent)) {
-              try {
-                const res = this.parseUpsertResult(
-                  await this.eventRepo.upsertEvent(normalizedEvent),
-                );
-                if (!res.accepted && res.current) {
-                  const cf = this.eventUpdateFingerprint(res.current);
-                  prevSeen.event = res.current;
-                  prevSeen.fingerprint = cf;
-                  prevSeen.persistedFingerprint = cf;
+            const existingFp = this.eventUpdateFingerprint(existingInDb);
+            if (existingFp === fingerprint) {
+              if (
+                this.eventRepo &&
+                !this.destroyed &&
+                isOngoingEventActive(normalizedEvent, candIngestedMs)
+              ) {
+                try {
+                  const res = this.parseUpsertResult(
+                    await this.eventRepo.upsertEvent(normalizedEvent),
+                  );
+                  if (!res.accepted && res.current) {
+                    const cf = this.eventUpdateFingerprint(res.current);
+                    const currIngested = this.readEventIngestedAtMs(res.current);
+                    this.seen.set(normalizedEvent.id, {
+                      ts: Date.now(),
+                      fingerprint: cf,
+                      persistedFingerprint: cf,
+                      lastEmittedAtMs: Number.isFinite(currIngested) ? currIngested : nowWall,
+                      event: res.current,
+                    });
+                    deduplicated += 1;
+                    return;
+                  }
+                } catch (err) {
+                  this.logger.warn(`Failed to refresh ongoing event ${normalizedEvent.id}: ${err}`);
                 }
-              } catch (err) {
-                this.logger.warn(`Failed to refresh ongoing event ${normalizedEvent.id}: ${err}`);
               }
+              const prevEmitMs = Number.isFinite(existingIngested) ? existingIngested : nowWall;
+              const shouldEmitHeartbeat =
+                !this.destroyed &&
+                isOngoingEventActive(normalizedEvent, candIngestedMs) &&
+                Number.isFinite(candIngestedMs) &&
+                candIngestedMs - prevEmitMs >= ONGOING_REFRESH_EMIT_INTERVAL_MS;
+              this.seen.set(normalizedEvent.id, {
+                ts: Date.now(),
+                fingerprint,
+                persistedFingerprint: fingerprint,
+                lastEmittedAtMs: shouldEmitHeartbeat ? candIngestedMs : prevEmitMs,
+                event: normalizedEvent,
+              });
+              if (shouldEmitHeartbeat) {
+                this.subject.next(normalizedEvent);
+              }
+              deduplicated += 1;
+              return;
             }
+            isRevisionOfExisting = true;
           }
-          deduplicated += 1;
-          continue;
         }
 
-        // Persist BEFORE emitting so repository rejections never leak stale state to SSE/Fold.
-        let persistedNow = alreadyPersisted;
-        if (this.eventRepo && !alreadyPersisted && !this.destroyed) {
+        if (!isRevisionOfExisting && this.isContentDuplicate(normalizedEvent)) {
+          deduplicated += 1;
+          return;
+        }
+
+        // Persist BEFORE emitting when a repository is configured so post-TTL stale replays are suppressed.
+        let persistedNow = !this.eventRepo;
+        if (this.eventRepo && !this.destroyed) {
           try {
             const res = this.parseUpsertResult(await this.eventRepo.upsertEvent(normalizedEvent));
             if (!res.accepted) {
               if (res.current) {
                 const cf = this.eventUpdateFingerprint(res.current);
+                const currIngested = this.readEventIngestedAtMs(res.current);
                 this.seen.set(normalizedEvent.id, {
                   ts: Date.now(),
                   fingerprint: cf,
                   persistedFingerprint: cf,
+                  lastEmittedAtMs: Number.isFinite(currIngested) ? currIngested : Date.now(),
                   event: res.current,
                 });
               }
               deduplicated += 1;
-              continue;
+              return;
             }
             persistedNow = true;
           } catch (err) {
             this.logger.warn(`Failed to persist event ${normalizedEvent.id}: ${err}`);
           }
         }
-        if (this.destroyed) break;
+        if (this.destroyed) return;
 
+        const emitTs = Number.isFinite(candIngestedMs) ? candIngestedMs : Date.now();
         this.seen.set(normalizedEvent.id, {
           ts: Date.now(),
           fingerprint,
-          persistedFingerprint: persistedNow ? fingerprint : prevSeen.persistedFingerprint,
+          persistedFingerprint: persistedNow ? fingerprint : null,
+          lastEmittedAtMs: emitTs,
           event: normalizedEvent,
         });
-        if (!alreadyEmitted) {
-          this.subject.next(normalizedEvent);
-        }
+        this.subject.next(normalizedEvent);
         accepted += 1;
 
-        if (!alreadyEmitted && this.foldJournal?.enabled && !this.destroyed) {
+        // Emit to the Fold journal. A side channel: consumers read it, nothing
+        // in Veritas depends on it, and a failure here must never affect ingest.
+        if (this.foldJournal?.enabled && !this.destroyed) {
           try {
-            await this.foldJournal.append([globalEventToFold(normalizedEvent)]);
+            if (isRevisionOfExisting) {
+              const revisionHash = createHash('sha256')
+                .update(fingerprint)
+                .digest('hex')
+                .slice(0, 12);
+              await this.foldJournal.append([
+                globalEventToFold(normalizedEvent, {
+                  revisionHash,
+                  revisedAtMs: emitTs,
+                }),
+              ]);
+            } else {
+              await this.foldJournal.append([globalEventToFold(normalizedEvent)]);
+            }
           } catch (err) {
             this.logger.debug(`Fold emit failed for ${normalizedEvent.id}: ${err}`);
           }
         }
-        continue;
-      }
-
-      if (this.isContentDuplicate(normalizedEvent)) {
-        deduplicated += 1;
-        continue;
-      }
-
-      // Persist BEFORE emitting when a repository is configured so post-TTL stale replays are suppressed.
-      let persistedNow = !this.eventRepo;
-      if (this.eventRepo && !this.destroyed) {
-        try {
-          const res = this.parseUpsertResult(await this.eventRepo.upsertEvent(normalizedEvent));
-          if (!res.accepted) {
-            if (res.current) {
-              const cf = this.eventUpdateFingerprint(res.current);
-              this.seen.set(normalizedEvent.id, {
-                ts: Date.now(),
-                fingerprint: cf,
-                persistedFingerprint: cf,
-                event: res.current,
-              });
-            }
-            deduplicated += 1;
-            continue;
-          }
-          persistedNow = true;
-        } catch (err) {
-          this.logger.warn(`Failed to persist event ${normalizedEvent.id}: ${err}`);
-        }
-      }
-      if (this.destroyed) break;
-
-      this.seen.set(normalizedEvent.id, {
-        ts: Date.now(),
-        fingerprint,
-        persistedFingerprint: persistedNow ? fingerprint : null,
-        event: normalizedEvent,
       });
-      this.subject.next(normalizedEvent);
-      accepted += 1;
-
-      // Emit to the Fold journal. A side channel: consumers read it, nothing
-      // in Veritas depends on it, and a failure here must never affect ingest.
-      if (this.foldJournal?.enabled && !this.destroyed) {
-        try {
-          await this.foldJournal.append([globalEventToFold(normalizedEvent)]);
-        } catch (err) {
-          this.logger.debug(`Fold emit failed for ${normalizedEvent.id}: ${err}`);
-        }
-      }
     }
 
     return { accepted, deduplicated };

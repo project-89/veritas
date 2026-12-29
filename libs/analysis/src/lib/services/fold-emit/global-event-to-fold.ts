@@ -44,7 +44,15 @@ const SEVERITY_ORDER: Record<GlobalEvent['severity'], number> = {
  *     It is a hand-assigned 0-1 from feed tier, not a measurement, and
  *     omitting confidence is more honest than inventing 0.5.
  */
-export function globalEventToFold(event: GlobalEvent): FoldEvent {
+export interface GlobalEventToFoldOptions {
+  revisionHash?: string;
+  revisedAtMs?: number;
+}
+
+export function globalEventToFold(
+  event: GlobalEvent,
+  options?: GlobalEventToFoldOptions,
+): FoldEvent {
   const subject = `urn:veritas:event:${event.id}`;
   const observed: FoldProvenance = {
     basis: 'observed',
@@ -150,14 +158,40 @@ export function globalEventToFold(event: GlobalEvent): FoldEvent {
     });
   }
 
+  if (typeof event.metadata?.['ongoing'] === 'boolean') {
+    changes.push({
+      verb: 'set',
+      subject,
+      component: 'x.veritas.ongoing',
+      value: event.metadata['ongoing'],
+      provenance: observed,
+    });
+  }
+  if (typeof event.metadata?.['endDate'] === 'string' && event.metadata['endDate']) {
+    changes.push({
+      verb: 'set',
+      subject,
+      component: 'x.veritas.end-date',
+      value: event.metadata['endDate'],
+      provenance: observed,
+    });
+  }
+
+  const baseT = new Date(event.timestamp).getTime();
+  const effectiveT =
+    typeof options?.revisedAtMs === 'number' && Number.isFinite(options.revisedAtMs)
+      ? Math.max(baseT, options.revisedAtMs)
+      : baseT;
+  const foldId = options?.revisionHash ? `${subject}:rev:${options.revisionHash}` : subject;
+
   return {
     specVersion: '0.7',
-    id: subject,
+    id: foldId,
     kind: 'x.veritas.global-event',
     title: event.title,
     ...(event.description ? { description: event.description } : {}),
     at: {
-      t: new Date(event.timestamp).getTime(),
+      t: effectiveT,
       worldDate: toWorldDate(event.timestamp),
     },
     ...(event.location?.label ? { location: event.location.label } : {}),

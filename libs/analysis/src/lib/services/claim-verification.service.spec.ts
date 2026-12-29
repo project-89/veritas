@@ -10103,5 +10103,228 @@ describe('ClaimVerificationService', () => {
         expect(validRes.evidence.contradicting).toHaveLength(1);
       }
     });
+
+    it('Case 64 (R51): enforces operator/CJK truncation, change-amount phrasing, compound rate/Unicode grouping, symmetric ICANN URL spans, and decoupled Pass 1/Pass 2 budgets', async () => {
+      const fetchSpy = jest.spyOn(globalThis, 'fetch');
+      mockEvidenceFetch(fetchSpy, [], []);
+
+      const makeSingleAdapter = (source: string, excerpt: string, url?: string): EvidenceAdapter => ({
+        name: source,
+        sourceType: 'network',
+        claimDomains: ['network'],
+        canVerify: () => true,
+        fetchEvidence: async () => [
+          {
+            source,
+            sourceType: 'network',
+            excerpt,
+            ...(url ? { url } : {}),
+            stance: 'neutral',
+            credibilityScore: 0.9,
+            relevance: 0.9,
+            freshness: 1,
+            retrievedAt: '2026-01-01T00:00:00.000Z',
+            data: {},
+          },
+        ],
+      });
+
+      let pairIdx = 0;
+      const runGroundingPair = async (snippet: string, excerpt: string, url?: string) => {
+        const svc = new ClaimVerificationService(makeConfigService('test-key'), undefined, undefined, [
+          makeSingleAdapter('Observer', snippet, url),
+        ]);
+        const capturedPrompts: string[] = [];
+        const model = {
+          generateContent: jest.fn(async (prompt: string) => {
+            capturedPrompts.push(prompt);
+            return {
+              response: {
+                text: () =>
+                  JSON.stringify({
+                    status: 'verified',
+                    confidence: 0.9,
+                    supporting: [{ source: 'Observer', excerpt, credibility: 'high' }],
+                    contradicting: [],
+                    reasoning: `Case 64 check ${pairIdx}`,
+                    caveats: [],
+                  }),
+              },
+            };
+          }),
+        };
+        (svc as unknown as { genAI: { getGenerativeModel: () => unknown } }).genAI = {
+          getGenerativeModel: () => model,
+        };
+        const res = await svc.verifySingleClaim(makeClaim({ claim: `Case 64 check ${++pairIdx}` }));
+        return { res, prompt: capturedPrompts[0] ?? '' };
+      };
+
+      // 1. Codex P1-4: Boundary-safe truncation drops arithmetic operators, narrow-NBSP digits, spaced slash rates, and "between ... and".
+      {
+        // Split right after "100" before each arithmetic/rate continuation operator at char 8000.
+        for (const expr of [
+          '100 × 10^3',
+          '100 + 5',
+          '100 ÷ 2',
+          '100 * 3',
+          '100 : 8080',
+          '1\u202f000\u202f000',
+          '100 requests / second',
+          'between 5 and 10',
+        ]) {
+          const prefixLen = expr === '1\u202f000\u202f000' ? 5 : expr.startsWith('between') ? 13 : 3;
+          const lead = `${'a '.repeat(Math.floor((8000 - prefixLen) / 2))}`;
+          const pad = lead.length < 8000 - prefixLen ? `${lead} ` : lead;
+          const snippet = `${pad}${expr} tail`;
+          const expectedDrop = expr.startsWith('between') ? 'between 5 and' : expr.slice(0, prefixLen).trim();
+          const { res } = await runGroundingPair(snippet, expectedDrop);
+          expect({ expr, status: res.status }).toEqual({ expr, status: 'unverified' });
+        }
+      }
+
+      // 2. Claude P2-4: Whitespace-less CJK text is NOT emptied by truncation.
+      {
+        const cjkLong = '测'.repeat(8100);
+        const { prompt: cjkPrompt } = await runGroundingPair(cjkLong, '测'.repeat(100));
+        expect(cjkPrompt).toContain('测'.repeat(100));
+
+        const cjkProse = '网络监控报告显示正常。'.repeat(800); // 8,800 chars, zero spaces
+        const { res: cjkProseRes, prompt: cjkProsePrompt } = await runGroundingPair(
+          cjkProse,
+          '网络监控报告显示正常',
+        );
+        expect(cjkProseRes.status).toBe('verified');
+        expect(cjkProsePrompt).toContain('网络监控报告显示正常。');
+      }
+
+      // 3. Claude P1-1: 5 "change amount to target level" accepts.
+      {
+        const changeAccepts: ReadonlyArray<[string, string]> = [
+          ['Traffic rose by 5 Gbps to 20 Gbps overnight.', '5 Gbps'],
+          ['Error rate fell 12% to 4,500 events.', '12%'],
+          ['Latency increased by 10 to 50 ms.', '10'],
+          ['RTT dropped by 3 ms to 12 ms.', '3 ms'],
+          ['Volume grew 20% to 120 units.', '20%'],
+        ];
+        for (const [snip, ex] of changeAccepts) {
+          const { res } = await runGroundingPair(snip, ex);
+          expect({ snip, ex, status: res.status }).toEqual({ snip, ex, status: 'verified' });
+        }
+      }
+
+      // 4. Codex P1-5 & Claude P2-2: Compound rate "to" ranges, spaced slash, Unicode grouping, dangling to/per/and, between X and Y.
+      {
+        const rejectPairs: ReadonlyArray<[string, string]> = [
+          ['Ingress ranged 10 requests/s to 20 requests/s.', '10 requests/s'],
+          ['Ingress ranged 10 requests/s to 20 requests/s.', '20 requests/s'],
+          ['Edge saw 100 packets per second to 200 packets per second.', '100 packets per second'],
+          ['Edge saw 100 packets per second to 200 packets per second.', '200 packets per second'],
+          ['Edge saw 100 requests / second sustained.', '100'],
+          ['Edge saw 100 requests / second sustained.', '100 requests'],
+          ['Loss stayed between 5 and 10 percent.', '5'],
+          ['Loss stayed between 5 and 10 percent.', '10 percent'],
+          ['Routes shifted from 10 to 20 peers.', '10 to'],
+          ['Burst hit 100 packets per second.', '100 packets per'],
+          ['Loss stayed between 5 and 10 percent.', 'between 5 and'],
+        ];
+        for (const [snip, ex] of rejectPairs) {
+          const { res } = await runGroundingPair(snip, ex);
+          expect({ snip, ex, status: res.status }).toEqual({ snip, ex, status: 'unverified' });
+        }
+
+        const acceptPairs: ReadonlyArray<[string, string]> = [
+          ['Ingress ranged 10 requests/s to 20 requests/s.', '10 requests/s to 20 requests/s'],
+          ['Edge saw 100 requests / second sustained.', '100 requests / second'],
+          ['Peak reached 1\u202f000\u202f000 packets.', '1,000,000 packets'],
+          ['Loss stayed between 5 and 10 percent.', 'between 5 and 10 percent'],
+        ];
+        for (const [snip, ex] of acceptPairs) {
+          const { res } = await runGroundingPair(snip, ex);
+          expect({ snip, ex, status: res.status }).toEqual({ snip, ex, status: 'verified' });
+        }
+      }
+
+      // 5. Codex P1-6 & Claude P1-2/P2-1: Symmetric ICANN-verified scheme-less URL spans + identity + Node.js/Deno.
+      {
+        const snip = 'See example.net/Foo/Bar for details.';
+        expect((await runGroundingPair(snip, 'example.net/foo/bar')).res.status).toBe('unverified');
+        expect((await runGroundingPair(snip, 'https://example.net/Foo/Bar')).res.status).toBe(
+          'unverified',
+        );
+        expect((await runGroundingPair(snip, 'example.net/Foo/Bar')).res.status).toBe('verified');
+        expect((await runGroundingPair(snip, snip)).res.status).toBe('verified');
+
+        const querySnip = 'See example.net/v1?Key=Foo/Bar for details.';
+        expect((await runGroundingPair(querySnip, 'Foo/Bar')).res.status).toBe('verified');
+        expect((await runGroundingPair(querySnip, 'foo/bar')).res.status).toBe('unverified');
+
+        const nonUrl = 'Comparing Node.js/Deno runtimes in production.';
+        expect((await runGroundingPair(nonUrl, nonUrl)).res.status).toBe('verified');
+        expect((await runGroundingPair(nonUrl, 'Node.js/Deno')).res.status).toBe('verified');
+      }
+
+      // 6. Codex P2-10 & Claude P2-3: Order-independent [adv, exact] / [exact, adv] + 12x7,900-char 25/25 exact citations < 500ms.
+      {
+        const advSnippet = `b the ${'a '.repeat(1998).trim()}`;
+        const exactSnippet = 'Verified BGP recovery marker zq9-ok-2026 confirmed.';
+        const runOrder = async (supporting: Array<{ source: string; excerpt: string; credibility: 'high' }>, label: string) => {
+          const svc = new ClaimVerificationService(makeConfigService('test-key'), undefined, undefined, [
+            makeSingleAdapter('Adv', advSnippet),
+            makeSingleAdapter('Exact', exactSnippet),
+          ]);
+          installMockLlm(svc, {
+            status: 'verified',
+            confidence: 0.9,
+            supporting,
+            contradicting: [],
+            reasoning: label,
+            caveats: [],
+          });
+          return svc.verifySingleClaim(makeClaim({ claim: label }));
+        };
+        const advItems = Array.from({ length: 12 }, (_, i) => ({
+          source: 'Adv',
+          excerpt: `${'a '.repeat(750 + i)}b`,
+          credibility: 'high' as const,
+        }));
+        const exactItem = {
+          source: 'Exact',
+          excerpt: exactSnippet,
+          credibility: 'high' as const,
+        };
+        const resAdvFirst = await runOrder([...advItems, exactItem], 'Case 64 adv-first');
+        const resExactFirst = await runOrder([exactItem, ...advItems], 'Case 64 exact-first');
+        expect(resAdvFirst.evidence.supporting.map((e) => e.excerpt)).toEqual([exactSnippet]);
+        expect(resExactFirst.evidence.supporting.map((e) => e.excerpt)).toEqual([exactSnippet]);
+
+        // 12 x 7,900-char snippets with 25/25 exact citations ground in < 500ms.
+        const largeAdapters = Array.from({ length: 12 }, (_, i) =>
+          makeSingleAdapter(
+            `Large-${i}`,
+            `${'lorem ipsum '.repeat(640)} marker-r51-${i} ${'dolor sit '.repeat(10)}`.slice(0, 7900),
+          ),
+        );
+        const svcLarge = new ClaimVerificationService(makeConfigService('test-key'), undefined, undefined, largeAdapters);
+        installMockLlm(svcLarge, {
+          status: 'verified',
+          confidence: 0.9,
+          supporting: Array.from({ length: 25 }, (_, i) => ({
+            source: `Large-${i % 12}`,
+            excerpt: `marker-r51-${i % 12}`,
+            credibility: 'high' as const,
+          })),
+          contradicting: [],
+          reasoning: 'Case 64 12x7900 exact benchmark',
+          caveats: [],
+        });
+        const t0 = Date.now();
+        const largeRes = await svcLarge.verifySingleClaim(
+          makeClaim({ claim: 'Case 64 12x7900 exact benchmark' }),
+        );
+        expect(Date.now() - t0).toBeLessThan(500);
+        expect(largeRes.evidence.supporting).toHaveLength(25);
+      }
+    });
   });
 });

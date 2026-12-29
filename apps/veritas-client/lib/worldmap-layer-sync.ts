@@ -215,6 +215,44 @@ export function reconcileEventBackedLayerWithEvents<
 }
 
 /**
+ * Upgrade base stream events with strictly newer revisions present in any
+ * event-backed plugin overlay BEFORE severity/category/time/search filtering runs,
+ * so filtering out a newer low-severity revision in an overlay never resurrects
+ * a superseded stale base marker.
+ */
+export function reconcileEventsWithPluginLayers<
+  T extends EventRevisionLike & { id: string },
+>(events: ReadonlyArray<T>, layers: ReadonlyArray<GlobeLayerDefinition>): T[] {
+  if (events.length === 0 || layers.length === 0) return events as T[];
+  const overlayById = new Map<string, EventLikeData>();
+  for (const layer of layers) {
+    if (!layer || !isEventBackedNetworkLayer(layer) || !Array.isArray(layer.points)) continue;
+    for (const pt of layer.points) {
+      if (!pt || typeof pt !== 'object' || typeof pt.id !== 'string') continue;
+      if (!pt.data || typeof pt.data !== 'object') continue;
+      const cand = pt.data as EventLikeData;
+      const prev = overlayById.get(pt.id);
+      if (!prev || shouldAcceptEventRevision(prev, cand, true)) {
+        overlayById.set(pt.id, cand);
+      }
+    }
+  }
+  if (overlayById.size === 0) return events as T[];
+
+  let changed = false;
+  const next = events.map((ev) => {
+    const overlayEv = overlayById.get(ev.id);
+    if (!overlayEv) return ev;
+    if (shouldAcceptEventRevision(ev, overlayEv, false)) {
+      changed = true;
+      return overlayEv as unknown as T;
+    }
+    return ev;
+  });
+  return changed ? next : (events as T[]);
+}
+
+/**
  * Compute the exact set of object IDs per layer that will be rendered under the
  * current FPS and global overlay object budgets, matching `EventGlobe.syncLayers`.
  */

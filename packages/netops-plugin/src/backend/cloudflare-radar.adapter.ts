@@ -357,9 +357,15 @@ export function mapCloudflareOutages(
       const countryAsn = selectedAsn?.asn;
       const countryAsnName = selectedAsn?.name;
       const outageTypeSlug = normalizeIdSlug(outageType) || 'outage';
+      const scopeSlug =
+        typeof item.scope === 'string' && item.scope.trim() ? normalizeIdSlug(item.scope) : '';
       const id = rawId
         ? `cf-outage-${rawId}-${centroid.code}`
-        : `cf-outage-${centroid.code}-${outageTypeSlug}-${observedAt}`;
+        : outageTypeSlug === 'nationwide'
+          ? `cf-outage-${centroid.code}-nationwide-${observedAt}`
+          : countryAsn
+            ? `cf-outage-${centroid.code}-${outageTypeSlug}-as${countryAsn}-${observedAt}`
+            : `cf-outage-${centroid.code}-${outageTypeSlug}-${scopeSlug || 'region'}-${observedAt}`;
       const place = countryAsn
         ? countryAsnName
           ? `${countryAsnName} (AS${countryAsn}, ${centroid.name})`
@@ -619,11 +625,7 @@ export class CloudflareRadarSignalAdapter implements SignalAdapter {
     const endIso = new Date(effectiveEndMs).toISOString();
     const maxObservedMs = hasExplicitWindow ? effectiveEndMs : nowMs + 5 * 60 * 1000;
     const windowOpts = { minObservedMs: effectiveStartMs, maxObservedMs };
-    const cacheWindow = hasExplicitWindow
-      ? effectiveEndMs - effectiveStartMs >= 60 * 60 * 1000
-        ? `${Math.floor(effectiveStartMs / 60_000)}:${Math.floor(effectiveEndMs / 60_000)}`
-        : `${startIso}:${endIso}`
-      : '1d';
+    const cacheWindow = hasExplicitWindow ? `${startIso}:${endIso}` : '1d';
     const out: ExternalSignal[] = [];
     let succeeded = 0;
     let failed = 0;
@@ -659,7 +661,7 @@ export class CloudflareRadarSignalAdapter implements SignalAdapter {
         >({
           platform: 'cloudflare-radar',
           url: outagesUrl.toString(),
-          cacheKey: `cf-radar:outages:${cacheWindow}:p${page}`,
+          cacheKey: `cf-radar:outages:${cacheWindow}:p${page}:l${this.pageLimit}`,
           cacheTtlMs: CF_CACHE_TTL_MS,
           headers,
           signal: params.signal,
@@ -732,7 +734,7 @@ export class CloudflareRadarSignalAdapter implements SignalAdapter {
         >({
           platform: 'cloudflare-radar',
           url: anomaliesUrl.toString(),
-          cacheKey: `cf-radar:anomalies:${cacheWindow}:p${page}`,
+          cacheKey: `cf-radar:anomalies:${cacheWindow}:p${page}:l${this.pageLimit}`,
           cacheTtlMs: CF_CACHE_TTL_MS,
           headers,
           signal: params.signal,

@@ -343,7 +343,7 @@ function readRevisionLifecycle(event: EventRevisionLike): { isClosed: boolean; i
  * SSE stream merge, and worldmap overlay reconciliation.
  *
  * Rules:
- * 1. Closed is terminal vs ongoing for the same event ID.
+ * 1. Closed is terminal vs any non-closed revision (ongoing or unknown) for the same event ID.
  * 2. Never reject solely on `timestamp` (allows backward origin/start corrections).
  * 3. Compare `provenance.ingestedAt` when both sides carry finite timestamps.
  * 4. On tie or missing `ingestedAt`, return `preferCandidateOnTie`.
@@ -355,7 +355,7 @@ export function shouldAcceptEventRevision(
 ): boolean {
   const currState = readRevisionLifecycle(current);
   const candState = readRevisionLifecycle(candidate);
-  if (currState.isClosed && candState.isOngoing) {
+  if (currState.isClosed && !candState.isClosed) {
     return false;
   }
   if (currState.isOngoing && candState.isClosed) {
