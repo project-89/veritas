@@ -43,7 +43,9 @@ const ONLINE_THRESHOLD_MS = 5 * 60 * 1000;
 const REPLAY_TTL_MS = 24 * 60 * 60 * 1000;
 const MAX_REPLAY_KEYS = 50_000;
 export const MAX_SIDECAR_METADATA_BYTES = 256 * 1024;
-export const MAX_SIDECAR_EVENT_BYTES = 512 * 1024;
+export const MAX_SIDECAR_EVENT_BYTES = 260 * 1024;
+export const MAX_SIDECAR_SEED_ENTITIES = 200;
+export const MAX_PERSISTED_INVESTIGATION_BYTES = 12 * 1024 * 1024;
 export const MAX_SIDECAR_HEARTBEAT_METRICS_BYTES = 64 * 1024;
 const MAX_SIDECAR_METADATA_DEPTH = 12;
 
@@ -179,13 +181,23 @@ export const sidecarEvidenceSeedItemSchema = z
           })
           .strict(),
       )
+      .max(MAX_SIDECAR_SEED_ENTITIES)
       .optional(),
     privacyScope: z.enum(PRIVACY_SCOPES).optional(),
     collectorGeo: sidecarGeoSchema.optional(),
     provenance: sidecarProvenanceInputSchema.optional(),
     idempotencyKey: z.string().trim().min(1).max(200).optional(),
   })
-  .strict();
+  .strict()
+  .superRefine((item, ctx) => {
+    const totalBytes = measureSerializedUtf8Bytes(item, MAX_SIDECAR_METADATA_DEPTH + 4);
+    if (totalBytes === null || totalBytes > MAX_SIDECAR_EVENT_BYTES) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: `Sidecar evidence seed item exceeds maximum serialized UTF-8 size of ${MAX_SIDECAR_EVENT_BYTES} bytes or nesting depth`,
+      });
+    }
+  });
 
 export const sidecarEvidenceSeedsBatchSchema = z
   .object({
@@ -458,7 +470,12 @@ export class SidecarIngestService {
     rawBody: unknown,
     emitFn: (
       events: GlobalEvent[],
-    ) => Promise<{ accepted: number; deduplicated: number; failedEventIds?: string[] }>,
+    ) => Promise<{
+      accepted: number;
+      deduplicated: number;
+      failedEventIds?: string[];
+      permanentFailedEventIds?: string[];
+    }>,
   ): Promise<{ accepted: number; deduplicated: number; eventIds: string[] }> {
     const node = this.getNodeOrThrow(nodeId);
     const parsedResult = sidecarEventsBatchSchema.safeParse(rawBody);
@@ -500,9 +517,10 @@ export class SidecarIngestService {
       const observedAt =
         (item.provenance?.observedAt ? normalizeIsoTimestamp(item.provenance.observedAt) : null) ??
         canonicalTimestamp;
-      const ingestedAt =
-        (item.provenance?.ingestedAt ? normalizeIsoTimestamp(item.provenance.ingestedAt) : null) ??
-        nowIso;
+      const collectorIngestedAt = item.provenance?.ingestedAt
+        ? normalizeIsoTimestamp(item.provenance.ingestedAt)
+        : null;
+      const ingestedAt = nowIso;
 
       const provenance: TelemetryProvenance = {
         sourceTier: item.provenance?.sourceTier ?? 'tier-2',
@@ -533,7 +551,12 @@ export class SidecarIngestService {
         timestamp: canonicalTimestamp,
         location: item.location,
         magnitude: item.magnitude ?? 0.5,
-        metadata: this.stampSidecarMetadata(item.metadata, stamp, { sourceEventId: item.id }),
+        metadata: this.stampSidecarMetadata(item.metadata, stamp, {
+          sourceEventId: item.id,
+          ...(collectorIngestedAt && collectorIngestedAt !== nowIso
+            ? { collectorIngestedAt }
+            : {}),
+        }),
         expiresAt: canonicalExpiresAt,
         provenance,
       });
@@ -544,7 +567,13 @@ export class SidecarIngestService {
     const emitResult =
       eventsToEmit.length > 0 ? await emitFn(eventsToEmit) : { accepted: 0, deduplicated: 0 };
 
+    const permanentFailedIdSet = new Set(emitResult.permanentFailedEventIds ?? []);
     const failedIdSet = new Set(emitResult.failedEventIds ?? []);
+    if (permanentFailedIdSet.size > 0) {
+      throw new BadRequestException(
+        `Rejected ${permanentFailedIdSet.size} invalid sidecar event(s)`,
+      );
+    }
     const unaccountedFailure =
       failedIdSet.size === 0 && emitResult.accepted + emitResult.deduplicated < eventsToEmit.length;
     if (failedIdSet.size > 0 || unaccountedFailure) {
@@ -632,6 +661,7 @@ export class SidecarIngestService {
     let deduplicated = 0;
     const seedIds: string[] = [];
     const seenInBatch = new Set<string>();
+    let runningInvBytes = measureSerializedUtf8Bytes(investigation, 32) ?? 0;
 
     for (const item of batch.seeds) {
       const dedupSuffix =
@@ -649,9 +679,10 @@ export class SidecarIngestService {
       const observedAt =
         (item.provenance?.observedAt ? normalizeIsoTimestamp(item.provenance.observedAt) : null) ??
         nowIso;
-      const ingestedAt =
-        (item.provenance?.ingestedAt ? normalizeIsoTimestamp(item.provenance.ingestedAt) : null) ??
-        nowIso;
+      const collectorIngestedAt = item.provenance?.ingestedAt
+        ? normalizeIsoTimestamp(item.provenance.ingestedAt)
+        : null;
+      const ingestedAt = nowIso;
 
       const provenance: TelemetryProvenance = {
         sourceTier: item.provenance?.sourceTier ?? 'tier-2',
@@ -678,14 +709,25 @@ export class SidecarIngestService {
         label: item.label?.trim() ?? '',
         status: 'pending',
         notes: item.notes ?? null,
-        metadata: this.stampSidecarMetadata(item.metadata, stamp),
+        metadata: this.stampSidecarMetadata(
+          item.metadata,
+          stamp,
+          collectorIngestedAt && collectorIngestedAt !== nowIso ? { collectorIngestedAt } : {},
+        ),
         extractedEntities: item.extractedEntities ?? [],
         provenance,
         createdAt: now,
         updatedAt: now,
       } satisfies EvidenceSeed);
 
+      const seedBytes = measureSerializedUtf8Bytes(prepared, 32) ?? MAX_SIDECAR_EVENT_BYTES;
+      if (runningInvBytes + seedBytes > MAX_PERSISTED_INVESTIGATION_BYTES) {
+        throw new BadRequestException(
+          `Investigation ${batch.investigationId} would exceed maximum persisted size of ${MAX_PERSISTED_INVESTIGATION_BYTES} bytes`,
+        );
+      }
       await this.investigationRepository.addEvidenceSeed(batch.investigationId, prepared);
+      runningInvBytes += seedBytes;
       this.replayKeys.set(itemKey, nowMs);
       accepted += 1;
       seedIds.push(prepared.id);

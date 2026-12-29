@@ -175,14 +175,17 @@ export function globalEventToFold(
       provenance: observed,
     });
   }
-  if (typeof event.metadata?.['endDate'] === 'string' && event.metadata['endDate']) {
-    changes.push({
-      verb: 'set',
-      subject,
-      component: 'x.veritas.end-date',
-      value: event.metadata['endDate'],
-      provenance: observed,
-    });
+  if (lifecycleState.isClosed && typeof event.metadata?.['endDate'] === 'string') {
+    const endMs = Date.parse(event.metadata['endDate']);
+    if (Number.isFinite(endMs)) {
+      changes.push({
+        verb: 'set',
+        subject,
+        component: 'x.veritas.end-date',
+        value: new Date(endMs).toISOString(),
+        provenance: observed,
+      });
+    }
   }
 
   const baseT = new Date(event.timestamp).getTime();

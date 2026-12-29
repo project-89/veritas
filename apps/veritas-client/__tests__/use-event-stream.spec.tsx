@@ -37,7 +37,7 @@ class MockEventSource {
   }
 }
 
-function makeOngoingEvent(id: string, overrides: Partial<GlobalEvent> = {}): GlobalEvent {
+function makeOngoingEvent(id: string, overrides: Partial<GlobalEvent> = {}, region = 'eu'): GlobalEvent {
   const nowMs = Date.now();
   const baseTs = new Date(nowMs - 48 * 60 * 60 * 1000).toISOString();
   return {
@@ -50,7 +50,7 @@ function makeOngoingEvent(id: string, overrides: Partial<GlobalEvent> = {}): Glo
     description: `Ongoing outage ${id}`,
     timestamp: baseTs,
     expiresAt: new Date(nowMs + 7 * 24 * 60 * 60 * 1000).toISOString(),
-    location: { lat: 51.17, lng: 10.45, label: 'Germany', region: 'eu' },
+    location: { lat: 51.17, lng: 10.45, label: 'Germany', region },
     revisionSeq: 1,
     metadata: { ongoing: true, endDate: null },
     provenance: {
@@ -141,6 +141,7 @@ describe('useEventStream reconnect & missed-closure reconciliation', () => {
 
     await waitFor(() => {
       expect(recentSpy).toHaveBeenCalledTimes(2);
+      expect(recentSpy).toHaveBeenLastCalledWith({ limit: 500, fresh: true });
       expect(byIdSpy).toHaveBeenCalledWith('outage-missed-close');
       expect(byIdSpy).toHaveBeenCalledWith('outage-expired-404');
       expect(byIdSpy).toHaveBeenCalledWith('outage-transient-500');
@@ -154,6 +155,148 @@ describe('useEventStream reconnect & missed-closure reconciliation', () => {
       expect(captured?.events.some((e) => e.id === 'outage-transient-500')).toBe(true);
       const ledgerClosed = captured?.knownRevisions.find((e) => e.id === 'outage-missed-close');
       expect(ledgerClosed?.metadata?.['ongoing']).toBe(false);
+    });
+  });
+
+  it('does not let a delayed 404 probe delete a newer SSE revision received while in flight', async () => {
+    const nowMs = Date.now();
+    const initial = makeOngoingEvent('outage-race', { revisionSeq: 1 }, 'eu-race');
+    const newerSse = makeOngoingEvent(
+      'outage-race',
+      {
+        revisionSeq: 2,
+        title: 'Outage outage-race updated',
+        provenance: {
+          sourceTier: 'tier-2',
+          observationType: 'sensor',
+          observedAt: initial.timestamp,
+          ingestedAt: new Date(nowMs).toISOString(),
+          degradedMode: false,
+        },
+      },
+      'eu-race',
+    );
+    const newerUnrelated = makeOngoingEvent(
+      'unrelated-1',
+      {
+        category: 'environmental',
+        timestamp: new Date(nowMs).toISOString(),
+        metadata: {},
+      },
+      'eu-race',
+    );
+
+    jest
+      .spyOn(api, 'fetchRecentEventsApi')
+      .mockResolvedValueOnce([initial])
+      .mockResolvedValueOnce([newerUnrelated]);
+
+    let resolveProbe!: (val: GlobalEvent | null) => void;
+    const probePromise = new Promise<GlobalEvent | null>((resolve) => {
+      resolveProbe = resolve;
+    });
+    jest.spyOn(api, 'fetchEventByIdApi').mockReturnValueOnce(probePromise);
+
+    let captured: ReturnType<typeof useEventStream> | undefined;
+    function Harness() {
+      captured = useEventStream({ categories: ['network'], regions: ['eu-race'] });
+      return null;
+    }
+    render(<Harness />);
+
+    await waitFor(() => {
+      expect(captured?.events.some((e) => e.id === 'outage-race')).toBe(true);
+    });
+
+    const es = MockEventSource.instances[0]!;
+    await act(async () => {
+      es.emitError();
+    });
+    await act(async () => {
+      es.emitOpen();
+    });
+    await waitFor(() => {
+      expect(api.fetchEventByIdApi).toHaveBeenCalledWith('outage-race');
+    });
+
+    // Deliver newer SSE revision while the 404 probe is still in flight.
+    await act(async () => {
+      for (const cb of es.listeners.get('event') ?? []) {
+        cb(new MessageEvent('event', { data: JSON.stringify(newerSse) }));
+      }
+    });
+    await act(async () => {
+      resolveProbe(null);
+      await probePromise;
+    });
+
+    await waitFor(() => {
+      const kept = captured?.events.find((e) => e.id === 'outage-race');
+      expect(kept).toBeDefined();
+      expect(kept?.revisionSeq).toBe(2);
+      expect(kept?.title).toBe('Outage outage-race updated');
+    });
+  });
+
+  it('rotates missing-ongoing probes across 50 omitted outages with backoff so none starve', async () => {
+    const nowMs = Date.now();
+    const fifty = Array.from({ length: 50 }, (_, idx) =>
+      makeOngoingEvent(`outage-batch-${idx}`, {}, 'eu-rotate'),
+    );
+    const unrelated = makeOngoingEvent(
+      'env-fresh',
+      {
+        category: 'environmental',
+        timestamp: new Date(nowMs).toISOString(),
+        metadata: {},
+      },
+      'eu-rotate',
+    );
+
+    jest
+      .spyOn(api, 'fetchRecentEventsApi')
+      .mockResolvedValueOnce(fifty)
+      .mockResolvedValueOnce([unrelated])
+      .mockResolvedValueOnce([unrelated]);
+
+    const probedIds: string[] = [];
+    jest.spyOn(api, 'fetchEventByIdApi').mockImplementation(async (id: string) => {
+      probedIds.push(id);
+      return fifty.find((e) => e.id === id) ?? null;
+    });
+
+    let captured: ReturnType<typeof useEventStream> | undefined;
+    function Harness() {
+      captured = useEventStream({ categories: ['network'], regions: ['eu-rotate'] });
+      return null;
+    }
+    render(<Harness />);
+
+    await waitFor(() => {
+      expect(captured?.events).toHaveLength(50);
+    });
+
+    const es = MockEventSource.instances[0]!;
+    // Reconnect #1 probes first 25.
+    await act(async () => {
+      es.emitError();
+    });
+    await act(async () => {
+      es.emitOpen();
+    });
+    await waitFor(() => {
+      expect(new Set(probedIds).size).toBe(25);
+    });
+
+    // Reconnect #2 rotates past backed-off IDs and probes remaining 25.
+    await act(async () => {
+      es.emitError();
+    });
+    await act(async () => {
+      es.emitOpen();
+    });
+    await waitFor(() => {
+      expect(new Set(probedIds).size).toBe(50);
     });
   });
 });

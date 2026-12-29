@@ -60,6 +60,40 @@ export const NETOPS_EVIDENCE_ADAPTERS: EvidenceAdapter[] = [
   infraPivotEvidenceAdapter,
 ];
 
+function sanitizeCapabilityError(
+  rawError: string | null | undefined,
+  fallback: string,
+): string {
+  if (!rawError) return fallback;
+  const lower = rawError.toLowerCase();
+  if (lower.includes('cooldown') || lower.includes('429') || lower.includes('rate limit')) {
+    return 'upstream rate-limited (cooldown active)';
+  }
+  if (lower.includes('timeout') || lower.includes('timed out') || lower.includes('aborted')) {
+    return 'upstream request timed out';
+  }
+  if (/\b5\d\d\b/.test(lower)) {
+    return 'upstream server error';
+  }
+  if (/\b4\d\d\b/.test(lower)) {
+    return 'upstream request error';
+  }
+  if (
+    lower.includes('validation') ||
+    lower.includes('mismatch') ||
+    lower.includes('invalid') ||
+    lower.includes('unrecognized') ||
+    lower.includes('empty') ||
+    lower.includes('errorcode')
+  ) {
+    return 'upstream response validation error';
+  }
+  if (lower.includes('fetch') || lower.includes('network') || lower.includes('econn') || lower.includes('enotfound')) {
+    return 'upstream network error';
+  }
+  return fallback;
+}
+
 export function buildNetOpsCapabilities(): VeritasPluginCapabilityEntry[] {
   const cfTokenSet = Boolean(process.env['CLOUDFLARE_RADAR_API_TOKEN']?.trim());
   const iodaHealth = iodaSignalAdapter.getHealth();
@@ -78,7 +112,7 @@ export function buildNetOpsCapabilities(): VeritasPluginCapabilityEntry[] {
       source: 'IODA (Georgia Tech)',
       status: iodaHealth.degraded ? 'degraded' : 'live',
       detail: iodaHealth.degraded
-        ? `IODA degraded: ${iodaHealth.lastError ?? 'recent fetch failed'}`
+        ? `IODA degraded: ${sanitizeCapabilityError(iodaHealth.lastError, 'recent fetch failed')}`
         : iodaHealth.unlocatedCount && iodaHealth.unlocatedCount > 0
           ? `Keyless regional and ASN outage alerts (${iodaHealth.unlocatedCount} unlocated active alert(s) omitted${iodaHealth.backfillPending ? ', ASN backfill in progress' : ''}).`
           : iodaHealth.backfillPending
@@ -106,7 +140,7 @@ export function buildNetOpsCapabilities(): VeritasPluginCapabilityEntry[] {
       detail: !cfTokenSet
         ? 'Configure CLOUDFLARE_RADAR_API_TOKEN to enable Cloudflare Radar telemetry.'
         : cfHealth.degraded
-          ? `Cloudflare Radar degraded: ${cfHealth.lastError ?? 'recent fetch failed'}`
+          ? `Cloudflare Radar degraded: ${sanitizeCapabilityError(cfHealth.lastError, 'recent fetch failed')}`
           : 'Verified traffic anomalies and outage annotations enabled.',
       ...(cfTokenSet
         ? {}
@@ -130,7 +164,7 @@ export function buildNetOpsCapabilities(): VeritasPluginCapabilityEntry[] {
       source: 'RIPEstat (RIPE NCC)',
       status: ripeDegraded ? 'degraded' : 'live',
       detail: ripeDegraded
-        ? `RIPEstat degraded: ${ripeError ?? 'recent fetch failed'}`
+        ? `RIPEstat degraded: ${sanitizeCapabilityError(ripeError, 'recent fetch failed')}`
         : 'Keyless BGP routing visibility, prefixes, and country routing health.',
     },
     {
@@ -140,7 +174,7 @@ export function buildNetOpsCapabilities(): VeritasPluginCapabilityEntry[] {
       source: 'RIPEstat + crt.sh + RDAP',
       status: pivotHealth.degraded ? 'degraded' : 'live',
       detail: pivotHealth.degraded
-        ? `InfraPivot degraded: ${pivotHealth.lastError ?? 'recent lookup degraded'}`
+        ? `InfraPivot degraded: ${sanitizeCapabilityError(pivotHealth.lastError, 'recent lookup degraded')}`
         : 'Keyless domain, IP, and ASN infrastructure pivot evidence.',
     },
   ];

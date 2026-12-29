@@ -13,6 +13,7 @@ import type { GlobalEvent } from './global-event.types';
 
 const MAX_EVENTS = 500;
 const MAX_MISSING_ONGOING_PROBES = 25;
+const MISSING_ONGOING_PROBE_BACKOFF_MS = 60_000;
 export const MAX_KNOWN_REVISIONS = 1000;
 const RECENT_EVENTS_CACHE_PREFIX = 'veritas:worldmap:recent-events:';
 const RECENT_EVENTS_CACHE_TTL_MS = 5 * 60 * 1000;
@@ -443,6 +444,7 @@ async function fetchRecentEventsWithRevisions(
   scopeKey = cacheKeyFor('', ''),
   categoriesKey = '',
   regionsKey = '',
+  bypassServerCache = false,
 ): Promise<{ events: GlobalEvent[]; observedRevisions: GlobalEvent[] }> {
   const existingCache = readRecentEventsCache(scopeKey);
   if (!force && isCacheFresh(existingCache)) {
@@ -492,7 +494,9 @@ async function fetchRecentEventsWithRevisions(
   // event ranked below the cutoff and the world map showed ECON 0.
   const liveBuffer: GlobalEvent[] = [];
   activeFetchLiveBuffers.add(liveBuffer);
-  recentEventsInFlight = fetchRecentEventsApi(500)
+  recentEventsInFlight = fetchRecentEventsApi(
+    bypassServerCache ? { limit: 500, fresh: true } : 500,
+  )
     .then((data) => {
       const valid = data.filter(isValidEvent);
       const liveEvents = [...liveBuffer];
@@ -602,6 +606,8 @@ export function useEventStream(options?: { categories?: string[]; regions?: stri
   };
   const [knownRevisionsMap, setKnownRevisionsMap] = useState<Map<string, GlobalEvent>>(initialLedger);
   const knownRevisionsRef = useRef<Map<string, GlobalEvent>>(knownRevisionsMap);
+  const probeCursorRef = useRef(0);
+  const probeBackoffUntilRef = useRef<Map<string, number>>(new Map());
   const [connected, setConnected] = useState(false);
   const [recentError, setRecentError] = useState<string | null>(null);
   const [streamError, setStreamError] = useState<string | null>(null);
@@ -652,38 +658,85 @@ export function useEventStream(options?: { categories?: string[]; regions?: stri
       const observedIds = new Set(observedRevisions.map((ev) => ev.id));
       const ledger = knownRevisionsRef.current;
       const nowMs = Date.now();
-      const missingIds: string[] = [];
+      const backoffMap = probeBackoffUntilRef.current;
+      // Clear backoff for IDs that returned in the fresh snapshot or closed in ledger.
+      for (const id of backoffMap.keys()) {
+        const known = ledger.get(id);
+        if (observedIds.has(id) || (known && readEventLifecycleState(known).isClosed)) {
+          backoffMap.delete(id);
+        }
+      }
+      type ProbeTarget = {
+        id: string;
+        revisionSeq: number;
+        ingestedAt: string | null;
+        title: string;
+      };
+      const candidates: ProbeTarget[] = [];
       for (const ev of prevEvents) {
         if (!isOngoingEventActive(ev, nowMs)) continue;
         if (observedIds.has(ev.id)) continue;
         const known = ledger.get(ev.id);
         if (known && readEventLifecycleState(known).isClosed) continue;
-        missingIds.push(ev.id);
-        if (missingIds.length >= MAX_MISSING_ONGOING_PROBES) break;
+        const backoffUntil = backoffMap.get(ev.id) ?? 0;
+        if (backoffUntil > nowMs) continue;
+        candidates.push({
+          id: ev.id,
+          revisionSeq: ev.revisionSeq ?? 1,
+          ingestedAt: ev.provenance?.ingestedAt ?? null,
+          title: ev.title,
+        });
       }
-      if (missingIds.length === 0) return;
+      if (candidates.length === 0) return;
+      const start = probeCursorRef.current % candidates.length;
+      const rotated = [...candidates.slice(start), ...candidates.slice(0, start)];
+      const selected = rotated.slice(0, MAX_MISSING_ONGOING_PROBES);
+      probeCursorRef.current = (start + selected.length) % Math.max(1, candidates.length);
 
       void Promise.allSettled(
-        missingIds.map(async (id) => ({ id, event: await fetchEventByIdApi(id) })),
+        selected.map(async (snap) => ({ snap, event: await fetchEventByIdApi(snap.id) })),
       ).then((results) => {
         if (cancelled) return;
+        const settledNow = Date.now();
         const reconciledUpdates: GlobalEvent[] = [];
-        const deletedIds = new Set<string>();
-        for (const r of results) {
-          if (r.status !== 'fulfilled') continue;
-          const { id, event } = r.value;
+        const deletedSnapshots = new Map<string, ProbeTarget>();
+        for (let i = 0; i < results.length; i += 1) {
+          const r = results[i]!;
+          if (r.status !== 'fulfilled') {
+            const failedSnap = selected[i]!;
+            backoffMap.set(failedSnap.id, settledNow + MISSING_ONGOING_PROBE_BACKOFF_MS);
+            continue;
+          }
+          const { snap, event } = r.value;
           if (event === null) {
-            deletedIds.add(id);
+            deletedSnapshots.set(snap.id, snap);
+            backoffMap.delete(snap.id);
           } else if (isValidEvent(event)) {
             reconciledUpdates.push(event);
+            if (readEventLifecycleState(event).isClosed) {
+              backoffMap.delete(snap.id);
+            } else {
+              backoffMap.set(snap.id, settledNow + MISSING_ONGOING_PROBE_BACKOFF_MS);
+            }
           }
         }
-        if (reconciledUpdates.length === 0 && deletedIds.size === 0) return;
+        if (reconciledUpdates.length === 0 && deletedSnapshots.size === 0) return;
         recordRevisions(reconciledUpdates);
         const updatedLedger = knownRevisionsRef.current;
         updateEventsState((prev) => {
           const filtered =
-            deletedIds.size > 0 ? prev.filter((ev) => !deletedIds.has(ev.id)) : prev;
+            deletedSnapshots.size > 0
+              ? prev.filter((ev) => {
+                  const snap = deletedSnapshots.get(ev.id);
+                  if (!snap) return true;
+                  // Delete only if the event still matches the revision snapshot that was probed.
+                  return !(
+                    (ev.revisionSeq ?? 1) === snap.revisionSeq &&
+                    (ev.provenance?.ingestedAt ?? null) === snap.ingestedAt &&
+                    ev.title === snap.title
+                  );
+                })
+              : prev;
           const merged = mergeEvents(filtered, reconciledUpdates, updatedLedger);
           const existingFetchedAt = readRecentEventsCache(scopeKey)?.fetchedAt ?? 0;
           writeRecentEventsCache(scopeKey, merged, existingFetchedAt);
@@ -768,7 +821,7 @@ export function useEventStream(options?: { categories?: string[]; regions?: stri
       setStreamError(null);
       if (needsReconnectRefresh && !cancelled) {
         needsReconnectRefresh = false;
-        void fetchRecentEventsWithRevisions(true, scopeKey, categoriesKey, regionsKey)
+        void fetchRecentEventsWithRevisions(true, scopeKey, categoriesKey, regionsKey, true)
           .then(({ events: freshEvents, observedRevisions }) => {
             if (cancelled) return;
             applyFreshSnapshot(freshEvents, observedRevisions);

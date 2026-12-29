@@ -44,6 +44,7 @@ export { AnalysisJobRepository } from './lib/repositories/analysis-job.repositor
 export { EmbeddingCacheRepository, hashText } from './lib/repositories/embedding-cache.repository';
 export type { GlobalEventQueryOptions } from './lib/repositories/global-event.repository';
 export {
+  EventMetadataTooDeepError,
   EventPayloadTooLargeError,
   GlobalEventRepository,
   MAX_PERSISTED_EVENT_BSON_BYTES,
@@ -115,9 +116,11 @@ export {
 
 export { BaseRateRepository } from './lib/repositories/base-rate.repository';
 export {
+  MAX_PERSISTED_INVESTIGATION_BYTES,
   MAX_SIDECAR_EVENT_BYTES,
   MAX_SIDECAR_HEARTBEAT_METRICS_BYTES,
   MAX_SIDECAR_METADATA_BYTES,
+  MAX_SIDECAR_SEED_ENTITIES,
   SIDECAR_NODES_CONFIG,
   SidecarIngestService,
   sidecarEventItemSchema,

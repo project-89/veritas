@@ -5,11 +5,17 @@ import { DatabaseService, Repository } from '@veritas/database';
 import { mongo } from 'mongoose';
 import {
   buildNetworkEventSignatureSuffix,
+  canonicalizeSubstantiveMetadata,
+  clampIngestedAtMs,
   isRevisionAwareEvent,
+  MAX_CANONICAL_METADATA_DEPTH,
+  MAX_INGESTED_AT_FUTURE_SKEW_MS,
+  measureObjectNestingDepth,
   normalizeEventLifecycleMetadata,
   normalizeIsoTimestamp,
   ONGOING_EVENT_STALE_WINDOW_MS,
   readEventLifecycleState,
+  resolveEventActivityMs,
   selectBoundedEventsWithOngoingReserve,
   shouldAcceptEventRevision,
   shouldPreferCrossIdDuplicateEvent,
@@ -297,6 +303,21 @@ export class EventPayloadTooLargeError extends Error {
   }
 }
 
+export class EventMetadataTooDeepError extends Error {
+  readonly isPermanentValidationError = true;
+  readonly eventId: string;
+  readonly maxDepth: number;
+
+  constructor(eventId: string, maxDepth = MAX_CANONICAL_METADATA_DEPTH) {
+    super(
+      `Event ${eventId} metadata exceeds maximum nesting depth (${maxDepth})`,
+    );
+    this.name = 'EventMetadataTooDeepError';
+    this.eventId = eventId;
+    this.maxDepth = maxDepth;
+  }
+}
+
 export interface GlobalEventUpsertResult {
   accepted: boolean;
   current?: GlobalEvent;
@@ -552,7 +573,11 @@ export class GlobalEventRepository implements OnModuleInit {
           title: doc.title ?? event.title,
           description: doc.description ?? event.description,
           metadata: doc.metadata ?? event.metadata,
+          ...(doc.provenance ? { provenance: doc.provenance as TelemetryProvenance } : {}),
         };
+        if (measureObjectNestingDepth(doc.metadata, MAX_CANONICAL_METADATA_DEPTH) > MAX_CANONICAL_METADATA_DEPTH) {
+          throw new EventMetadataTooDeepError(canonicalEvent.id, MAX_CANONICAL_METADATA_DEPTH);
+        }
         const candClosed = readEventLifecycleState({
           timestamp: doc.timestamp,
           ongoing: doc.ongoing,
@@ -590,7 +615,56 @@ export class GlobalEventRepository implements OnModuleInit {
           attemptCount: 0,
           nextAttemptAt: new Date(),
         });
-        const maxMeasuredBytes = Math.max(liveBsonBytes, outboxBsonBytes);
+        // Conservative Fold journal BSON preflight mirroring globalEventToFold (which duplicates
+        // title into x.veritas.headline and description into x.veritas.summary) + journal wrapper.
+        const foldId = `urn:veritas:event:${canonicalEvent.id}:rev:999999:${'0'.repeat(12)}`;
+        const foldObservedProv = {
+          basis: 'observed',
+          method: { kind: 'sensor', id: canonicalEvent.source },
+        };
+        const foldDerivedProv = {
+          basis: 'derived',
+          method: { kind: 'system', id: 'veritas.global-event-aggregation' },
+        };
+        const foldBsonBytes = this.measureBsonBytes({
+          workspace: 'veritas',
+          eventId: foldId,
+          kind: 'x.veritas.global-event',
+          atT: previewSnap.emitTs,
+          worldDate: '2026-01-01',
+          authorId: `urn:veritas:connector:${canonicalEvent.source}`,
+          event: {
+            specVersion: '0.7',
+            id: foldId,
+            kind: 'x.veritas.global-event',
+            title: canonicalEvent.title,
+            description: canonicalEvent.description,
+            at: { t: previewSnap.emitTs, worldDate: '2026-01-01' },
+            location: canonicalEvent.location?.label ?? '',
+            author: { kind: 'ingest', id: `urn:veritas:connector:${canonicalEvent.source}` },
+            magnitude: { value: canonicalEvent.magnitude ?? 0, basis: 'estimated' },
+            changes: [
+              { verb: 'create', subject: foldId, nodeKind: 'x.veritas.global-event', provenance: foldObservedProv },
+              { verb: 'set', subject: foldId, component: 'x.veritas.headline', value: canonicalEvent.title, provenance: foldObservedProv },
+              { verb: 'set', subject: foldId, component: 'x.veritas.category', value: canonicalEvent.category, provenance: foldDerivedProv },
+              { verb: 'set', subject: foldId, component: 'x.veritas.severity', value: canonicalEvent.severity, provenance: foldDerivedProv },
+              { verb: 'set', subject: foldId, component: 'x.veritas.summary', value: canonicalEvent.description, provenance: foldObservedProv },
+              {
+                verb: 'set',
+                subject: foldId,
+                component: 'core.position',
+                value: canonicalEvent.location ?? {},
+                provenance: { basis: 'derived', method: { kind: 'classifier', id: 'veritas.geocodeFromText' } },
+              },
+              { verb: 'set', subject: foldId, component: 'x.veritas.ongoing', value: false, provenance: foldObservedProv },
+              { verb: 'set', subject: foldId, component: 'x.veritas.end-date', value: '2026-01-01T00:00:00.000Z', provenance: foldObservedProv },
+            ],
+            tags: [canonicalEvent.category, canonicalEvent.severity, canonicalEvent.source],
+            extra: { metadata: doc.metadata ?? {} },
+          },
+          createdAt: new Date(),
+        });
+        const maxMeasuredBytes = Math.max(liveBsonBytes, outboxBsonBytes, foldBsonBytes);
         if (maxMeasuredBytes > MAX_PERSISTED_EVENT_BSON_BYTES) {
           throw new EventPayloadTooLargeError(
             canonicalEvent.id,
@@ -1165,40 +1239,7 @@ export class GlobalEventRepository implements OnModuleInit {
   }
 
   private canonicalizeMetadata(value: unknown, depth = 0): unknown {
-    if (value === null || value === undefined) return undefined;
-    if (depth > 6) return String(value);
-    if (value instanceof Date) return value.toISOString();
-    if (Array.isArray(value)) {
-      return value.map((item) => this.canonicalizeMetadata(item, depth + 1));
-    }
-    if (typeof value === 'object') {
-      const out: Record<string, unknown> = {};
-      const rec = value as Record<string, unknown>;
-      for (const key of Object.keys(rec).sort()) {
-        if (
-          key === 'provenance' ||
-          key === 'ingestedAt' ||
-          key === 'ongoingUntil' ||
-          key === 'ongoingStale'
-        ) {
-          continue;
-        }
-        const rawVal = rec[key];
-        if (rawVal === undefined || rawVal === null) continue;
-        const canonVal = this.canonicalizeMetadata(rawVal, depth + 1);
-        if (canonVal === undefined) continue;
-        if (
-          typeof canonVal === 'object' &&
-          !Array.isArray(canonVal) &&
-          Object.keys(canonVal as Record<string, unknown>).length === 0
-        ) {
-          continue;
-        }
-        out[key] = canonVal;
-      }
-      return out;
-    }
-    return value;
+    return canonicalizeSubstantiveMetadata(value, MAX_CANONICAL_METADATA_DEPTH, depth);
   }
 
   private canonicalSubstantiveJson(doc: Partial<GlobalEventDoc>): string {
@@ -1304,36 +1345,9 @@ export class GlobalEventRepository implements OnModuleInit {
             `Failed to promote outbox row ${outboxKey} from staging to committed; sweep will reconcile`,
           );
         } else if (row && row.status === 'abandoned') {
-          if (
-            ledger &&
-            ((ledger.foldPublishedSeq ?? 0) >= revisionSeq ||
-              (ledger.lastAbandonedSeq ?? 0) >= revisionSeq)
-          ) {
-            return 'abandoned_lost';
-          }
-          if (row.fingerprint === ABANDONED_OUTBOX_FINGERPRINT) {
-            return 'abandoned_lost';
-          }
-          const promoted = await this.outboxRepo.updateMany(
-            { outboxKey, status: 'abandoned' } as Partial<GlobalEventFoldOutboxDoc> &
-              Record<string, unknown>,
-            { status: 'committed', nextAttemptAt: new Date() },
-          );
-          if (promoted === 0) {
-            const freshLedger =
-              this.closureRepo && typeof this.closureRepo.findOne === 'function'
-                ? await this.closureRepo.findOne({
-                    eventId,
-                  } as Partial<GlobalEventClosureDoc> & Record<string, unknown>)
-                : ledger;
-            if (
-              freshLedger &&
-              ((freshLedger.foldPublishedSeq ?? 0) >= revisionSeq ||
-                (freshLedger.lastAbandonedSeq ?? 0) >= revisionSeq)
-            ) {
-              return 'abandoned_lost';
-            }
-          }
+          // Abandonment is irreversible for a given allocation so delayed writers always
+          // allocate a fresh revision instead of racing recovery's markFoldPublished cleanup.
+          return 'abandoned_lost';
         } else if (
           !row &&
           options?.requireOutbox &&
@@ -1394,7 +1408,13 @@ export class GlobalEventRepository implements OnModuleInit {
       const modified = await this.outboxRepo.updateMany(
         { outboxKey, status: 'staging' } as Partial<GlobalEventFoldOutboxDoc> &
           Record<string, unknown>,
-        { status: 'abandoned', nextAttemptAt: new Date() },
+        {
+          status: 'abandoned',
+          event: {},
+          payloadBytes: 2,
+          fingerprint: ABANDONED_OUTBOX_FINGERPRINT,
+          nextAttemptAt: new Date(),
+        },
       );
       if (
         modified === 0 &&
@@ -1891,13 +1911,18 @@ export class GlobalEventRepository implements OnModuleInit {
       return false;
     }
     if (typeof this.closureRepo.updateMany === 'function') {
+      const nextExpiresAt = Math.max(now + extendMs, (ledger.drainLeaseExpiresAt ?? 0) + 1);
       const modified = await this.closureRepo.updateMany(
         {
           ...(ledger._id !== undefined ? { _id: ledger._id } : { eventId }),
           drainLeaseOwner: lease.owner,
           drainLeaseEpoch: lease.epoch,
+          drainLeaseExpiresAt:
+            typeof ledger.drainLeaseExpiresAt === 'number'
+              ? ledger.drainLeaseExpiresAt
+              : { $in: [0, null] },
         } as Partial<GlobalEventClosureDoc> & Record<string, unknown>,
-        { drainLeaseExpiresAt: now + extendMs },
+        { drainLeaseExpiresAt: nextExpiresAt },
       );
       return modified > 0;
     }
@@ -2175,11 +2200,27 @@ export class GlobalEventRepository implements OnModuleInit {
       if (!this.outboxRepo || typeof this.outboxRepo.updateMany !== 'function') {
         return true;
       }
+      const update: Partial<GlobalEventFoldOutboxDoc> =
+        status === 'abandoned'
+          ? {
+              status: 'abandoned',
+              event: {},
+              payloadBytes: 2,
+              fingerprint: ABANDONED_OUTBOX_FINGERPRINT,
+              nextAttemptAt: new Date(nowMs),
+            }
+          : { status: 'committed', nextAttemptAt: new Date(nowMs) };
       const modified = await this.outboxRepo.updateMany(
         { outboxKey: row.outboxKey, status: 'staging' } as Partial<GlobalEventFoldOutboxDoc> &
           Record<string, unknown>,
-        { status, nextAttemptAt: new Date(nowMs) },
+        update,
       );
+      if (modified > 0 && status === 'abandoned') {
+        row.event = {};
+        row.payloadBytes = 2;
+        row.fingerprint = ABANDONED_OUTBOX_FINGERPRINT;
+        row.status = 'abandoned';
+      }
       return modified > 0;
     };
     const resolveLostCas = async (): Promise<'committed' | 'abandoned' | 'in_flight'> => {
@@ -2555,37 +2596,56 @@ export class GlobalEventRepository implements OnModuleInit {
   }
 
   private toDocument(event: GlobalEvent): Partial<GlobalEventDoc> {
+    const nowMs = Date.now();
     const startMs = new Date(event.timestamp).getTime();
     const expiresAtDate = new Date(event.expiresAt);
     const expiresAtMs = expiresAtDate.getTime();
-    const metadata = normalizeEventLifecycleMetadata(event.timestamp, event.metadata);
-    const rawOngoing = metadata['ongoing'];
-    const rawEnd = metadata['endDate'];
+    let metadata = normalizeEventLifecycleMetadata(event.timestamp, event.metadata);
     const rawProv =
       event.provenance ??
       (metadata['provenance'] && typeof metadata['provenance'] === 'object'
         ? (metadata['provenance'] as { ingestedAt?: unknown })
         : undefined);
-    const ingestedMs =
+    const rawIngestedMs =
       typeof rawProv?.ingestedAt === 'string'
         ? Date.parse(rawProv.ingestedAt)
         : rawProv?.ingestedAt instanceof Date
           ? rawProv.ingestedAt.getTime()
           : Number.NaN;
+    const clampedIngestedMs = clampIngestedAtMs(rawIngestedMs, nowMs);
+    let storedProvenance = event.provenance;
+    if (
+      Number.isFinite(rawIngestedMs) &&
+      Number.isFinite(clampedIngestedMs) &&
+      rawIngestedMs > nowMs + MAX_INGESTED_AT_FUTURE_SKEW_MS
+    ) {
+      const clampedIso = new Date(clampedIngestedMs).toISOString();
+      if (metadata['collectorIngestedAt'] === undefined) {
+        metadata = { ...metadata, collectorIngestedAt: new Date(rawIngestedMs).toISOString() };
+      }
+      if (event.provenance !== undefined) {
+        storedProvenance = { ...event.provenance, ingestedAt: clampedIso };
+      }
+    }
 
+    const lifecycleState = readEventLifecycleState({
+      timestamp: event.timestamp,
+      metadata,
+    });
+    const rawEnd = metadata['endDate'];
     let ongoing = false;
     let endTimestamp: Date | null = null;
     let ongoingUntil: Date | null = null;
 
-    if (rawOngoing === true && (rawEnd === null || rawEnd === undefined)) {
+    if (lifecycleState.isOngoing) {
       ongoing = true;
-      const staleCapMs = Number.isFinite(ingestedMs)
-        ? Math.min(expiresAtMs, ingestedMs + ONGOING_EVENT_STALE_WINDOW_MS)
+      const staleCapMs = Number.isFinite(clampedIngestedMs)
+        ? Math.min(expiresAtMs, clampedIngestedMs + ONGOING_EVENT_STALE_WINDOW_MS)
         : expiresAtMs;
       ongoingUntil = Number.isFinite(staleCapMs) ? new Date(staleCapMs) : expiresAtDate;
-    } else if (typeof rawEnd === 'string') {
+    } else if (lifecycleState.isClosed && typeof rawEnd === 'string') {
       const endMs = Date.parse(rawEnd);
-      if (Number.isFinite(endMs) && Number.isFinite(startMs) && endMs >= startMs) {
+      if (Number.isFinite(endMs) && (!Number.isFinite(startMs) || endMs >= startMs)) {
         ongoing = false;
         endTimestamp = new Date(endMs);
         ongoingUntil = null;
@@ -2612,7 +2672,7 @@ export class GlobalEventRepository implements OnModuleInit {
       magnitude: canonicalFiniteNumber(event.magnitude),
       metadata,
       expiresAt: expiresAtDate,
-      ...(event.provenance !== undefined ? { provenance: event.provenance } : {}),
+      ...(storedProvenance !== undefined ? { provenance: storedProvenance } : {}),
     };
   }
 
@@ -2708,13 +2768,7 @@ export class GlobalEventRepository implements OnModuleInit {
           d.ongoing === true &&
           d.ongoingUntil instanceof Date &&
           d.ongoingUntil.getTime() > nowMs,
-        (d) =>
-          sinceDate
-            ? Math.max(
-                d.timestamp.getTime(),
-                d.endTimestamp instanceof Date ? d.endTimestamp.getTime() : 0,
-              )
-            : d.timestamp.getTime(),
+        (d) => resolveEventActivityMs(d, Boolean(sinceDate)),
       );
       return boundedDocs.map((d) => this.toGlobalEvent(d, nowMs));
     } catch (error: unknown) {

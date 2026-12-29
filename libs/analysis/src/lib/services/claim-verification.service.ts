@@ -174,7 +174,7 @@ const IPV4_EXACT_RE = /^(?:\d{1,3}\.){3}\d{1,3}$/;
 const SLASH_RATE_DENOM_RE =
   /^(?:s|sec|secs|second|seconds|min|mins|minute|minutes|hr|hrs|hour|hours|day|days)$/i;
 const UNIT_EXP_BASE_SRC =
-  '(?:ns|us|\\u00b5s|\\u03bcs|ms|sec|secs|second|seconds|min|mins|hr|hrs|mm|cm|dm|km|nm|\\u00b5m|\\u03bcm|m|in|ft|yd|mi|mg|kg|g|lb|oz|hz|khz|mhz|ghz|thz|pa|kpa|mpa|gpa|n|kn|mn|j|kj|mj|gj|w|kw|mw|gw|tw|ah|mah|kah|uah|\\u00b5ah|\\u03bcah|nah|gah|v|mv|kv|a|ma|ka|k|c|f|mol|cd|rad|sr|bit|bits|byte|bytes|kb|mb|gb|tb|pb|kib|mib|gib|tib|ml|l|mt|uf|nf|pf|mh|mc|wb|gy|sv|bq|lm|lx|bar|mbar|ev|kev|mev|gev|ohm|\\u03a9|siemens|tesla|s|h|d|t)';
+  '(?:ns|us|\\u00b5s|\\u03bcs|ms|sec|secs|second|seconds|min|mins|hr|hrs|mm|cm|dm|km|nm|\\u00b5m|\\u03bcm|m|in|ft|yd|mi|mg|kg|g|lb|oz|hz|khz|mhz|ghz|thz|pa|kpa|mpa|gpa|n|kn|mn|j|kj|mj|gj|w|kw|mw|gw|tw|ah|mah|kah|uah|\\u00b5ah|\\u03bcah|nah|gah|va|mva|kva|gva|var|kvar|mvar|db|dbm|dbw|dbi|dbc|dbv|v|mv|kv|a|ma|ka|k|c|f|mol|cd|rad|sr|bit|bits|byte|bytes|kb|mb|gb|tb|pb|kib|mib|gib|tib|ml|l|mt|uf|nf|pf|mh|mc|wb|gy|sv|bq|lm|lx|bar|mbar|ev|kev|mev|gev|ohm|\\u03a9|siemens|tesla|s|h|d|t)';
 const UNIT_EXP_BASE_RE = new RegExp(`^${UNIT_EXP_BASE_SRC}$`, 'iu');
 const UNIT_EXP_NORMALIZE_RE = new RegExp(
   `(?<!\\p{L})((?:[\\p{L}\\u00b5\\u03bc]+\\/)?${UNIT_EXP_BASE_SRC})([\\u2070\\u00b9\\u00b2\\u00b3\\u2074-\\u2079]+)(?![\\p{L}\\p{N}])`,
@@ -185,9 +185,9 @@ const RECIPROCAL_UNIT_TOKEN_RE = /^[\p{L}\u00b5\u03bc]+\^-\p{Nd}+$/iu;
 const UNIT_PRODUCT_SEP_RE = /^[\t\p{Zs}]*[\u00b7\u22c5*\u00d7]?[\t\p{Zs}]*$/u;
 const EXPLICIT_UNIT_PRODUCT_SEP_RE = /^[\t\p{Zs}]*[\u00b7\u22c5*\u00d7][\t\p{Zs}]*$/u;
 const SPACE_PRODUCT_UNIT_FACTOR_RE =
-  /^(?:h|s|m|K|C|V|A|W|J|N|F|H|T|S|g|L|\u03a9|ms|ns|\u03bcs|mm|cm|km|kg|mg|Hz|kHz|MHz|GHz|Pa|kPa|MPa|kW|MW|GW|mW|mAh|MAh|kAh|uAh|\u03bcAh|Ah|kV|mV|mA|kA|kJ|MJ|kN|mol|rad|sr|cd|lm|lx|Wb|Gy|Sv|Bq|ohm|hr|sec|min)(?:\^[+-]?\p{Nd}+)?$/u;
+  /^(?:h|s|m|K|C|V|A|W|J|N|F|H|T|S|g|L|\u03a9|ms|ns|\u03bcs|mm|cm|km|kg|mg|Hz|kHz|MHz|GHz|Pa|kPa|MPa|kW|MW|GW|mW|mAh|MAh|kAh|uAh|\u03bcAh|Ah|mVA|MVA|kVA|GVA|VA|dBm|dBW|dBi|dBc|dB|kV|mV|mA|kA|kJ|MJ|kN|mol|rad|sr|cd|lm|lx|Wb|Gy|Sv|Bq|ohm|hr|sec|min)(?:\^[+-]?\p{Nd}+)?$/u;
 const ATTACHED_SI_UNIT_NO_MERIDIEM_SRC =
-  '(?:Mbps|Gbps|Tbps|Kbps|kbps|mbps|gbps|tbps|KiB|MiB|GiB|TiB|PiB|kib|mib|gib|tib|pib|kWh|MWh|GWh|TWh|Wh|kAh|MAh|mAh|uAh|\u03bcAh|nAh|GAh|Ah|kHz|MHz|GHz|THz|Hz|kPa|MPa|GPa|Pa|kW|MW|GW|TW|mW|kV|mV|GV|kA|mA|kJ|MJ|GJ|kN|mN|ms|ns|\u03bcs|us|mm|cm|dm|km|nm|\u03bcm|mg|kg|mL|ml|KB|MB|GB|TB|PB|kB|mb|gb|tb|pb|mbar|bar|keV|MeV|GeV|eV|mol|ohm|rad|sr|cd|lm|lx|Wb|Gy|Sv|Bq|kat|hr|hrs|sec|secs|min|mins)';
+  '(?:Mbps|Gbps|Tbps|Kbps|kbps|mbps|gbps|tbps|KiB|MiB|GiB|TiB|PiB|kib|mib|gib|tib|pib|kWh|MWh|GWh|TWh|Wh|kAh|MAh|mAh|uAh|\u03bcAh|nAh|GAh|Ah|kVA|MVA|mVA|GVA|VA|dBm|dBW|dBi|dBc|dB|kHz|MHz|GHz|THz|Hz|kPa|MPa|GPa|Pa|kW|MW|GW|TW|mW|kV|mV|GV|kA|mA|kJ|MJ|GJ|kN|mN|ms|ns|\u03bcs|us|mm|cm|dm|km|nm|\u03bcm|mg|kg|mL|ml|KB|MB|GB|TB|PB|kB|mb|gb|tb|pb|mbar|bar|keV|MeV|GeV|eV|mol|ohm|rad|sr|cd|lm|lx|Wb|Gy|Sv|Bq|kat|hr|hrs|sec|secs|min|mins)';
 const ATTACHED_SI_UNIT_NO_MERIDIEM_RE = new RegExp(`^${ATTACHED_SI_UNIT_NO_MERIDIEM_SRC}$`);
 const SPLIT_ATTACHED_UNIT_RE = new RegExp(
   `https?:\\/\\/\\S+|(?<![\\p{L}\\p{Nd}_])0x[0-9a-f]+|(?<![\\p{L}_])(\\p{Nd})(${ATTACHED_SI_UNIT_NO_MERIDIEM_SRC}|am|AM|pm|PM)(?![\\p{L}\\p{Nd}_-])`,
@@ -560,9 +560,71 @@ type NormalizedUrlSpan = {
   normalized: string;
 };
 
+const extractJsonStringValues = (text: string): string[] => {
+  const spans = extractJsonSpans(text);
+  if (spans.length === 0) return [];
+  const out: string[] = [];
+  const collect = (val: unknown, depth: number): void => {
+    if (depth > 32 || out.length >= 200) return;
+    if (typeof val === 'string') {
+      if (val.trim().length > 0) out.push(val);
+      return;
+    }
+    if (Array.isArray(val)) {
+      for (const item of val) collect(item, depth + 1);
+      return;
+    }
+    if (val !== null && typeof val === 'object') {
+      for (const v of Object.values(val as Record<string, unknown>)) {
+        collect(v, depth + 1);
+      }
+    }
+  };
+  for (const sp of spans) {
+    try {
+      collect(JSON.parse(text.slice(sp.start, sp.end)), 0);
+    } catch {
+      // ignore unparseable span
+    }
+  }
+  return out;
+};
+
+const STANDALONE_TECH_PATH_SPAN_RE =
+  /(?:^|(?<=[\s([{"':,=]))((?:\.\.?\/|\/)[^\s"'<>()[\]{}]+)/g;
+
+const extractStandaloneTechnicalPathSpans = (
+  text: string,
+): Array<{ start: number; end: number }> => {
+  const spans: Array<{ start: number; end: number }> = [];
+  if (!text.includes('/')) return spans;
+  STANDALONE_TECH_PATH_SPAN_RE.lastIndex = 0;
+  let m: RegExpExecArray | null;
+  while ((m = STANDALONE_TECH_PATH_SPAN_RE.exec(text)) !== null) {
+    const raw = m[1]!;
+    // Never treat `//host/path` inside `https://host/path` URL schemes as a standalone path;
+    // URL host case is intentionally case-insensitive while URL path case is checked separately.
+    if (raw.startsWith('//') && m.index > 0 && text[m.index - 1] === ':') {
+      continue;
+    }
+    const trimmed = trimTrailingChars(raw, '.,;:!?)]}');
+    if (trimmed.length >= 2 && /[A-Za-z]/.test(trimmed)) {
+      spans.push({ start: m.index, end: m.index + trimmed.length });
+    }
+  }
+  return spans;
+};
+
+const tokenOverlapsSpan = (
+  tok: { start: number; end: number },
+  spans: ReadonlyArray<{ start: number; end: number }>,
+): boolean => spans.some((sp) => tok.end > sp.start && tok.start < sp.end);
+
 type CachedGroundingSnippet = TokenizedGroundingText & {
   urlSpans?: NormalizedUrlSpan[];
   combinedUrlSpans?: NormalizedUrlSpan[];
+  technicalPathSpans?: Array<{ start: number; end: number }>;
+  jsonStringValues?: string[];
   tokenSet: Set<string>;
   hasSkippableTokens: boolean;
 };
@@ -1146,6 +1208,22 @@ const RANGE_UNIT_DIM_MAP: ReadonlyMap<string, string> = new Map([
   ['\u03bcah', 'charge'],
   ['nah', 'charge'],
   ['gah', 'charge'],
+  ['va', 'apparent-power'],
+  ['mva', 'apparent-power'],
+  ['kva', 'apparent-power'],
+  ['gva', 'apparent-power'],
+  ['var', 'apparent-power'],
+  ['kvar', 'apparent-power'],
+  ['mvar', 'apparent-power'],
+  ['db', 'log-ratio'],
+  ['dbm', 'log-ratio'],
+  ['dbw', 'log-ratio'],
+  ['dbi', 'log-ratio'],
+  ['dbc', 'log-ratio'],
+  ['dbv', 'log-ratio'],
+  ['dbuv', 'log-ratio'],
+  ['db\u00b5v', 'log-ratio'],
+  ['db\u03bcv', 'log-ratio'],
   ['j', 'energy'],
   ['kj', 'energy'],
   ['mj', 'energy'],
@@ -1263,23 +1341,24 @@ const resolveRangeUnitFactor = (rawUnit: string, dim: string): number | undefine
     dim === 'power' ||
     dim === 'energy' ||
     dim === 'charge' ||
+    dim === 'apparent-power' ||
     dim === 'voltage' ||
     dim === 'current' ||
     dim === 'resistance'
   ) {
-    const mCase = /^([mM])(w|wh|ah|v|a|j|ohm|\u03a9)$/i.exec(rawUnit);
+    const mCase = /^([mM])(w|wh|ah|va|var|v|a|j|ohm|\u03a9)$/i.exec(rawUnit);
     if (mCase) {
       return mCase[1] === 'M' ? 1e6 : 1e-3;
     }
     if (/^(?:t|tera)/i.test(rawUnit) && /^(?:tw|twh)$/i.test(rawUnit)) return 1e12;
-    if (/^(?:g(?:w|wh|ah|j)|giga)/i.test(rawUnit)) return 1e9;
+    if (/^(?:g(?:w|wh|ah|va|j)|giga)/i.test(rawUnit)) return 1e9;
     if (/^(?:mega)/i.test(rawUnit)) return 1e6;
-    if (/^(?:k(?:w|wh|ah|j|v|a|ohm|\u03a9)|kilo)/i.test(rawUnit)) return 1e3;
+    if (/^(?:k(?:w|wh|ah|va|var|j|v|a|ohm|\u03a9)|kilo)/i.test(rawUnit)) return 1e3;
     if (/^(?:milli)/i.test(rawUnit)) return 1e-3;
     if (/^(?:u|\u00b5|\u03bc)ah$/i.test(rawUnit)) return 1e-6;
     if (/^nah$/i.test(rawUnit)) return 1e-9;
     if (
-      /^(?:w|watts?|wh|ah|j|joules?|v|volts?|a|amps?|amperes?|ohms?|\u03a9)$/i.test(rawUnit)
+      /^(?:w|watts?|wh|ah|va|var|j|joules?|v|volts?|a|amps?|amperes?|ohms?|\u03a9)$/i.test(rawUnit)
     ) {
       return 1;
     }
@@ -1479,6 +1558,8 @@ const SI_KNOWN_BASE_LOWER_MAP: ReadonlyMap<string, string> = new Map([
   ['w', 'watt'],
   ['wh', 'watt-hour'],
   ['ah', 'ampere-hour'],
+  ['va', 'volt-ampere'],
+  ['var', 'volt-ampere-reactive'],
   ['hz', 'hertz'],
   ['v', 'volt'],
   ['a', 'ampere'],
@@ -1672,7 +1753,7 @@ const APPROX_OPERAND_RE = new RegExp(
 const SIGN_LEFT_BOUNDARY_SRC = `(?:^|[\\s([,:";=<>!/'{^*\`_~\\u2013\\u2014\\u201c\\u201d\\u2190-\\u2194\\u21d0-\\u21d4\\u27f5-\\u27fa\\uff08\\uff0c\\uff1a\\uff1b\\uff01\\uff0f\\uff3b\\u3001\\u300c\\u300e\\u3010]|${UNICODE_RELATIONAL_OP_TOKEN_SRC})`;
 
 const GROUNDING_TOKEN_RE = new RegExp(
-  `<->|-+>|=>|<-(?!(?:(?:[a-z]{1,3})?\\p{Sc}|${ISO_CURRENCY_CODE_SRC}(?![\\p{L}])${ISO_NUM_GUARD_SRC})?(?:\\p{Nd}|\\.\\p{Nd}))|(?:[\\u00b1\\u2213](?!(?:(?:[a-z]{1,3})?\\p{Sc}|${ISO_CURRENCY_CODE_SRC}(?![\\p{L}])${ISO_NUM_GUARD_SRC})?(?:\\p{Nd}|\\.\\p{Nd})))|[\\u2190-\\u2194\\u21d0-\\u21d4\\u27f5-\\u27fa]|(?:(?::=|=:(?!:))\\u0338?)|!=|<=|>=|<>|${UNICODE_RELATIONAL_OP_TOKEN_SRC}|<|>|=|~|\\d{4}-\\d{2}-\\d{2}(?:t\\d{2}:\\d{2}(?::\\d{2}(?:\\.\\d+)?)?(?:z|[+-]\\d{2}:?\\d{2})?)?|0x[0-9a-f]+|(?:(?:[0-9a-f]{1,4}:){2,}(?:[0-9a-f:.]*[0-9a-f]|:)?|[0-9a-f]{1,4}::(?:[0-9a-f:.]*[0-9a-f])?|::(?:[0-9a-f:.]*[0-9a-f])?)(?:\\/\\d{1,3})?|(?:\\d{1,3}\\.){3}\\d{1,3}(?:\\/\\d{1,2})?|(?:v\\d+\\.\\d+(?:\\.\\d+)*|\\d+\\.\\d+\\.\\d+)(?:-(?=[0-9a-z.-]*[a-z])[0-9a-z-]+(?:\\.[0-9a-z-]+)*(?:\\+[0-9a-z-]+(?:\\.[0-9a-z-]+)*)?|(?:-[0-9a-z-]+(?:\\.[0-9a-z-]+)*)?\\+[0-9a-z-]+(?:\\.[0-9a-z-]+)*)|(?:[\\u00b1\\u2213]|(?<=${SIGN_LEFT_BOUNDARY_SRC})[-+])${ISO_CURRENCY_CODE_SRC}(?![\\p{L}])${ISO_NUM_GUARD_SRC}(?:\\p{Nd}+(?:,\\p{Nd}{3})*(?:\\.\\p{Nd}+)?|(?<!\\.)\\.\\p{Nd}+)(?:(?:e|\\^)[+-]?\\p{Nd}+|x10\\^[+-]?\\p{Nd}+)?(?:%|[\\p{L}]+)?(?:[/-](?:[\\p{L}\\p{N}\\p{M}]+(?:,\\p{Nd}{3})*(?:\\.\\p{Nd}+)?|\\.\\p{Nd}+))*|(?<![\\p{L}\\p{N}])${ISO_CURRENCY_CODE_SRC}(?![\\p{L}])${ISO_NUM_GUARD_SRC}\\p{Nd}+(?:,\\p{Nd}{3})+(?:\\.\\p{Nd}+)?(?:%|[\\p{L}]+)?(?:[/-](?:[\\p{L}\\p{N}\\p{M}]+(?:,\\p{Nd}{3})*(?:\\.\\p{Nd}+)?|\\.\\p{Nd}+))*|(?:[\\u00b1\\u2213]|(?<=${SIGN_LEFT_BOUNDARY_SRC})[-+])?[\\u221a-\\u221c]?(?:(?:[a-z]{1,3})?\\p{Sc})?(?:\\p{Nd}+(?:,\\p{Nd}{3})*(?:\\.\\p{Nd}+)?|(?<!\\.)\\.\\p{Nd}+)[\\u00bc-\\u00be\\u2150-\\u215e]?(?:(?:e|\\^)[+-]?\\p{Nd}+|x10\\^[+-]?\\p{Nd}+)?(?:%|\\u2030|\\u2031|\\u00b0|\\u2032|\\u2033|\\u00d7(?!\\p{Nd})|[\\p{L}]+(?:\\^[+-]?\\p{Nd}+)?)?(?:\\+(?!\\p{Nd}))?|[%\\p{Sc}\\u2030\\u2031\\u00b0\\u2032\\u2033\\u221a-\\u221c\\u00bc-\\u00be\\u2150-\\u215e]|(?<![\\p{L}\\p{Nd}_])(?:(?:objective-)?c\\+\\+(?:\\d{2})?|g\\+\\+(?:-\\d+)?|clang\\+\\+(?:-\\d+)?|vc\\+\\+|libstdc\\+\\+|libc\\+\\+|notepad\\+\\+|dev-c\\+\\+|(?:c|f|j|q|m)#(?:\\d+)?|(?:a|j|s|com)\\+)(?![\\p{L}\\p{Nd}_+#])|[\\p{L}][\\p{L}\\p{Nd}\\p{M}\\u2080-\\u2089]*(?:\\^[+-]?\\p{Nd}+)?(?:['./-][\\p{L}\\p{Nd}\\p{M}\\u2080-\\u2089]+(?:\\^[+-]?\\p{Nd}+)?)*`,
+  `<->|-+>|=>|<-(?!(?:(?:[a-z]{1,3})?\\p{Sc}|${ISO_CURRENCY_CODE_SRC}(?![\\p{L}])${ISO_NUM_GUARD_SRC})?(?:\\p{Nd}|\\.\\p{Nd}))|(?:[\\u00b1\\u2213](?!(?:(?:[a-z]{1,3})?\\p{Sc}|${ISO_CURRENCY_CODE_SRC}(?![\\p{L}])${ISO_NUM_GUARD_SRC})?(?:\\p{Nd}|\\.\\p{Nd})))|[\\u2190-\\u2194\\u21d0-\\u21d4\\u27f5-\\u27fa]|(?:(?::=|=:(?!:))\\u0338?)|!=|<=|>=|<>|${UNICODE_RELATIONAL_OP_TOKEN_SRC}|<|>|=|~|\\d{4}-\\d{2}-\\d{2}(?:t\\d{2}:\\d{2}(?::\\d{2}(?:\\.\\d+)?)?(?:z|[+-]\\d{2}:?\\d{2})?)?|0x[0-9a-f]+|\\[(?:(?:[0-9a-f]{1,4}:){2,}(?:[0-9a-f:.]*[0-9a-f]|:)?|[0-9a-f]{1,4}::(?:[0-9a-f:.]*[0-9a-f])?|::(?:[0-9a-f:.]*[0-9a-f])?)\\](?::\\d{1,5}|\\/\\d{1,3})|(?:(?:[0-9a-f]{1,4}:){2,}(?:[0-9a-f:.]*[0-9a-f]|:)?|[0-9a-f]{1,4}::(?:[0-9a-f:.]*[0-9a-f])?|::(?:[0-9a-f:.]*[0-9a-f])?)(?:\\/\\d{1,3})?|(?:\\d{1,3}\\.){3}\\d{1,3}(?:\\/\\d{1,2})?|(?:v\\d+\\.\\d+(?:\\.\\d+)*|\\d+\\.\\d+\\.\\d+)(?:-(?=[0-9a-z.-]*[a-z])[0-9a-z-]+(?:\\.[0-9a-z-]+)*(?:\\+[0-9a-z-]+(?:\\.[0-9a-z-]+)*)?|(?:-[0-9a-z-]+(?:\\.[0-9a-z-]+)*)?\\+[0-9a-z-]+(?:\\.[0-9a-z-]+)*)|(?:[\\u00b1\\u2213]|(?<=${SIGN_LEFT_BOUNDARY_SRC})[-+])${ISO_CURRENCY_CODE_SRC}(?![\\p{L}])${ISO_NUM_GUARD_SRC}(?:\\p{Nd}+(?:,\\p{Nd}{3})*(?:\\.\\p{Nd}+)?|(?<!\\.)\\.\\p{Nd}+)(?:(?:e|\\^)[+-]?\\p{Nd}+|x10\\^[+-]?\\p{Nd}+)?(?:%|[\\p{L}]+)?(?:[/-](?:[\\p{L}\\p{N}\\p{M}]+(?:,\\p{Nd}{3})*(?:\\.\\p{Nd}+)?|\\.\\p{Nd}+))*|(?<![\\p{L}\\p{N}])${ISO_CURRENCY_CODE_SRC}(?![\\p{L}])${ISO_NUM_GUARD_SRC}\\p{Nd}+(?:,\\p{Nd}{3})+(?:\\.\\p{Nd}+)?(?:%|[\\p{L}]+)?(?:[/-](?:[\\p{L}\\p{N}\\p{M}]+(?:,\\p{Nd}{3})*(?:\\.\\p{Nd}+)?|\\.\\p{Nd}+))*|(?:[\\u00b1\\u2213]|(?<=${SIGN_LEFT_BOUNDARY_SRC})[-+])?[\\u221a-\\u221c]?(?:(?:[a-z]{1,3})?\\p{Sc})?(?:\\p{Nd}+(?:,\\p{Nd}{3})*(?:\\.\\p{Nd}+)?|(?<!\\.)\\.\\p{Nd}+)[\\u00bc-\\u00be\\u2150-\\u215e]?(?:(?:e|\\^)[+-]?\\p{Nd}+|x10\\^[+-]?\\p{Nd}+)?(?:%|\\u2030|\\u2031|\\u00b0|\\u2032|\\u2033|\\u00d7(?!\\p{Nd})|[\\p{L}]+(?:\\^[+-]?\\p{Nd}+)?)?(?:\\+(?!\\p{Nd}))?|[%\\p{Sc}\\u2030\\u2031\\u00b0\\u2032\\u2033\\u221a-\\u221c\\u00bc-\\u00be\\u2150-\\u215e]|(?<![\\p{L}\\p{Nd}_])(?:(?:objective-)?c\\+\\+(?:\\d{2})?|g\\+\\+(?:-\\d+)?|clang\\+\\+(?:-\\d+)?|vc\\+\\+|libstdc\\+\\+|libc\\+\\+|notepad\\+\\+|dev-c\\+\\+|(?:c|f|j|q|m)#(?:\\d+)?|(?:a|j|s|com)\\+)(?![\\p{L}\\p{Nd}_+#])|[\\p{L}][\\p{L}\\p{Nd}\\p{M}\\u2080-\\u2089]*(?:\\^[+-]?\\p{Nd}+)?(?:['./-][\\p{L}\\p{Nd}\\p{M}\\u2080-\\u2089]+(?:\\^[+-]?\\p{Nd}+)?)*`,
   'giu',
 );
 
@@ -4744,6 +4825,12 @@ Rules:
     if (dim === 'charge') {
       return rawVal.length === 2 ? rawVal === 'Ah' : true;
     }
+    if (dim === 'apparent-power') {
+      return rawVal.length === 2 ? rawVal === 'VA' : true;
+    }
+    if (dim === 'log-ratio') {
+      return rawVal.startsWith('dB');
+    }
     if (dim === 'temp') {
       const lower = rawVal.toLowerCase();
       return lower === 'celsius' || lower === 'fahrenheit';
@@ -5910,6 +5997,7 @@ Rules:
     preTokenizedSnippet?: CachedGroundingSnippet,
     pass2GlobalBudget: { remaining: number } = { remaining: GROUNDING_PASS2_GLOBAL_OPS },
     pass2CitBudget: { remaining: number } = { remaining: GROUNDING_PASS2_PER_CITATION_OPS },
+    allowJsonStringFallback = true,
   ): { verbatim: boolean; overlap: number } | null {
     if (citedExcerpt.length > MAX_CITATION_EXCERPT_CHARS) {
       return null;
@@ -5974,6 +6062,12 @@ Rules:
       }
       return cachedSnippetJsonSpans;
     };
+    const getSnippetTechnicalPathSpans = (): Array<{ start: number; end: number }> => {
+      if (!snipTokResult.technicalPathSpans) {
+        snipTokResult.technicalPathSpans = extractStandaloneTechnicalPathSpans(snippetNormalized);
+      }
+      return snipTokResult.technicalPathSpans;
+    };
     const expandJsonBoundaries = (
       text: string,
       start: number,
@@ -5993,7 +6087,31 @@ Rules:
           while (s > lo && /[{["]/.test(text[s - 1]!)) s -= 1;
         }
         if (candEndsWithContainer) {
-          while (e < hi && /[}\]" ]/.test(text[e]!)) e += 1;
+          // Track unbalanced open containers inside text[s..e] so we consume ONLY the
+          // exact closing delimiters needed instead of swallowing an outer object's `}`.
+          const slice = text.slice(s, e);
+          const openStack: string[] = [];
+          let inStr = false;
+          let esc = false;
+          for (let i = 0; i < slice.length; i++) {
+            const c = slice[i]!;
+            if (inStr) {
+              if (esc) esc = false;
+              else if (c === '\\') esc = true;
+              else if (c === '"') inStr = false;
+              continue;
+            }
+            if (c === '"') inStr = true;
+            else if (c === '{') openStack.push('}');
+            else if (c === '[') openStack.push(']');
+            else if ((c === '}' || c === ']') && openStack[openStack.length - 1] === c) {
+              openStack.pop();
+            }
+          }
+          while (e < hi && openStack.length > 0 && text[e] === openStack[openStack.length - 1]) {
+            openStack.pop();
+            e += 1;
+          }
         }
       }
       return text.slice(s, e).trim();
@@ -6001,6 +6119,7 @@ Rules:
     const verifyJsonGrounding = (
       cNormalized: string,
       cRawText: string,
+      cTokensRef: ReadonlyArray<GroundingToken>,
       cJsonSpans: ReadonlyArray<JsonSpan>,
       snipStart: number,
       snipEnd: number,
@@ -6017,7 +6136,15 @@ Rules:
           );
           if (!matched) return false;
         }
-        return true;
+        // Only short-circuit when every cited token lies inside verified JSON containers;
+        // mixed container + partial property slices (e.g. `"active":"true","id":[1]`) must
+        // continue into full lexical type/case verification over the entire matched slice.
+        const allTokensCovered = cTokensRef.every((tok) =>
+          cJsonSpans.some((cj) => tok.start >= cj.start && tok.end <= cj.end),
+        );
+        if (allTokensCovered) {
+          return true;
+        }
       }
       if (overlapping.length === 0) return true;
       const rawTrimmed = cRawText.trim();
@@ -6085,6 +6212,8 @@ Rules:
         }
       }
       const cJsonSpans = extractJsonSpans(cNormalized);
+      const snippetPathSpans = getSnippetTechnicalPathSpans();
+      const citedPathSpans = extractStandaloneTechnicalPathSpans(cNormalized);
 
       const snippetCombinedUrlSpans = getSnippetCombinedUrlSpans();
       let cachedSchemelessSpans: NormalizedUrlSpan[] | undefined;
@@ -6154,7 +6283,9 @@ Rules:
               const snipTok = snippetTokens[s + k]!;
               const citedTok = cTokens[k]!;
               if (
-                (this.isStandaloneTechnicalPathToken(snippetNormalized, snipTok) ||
+                (tokenOverlapsSpan(snipTok, snippetPathSpans) ||
+                  tokenOverlapsSpan(citedTok, citedPathSpans) ||
+                  this.isStandaloneTechnicalPathToken(snippetNormalized, snipTok) ||
                   this.isStandaloneTechnicalPathToken(cNormalized, citedTok)) &&
                 snipTok.rawValue !== citedTok.rawValue
               ) {
@@ -6205,6 +6336,7 @@ Rules:
               verifyJsonGrounding(
                 cNormalized,
                 citedRawText,
+                cTokens,
                 cJsonSpans,
                 snippetTokens[s]!.start,
                 snippetTokens[s + m - 1]!.end,
@@ -6247,7 +6379,9 @@ Rules:
             firstSemVer !== firstCitedSemVer) ||
           readAttachedTokenPrefix(snippetNormalized, snippetTokens[s]!.start) !==
             readAttachedTokenPrefix(cNormalized, cTokens[0]!.start) ||
-          ((this.isStandaloneTechnicalPathToken(snippetNormalized, snippetTokens[s]!) ||
+          ((tokenOverlapsSpan(snippetTokens[s]!, snippetPathSpans) ||
+            tokenOverlapsSpan(cTokens[0]!, citedPathSpans) ||
+            this.isStandaloneTechnicalPathToken(snippetNormalized, snippetTokens[s]!) ||
             this.isStandaloneTechnicalPathToken(cNormalized, cTokens[0]!)) &&
             snippetTokens[s]!.rawValue !== cTokens[0]!.rawValue)
         ) {
@@ -6282,7 +6416,9 @@ Rules:
             }
             if (tok.value === want) {
               if (
-                (this.isStandaloneTechnicalPathToken(snippetNormalized, tok) ||
+                (tokenOverlapsSpan(tok, snippetPathSpans) ||
+                  tokenOverlapsSpan(wantTok, citedPathSpans) ||
+                  this.isStandaloneTechnicalPathToken(snippetNormalized, tok) ||
                   this.isStandaloneTechnicalPathToken(cNormalized, wantTok)) &&
                 tok.rawValue !== wantTok.rawValue
               ) {
@@ -6331,6 +6467,7 @@ Rules:
           verifyJsonGrounding(
             cNormalized,
             citedRawText,
+            cTokens,
             cJsonSpans,
             snippetTokens[s]!.start,
             snippetTokens[cur]!.end,
@@ -6359,11 +6496,39 @@ Rules:
         true,
       );
       if (bulletCitedTokens.length > 0 && bulletCitedTokens.length <= snippetTokens.length) {
-        return runMatch(
+        const bulletMatch = runMatch(
           bulletCitedNorm,
           bulletCitedTokens,
           this.extractNormalizedUrlSpans(bulletCitedNorm),
         );
+        if (bulletMatch) return bulletMatch;
+      }
+    }
+
+    // For plain verbatim quotes drawn strictly from inside a single JSON string value
+    // (no surrounding JSON delimiters), also match against a prose-normalized copy of
+    // each extracted JSON string value so formatting normalizations stay symmetric.
+    if (
+      allowJsonStringFallback &&
+      extractJsonSpans(citedExcerpt).length === 0 &&
+      !/[{}[\]"]/.test(citedExcerpt)
+    ) {
+      if (!snipTokResult.jsonStringValues) {
+        snipTokResult.jsonStringValues = extractJsonStringValues(snippetText);
+      }
+      const citedHasColon = citedExcerpt.includes(':');
+      for (const strVal of snipTokResult.jsonStringValues) {
+        if (citedHasColon && !strVal.includes(':')) continue;
+        const innerMatch = this.matchExcerptToSnippet(
+          citedExcerpt,
+          strVal,
+          citedTokResult,
+          undefined,
+          pass2GlobalBudget,
+          pass2CitBudget,
+          false,
+        );
+        if (innerMatch) return innerMatch;
       }
     }
     return null;

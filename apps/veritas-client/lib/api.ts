@@ -1218,6 +1218,7 @@ export interface FetchRecentEventsOptions {
   limit?: number;
   category?: string;
   since?: string;
+  fresh?: boolean;
   signal?: AbortSignal;
   timeoutMs?: number;
 }
@@ -1231,6 +1232,7 @@ export async function fetchRecentEventsApi(
   params.set('limit', String(options.limit ?? 500));
   if (options.category) params.set('category', options.category);
   if (options.since) params.set('since', options.since);
+  if (options.fresh) params.set('fresh', '1');
 
   const data = await request<unknown>(`/api/events/recent?${params.toString()}`, {
     signal: options.signal,

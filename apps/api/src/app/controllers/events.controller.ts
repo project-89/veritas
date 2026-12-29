@@ -3,6 +3,8 @@ import {
   Get,
   MessageEvent,
   NotFoundException,
+  OnModuleDestroy,
+  OnModuleInit,
   Param,
   Query,
   Sse,
@@ -17,9 +19,10 @@ import {
 import { GlobalEventRepository } from '@veritas/ingestion';
 import {
   isOngoingEventActive,
+  resolveEventActivityMs,
   selectBoundedEventsWithOngoingReserve,
 } from '@veritas/shared/types';
-import { filter, interval, map, merge, Observable } from 'rxjs';
+import { filter, interval, map, merge, Observable, type Subscription } from 'rxjs';
 
 /** Feed dedup spans the retention window so repeated reports days apart collapse. */
 const FEED_DEDUP_WINDOW_MS = 7 * 24 * 60 * 60 * 1000;
@@ -34,10 +37,22 @@ const FEED_DEDUP_WINDOW_MS = 7 * 24 * 60 * 60 * 1000;
 class MicroCache {
   private readonly entries = new Map<string, { value: unknown; expires: number }>();
 
-  async get<T>(key: string, ttlMs: number, compute: () => Promise<T>): Promise<T> {
-    const hit = this.entries.get(key);
-    if (hit && hit.expires > Date.now()) return hit.value as T;
+  async get<T>(
+    key: string,
+    ttlMs: number,
+    compute: () => Promise<T>,
+    bypass = false,
+  ): Promise<T> {
+    if (!bypass) {
+      const hit = this.entries.get(key);
+      if (hit && hit.expires > Date.now()) return hit.value as T;
+    }
     const value = await compute();
+    this.set(key, value, ttlMs);
+    return value;
+  }
+
+  set(key: string, value: unknown, ttlMs: number): void {
     this.entries.set(key, { value, expires: Date.now() + ttlMs });
     // Opportunistic sweep so abandoned keys don't accumulate.
     if (this.entries.size > 200) {
@@ -46,18 +61,39 @@ class MicroCache {
         if (v.expires <= now) this.entries.delete(k);
       }
     }
-    return value;
+  }
+
+  invalidatePrefix(prefix: string): void {
+    for (const k of this.entries.keys()) {
+      if (k.startsWith(prefix)) {
+        this.entries.delete(k);
+      }
+    }
   }
 }
 
 @Controller('events')
-export class EventsController {
+export class EventsController implements OnModuleInit, OnModuleDestroy {
   private readonly cache = new MicroCache();
+  private eventsSub?: Subscription;
 
   constructor(
     private readonly aggregation: GlobalEventAggregationService,
     private readonly eventRepo: GlobalEventRepository,
   ) {}
+
+  onModuleInit(): void {
+    if (this.aggregation?.events$ && typeof this.aggregation.events$.subscribe === 'function') {
+      this.eventsSub = this.aggregation.events$.subscribe(() => {
+        this.cache.invalidatePrefix('recent:');
+      });
+    }
+  }
+
+  onModuleDestroy(): void {
+    this.eventsSub?.unsubscribe();
+    this.eventsSub = undefined;
+  }
 
   /**
    * SSE endpoint — streams real-time GlobalEvents to connected clients.
@@ -122,33 +158,41 @@ export class EventsController {
     @Query('region') region?: string,
     @Query('severity') severity?: string,
     @Query('since') since?: string,
+    @Query('fresh') fresh?: string,
   ): Promise<GlobalEvent[]> {
     const requested = Number(limit) || 200;
+    const bypass = fresh === '1' || fresh === 'true';
+    const includeIntervalEnd = Boolean(since);
     const cacheKey = `recent:${requested}:${category ?? ''}:${region ?? ''}:${severity ?? ''}:${since ?? ''}`;
-    return this.cache.get(cacheKey, 30_000, async () => {
-      // Over-fetch, then collapse cross-source duplicates of the same real-world
-      // event (multiple feeds mint distinct ids for one happening), so the caller
-      // still gets up to `requested` DISTINCT events instead of a wall of dupes.
-      const events = await this.eventRepo.getRecentEvents({
-        limit: Math.min(requested * 4, 2000),
-        category: category || undefined,
-        region: region || undefined,
-        severity: severity || undefined,
-        since: since || undefined,
-      });
-      // Collapse across the whole retention window the feed spans (~7d), not just
-      // the 12h ingestion window: the same place having the same kind of event
-      // (repeated GDACS/USGS earthquake reports, etc.) should appear once in the
-      // feed, even when the reports land days apart.
-      const deduped = dedupeGlobalEvents(events, { windowMs: FEED_DEDUP_WINDOW_MS });
-      const nowMs = Date.now();
-      return selectBoundedEventsWithOngoingReserve(
-        deduped,
-        requested,
-        (ev) => isOngoingEventActive(ev, nowMs),
-        (ev) => Date.parse(ev.timestamp),
-      );
-    });
+    return this.cache.get(
+      cacheKey,
+      30_000,
+      async () => {
+        // Over-fetch, then collapse cross-source duplicates of the same real-world
+        // event (multiple feeds mint distinct ids for one happening), so the caller
+        // still gets up to `requested` DISTINCT events instead of a wall of dupes.
+        const events = await this.eventRepo.getRecentEvents({
+          limit: Math.min(requested * 4, 2000),
+          category: category || undefined,
+          region: region || undefined,
+          severity: severity || undefined,
+          since: since || undefined,
+        });
+        // Collapse across the whole retention window the feed spans (~7d), not just
+        // the 12h ingestion window: the same place having the same kind of event
+        // (repeated GDACS/USGS earthquake reports, etc.) should appear once in the
+        // feed, even when the reports land days apart.
+        const deduped = dedupeGlobalEvents(events, { windowMs: FEED_DEDUP_WINDOW_MS });
+        const nowMs = Date.now();
+        return selectBoundedEventsWithOngoingReserve(
+          deduped,
+          requested,
+          (ev) => isOngoingEventActive(ev, nowMs),
+          (ev) => resolveEventActivityMs(ev, includeIntervalEnd),
+        );
+      },
+      bypass,
+    );
   }
 
   /**

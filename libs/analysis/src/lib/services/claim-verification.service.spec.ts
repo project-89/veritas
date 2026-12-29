@@ -11076,5 +11076,92 @@ describe('ClaimVerificationService', () => {
         expect({ snip, ex, status: res.status }).toEqual({ snip, ex, status: 'verified' });
       }
     });
+
+    it('Case 74 (R61): rejects mixed nested-container/partial JSON type mismatches, preserves full standalone path case, keeps bracketed IPv6 endpoints atomic, enforces VA/dBm unit guards, and accepts verbatim quotes inside JSON strings', async () => {
+      const fetchSpy = jest.spyOn(globalThis, 'fetch');
+      mockEvidenceFetch(fetchSpy, [], []);
+
+      const makeSingleAdapter = (source: string, excerpt: string): EvidenceAdapter => ({
+        name: source,
+        sourceType: 'network',
+        claimDomains: ['network'],
+        canVerify: () => true,
+        fetchEvidence: async () => [
+          {
+            source,
+            sourceType: 'network',
+            excerpt,
+            stance: 'neutral',
+            credibilityScore: 0.9,
+            relevance: 0.9,
+            freshness: 1,
+            retrievedAt: '2026-01-01T00:00:00.000Z',
+            data: {},
+          },
+        ],
+      });
+
+      let pairIdx = 0;
+      const runGroundingPair = async (snippet: string, excerpt: string) => {
+        const svc = new ClaimVerificationService(makeConfigService('test-key'), undefined, undefined, [
+          makeSingleAdapter('Observer', snippet),
+        ]);
+        installMockLlm(svc, {
+          status: 'verified',
+          confidence: 0.9,
+          supporting: [{ source: 'Observer', excerpt, credibility: 'high' }],
+          contradicting: [],
+          reasoning: `Case 74 check ${pairIdx}`,
+          caveats: [],
+        });
+        return svc.verifySingleClaim(makeClaim({ claim: `Case 74 check ${++pairIdx}` }));
+      };
+
+      const rejectPairs: ReadonlyArray<[string, string]> = [
+        ['{"active":true,"id":[1]}', '"active":"true","id":[1]'],
+        ['{"asn":123,"prefixes":[3]}', '"asn":"123","prefixes":[3]'],
+        ['{"type":"A","id":{"a":1}}', '"type":"a","id":{"a":1}'],
+        ['/api/v1/Peers_ABC returned 200', '/api/v1/Peers_abc returned 200'],
+        ['/api/peers?token=Beta OK', '/api/peers?token=beta OK'],
+        ['./api/Peers loaded', './api/peers loaded'],
+        ['Route [2606:4700::1111]:443 up', 'Route [2606:4700::1111] up'],
+        ['Prefix [2606:4700::1111]/64 announced', 'Prefix [2606:4700::1111] announced'],
+        ['Apparent power was 10 mVA.', 'Apparent power was 10 MVA.'],
+        ['Apparent power was 10 mVA.', 'Apparent power was 10'],
+        ['Received power was -60 dBm.', 'Received power was -60'],
+        ['Signal 10mVA nominal', 'Signal 10MVA nominal'],
+      ];
+      for (const [snip, ex] of rejectPairs) {
+        const res = await runGroundingPair(snip, ex);
+        expect({ snip, ex, status: res.status }).toEqual({ snip, ex, status: 'unverified' });
+      }
+
+      const acceptPairs: ReadonlyArray<[string, string]> = [
+        ['{"msg":"speed 10Gbps on link A"}', 'speed 10Gbps on link A'],
+        ['{"msg":"loss \u2265 50% on link A"}', 'loss \u2265 50% on link A'],
+        ['{"msg":"cost USD 500 for link A"}', 'cost USD 500 for link A'],
+        ['{"msg":"fee \u20ac 500 billed"}', '\u20ac 500'],
+        ['{"msg":"fee \uff04 5 billed"}', '\uff04 5'],
+        ['{"msg":"area 5 m\u00b2 total"}', '5 m\u00b2'],
+        ['{"msg":"margin \u2212 5 dB"}', '\u2212 5 dB'],
+        ['{"msg":"rtt \u2264 5 ms"}', '\u2264 5 ms'],
+        ['{"msg":"it\u2019s \u2014 5 \u00b5s jitter"}', 'it\u2019s \u2014 5 \u00b5s'],
+        ['{"msg":"count 1\u202f500 peers"}', '1\u202f500'],
+        ['{"type":"A","id":{"a":1}}', '"type":"A","id":{"a":1}'],
+        ['/api/v1/Peers_ABC returned 200', '/api/v1/Peers_ABC returned 200'],
+        ['/api/peers?token=Beta OK', '/api/peers?token=Beta OK'],
+        ['./api/Peers loaded', './api/Peers loaded'],
+        ['Route [2606:4700::1111]:443 up', 'Route [2606:4700::1111]:443 up'],
+        ['Prefix [2606:4700::1111]/64 announced', 'Prefix [2606:4700::1111]/64 announced'],
+        ['Apparent power was 10 mVA.', 'Apparent power was 10 mVA.'],
+        ['Received power was -60 dBm.', 'Received power was -60 dBm.'],
+        ['Signal 10mVA nominal', 'Signal 10 mVA nominal'],
+        ['Read 5 DB records', 'Read 5'],
+      ];
+      for (const [snip, ex] of acceptPairs) {
+        const res = await runGroundingPair(snip, ex);
+        expect({ snip, ex, status: res.status }).toEqual({ snip, ex, status: 'verified' });
+      }
+    });
   });
 });

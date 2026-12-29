@@ -244,11 +244,147 @@ export function buildNetworkEventSignatureSuffix(
   return `|net:${sourceEventId}|${asn}|${iodaDatasource}`;
 }
 
-export function resolveOngoingEventUntilMs(event: {
-  metadata?: unknown;
-  provenance?: { ingestedAt?: unknown } | null;
-  expiresAt?: unknown;
-}): number | null {
+export const MAX_CANONICAL_METADATA_DEPTH = 16;
+export const MAX_INGESTED_AT_FUTURE_SKEW_MS = 5 * 60 * 1000;
+
+export function clampIngestedAtMs(ingestedMs: number, nowMs = Date.now()): number {
+  if (!Number.isFinite(ingestedMs)) return Number.NaN;
+  return ingestedMs > nowMs + MAX_INGESTED_AT_FUTURE_SKEW_MS ? nowMs : ingestedMs;
+}
+
+export function measureObjectNestingDepth(
+  value: unknown,
+  maxDepth = MAX_CANONICAL_METADATA_DEPTH + 1,
+): number {
+  const seen = new WeakSet<object>();
+  const walk = (node: unknown, depth: number): number => {
+    if (node === null || typeof node !== 'object') return depth;
+    if (node instanceof Date) return depth;
+    if (depth > maxDepth) return maxDepth + 1;
+    if (seen.has(node)) return maxDepth + 1;
+    seen.add(node);
+    let deepest = depth;
+    if (Array.isArray(node)) {
+      for (const item of node) {
+        deepest = Math.max(deepest, walk(item, depth + 1));
+        if (deepest > maxDepth) break;
+      }
+    } else {
+      for (const v of Object.values(node as Record<string, unknown>)) {
+        deepest = Math.max(deepest, walk(v, depth + 1));
+        if (deepest > maxDepth) break;
+      }
+    }
+    seen.delete(node);
+    return deepest;
+  };
+  return walk(value, 0);
+}
+
+function stableDeepSerialize(value: unknown, seen: WeakSet<object>): string {
+  if (value === null) return 'null';
+  if (value === undefined) return 'undefined';
+  if (value instanceof Date) return JSON.stringify(value.toISOString());
+  if (typeof value !== 'object') return JSON.stringify(value);
+  if (seen.has(value)) return '"[Circular]"';
+  seen.add(value);
+  try {
+    if (Array.isArray(value)) {
+      return `[${value.map((item) => stableDeepSerialize(item, seen)).join(',')}]`;
+    }
+    const rec = value as Record<string, unknown>;
+    const keys = Object.keys(rec).sort();
+    const parts: string[] = [];
+    for (const k of keys) {
+      if (
+        k === 'provenance' ||
+        k === 'ingestedAt' ||
+        k === 'collectorIngestedAt' ||
+        k === 'ongoingUntil' ||
+        k === 'ongoingStale'
+      ) {
+        continue;
+      }
+      const v = rec[k];
+      if (v === undefined || v === null) continue;
+      parts.push(`${JSON.stringify(k)}:${stableDeepSerialize(v, seen)}`);
+    }
+    return `{${parts.join(',')}}`;
+  } finally {
+    seen.delete(value);
+  }
+}
+
+export function canonicalizeSubstantiveMetadata(
+  value: unknown,
+  maxDepth = MAX_CANONICAL_METADATA_DEPTH,
+  depth = 0,
+): unknown {
+  if (value === null || value === undefined) return undefined;
+  if (value instanceof Date) return value.toISOString();
+  if (depth > maxDepth) {
+    return typeof value === 'object' ? stableDeepSerialize(value, new WeakSet<object>()) : value;
+  }
+  if (Array.isArray(value)) {
+    return value.map((item) => canonicalizeSubstantiveMetadata(item, maxDepth, depth + 1));
+  }
+  if (typeof value === 'object') {
+    const out: Record<string, unknown> = {};
+    const rec = value as Record<string, unknown>;
+    for (const key of Object.keys(rec).sort()) {
+      if (
+        key === 'provenance' ||
+        key === 'ingestedAt' ||
+        key === 'collectorIngestedAt' ||
+        key === 'ongoingUntil' ||
+        key === 'ongoingStale'
+      ) {
+        continue;
+      }
+      const rawVal = rec[key];
+      if (rawVal === undefined || rawVal === null) continue;
+      const canonVal = canonicalizeSubstantiveMetadata(rawVal, maxDepth, depth + 1);
+      if (canonVal === undefined) continue;
+      if (
+        typeof canonVal === 'object' &&
+        !Array.isArray(canonVal) &&
+        Object.keys(canonVal as Record<string, unknown>).length === 0
+      ) {
+        continue;
+      }
+      out[key] = canonVal;
+    }
+    return out;
+  }
+  return value;
+}
+
+export function resolveEventActivityMs(
+  event: { timestamp?: unknown; endTimestamp?: unknown; metadata?: unknown },
+  includeIntervalEnd: boolean,
+): number {
+  const startRaw = parseRevisionMs(event.timestamp);
+  const startMs = Number.isFinite(startRaw) ? startRaw : 0;
+  if (!includeIntervalEnd) return startMs;
+  const meta =
+    event.metadata && typeof event.metadata === 'object' && !Array.isArray(event.metadata)
+      ? (event.metadata as Record<string, unknown>)
+      : {};
+  const endMs = parseRevisionMs(event.endTimestamp ?? meta['endDate']);
+  if (Number.isFinite(endMs) && (!Number.isFinite(startRaw) || endMs >= startRaw)) {
+    return Math.max(startMs, endMs);
+  }
+  return startMs;
+}
+
+export function resolveOngoingEventUntilMs(
+  event: {
+    metadata?: unknown;
+    provenance?: { ingestedAt?: unknown } | null;
+    expiresAt?: unknown;
+  },
+  nowMs = Date.now(),
+): number | null {
   const meta =
     event.metadata && typeof event.metadata === 'object' && !Array.isArray(event.metadata)
       ? (event.metadata as Record<string, unknown>)
@@ -264,7 +400,8 @@ export function resolveOngoingEventUntilMs(event: {
     meta['provenance'] && typeof meta['provenance'] === 'object' && !Array.isArray(meta['provenance'])
       ? (meta['provenance'] as Record<string, unknown>)
       : undefined;
-  const ingestedMs = parseMs(event.provenance?.ingestedAt ?? metaProv?.['ingestedAt']);
+  const rawIngestedMs = parseMs(event.provenance?.ingestedAt ?? metaProv?.['ingestedAt']);
+  const ingestedMs = clampIngestedAtMs(rawIngestedMs, nowMs);
   let trustedCapMs: number | null = null;
   if (Number.isFinite(ingestedMs)) {
     const staleCapMs = ingestedMs + ONGOING_EVENT_STALE_WINDOW_MS;
@@ -280,20 +417,20 @@ export function resolveOngoingEventUntilMs(event: {
 
 export function isOngoingEventActive(
   event: {
+    timestamp?: unknown;
+    ongoing?: unknown;
+    endTimestamp?: unknown;
     metadata?: unknown;
     provenance?: { ingestedAt?: unknown } | null;
     expiresAt?: unknown;
   },
   nowMs = Date.now(),
 ): boolean {
-  const meta =
-    event.metadata && typeof event.metadata === 'object' && !Array.isArray(event.metadata)
-      ? (event.metadata as Record<string, unknown>)
-      : {};
-  if (meta['ongoing'] !== true || (meta['endDate'] !== null && meta['endDate'] !== undefined)) {
+  const state = readEventLifecycleState(event);
+  if (!state.isOngoing) {
     return false;
   }
-  const untilMs = resolveOngoingEventUntilMs(event);
+  const untilMs = resolveOngoingEventUntilMs(event, nowMs);
   return untilMs === null || untilMs > nowMs;
 }
 
@@ -356,12 +493,23 @@ export function normalizeEventLifecycleMetadata(
     delete rest['ongoingUntil'];
     base = rest;
   }
-  if (typeof base['endDate'] === 'string' && base['ongoing'] !== false) {
+  if ('endDate' in base && base['endDate'] !== null && base['endDate'] !== undefined) {
     const startMs = parseRevisionMs(timestamp);
-    const endMs = Date.parse(base['endDate']);
+    const endMs = typeof base['endDate'] === 'string' ? Date.parse(base['endDate']) : Number.NaN;
     if (Number.isFinite(endMs) && (!Number.isFinite(startMs) || endMs >= startMs)) {
-      return { ...base, ongoing: false };
+      const normalizedEnd = new Date(endMs).toISOString();
+      if (base['ongoing'] !== false || base['endDate'] !== normalizedEnd) {
+        return { ...base, endDate: normalizedEnd, ongoing: false };
+      }
+      return base;
     }
+    const cleaned = { ...base };
+    if (cleaned['ongoing'] === true) {
+      cleaned['endDate'] = null;
+    } else {
+      delete cleaned['endDate'];
+    }
+    return cleaned;
   }
   return base;
 }

@@ -8,7 +8,9 @@ import {
   GlobalEventAggregationService,
   type EvidenceAdapter,
 } from '@veritas/analysis';
+import { BadRequestException } from '@nestjs/common';
 import {
+  EventMetadataTooDeepError,
   EventPayloadTooLargeError,
   FoldJournalRepository,
   GlobalEventFoldOutboxModel,
@@ -16,9 +18,13 @@ import {
   GlobalEventRepository,
   IngestionService,
   MAX_PERSISTED_EVENT_BSON_BYTES,
+  MAX_PERSISTED_INVESTIGATION_BYTES,
   MAX_SIDECAR_EVENT_BYTES,
   MAX_SIDECAR_METADATA_BYTES,
+  MAX_SIDECAR_SEED_ENTITIES,
   sidecarEventItemSchema,
+  sidecarEvidenceSeedItemSchema,
+  SidecarIngestService,
   WebSearchService,
 } from '@veritas/ingestion';
 import {
@@ -60,9 +66,11 @@ import {
 } from '@veritas/plugin-netops/backend';
 import {
   isOngoingEventActive,
+  MAX_CANONICAL_METADATA_DEPTH,
   normalizeEventLifecycleMetadata,
   PLUGIN_CAPABILITY_PROVIDERS,
   PLUGIN_EVIDENCE_ADAPTERS,
+  readEventLifecycleState,
   resolveOngoingEventUntilMs,
   selectBoundedEventsWithOngoingReserve,
   shouldAcceptEventRevision,
@@ -9961,21 +9969,26 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
 
       // 6. Codex P2-7: Unchanged closed confirmation persists newer watermark so older revision after restart is rejected.
       {
-        const { dbService } = makeFullMemoryDb();
-        const repo = new GlobalEventRepository(dbService as never);
-        await repo.onModuleInit();
-        const agg1 = new GlobalEventAggregationService({ get: jest.fn() } as unknown as ModuleRef, repo as never, undefined, [], undefined, []);
-        const closedA0 = mkEvent('cf-r52-wm', baseMs, { title: 'Closed A', metadata: { ongoing: false, endDate: tEndIso } });
-        const closedA20 = mkEvent('cf-r52-wm', baseMs + 20 * 60_000, { title: 'Closed A', metadata: { ongoing: false, endDate: tEndIso } });
-        expect((await agg1.ingestExternalEvents([closedA0])).accepted).toBe(1);
-        expect(await agg1.ingestExternalEvents([closedA20])).toEqual({ accepted: 0, deduplicated: 1 });
-        await agg1.onModuleDestroy();
+        const nowSpy = jest.spyOn(Date, 'now').mockReturnValue(baseMs + 60 * 60_000);
+        try {
+          const { dbService } = makeFullMemoryDb();
+          const repo = new GlobalEventRepository(dbService as never);
+          await repo.onModuleInit();
+          const agg1 = new GlobalEventAggregationService({ get: jest.fn() } as unknown as ModuleRef, repo as never, undefined, [], undefined, []);
+          const closedA0 = mkEvent('cf-r52-wm', baseMs, { title: 'Closed A', metadata: { ongoing: false, endDate: tEndIso } });
+          const closedA20 = mkEvent('cf-r52-wm', baseMs + 20 * 60_000, { title: 'Closed A', metadata: { ongoing: false, endDate: tEndIso } });
+          expect((await agg1.ingestExternalEvents([closedA0])).accepted).toBe(1);
+          expect(await agg1.ingestExternalEvents([closedA20])).toEqual({ accepted: 0, deduplicated: 1 });
+          await agg1.onModuleDestroy();
 
-        const agg2 = new GlobalEventAggregationService({ get: jest.fn() } as unknown as ModuleRef, repo as never, undefined, [], undefined, []);
-        const closedB10 = mkEvent('cf-r52-wm', baseMs + 10 * 60_000, { title: 'Closed B', metadata: { ongoing: false, endDate: tEndIso } });
-        expect(await agg2.ingestExternalEvents([closedB10])).toEqual({ accepted: 0, deduplicated: 1 });
-        expect((await repo.getEventById('cf-r52-wm'))?.title).toBe('Closed A');
-        await agg2.onModuleDestroy();
+          const agg2 = new GlobalEventAggregationService({ get: jest.fn() } as unknown as ModuleRef, repo as never, undefined, [], undefined, []);
+          const closedB10 = mkEvent('cf-r52-wm', baseMs + 10 * 60_000, { title: 'Closed B', metadata: { ongoing: false, endDate: tEndIso } });
+          expect(await agg2.ingestExternalEvents([closedB10])).toEqual({ accepted: 0, deduplicated: 1 });
+          expect((await repo.getEventById('cf-r52-wm'))?.title).toBe('Closed A');
+          await agg2.onModuleDestroy();
+        } finally {
+          nowSpy.mockRestore();
+        }
       }
 
       // 7. Codex P2-9: Shared NetOpsTtlCache enforces caller-specific maxAgeMs.
@@ -10353,24 +10366,31 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
 
         // Expire live row and restart; submit newer closed correction -> revisionSeq 3, Fold gets 3 rows.
         docs.length = 0;
-        const agg2 = new GlobalEventAggregationService({ get: jest.fn() } as unknown as ModuleRef, repo as never, foldRepo, [], undefined, []);
-        expect((await agg2.ingestExternalEvents([mkEvent('cf-r53-ttl-a', baseMs + 8 * 24 * 60 * 60 * 1000, { title: 'Corrected Closed A', metadata: { ongoing: false, endDate: tEndIso } })])).accepted).toBe(1);
-        const rowsA = await foldRepo.read({ limit: 20 });
-        expect(rowsA.map((r) => (r.event as { title: string }).title)).toEqual(['Open A', 'Closed A', 'Corrected Closed A']);
-        expect(rowsA[2]!.eventId).toContain(':rev:3:');
-        await agg2.onModuleDestroy();
+        const nowSpyA = jest.spyOn(Date, 'now').mockReturnValue(baseMs + 8 * 24 * 60 * 60 * 1000);
+        try {
+          const agg2 = new GlobalEventAggregationService({ get: jest.fn() } as unknown as ModuleRef, repo as never, foldRepo, [], undefined, []);
+          expect((await agg2.ingestExternalEvents([mkEvent('cf-r53-ttl-a', baseMs + 8 * 24 * 60 * 60 * 1000, { title: 'Corrected Closed A', metadata: { ongoing: false, endDate: tEndIso } })])).accepted).toBe(1);
+          const rowsA = await foldRepo.read({ limit: 20 });
+          expect(rowsA.map((r) => (r.event as { title: string }).title)).toEqual(['Open A', 'Closed A', 'Corrected Closed A']);
+          expect(rowsA[2]!.eventId).toContain(':rev:3:');
+          await agg2.onModuleDestroy();
 
-        // Case (b): ongoing -> TTL expiry -> restart -> closure writes rev:2 Fold record.
-        const agg3 = new GlobalEventAggregationService({ get: jest.fn() } as unknown as ModuleRef, repo as never, foldRepo, [], undefined, []);
-        expect((await agg3.ingestExternalEvents([mkEvent('cf-r53-ttl-b', baseMs, { title: 'Open B', metadata: { ongoing: true } })])).accepted).toBe(1);
-        await agg3.onModuleDestroy();
-        docs.length = 0;
-        const agg4 = new GlobalEventAggregationService({ get: jest.fn() } as unknown as ModuleRef, repo as never, foldRepo, [], undefined, []);
-        expect((await agg4.ingestExternalEvents([mkEvent('cf-r53-ttl-b', baseMs + 8 * 24 * 60 * 60 * 1000, { title: 'Open B', metadata: { ongoing: false, endDate: tEndIso } })])).accepted).toBe(1);
-        const rowsB = (await foldRepo.read({ limit: 20 })).filter((r) => r.eventId.includes('cf-r53-ttl-b'));
-        expect(rowsB).toHaveLength(2);
-        expect(rowsB[1]!.eventId).toContain(':rev:2:');
-        await agg4.onModuleDestroy();
+          // Case (b): ongoing -> TTL expiry -> restart -> closure writes rev:2 Fold record.
+          nowSpyA.mockReturnValue(baseMs);
+          const agg3 = new GlobalEventAggregationService({ get: jest.fn() } as unknown as ModuleRef, repo as never, foldRepo, [], undefined, []);
+          expect((await agg3.ingestExternalEvents([mkEvent('cf-r53-ttl-b', baseMs, { title: 'Open B', metadata: { ongoing: true } })])).accepted).toBe(1);
+          await agg3.onModuleDestroy();
+          docs.length = 0;
+          nowSpyA.mockReturnValue(baseMs + 8 * 24 * 60 * 60 * 1000);
+          const agg4 = new GlobalEventAggregationService({ get: jest.fn() } as unknown as ModuleRef, repo as never, foldRepo, [], undefined, []);
+          expect((await agg4.ingestExternalEvents([mkEvent('cf-r53-ttl-b', baseMs + 8 * 24 * 60 * 60 * 1000, { title: 'Open B', metadata: { ongoing: false, endDate: tEndIso } })])).accepted).toBe(1);
+          const rowsB = (await foldRepo.read({ limit: 20 })).filter((r) => r.eventId.includes('cf-r53-ttl-b'));
+          expect(rowsB).toHaveLength(2);
+          expect(rowsB[1]!.eventId).toContain(':rev:2:');
+          await agg4.onModuleDestroy();
+        } finally {
+          nowSpyA.mockRestore();
+        }
       }
 
       // 4. Codex P1-2: Failed watermark refresh emits 0 SSE and remains retryable.
@@ -12293,7 +12313,7 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         // Compaction past 1,000 unpublished snapshots keeps live updates flowing and resumes cleanly.
         for (let i = 1; i <= 1005; i += 1) {
           const res = await repo.upsertEvent(
-            mkEvent('cf-r57-compact', baseMs + i * 1000, { title: `Rev ${i}`, metadata: { ongoing: true } }),
+            mkEvent('cf-r57-compact', baseMs - 1_005_000 + i * 1000, { title: `Rev ${i}`, metadata: { ongoing: true } }),
           );
           expect(res.accepted).toBe(true);
         }
@@ -13902,6 +13922,608 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         const stored = docs.find((d) => d['eventId'] === 'cf-r60-enddate-only')!;
         expect(stored['ongoing']).toBe(false);
         expect((stored['metadata'] as Record<string, unknown>)['ongoing']).toBe(false);
+      }
+    });
+
+    it('covers Round 61 durability interleaving, ordinary-event retry Fold deferral, strict 4 MiB paging, bounded seen cache, Fold BSON preflight, seed bounds, frozen-clock lease verification, deep metadata, invalid lifecycle, capability error redaction, and controller since/fresh/invalidation', async () => {
+      const baseMs = Date.now() - 2 * 60 * 60 * 1000;
+      const tStartIso = new Date(baseMs).toISOString();
+      const ttlIso = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000).toISOString();
+
+      const mkEvent = (id: string, ingestedMs: number, overrides: Record<string, unknown> = {}) => ({
+        id,
+        source: 'IODA',
+        category: 'network' as const,
+        severity: 'high' as const,
+        title: 'Outage IR',
+        description: 'BGP drop',
+        timestamp: tStartIso,
+        expiresAt: ttlIso,
+        magnitude: 0.8,
+        location: { lat: 32, lng: 53, label: 'Iran', countryCode: 'IR' },
+        metadata: { ongoing: true, endDate: null },
+        provenance: {
+          sourceTier: 'tier-2' as const,
+          observationType: 'sensor' as const,
+          observedAt: tStartIso,
+          ingestedAt: new Date(ingestedMs).toISOString(),
+          degradedMode: false,
+        },
+        ...overrides,
+      });
+
+      const OutboxValidator =
+        mongoose.models['GlobalEventFoldOutboxValidate'] ||
+        mongoose.model('GlobalEventFoldOutboxValidate', GlobalEventFoldOutboxModel);
+      const validateOutboxDoc = (doc: Record<string, unknown>) => {
+        const rest = { ...doc };
+        delete rest['_id'];
+        const err = new OutboxValidator(rest).validateSync();
+        if (err) throw err;
+      };
+
+      const makeMongoDb = () => {
+        const docs: Array<Record<string, unknown>> = [];
+        const closures: Array<Record<string, unknown>> = [];
+        const outboxRows: Array<Record<string, unknown>> = [];
+        const foldRows: Array<Record<string, unknown>> = [];
+        const foldCursors: Array<Record<string, unknown>> = [];
+        let nextId = 1;
+        const matchFilter = (row: Record<string, unknown>, filter: Record<string, unknown>): boolean => {
+          for (const [k, cond] of Object.entries(filter)) {
+            if (k === '$or' && Array.isArray(cond)) {
+              if (!cond.some((sub) => matchFilter(row, sub as Record<string, unknown>))) return false;
+              continue;
+            }
+            const val = k.includes('.')
+              ? k.split('.').reduce<unknown>((acc, p) => (acc && typeof acc === 'object' ? (acc as Record<string, unknown>)[p] : undefined), row)
+              : row[k];
+            if (cond && typeof cond === 'object' && !(cond instanceof Date)) {
+              const c = cond as Record<string, unknown>;
+              if ('$in' in c && Array.isArray(c['$in'])) {
+                const ok = c['$in'].some((item) =>
+                  item === null ? val === null || val === undefined : val === item,
+                );
+                if (!ok) return false;
+              }
+              if ('$nin' in c && Array.isArray(c['$nin'])) {
+                const bad = c['$nin'].some((item) =>
+                  item === null ? val === null || val === undefined : val === item,
+                );
+                if (bad) return false;
+              }
+              if ('$ne' in c && val === c['$ne']) return false;
+              if ('$gt' in c) {
+                const cmp = c['$gt'];
+                const a = val instanceof Date ? val.getTime() : val;
+                const b = cmp instanceof Date ? cmp.getTime() : cmp;
+                if (!(typeof a === 'number' && typeof b === 'number' ? a > b : String(a ?? '') > String(b ?? ''))) return false;
+              }
+              if ('$gte' in c) {
+                const cmp = c['$gte'];
+                const a = val instanceof Date ? val.getTime() : val;
+                const b = cmp instanceof Date ? cmp.getTime() : cmp;
+                if (!(typeof a === 'number' && typeof b === 'number' ? a >= b : String(a ?? '') >= String(b ?? ''))) return false;
+              }
+              if ('$lt' in c) {
+                const cmp = c['$lt'];
+                const a = val instanceof Date ? val.getTime() : val;
+                const b = cmp instanceof Date ? cmp.getTime() : cmp;
+                if (!(typeof a === 'number' && typeof b === 'number' ? a < b : String(a ?? '') < String(b ?? ''))) return false;
+              }
+              if ('$lte' in c) {
+                const cmp = c['$lte'];
+                const a = val instanceof Date ? val.getTime() : val;
+                const b = cmp instanceof Date ? cmp.getTime() : cmp;
+                if (!(typeof a === 'number' && typeof b === 'number' ? a <= b : String(a ?? '') <= String(b ?? ''))) return false;
+              }
+              continue;
+            }
+            if (cond === null) {
+              if (val !== null && val !== undefined) return false;
+            } else if (cond instanceof Date) {
+              if (!(val instanceof Date) || val.getTime() !== cond.getTime()) return false;
+            } else if (val !== cond) {
+              return false;
+            }
+          }
+          return true;
+        };
+        const makeCol = (
+          rows: Array<Record<string, unknown>>,
+          uniqueField?: string,
+          validate?: (doc: Record<string, unknown>) => void,
+        ) => ({
+          findOne: jest.fn(async (filter: Record<string, unknown>) => {
+            const hit = rows.find((r) => matchFilter(r, filter));
+            return hit ? { ...hit } : null;
+          }),
+          create: jest.fn(async (doc: Record<string, unknown>) => {
+            if (uniqueField && rows.some((r) => r[uniqueField] === doc[uniqueField])) {
+              throw Object.assign(new Error(`E11000 duplicate key on ${uniqueField}`), { code: 11000 });
+            }
+            const created = { _id: `r61-${nextId++}`, createdAt: new Date(), ...doc };
+            if (validate) validate(created);
+            rows.push(created);
+            return { ...created };
+          }),
+          createMany: jest.fn(async (items: Array<Record<string, unknown>>) => items),
+          updateById: jest.fn(async (id: string, doc: Record<string, unknown>) => {
+            const idx = rows.findIndex((r) => r['_id'] === id);
+            if (idx === -1) return null;
+            const merged = { ...rows[idx], ...doc };
+            if (validate) validate(merged);
+            rows[idx] = merged;
+            return { ...merged };
+          }),
+          // MongoDB-accurate modifiedCount: returns 0 if every updated field already matches.
+          updateMany: jest.fn(async (filter: Record<string, unknown>, doc: Record<string, unknown>) => {
+            let modified = 0;
+            for (let i = 0; i < rows.length; i += 1) {
+              if (!matchFilter(rows[i]!, filter)) continue;
+              const prev = rows[i]!;
+              const merged = { ...prev, ...doc };
+              let changed = false;
+              for (const [k, v] of Object.entries(doc)) {
+                const pv = prev[k];
+                const eq =
+                  pv instanceof Date && v instanceof Date
+                    ? pv.getTime() === v.getTime()
+                    : JSON.stringify(pv) === JSON.stringify(v);
+                if (!eq) {
+                  changed = true;
+                  break;
+                }
+              }
+              if (validate) validate(merged);
+              rows[i] = merged;
+              if (changed) modified += 1;
+            }
+            return modified;
+          }),
+          deleteMany: jest.fn(async (filter: Record<string, unknown>) => {
+            let deleted = 0;
+            for (let i = rows.length - 1; i >= 0; i -= 1) {
+              if (!matchFilter(rows[i]!, filter)) continue;
+              rows.splice(i, 1);
+              deleted += 1;
+            }
+            return deleted;
+          }),
+          find: jest.fn(
+            async (
+              filter: Record<string, unknown>,
+              opts?: { limit?: number; sort?: Record<string, number>; projection?: Record<string, 0 | 1> },
+            ) => {
+              let res = rows.filter((r) => matchFilter(r, filter));
+              if (opts?.sort) {
+                const keys = Object.entries(opts.sort);
+                res = [...res].sort((a, b) => {
+                  for (const [k, dir] of keys) {
+                    const av = a[k] instanceof Date ? (a[k] as Date).getTime() : a[k];
+                    const bv = b[k] instanceof Date ? (b[k] as Date).getTime() : b[k];
+                    if (av === bv) continue;
+                    const lt = typeof av === 'number' && typeof bv === 'number' ? av < bv : String(av ?? '') < String(bv ?? '');
+                    return (lt ? -1 : 1) * dir;
+                  }
+                  return 0;
+                });
+              }
+              if (typeof opts?.limit === 'number') res = res.slice(0, opts.limit);
+              return res.map((r) => {
+                if (!opts?.projection) return { ...r };
+                const projected: Record<string, unknown> = { _id: r['_id'] };
+                for (const [pk, flag] of Object.entries(opts.projection)) {
+                  if (flag === 1 && pk in r) projected[pk] = r[pk];
+                }
+                return projected;
+              });
+            },
+          ),
+        });
+        const eventCol = makeCol(docs, 'eventId');
+        const closureCol = makeCol(closures, 'eventId');
+        const outboxCol = makeCol(outboxRows, 'outboxKey', validateOutboxDoc);
+        const foldCol = makeCol(foldRows, 'eventId');
+        const foldCursorCol = makeCol(foldCursors, 'key');
+        const noopCol = makeCol([]);
+        const dbService = {
+          registerModel: jest.fn(),
+          getRepository: jest.fn((name: string) => {
+            if (name === 'GlobalEvent') return eventCol;
+            if (name === 'GlobalEventClosure') return closureCol;
+            if (name === 'GlobalEventFoldOutbox') return outboxCol;
+            if (name === 'FoldJournal') return foldCol;
+            if (name === 'FoldJournalCursor') return foldCursorCol;
+            return noopCol;
+          }),
+        };
+        return { docs, closures, outboxRows, foldRows, eventCol, closureCol, outboxCol, dbService };
+      };
+
+      // 1. Codex P1-1: Exact interleaving where recovery transitions row to abandoned BEFORE markFoldPublished.
+      {
+        const { docs, outboxRows, eventCol, dbService } = makeMongoDb();
+        const repo = new GlobalEventRepository(dbService as never);
+        await repo.onModuleInit();
+        const foldRepo = new FoldJournalRepository(dbService as never);
+        await foldRepo.onModuleInit();
+        const agg = new GlobalEventAggregationService({ get: jest.fn() } as unknown as ModuleRef, repo as never, foldRepo, [], undefined, []);
+
+        const origCreate = eventCol.create.getMockImplementation()!;
+        let interleavedOnce = false;
+        eventCol.create.mockImplementationOnce(async (doc: Record<string, unknown>) => {
+          if (!interleavedOnce && doc['eventId'] === 'cf-r61-interleave') {
+            interleavedOnce = true;
+            const staged = outboxRows.find((r) => r['outboxKey'] === 'cf-r61-interleave#1')!;
+            staged['createdAt'] = new Date(Date.now() - 120_000);
+            staged['emitTs'] = Date.now() - 120_000;
+            // Recovery marks abandoned BEFORE calling markFoldPublished (no ledger advancement yet).
+            const st = await repo.reconcileStagingOutboxRow('cf-r61-interleave', staged as never);
+            expect(st).toBe('abandoned');
+            expect(staged['payloadBytes']).toBe(2);
+            expect(staged['event']).toEqual({});
+          }
+          return origCreate(doc);
+        });
+        const res = await repo.upsertEvent(mkEvent('cf-r61-interleave', baseMs, { title: 'Interleaved' }));
+        expect(res.accepted).toBe(true);
+        expect(res.revisionSeq).toBe(2);
+        expect(docs.find((d) => d['eventId'] === 'cf-r61-interleave')?.['revisionSeq']).toBe(2);
+        // Recovery now executes its delayed markFoldPublished(id, 1, { abandoned: true }).
+        await repo.markFoldPublished('cf-r61-interleave', 1, { abandoned: true });
+        await agg.drainPendingFoldOutbox();
+        expect((await foldRepo.read({ limit: 10 })).some((r) => r.eventId.includes('cf-r61-interleave:rev:2'))).toBe(true);
+        await agg.onModuleDestroy();
+      }
+
+      // 2. Codex P1-2: Failed ordinary (provenance-free USGS) write defers Fold until retry succeeds with updated content.
+      {
+        const { docs, eventCol, dbService } = makeMongoDb();
+        const repo = new GlobalEventRepository(dbService as never);
+        await repo.onModuleInit();
+        const foldRepo = new FoldJournalRepository(dbService as never);
+        await foldRepo.onModuleInit();
+        const agg = new GlobalEventAggregationService({ get: jest.fn() } as unknown as ModuleRef, repo as never, foldRepo, [], undefined, []);
+
+        const usgsA = {
+          id: 'usgs-r61-quake',
+          source: 'USGS',
+          category: 'environmental' as const,
+          severity: 'medium' as const,
+          title: 'Quake A',
+          description: 'Initial report',
+          timestamp: tStartIso,
+          expiresAt: ttlIso,
+          magnitude: 0.5,
+          location: { lat: 35, lng: 139, label: 'Tokyo', countryCode: 'JP' },
+          metadata: {},
+        };
+        const usgsB = { ...usgsA, title: 'Quake B', description: 'Corrected report' };
+        eventCol.create.mockRejectedValueOnce(new Error('transient ledger outage'));
+        await agg.ingestExternalEvents([usgsA]);
+        expect((await foldRepo.read({ limit: 10 })).some((r) => r.eventId.includes('usgs-r61-quake'))).toBe(false);
+
+        const retryRes = await agg.ingestExternalEvents([usgsB]);
+        expect(retryRes.accepted).toBe(1);
+        expect(docs.find((d) => d['eventId'] === 'usgs-r61-quake')?.['title']).toBe('Quake B');
+        const foldEntries = (await foldRepo.read({ limit: 10 })).filter((r) => r.eventId.includes('usgs-r61-quake'));
+        expect(foldEntries).toHaveLength(1);
+        expect(foldEntries[0]?.event.title).toBe('Quake B');
+        await agg.onModuleDestroy();
+      }
+
+      // 3. Codex P1-3: Strict 4 MiB projected budget (3x 3 MiB rows hydrate only 1 row per drain) & abandoned index-only skipping.
+      {
+        const { outboxRows, outboxCol, closureCol, dbService } = makeMongoDb();
+        const repo = new GlobalEventRepository(dbService as never);
+        await repo.onModuleInit();
+        const foldRepo = new FoldJournalRepository(dbService as never);
+        await foldRepo.onModuleInit();
+        const agg = new GlobalEventAggregationService({ get: jest.fn() } as unknown as ModuleRef, repo as never, foldRepo, [], undefined, []);
+
+        const threeMiBBlob = 'x'.repeat(3 * 1024 * 1024);
+        await repo.upsertEvent(mkEvent('cf-r61-strict-budget', baseMs, { title: 'B1', description: threeMiBBlob }));
+        await closureCol.updateMany({ eventId: 'cf-r61-strict-budget' }, { revisionSeq: 4 });
+        const first = outboxRows.find((r) => r['eventId'] === 'cf-r61-strict-budget')!;
+        first['status'] = 'committed';
+        for (const seq of [2, 3]) {
+          await outboxCol.create({
+            outboxKey: `cf-r61-strict-budget#${seq}`,
+            eventId: 'cf-r61-strict-budget',
+            seq,
+            fingerprint: String(seq).padStart(64, '0'),
+            emitTs: baseMs + seq * 1000,
+            event: mkEvent('cf-r61-strict-budget', baseMs + seq * 1000, { title: `B${seq}`, description: threeMiBBlob }),
+            payloadBytes: 3 * 1024 * 1024 + 512,
+            status: 'committed',
+            attemptCount: 0,
+            nextAttemptAt: new Date(baseMs),
+          });
+        }
+        // Row 4 is abandoned with large retained payload: projected index must skip WITHOUT hydrating.
+        await outboxCol.create({
+          outboxKey: 'cf-r61-strict-budget#4',
+          eventId: 'cf-r61-strict-budget',
+          seq: 4,
+          fingerprint: 'f'.repeat(64),
+          emitTs: baseMs + 4000,
+          event: { blob: 'z'.repeat(1024) },
+          payloadBytes: 3 * 1024 * 1024,
+          status: 'abandoned',
+          attemptCount: 0,
+          nextAttemptAt: new Date(baseMs),
+        });
+        const byKeysSpy = jest.spyOn(repo, 'getFoldOutboxRowsByKeys');
+        const drain1 = await agg.drainPendingFoldOutbox(50);
+        expect(drain1.publishedRevisions).toBe(1);
+        expect(byKeysSpy).toHaveBeenCalledTimes(1);
+        expect(byKeysSpy.mock.calls[0]![0]).toEqual(['cf-r61-strict-budget#1']);
+
+        // Drain 2 and 3 hydrate only 1 row each, then drain 4 skips abandoned row without hydrating.
+        await agg.drainPendingFoldOutbox(50);
+        await agg.drainPendingFoldOutbox(50);
+        byKeysSpy.mockClear();
+        await agg.drainPendingFoldOutbox(50);
+        expect(byKeysSpy).not.toHaveBeenCalled();
+        await agg.onModuleDestroy();
+      }
+
+      // 4. Codex P1-4: Bounded seen map enforces entry cap, byte cap, and fixed 64-char SHA-256 fingerprints.
+      {
+        const { dbService } = makeMongoDb();
+        const repo = new GlobalEventRepository(dbService as never);
+        await repo.onModuleInit();
+        const agg = new GlobalEventAggregationService({ get: jest.fn() } as unknown as ModuleRef, repo as never, undefined, [], undefined, []);
+        const bigMeta = { pad: 'a'.repeat(20 * 1024) };
+        const batch = Array.from({ length: 5_200 }, (_, i) =>
+          mkEvent(`cf-r61-mem-${i}`, baseMs + i, { title: `Mem ${i}`, metadata: bigMeta }),
+        );
+        // Directly ingest without persisting all 5200 into mock array to keep unit test fast.
+        jest.spyOn(repo, 'upsertEvent').mockResolvedValue({ accepted: true, revisionSeq: 1, contentChanged: true });
+        await agg.ingestExternalEvents(batch);
+        const internals = agg as unknown as {
+          seen: Map<string, { fingerprint: string; approxBytes: number }>;
+          seenTotalBytes: number;
+        };
+        expect(internals.seen.size).toBeLessThanOrEqual(5_000);
+        expect(internals.seenTotalBytes).toBeLessThanOrEqual(16 * 1024 * 1024);
+        const sample = internals.seen.values().next().value;
+        expect(sample?.fingerprint).toMatch(/^[0-9a-f]{64}$/);
+        await agg.onModuleDestroy();
+      }
+
+      // 5. Codex P2-6 & Claude P2-6: 9 MiB description rejected by Fold BSON preflight; isolated 260 KiB event cap; seed entity & investigation size caps.
+      {
+        const { closureCol, outboxCol, eventCol, dbService } = makeMongoDb();
+        const repo = new GlobalEventRepository(dbService as never);
+        await repo.onModuleInit();
+        const nineMiBDesc = mkEvent('cf-r61-fold-9mb', baseMs, { description: 'd'.repeat(9 * 1024 * 1024) });
+        await expect(repo.upsertEvent(nineMiBDesc)).rejects.toBeInstanceOf(EventPayloadTooLargeError);
+        expect(closureCol.create).not.toHaveBeenCalled();
+        expect(outboxCol.create).not.toHaveBeenCalled();
+        expect(eventCol.create).not.toHaveBeenCalled();
+
+        // Isolated total-event cap: 254 KiB metadata passes metadata cap, +12 KiB description trips 260 KiB event cap.
+        const meta254 = { pad: 'm'.repeat(254 * 1024) };
+        expect(Buffer.byteLength(JSON.stringify(meta254), 'utf8')).toBeLessThanOrEqual(MAX_SIDECAR_METADATA_BYTES);
+        const isoFail = sidecarEventItemSchema.safeParse({
+          id: 'sc-iso-260',
+          category: 'network',
+          severity: 'high',
+          title: 'Iso',
+          description: '\u00e9'.repeat(6 * 1024),
+          timestamp: tStartIso,
+          location: { lat: 0, lng: 0, label: 'Origin' },
+          metadata: meta254,
+        });
+        expect(MAX_SIDECAR_EVENT_BYTES).toBe(260 * 1024);
+        expect(isoFail.success).toBe(false);
+
+        const tooManyEntities = sidecarEvidenceSeedItemSchema.safeParse({
+          kind: 'domain',
+          value: 'example.com',
+          extractedEntities: Array.from({ length: MAX_SIDECAR_SEED_ENTITIES + 1 }, (_, i) => ({
+            type: 'domain',
+            value: `sub${i}.example.com`,
+          })),
+        });
+        expect(tooManyEntities.success).toBe(false);
+
+        const invRepo = {
+          findById: jest.fn(async () => ({
+            id: 'inv-1',
+            seeds: [{ pad: 's'.repeat(MAX_PERSISTED_INVESTIGATION_BYTES - 100) }],
+          })),
+          addEvidenceSeed: jest.fn(),
+        };
+        const evSvc = { prepareSeed: jest.fn(async (s: unknown) => s) };
+        const sidecarSvc = new SidecarIngestService(
+          invRepo as never,
+          evSvc as never,
+          [
+            {
+              nodeId: 'n1',
+              token: 'tok-1234567890123456',
+              name: 'N1',
+              collectorType: 'net',
+              enabled: true,
+              allowedScopes: ['events', 'evidence-seeds'],
+              defaultPrivacyScope: 'local-only',
+            },
+          ],
+        );
+        await expect(
+          sidecarSvc.ingestEvidenceSeeds('n1', {
+            investigationId: 'inv-1',
+            seeds: [{ kind: 'domain', value: 'example.com', label: 'x'.repeat(200) }],
+          }),
+        ).rejects.toBeInstanceOf(BadRequestException);
+        expect(invRepo.addEvidenceSeed).not.toHaveBeenCalled();
+
+        // 9. Claude P2-3: Sidecar server-authoritative ingestedAt & repository clamping.
+        const emittedEvents: Array<Record<string, unknown>> = [];
+        await sidecarSvc.ingestEvents(
+          'n1',
+          {
+            events: [
+              {
+                id: 'future-1',
+                category: 'network',
+                severity: 'low',
+                title: 'Future clock',
+                timestamp: tStartIso,
+                location: { lat: 0, lng: 0, label: 'Origin' },
+                metadata: { ongoing: true, endDate: null },
+                provenance: { ingestedAt: '2099-01-01T00:00:00.000Z' },
+              },
+            ],
+          },
+          async (evs) => {
+            for (const e of evs) emittedEvents.push(e as unknown as Record<string, unknown>);
+            return { accepted: evs.length, deduplicated: 0 };
+          },
+        );
+        const emittedProv = emittedEvents[0]!['provenance'] as { ingestedAt: string };
+        expect(Date.parse(emittedProv.ingestedAt)).toBeLessThan(Date.now() + 60_000);
+        expect((emittedEvents[0]!['metadata'] as Record<string, unknown>)['collectorIngestedAt']).toBe(
+          '2099-01-01T00:00:00.000Z',
+        );
+
+        await repo.upsertEvent(
+          mkEvent('cf-r61-future-repo', Date.parse('2099-01-01T00:00:00.000Z'), { severity: 'low' }),
+        );
+        const updatedAfterFuture = await repo.upsertEvent(
+          mkEvent('cf-r61-future-repo', Date.now() + 1_000, { severity: 'critical' }),
+        );
+        expect(updatedAfterFuture.accepted).toBe(true);
+      }
+
+      // 6. Codex P2-7: verifyFoldDrainLease succeeds repeatedly under a frozen clock with MongoDB no-op updateMany semantics.
+      {
+        const { dbService } = makeMongoDb();
+        const repo = new GlobalEventRepository(dbService as never);
+        await repo.onModuleInit();
+        await repo.upsertEvent(mkEvent('cf-r61-frozen-lease', baseMs));
+        const nowSpy = jest.spyOn(Date, 'now').mockReturnValue(baseMs + 50_000);
+        try {
+          const lease = await repo.acquireFoldDrainLease('cf-r61-frozen-lease');
+          expect(lease).not.toBeNull();
+          expect(lease).not.toBe('missing');
+          expect(await repo.verifyFoldDrainLease('cf-r61-frozen-lease', lease as { owner: string; epoch: number }, 1)).toBe(true);
+          expect(await repo.verifyFoldDrainLease('cf-r61-frozen-lease', lease as { owner: string; epoch: number }, 1)).toBe(true);
+        } finally {
+          nowSpy.mockRestore();
+        }
+      }
+
+      // 7. Codex P2-8 & Claude P2-4: Depth-8 metadata changes allocate rev 2; depth > MAX_CANONICAL_METADATA_DEPTH rejected.
+      {
+        const { dbService } = makeMongoDb();
+        const repo = new GlobalEventRepository(dbService as never);
+        await repo.onModuleInit();
+        const agg = new GlobalEventAggregationService({ get: jest.fn() } as unknown as ModuleRef, repo as never, undefined, [], undefined, []);
+        const deep = (leaf: string) => ({ a: { b: { c: { d: { e: { f: { g: { x: leaf } } } } } } } });
+        const r1 = await agg.ingestExternalEvents([mkEvent('cf-r61-depth8', baseMs, { metadata: deep('one') })]);
+        const r2 = await agg.ingestExternalEvents([mkEvent('cf-r61-depth8', baseMs + 1000, { metadata: deep('two') })]);
+        expect(r1.accepted).toBe(1);
+        expect(r2.accepted).toBe(1);
+        const live = await repo.getEventById('cf-r61-depth8');
+        expect(live?.revisionSeq).toBe(2);
+
+        let tooDeep: Record<string, unknown> = { leaf: 'end' };
+        for (let d = 0; d <= MAX_CANONICAL_METADATA_DEPTH + 1; d += 1) {
+          tooDeep = { n: tooDeep };
+        }
+        await expect(repo.upsertEvent(mkEvent('cf-r61-toodeep', baseMs, { metadata: tooDeep }))).rejects.toBeInstanceOf(
+          EventMetadataTooDeepError,
+        );
+        await agg.onModuleDestroy();
+      }
+
+      // 8. Codex P2-9 & Claude P2-7: Invalid/backward endDate strips cleanly and keeps DB/types/active consistent.
+      {
+        const { docs, dbService } = makeMongoDb();
+        const repo = new GlobalEventRepository(dbService as never);
+        await repo.onModuleInit();
+        for (const [idx, badEnd] of ['not-a-time', new Date(baseMs - 60_000).toISOString()].entries()) {
+          const ev = mkEvent(`cf-r61-badend-${idx}`, Date.now(), {
+            metadata: { ongoing: true, endDate: badEnd },
+          });
+          const norm = normalizeEventLifecycleMetadata(ev.timestamp, ev.metadata);
+          expect(norm['endDate']).toBeNull();
+          expect(readEventLifecycleState({ timestamp: ev.timestamp, metadata: norm }).isOngoing).toBe(true);
+          expect(isOngoingEventActive({ ...ev, metadata: norm }, Date.now())).toBe(true);
+          await repo.upsertEvent(ev);
+          const stored = docs.find((d) => d['eventId'] === `cf-r61-badend-${idx}`)!;
+          expect(stored['ongoing']).toBe(true);
+          expect(stored['endTimestamp']).toBeNull();
+        }
+      }
+
+      // 10. Codex P2-10: Capability payload never exposes secret target identifiers from failed lookups.
+      {
+        const pivotSpy = jest.spyOn(infraPivotEvidenceAdapter, 'getHealth').mockReturnValue({
+          degraded: true,
+          lastError: 'RDAP ldhName mismatch for secret-target-98123.internal: got evil.example AS64512 198.51.100.7',
+          lastSuccessAt: null,
+        });
+        try {
+          const caps = buildNetOpsCapabilities();
+          const detail = caps.find((c) => c.key === 'netops-infra-pivot')?.detail ?? '';
+          expect(detail).toContain('upstream response validation error');
+          expect(detail).not.toContain('secret-target-98123.internal');
+          expect(detail).not.toContain('evil.example');
+          expect(detail).not.toContain('AS64512');
+          expect(detail).not.toContain('198.51.100.7');
+        } finally {
+          pivotSpy.mockRestore();
+        }
+      }
+
+      // 11. Codex P2-13 & Claude P2-1/P2-5: Controller retains recently-closed old outage with since, invalidates recent:* on events$, and fresh=1 bypasses cache.
+      {
+        const { dbService } = makeMongoDb();
+        const repo = new GlobalEventRepository(dbService as never);
+        await repo.onModuleInit();
+        const agg = new GlobalEventAggregationService({ get: jest.fn() } as unknown as ModuleRef, repo as never, undefined, [], undefined, []);
+        const ctrl = new EventsController(agg, repo);
+        ctrl.onModuleInit();
+        const now = Date.now();
+        const oldClosed = mkEvent('cf-r61-old-closed', now - 1000, {
+          timestamp: new Date(now - 72 * 60 * 60 * 1000).toISOString(),
+          metadata: { ongoing: false, endDate: new Date(now - 60_000).toISOString() },
+        });
+        await repo.upsertEvent(oldClosed);
+        for (let i = 0; i < 60; i += 1) {
+          await repo.upsertEvent(
+            mkEvent(`cf-r61-new-${i}`, now - 1000 + i, {
+              timestamp: new Date(now - 5 * 60_000 + i * 1000).toISOString(),
+              metadata: { ongoing: false, endDate: null },
+            }),
+          );
+        }
+        const sinceIso = new Date(now - 24 * 60 * 60 * 1000).toISOString();
+        const recent = await ctrl.getRecent('50', 'network', undefined, undefined, sinceIso);
+        expect(recent.some((e) => e.id === 'cf-r61-old-closed')).toBe(true);
+
+        const repoSpy = jest.spyOn(repo, 'getRecentEvents');
+        await ctrl.getRecent('50', 'network', undefined, undefined, sinceIso);
+        expect(repoSpy).not.toHaveBeenCalled();
+        await ctrl.getRecent('50', 'network', undefined, undefined, sinceIso, '1');
+        expect(repoSpy).toHaveBeenCalledTimes(1);
+
+        // Emit on aggregation.events$ -> invalidates recent:* cache.
+        await agg.ingestExternalEvents([
+          mkEvent('cf-r61-invalidator', now + 5000, {
+            timestamp: new Date(now).toISOString(),
+            metadata: { ongoing: false, endDate: null },
+          }),
+        ]);
+        await ctrl.getRecent('50', 'network', undefined, undefined, sinceIso);
+        expect(repoSpy).toHaveBeenCalledTimes(2);
+        ctrl.onModuleDestroy();
+        await agg.onModuleDestroy();
       }
     });
   });

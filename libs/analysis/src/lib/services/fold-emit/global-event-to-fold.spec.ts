@@ -120,4 +120,23 @@ describe('globalEventToFold', () => {
     expect(ongoingChange?.value).toBe(false);
     expect(endDateChange?.value).toBe(endDate);
   });
+
+  it('omits invalid or backward endDate and preserves x.veritas.ongoing=true', () => {
+    for (const badEnd of ['not-a-time', '2026-06-30T00:00:00.000Z']) {
+      const out = globalEventToFold(
+        makeEvent({
+          timestamp: '2026-07-01T00:00:00.000Z',
+          metadata: { ongoing: true, endDate: badEnd },
+        }),
+      );
+      const ongoingChange = out.changes.find(
+        (c) => 'component' in c && c.component === 'x.veritas.ongoing',
+      ) as { value?: unknown } | undefined;
+      const endDateChange = out.changes.find(
+        (c) => 'component' in c && c.component === 'x.veritas.end-date',
+      );
+      expect(ongoingChange?.value).toBe(true);
+      expect(endDateChange).toBeUndefined();
+    }
+  });
 });
