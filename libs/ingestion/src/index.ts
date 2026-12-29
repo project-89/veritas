@@ -19,6 +19,7 @@ export {
 } from './lib/config/rss-feed-catalog';
 // Controllers
 export * from './lib/controllers/ingestion.controller';
+export { FoldJournalController } from './lib/controllers/fold-journal.controller';
 export { InvestigationController } from './lib/controllers/investigation.controller';
 // Main module
 export * from './lib/ingestion.module';
@@ -49,6 +50,12 @@ export {
   EventMetadataTooDeepError,
   EventPayloadTooLargeError,
   GlobalEventRepository,
+  MAX_EVENT_ID_BYTES,
+  MAX_EVENT_LOCATION_COUNTRY_BYTES,
+  MAX_EVENT_LOCATION_LABEL_BYTES,
+  MAX_EVENT_LOCATION_REGION_BYTES,
+  MAX_EVENT_SOURCE_BYTES,
+  MAX_EVENT_TITLE_BYTES,
   MAX_PERSISTED_EVENT_BSON_BYTES,
 } from './lib/repositories/global-event.repository';
 // Identity records

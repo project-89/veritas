@@ -592,6 +592,7 @@ export function recordKnownEventRevisions(
   ledger: ReadonlyMap<string, GlobalEvent>,
   incoming: ReadonlyArray<GlobalEvent>,
   maxSize = MAX_KNOWN_REVISIONS,
+  nowMs = Date.now(),
 ): Map<string, GlobalEvent> {
   if (incoming.length === 0) {
     return ledger instanceof Map ? ledger : new Map(ledger);
@@ -617,28 +618,46 @@ export function recordKnownEventRevisions(
   }
   const isClosed = (v: GlobalEvent): boolean =>
     v.metadata?.['ongoing'] === false || typeof v.metadata?.['endDate'] === 'string';
+  const isActiveOngoing = (v: GlobalEvent): boolean =>
+    !isClosed(v) && isOngoingEventActive(v, nowMs);
   const maxActiveReserve = maxSize <= 1 ? 0 : Math.max(1, Math.floor(maxSize * 0.25));
   const maxClosed = Math.max(0, maxSize - maxActiveReserve);
   let closedCount = 0;
+  let activeOngoingCount = 0;
+  let ordinaryCount = 0;
   for (const v of next.values()) {
-    if (isClosed(v)) closedCount += 1;
+    if (isClosed(v)) {
+      closedCount += 1;
+    } else if (isActiveOngoing(v)) {
+      activeOngoingCount += 1;
+    } else {
+      ordinaryCount += 1;
+    }
   }
   while (next.size > maxSize) {
     let evictKey: string | undefined;
-    let evictWasClosed = false;
-    if (closedCount > maxClosed) {
+    let evictTier: 'closed' | 'active' | 'ordinary' = 'ordinary';
+    if (ordinaryCount > 0) {
       for (const [k, v] of next) {
-        if (isClosed(v)) {
+        if (!isClosed(v) && !isActiveOngoing(v)) {
           evictKey = k;
-          evictWasClosed = true;
+          evictTier = 'ordinary';
           break;
         }
       }
-    } else {
+    } else if (closedCount > maxClosed) {
       for (const [k, v] of next) {
-        if (!isClosed(v)) {
+        if (isClosed(v)) {
           evictKey = k;
-          evictWasClosed = false;
+          evictTier = 'closed';
+          break;
+        }
+      }
+    } else if (activeOngoingCount > 0) {
+      for (const [k, v] of next) {
+        if (isActiveOngoing(v)) {
+          evictKey = k;
+          evictTier = 'active';
           break;
         }
       }
@@ -647,12 +666,20 @@ export function recordKnownEventRevisions(
       evictKey = next.keys().next().value;
       if (evictKey !== undefined) {
         const entry = next.get(evictKey);
-        evictWasClosed = entry ? isClosed(entry) : false;
+        if (entry && isClosed(entry)) {
+          evictTier = 'closed';
+        } else if (entry && isActiveOngoing(entry)) {
+          evictTier = 'active';
+        } else {
+          evictTier = 'ordinary';
+        }
       }
     }
     if (evictKey === undefined) break;
     next.delete(evictKey);
-    if (evictWasClosed) closedCount -= 1;
+    if (evictTier === 'closed') closedCount -= 1;
+    else if (evictTier === 'active') activeOngoingCount -= 1;
+    else ordinaryCount -= 1;
   }
   return next;
 }

@@ -286,6 +286,7 @@ export class SidecarIngestService {
     { contentHash: string; ts: number; seq: number; collectorIngestedAtMs?: number }
   >();
   private implicitSeqCounter = 0;
+  private readonly inFlightImplicitKeys = new Map<string, number>();
 
   constructor(
     @Optional()
@@ -592,9 +593,12 @@ export class SidecarIngestService {
           continue;
         }
       } else {
+        const hasInFlight = (this.inFlightImplicitKeys.get(implicitKey) ?? 0) > 0;
         const prevHash = batchLatestImplicitHash.has(implicitKey)
           ? batchLatestImplicitHash.get(implicitKey)
-          : this.latestImplicitEventContent.get(implicitKey)?.contentHash;
+          : hasInFlight
+            ? undefined
+            : this.latestImplicitEventContent.get(implicitKey)?.contentHash;
         if (prevHash === contentHash) {
           replayDeduped += 1;
           continue;
@@ -671,75 +675,94 @@ export class SidecarIngestService {
       });
     }
 
-    const emitResult =
-      eventsToEmit.length > 0 ? await emitFn(eventsToEmit) : { accepted: 0, deduplicated: 0 };
+    const trackedInFlightKeys = new Set(pendingImplicitUpdates.map((p) => p.implicitKey));
+    for (const key of trackedInFlightKeys) {
+      this.inFlightImplicitKeys.set(key, (this.inFlightImplicitKeys.get(key) ?? 0) + 1);
+    }
+    let replayRecorded = false;
+    let totalDeduped = replayDeduped;
+    try {
+      const emitResult =
+        eventsToEmit.length > 0 ? await emitFn(eventsToEmit) : { accepted: 0, deduplicated: 0 };
 
-    const permanentFailedIdSet = new Set(emitResult.permanentFailedEventIds ?? []);
-    const failedIdSet = new Set(emitResult.failedEventIds ?? []);
-    if (permanentFailedIdSet.size > 0) {
-      throw new BadRequestException(
-        `Rejected ${permanentFailedIdSet.size} invalid sidecar event(s)`,
-      );
-    }
-    const unaccountedFailure =
-      failedIdSet.size === 0 && emitResult.accepted + emitResult.deduplicated < eventsToEmit.length;
-    if (failedIdSet.size > 0 || unaccountedFailure) {
-      if (!unaccountedFailure) {
-        for (const pending of pendingExplicitKeys) {
-          if (!failedIdSet.has(pending.eventId)) {
-            this.replayKeys.set(pending.itemKey, nowMs);
-          }
-        }
-        if (emitResult.accepted > 0) {
-          for (const pending of pendingImplicitUpdates) {
-            if (!failedIdSet.has(pending.eventId)) {
-              this.recordLatestImplicitEventContent(
-                pending.implicitKey,
-                pending.contentHash,
-                nowMs,
-                pending.seq,
-                pending.collectorIngestedAtMs,
-              );
-            }
-          }
-        }
-        node.eventsIngested += emitResult.accepted;
-        node.duplicatesSkipped += replayDeduped + emitResult.deduplicated;
-        node.lastSeenAt = nowMs;
-      }
-      throw new ServiceUnavailableException(
-        `Failed to persist ${failedIdSet.size || eventsToEmit.length} sidecar event(s); retry required`,
-      );
-    }
-
-    for (const pending of pendingExplicitKeys) {
-      this.replayKeys.set(pending.itemKey, nowMs);
-    }
-    if (emitResult.accepted > 0) {
-      for (const pending of pendingImplicitUpdates) {
-        this.recordLatestImplicitEventContent(
-          pending.implicitKey,
-          pending.contentHash,
-          nowMs,
-          pending.seq,
-          pending.collectorIngestedAtMs,
+      const permanentFailedIdSet = new Set(emitResult.permanentFailedEventIds ?? []);
+      const failedIdSet = new Set(emitResult.failedEventIds ?? []);
+      if (permanentFailedIdSet.size > 0) {
+        throw new BadRequestException(
+          `Rejected ${permanentFailedIdSet.size} invalid sidecar event(s)`,
         );
       }
-    }
-    if (batchKey) {
-      this.replayKeys.set(batchKey, nowMs);
-    }
+      const unaccountedFailure =
+        failedIdSet.size === 0 && emitResult.accepted + emitResult.deduplicated < eventsToEmit.length;
+      if (failedIdSet.size > 0 || unaccountedFailure) {
+        if (!unaccountedFailure) {
+          for (const pending of pendingExplicitKeys) {
+            if (!failedIdSet.has(pending.eventId)) {
+              this.replayKeys.set(pending.itemKey, nowMs);
+            }
+          }
+          if (emitResult.accepted > 0) {
+            for (const pending of pendingImplicitUpdates) {
+              if (!failedIdSet.has(pending.eventId)) {
+                this.recordLatestImplicitEventContent(
+                  pending.implicitKey,
+                  pending.contentHash,
+                  nowMs,
+                  pending.seq,
+                  pending.collectorIngestedAtMs,
+                );
+              }
+            }
+          }
+          node.eventsIngested += emitResult.accepted;
+          node.duplicatesSkipped += replayDeduped + emitResult.deduplicated;
+          node.lastSeenAt = nowMs;
+        }
+        throw new ServiceUnavailableException(
+          `Failed to persist ${failedIdSet.size || eventsToEmit.length} sidecar event(s); retry required`,
+        );
+      }
 
-    const totalDeduped = replayDeduped + emitResult.deduplicated;
-    node.eventsIngested += emitResult.accepted;
-    node.duplicatesSkipped += totalDeduped;
-    node.lastSeenAt = nowMs;
+      for (const pending of pendingExplicitKeys) {
+        this.replayKeys.set(pending.itemKey, nowMs);
+      }
+      if (emitResult.accepted > 0) {
+        for (const pending of pendingImplicitUpdates) {
+          this.recordLatestImplicitEventContent(
+            pending.implicitKey,
+            pending.contentHash,
+            nowMs,
+            pending.seq,
+            pending.collectorIngestedAtMs,
+          );
+        }
+      }
+      if (batchKey) {
+        this.replayKeys.set(batchKey, nowMs);
+      }
+      replayRecorded = true;
 
-    return {
-      accepted: emitResult.accepted,
-      deduplicated: totalDeduped,
-      eventIds: eventsToEmit.map((ev) => ev.id),
-    };
+      totalDeduped = replayDeduped + emitResult.deduplicated;
+      node.eventsIngested += emitResult.accepted;
+      node.duplicatesSkipped += totalDeduped;
+      node.lastSeenAt = nowMs;
+
+      return {
+        accepted: emitResult.accepted,
+        deduplicated: totalDeduped,
+        eventIds: eventsToEmit.map((ev) => ev.id),
+      };
+    } finally {
+      void replayRecorded;
+      for (const key of trackedInFlightKeys) {
+        const nextCount = (this.inFlightImplicitKeys.get(key) ?? 1) - 1;
+        if (nextCount <= 0) {
+          this.inFlightImplicitKeys.delete(key);
+        } else {
+          this.inFlightImplicitKeys.set(key, nextCount);
+        }
+      }
+    }
   }
 
   async ingestEvidenceSeeds(

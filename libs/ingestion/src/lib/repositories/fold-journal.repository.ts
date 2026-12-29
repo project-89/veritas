@@ -578,7 +578,11 @@ export class FoldJournalRepository implements OnModuleInit {
       await this.initPromise;
     }
     if (!this.initialized || !this.indexesReady) return [];
-    const limit = Math.min(Math.max(options.limit ?? 100, 1), 1000);
+    const rawLimit = options.limit;
+    const limit =
+      typeof rawLimit === 'number' && Number.isFinite(rawLimit)
+        ? Math.min(Math.max(Math.floor(rawLimit), 1), 1000)
+        : 100;
 
     const filter: Record<string, unknown> = { published: { $ne: false } };
     if (options.workspace) filter['workspace'] = options.workspace;

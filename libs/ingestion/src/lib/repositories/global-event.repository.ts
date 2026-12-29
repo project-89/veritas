@@ -7,6 +7,7 @@ import {
   buildNetworkEventSignatureSuffix,
   canonicalizeSubstantiveMetadata,
   clampIngestedAtMs,
+  type EventRevisionLike,
   isRevisionAwareEvent,
   MAX_CANONICAL_METADATA_DEPTH,
   MAX_INGESTED_AT_FUTURE_SKEW_MS,
@@ -216,10 +217,11 @@ function buildBoundedCandidateMeta(
 
 function buildCandidateMetadataView(doc: GlobalEventDoc): Record<string, unknown> {
   const meta: Record<string, unknown> = {};
-  if (typeof doc.ongoing === 'boolean') {
-    meta['ongoing'] = doc.ongoing;
+  if (doc.ongoing === true) {
+    meta['ongoing'] = true;
   }
   if (doc.endTimestamp instanceof Date && Number.isFinite(doc.endTimestamp.getTime())) {
+    meta['ongoing'] = false;
     meta['endDate'] = doc.endTimestamp.toISOString();
   }
   const cm = doc.candidateMeta;
@@ -471,6 +473,247 @@ export interface GlobalEventQueryOptions {
 
 export const MAX_PERSISTED_EVENT_BSON_BYTES = 12 * 1024 * 1024;
 export const DEFAULT_MAX_RECENT_HYDRATED_BYTES = 8 * 1024 * 1024;
+export const MAX_EVENT_ID_BYTES = 512;
+export const MAX_EVENT_SOURCE_BYTES = 256;
+export const MAX_EVENT_TITLE_BYTES = 2048;
+export const MAX_EVENT_LOCATION_LABEL_BYTES = 512;
+export const MAX_EVENT_LOCATION_REGION_BYTES = 128;
+export const MAX_EVENT_LOCATION_COUNTRY_BYTES = 16;
+
+function boundedAggStr(fieldPath: string, maxChars: number): Record<string, unknown> {
+  return {
+    $cond: [
+      { $eq: [{ $type: fieldPath }, 'string'] },
+      { $substrCP: [fieldPath, 0, maxChars] },
+      '$$REMOVE',
+    ],
+  };
+}
+
+function boundedAggStrOrDate(fieldPath: string, maxChars: number): Record<string, unknown> {
+  return {
+    $switch: {
+      branches: [
+        { case: { $eq: [{ $type: fieldPath }, 'date'] }, then: fieldPath },
+        {
+          case: { $eq: [{ $type: fieldPath }, 'string'] },
+          then: { $substrCP: [fieldPath, 0, maxChars] },
+        },
+      ],
+      default: '$$REMOVE',
+    },
+  };
+}
+
+function boundedAggDate(fieldPath: string): Record<string, unknown> {
+  return {
+    $cond: [
+      { $in: [{ $type: fieldPath }, ['date', 'string']] },
+      {
+        $convert: {
+          input: {
+            $cond: [
+              { $eq: [{ $type: fieldPath }, 'string'] },
+              { $substrCP: [fieldPath, 0, 64] },
+              fieldPath,
+            ],
+          },
+          to: 'date',
+          onError: null,
+          onNull: null,
+        },
+      },
+      '$$REMOVE',
+    ],
+  };
+}
+
+const RECENT_CANDIDATE_AGGREGATE_PROJECT: Record<string, unknown> = {
+  _id: 1,
+  eventId: boundedAggStr('$eventId', MAX_EVENT_ID_BYTES),
+  source: boundedAggStr('$source', MAX_EVENT_SOURCE_BYTES),
+  category: 1,
+  severity: 1,
+  title: boundedAggStr('$title', MAX_EVENT_TITLE_BYTES),
+  timestamp: 1,
+  endTimestamp: 1,
+  ongoing: 1,
+  ongoingUntil: 1,
+  revisionSeq: 1,
+  magnitude: 1,
+  expiresAt: 1,
+  payloadBytes: 1,
+  location: {
+    lat: '$location.lat',
+    lng: '$location.lng',
+    label: boundedAggStr('$location.label', MAX_EVENT_LOCATION_LABEL_BYTES),
+    countryCode: boundedAggStr('$location.countryCode', MAX_EVENT_LOCATION_COUNTRY_BYTES),
+    region: boundedAggStr('$location.region', MAX_EVENT_LOCATION_REGION_BYTES),
+  },
+  provenance: {
+    $cond: [
+      { $eq: [{ $type: '$provenance' }, 'object'] },
+      {
+        sourceTier: boundedAggStr('$provenance.sourceTier', 64),
+        observationType: boundedAggStr('$provenance.observationType', 64),
+        observedAt: boundedAggStrOrDate('$provenance.observedAt', 64),
+        ingestedAt: boundedAggStrOrDate('$provenance.ingestedAt', 64),
+        degradedMode: {
+          $cond: [
+            { $eq: [{ $type: '$provenance.degradedMode' }, 'bool'] },
+            '$provenance.degradedMode',
+            '$$REMOVE',
+          ],
+        },
+        privacyScope: boundedAggStr('$provenance.privacyScope', 64),
+      },
+      '$$REMOVE',
+    ],
+  },
+  candidateMeta: {
+    $ifNull: [
+      '$candidateMeta',
+      {
+        hasExactCoordinates: {
+          $and: [
+            { $isNumber: '$metadata.coordinates.latitude' },
+            { $isNumber: '$metadata.coordinates.longitude' },
+          ],
+        },
+        mag: {
+          $cond: [{ $isNumber: '$metadata.mag' }, '$metadata.mag', '$$REMOVE'],
+        },
+        earthquakeLike: {
+          $cond: [
+            { $eq: ['$category', 'environmental'] },
+            {
+              $or: [
+                {
+                  $regexMatch: {
+                    input: {
+                      $cond: [
+                        { $eq: [{ $type: '$metadata.type' }, 'string'] },
+                        { $substrCP: ['$metadata.type', 0, 128] },
+                        '',
+                      ],
+                    },
+                    regex: 'earthquake',
+                    options: 'i',
+                  },
+                },
+                {
+                  $regexMatch: {
+                    input: {
+                      $cond: [
+                        { $eq: [{ $type: '$title' }, 'string'] },
+                        { $substrCP: ['$title', 0, 512] },
+                        '',
+                      ],
+                    },
+                    regex: 'earthquake|seismic',
+                    options: 'i',
+                  },
+                },
+                {
+                  $regexMatch: {
+                    input: {
+                      $cond: [
+                        { $eq: [{ $type: '$description' }, 'string'] },
+                        { $substrCP: ['$description', 0, 512] },
+                        '',
+                      ],
+                    },
+                    regex: 'earthquake|seismic',
+                    options: 'i',
+                  },
+                },
+                {
+                  $regexMatch: {
+                    input: {
+                      $cond: [
+                        { $eq: [{ $type: '$location.label' }, 'string'] },
+                        { $substrCP: ['$location.label', 0, 512] },
+                        '',
+                      ],
+                    },
+                    regex: 'earthquake|seismic',
+                    options: 'i',
+                  },
+                },
+              ],
+            },
+            '$$REMOVE',
+          ],
+        },
+        sourceEventId: boundedAggStr('$metadata.sourceEventId', 256),
+        asn: {
+          $switch: {
+            branches: [
+              {
+                case: { $eq: [{ $type: '$metadata.asn' }, 'string'] },
+                then: { $substrCP: ['$metadata.asn', 0, 64] },
+              },
+              {
+                case: { $isNumber: '$metadata.asn' },
+                then: { $substrCP: [{ $toString: '$metadata.asn' }, 0, 64] },
+              },
+            ],
+            default: '$$REMOVE',
+          },
+        },
+        iodaDatasource: {
+          $cond: [
+            { $eq: [{ $type: '$metadata.iodaDatasource' }, 'string'] },
+            { $toLower: { $substrCP: ['$metadata.iodaDatasource', 0, 64] } },
+            '$$REMOVE',
+          ],
+        },
+        feedOwnership: boundedAggStr('$metadata.feedOwnership', 64),
+        feedAudience: boundedAggStr('$metadata.feedAudience', 64),
+        collectorNodeId: {
+          $ifNull: [
+            boundedAggStr('$metadata.collectorNodeId', 128),
+            boundedAggStr('$metadata.sidecar.collectorNodeId', 128),
+          ],
+        },
+        collectorIngestedAt: boundedAggDate('$metadata.collectorIngestedAt'),
+        metaProvenanceIngestedAt: boundedAggDate('$metadata.provenance.ingestedAt'),
+        metaProvenanceObservedAt: boundedAggDate('$metadata.provenance.observedAt'),
+      },
+    ],
+  },
+};
+
+function hasSelectionFieldDrift(cand: GlobalEvent, hydrated: GlobalEvent): boolean {
+  const cMeta = cand.metadata ?? {};
+  const hMeta = hydrated.metadata ?? {};
+  return (
+    cand.revisionSeq !== hydrated.revisionSeq ||
+    cand.source !== hydrated.source ||
+    cand.category !== hydrated.category ||
+    cand.severity !== hydrated.severity ||
+    cand.title !== hydrated.title ||
+    cand.timestamp !== hydrated.timestamp ||
+    cand.expiresAt !== hydrated.expiresAt ||
+    cand.magnitude !== hydrated.magnitude ||
+    cand.location?.lat !== hydrated.location?.lat ||
+    cand.location?.lng !== hydrated.location?.lng ||
+    cand.location?.label !== hydrated.location?.label ||
+    (cand.location?.countryCode ?? null) !== (hydrated.location?.countryCode ?? null) ||
+    (cand.location?.region ?? null) !== (hydrated.location?.region ?? null) ||
+    (cand.provenance?.ingestedAt ?? null) !== (hydrated.provenance?.ingestedAt ?? null) ||
+    (cand.provenance?.observedAt ?? null) !== (hydrated.provenance?.observedAt ?? null) ||
+    (cand.provenance?.degradedMode ?? null) !== (hydrated.provenance?.degradedMode ?? null) ||
+    Boolean(cMeta['ongoing'] === true) !== Boolean(hMeta['ongoing'] === true) ||
+    Boolean(cMeta['ongoingStale'] === true) !== Boolean(hMeta['ongoingStale'] === true) ||
+    (cMeta['ongoingUntil'] ?? null) !== (hMeta['ongoingUntil'] ?? null) ||
+    (cMeta['endDate'] ?? null) !== (hMeta['endDate'] ?? null) ||
+    (cMeta['feedOwnership'] ?? null) !== (hMeta['feedOwnership'] ?? null) ||
+    (cMeta['feedAudience'] ?? null) !== (hMeta['feedAudience'] ?? null) ||
+    (readMetadataProvenanceIngestedAt(cMeta) ?? null) !==
+      (readMetadataProvenanceIngestedAt(hMeta) ?? null)
+  );
+}
 
 const RECENT_CANDIDATE_PROJECTION: Record<string, 1> = {
   _id: 1,
@@ -886,6 +1129,22 @@ export class GlobalEventRepository implements OnModuleInit {
         };
         if (measureObjectNestingDepth(doc.metadata, MAX_CANONICAL_METADATA_DEPTH) > MAX_CANONICAL_METADATA_DEPTH) {
           throw new EventMetadataTooDeepError(canonicalEvent.id, MAX_CANONICAL_METADATA_DEPTH);
+        }
+        const headerChecks: Array<[string | undefined, number]> = [
+          [canonicalEvent.id, MAX_EVENT_ID_BYTES],
+          [doc.source, MAX_EVENT_SOURCE_BYTES],
+          [doc.title, MAX_EVENT_TITLE_BYTES],
+          [doc.location?.label, MAX_EVENT_LOCATION_LABEL_BYTES],
+          [doc.location?.region, MAX_EVENT_LOCATION_REGION_BYTES],
+          [doc.location?.countryCode, MAX_EVENT_LOCATION_COUNTRY_BYTES],
+        ];
+        for (const [val, maxBytes] of headerChecks) {
+          if (typeof val === 'string') {
+            const len = Buffer.byteLength(val, 'utf8');
+            if (len > maxBytes) {
+              throw new EventPayloadTooLargeError(canonicalEvent.id, len, maxBytes);
+            }
+          }
         }
         const candClosed = readEventLifecycleState({
           timestamp: doc.timestamp,
@@ -1845,12 +2104,14 @@ export class GlobalEventRepository implements OnModuleInit {
     const dropped = pendingRows.slice(0, dropCount);
     const maxDroppedSeq = dropped[dropped.length - 1]!.seq;
 
-    // FIRST advance outboxCompactedThroughSeq, bump drainLeaseEpoch, and hold a temporary compaction
-    // drain lease so active drainers cannot publish staged Fold rows for the compacted range.
+    // Phase 1: Fence active drainers WITHOUT advancing outboxCompactedThroughSeq until
+    // unpublished staged Fold rows for the compacted range are durably purged.
     const compactionOwner = `compact:${this.instanceId}:${Date.now()}:${Math.random().toString(36).slice(2, 8)}`;
     const compactionExpiresAt = Date.now() + 5_000;
     let fenced = false;
     let fencedEpoch = 0;
+    let prevCompactedSeq = 0;
+    let nextCompactedSeq = 0;
     let fencedLedgerId: unknown;
     let fencedTombId: string | undefined;
     for (let attempt = 0; attempt < 8; attempt++) {
@@ -1870,7 +2131,6 @@ export class GlobalEventRepository implements OnModuleInit {
             drainLeaseEpoch: prevEpoch === 0 ? { $in: [0, null] } : prevEpoch,
           } as Partial<GlobalEventClosureDoc> & Record<string, unknown>,
           {
-            outboxCompactedThroughSeq: nextCompacted,
             drainLeaseEpoch: nextEpoch,
             drainLeaseOwner: compactionOwner,
             drainLeaseExpiresAt: compactionExpiresAt,
@@ -1879,6 +2139,8 @@ export class GlobalEventRepository implements OnModuleInit {
         if (modified > 0) {
           fenced = true;
           fencedEpoch = nextEpoch;
+          prevCompactedSeq = prevCompacted;
+          nextCompactedSeq = nextCompacted;
           fencedLedgerId = ledger._id;
           break;
         }
@@ -1889,13 +2151,14 @@ export class GlobalEventRepository implements OnModuleInit {
         ((ledger as unknown as Record<string, unknown>)['id'] as string | undefined);
       if (tombId && typeof this.closureRepo.updateById === 'function') {
         await this.closureRepo.updateById(tombId, {
-          outboxCompactedThroughSeq: nextCompacted,
           drainLeaseEpoch: nextEpoch,
           drainLeaseOwner: compactionOwner,
           drainLeaseExpiresAt: compactionExpiresAt,
         });
         fenced = true;
         fencedEpoch = nextEpoch;
+        prevCompactedSeq = prevCompacted;
+        nextCompactedSeq = nextCompacted;
         fencedTombId = tombId;
         break;
       }
@@ -1906,7 +2169,8 @@ export class GlobalEventRepository implements OnModuleInit {
       return;
     }
     try {
-      // Purge any unpublished staged Fold journal rows for the compacted range before deleting outbox rows.
+      // Phase 2: Purge any unpublished staged Fold journal rows for the compacted range.
+      // Fail closed: abort compaction without advancing watermark or deleting outbox rows on error.
       if (this.foldJournalRepo && typeof this.foldJournalRepo.deleteMany === 'function') {
         try {
           await this.foldJournalRepo.deleteMany({
@@ -1916,11 +2180,43 @@ export class GlobalEventRepository implements OnModuleInit {
           } as Record<string, unknown>);
         } catch (err) {
           this.logger.warn(
-            `Failed to purge staged Fold rows during outbox compaction for ${eventId}: ${err}`,
+            `Aborting outbox compaction for ${eventId}: failed to purge staged Fold rows: ${err}`,
           );
+          return;
         }
       }
-      // THEN delete compacted rows (including any abandoned rows <= maxDroppedSeq).
+      if (Date.now() >= compactionExpiresAt) {
+        this.logger.warn(
+          `Aborting outbox compaction for ${eventId}: compaction lease expired before advancing watermark`,
+        );
+        return;
+      }
+      // Phase 3: Advance outboxCompactedThroughSeq ONLY after staged Fold rows are purged and lease is valid.
+      if (typeof this.closureRepo.updateMany === 'function') {
+        const committed = await this.closureRepo.updateMany(
+          {
+            ...(fencedLedgerId !== undefined ? { _id: fencedLedgerId } : { eventId }),
+            outboxCompactedThroughSeq:
+              prevCompactedSeq === 0 ? { $in: [0, null] } : prevCompactedSeq,
+            drainLeaseOwner: compactionOwner,
+            drainLeaseEpoch: fencedEpoch,
+          } as Partial<GlobalEventClosureDoc> & Record<string, unknown>,
+          { outboxCompactedThroughSeq: nextCompactedSeq },
+        );
+        if (committed === 0) {
+          this.logger.warn(
+            `Aborting outbox compaction for ${eventId}: compaction lease lost before advancing watermark`,
+          );
+          return;
+        }
+      } else if (fencedTombId && typeof this.closureRepo.updateById === 'function') {
+        await this.closureRepo.updateById(fencedTombId, {
+          outboxCompactedThroughSeq: nextCompactedSeq,
+        });
+      } else {
+        return;
+      }
+      // Phase 4: Delete compacted outbox rows (including any abandoned rows <= maxDroppedSeq).
       const toDelete = await this.outboxRepo.find(
         { eventId, seq: { $lte: maxDroppedSeq } } as unknown as Partial<GlobalEventFoldOutboxDoc> &
           Record<string, unknown>,
@@ -3257,10 +3553,15 @@ export class GlobalEventRepository implements OnModuleInit {
       endTimestamp,
       ongoingUntil,
       location: {
-        ...event.location,
         lat: canonicalFiniteNumber(event.location.lat),
         lng: canonicalFiniteNumber(event.location.lng),
         label: resolvedLabel,
+        ...(typeof event.location.countryCode === 'string' && event.location.countryCode.trim()
+          ? { countryCode: event.location.countryCode.trim() }
+          : {}),
+        ...(typeof event.location.region === 'string' && event.location.region.trim()
+          ? { region: event.location.region.trim() }
+          : {}),
       },
       magnitude: canonicalFiniteNumber(event.magnitude),
       metadata,
@@ -3314,14 +3615,42 @@ export class GlobalEventRepository implements OnModuleInit {
         ];
       }
 
-      const docs = await this.repo.find(
-        filter as Partial<GlobalEventDoc> & Record<string, unknown>,
-        {
-          limit: requestedLimit,
-          sort: { timestamp: -1 },
-          projection: RECENT_CANDIDATE_PROJECTION,
-        },
-      );
+      const rawMaxHydratedBytes = options?.maxHydratedBytes;
+      const maxHydratedBytes =
+        rawMaxHydratedBytes === undefined
+          ? DEFAULT_MAX_RECENT_HYDRATED_BYTES
+          : typeof rawMaxHydratedBytes === 'number' && Number.isFinite(rawMaxHydratedBytes)
+            ? rawMaxHydratedBytes
+            : DEFAULT_MAX_RECENT_HYDRATED_BYTES;
+      if (maxHydratedBytes <= 0) {
+        return [];
+      }
+
+      const useAggregateProjection = typeof this.repo.aggregate === 'function';
+      const fetchCandidateBatch = async (
+        queryFilter: Record<string, unknown>,
+        sort: Record<string, 1 | -1>,
+        limit: number,
+      ): Promise<GlobalEventDoc[]> => {
+        if (useAggregateProjection && this.repo.aggregate) {
+          return this.repo.aggregate<GlobalEventDoc>([
+            { $match: queryFilter },
+            { $sort: sort },
+            { $limit: limit },
+            { $project: RECENT_CANDIDATE_AGGREGATE_PROJECT },
+          ]);
+        }
+        return this.repo.find(
+          queryFilter as Partial<GlobalEventDoc> & Record<string, unknown>,
+          {
+            limit,
+            sort,
+            projection: RECENT_CANDIDATE_PROJECTION,
+          },
+        );
+      };
+
+      const docs = await fetchCandidateBatch(filter, { timestamp: -1 }, requestedLimit);
 
       // Always fetch bounded active ongoing outages (including on the base feed without `since`)
       // so long-running confirmed outages are not pushed off the page by newer point-in-time events.
@@ -3333,32 +3662,96 @@ export class GlobalEventRepository implements OnModuleInit {
       const ongoingReserve = Math.min(50, Math.floor(requestedLimit / 4));
       const ongoingDocs =
         ongoingReserve > 0
-          ? await this.repo.find(
-              ongoingFilter as Partial<GlobalEventDoc> & Record<string, unknown>,
-              {
-                limit: ongoingReserve,
-                sort: { timestamp: -1 },
-                projection: RECENT_CANDIDATE_PROJECTION,
-              },
-            )
+          ? await fetchCandidateBatch(ongoingFilter, { timestamp: -1 }, ongoingReserve)
           : [];
       const recentlyClosedDocs = sinceDate
-        ? await this.repo.find(
+        ? await fetchCandidateBatch(
             {
               ...baseFilter,
               endTimestamp: { $gte: sinceDate },
-            } as unknown as Partial<GlobalEventDoc> & Record<string, unknown>,
-            {
-              limit: requestedLimit,
-              sort: { endTimestamp: -1 },
-              projection: RECENT_CANDIDATE_PROJECTION,
             },
+            { endTimestamp: -1 },
+            requestedLimit,
           )
         : [];
-      const mergedDocs =
+      let mergedDocs =
         ongoingDocs.length > 0 || recentlyClosedDocs.length > 0
           ? [...docs, ...ongoingDocs, ...recentlyClosedDocs]
           : docs;
+
+      // Bounded legacy fallback for find-only repositories when documents lack precomputed candidateMeta.
+      if (!useAggregateProjection && mergedDocs.length > 0) {
+        const legacyCache = new Map<string, CandidateMetaDoc>();
+        let legacyBytesRead = 0;
+        const maxLegacyBytes = Math.max(maxHydratedBytes, DEFAULT_MAX_RECENT_HYDRATED_BYTES);
+        const enriched: GlobalEventDoc[] = [];
+        for (const d of mergedDocs) {
+          if (
+            d &&
+            d.candidateMeta === undefined &&
+            (!d.metadata || Object.keys(d.metadata).length === 0) &&
+            typeof d.eventId === 'string' &&
+            legacyBytesRead < maxLegacyBytes
+          ) {
+            let cm = legacyCache.get(d.eventId);
+            if (!cm) {
+              const fullLegacy =
+                typeof this.repo.findOne === 'function'
+                  ? await this.repo.findOne({
+                      eventId: d.eventId,
+                    } as Partial<GlobalEventDoc> & Record<string, unknown>)
+                  : (
+                      await this.repo.find(
+                        { eventId: d.eventId } as Partial<GlobalEventDoc> & Record<string, unknown>,
+                        { limit: 1 },
+                      )
+                    )[0] ?? null;
+              if (fullLegacy) {
+                try {
+                  legacyBytesRead += Buffer.byteLength(JSON.stringify(fullLegacy), 'utf8');
+                } catch {
+                  legacyBytesRead += 4096;
+                }
+                cm = buildBoundedCandidateMeta(
+                  fullLegacy.category,
+                  fullLegacy.metadata ?? {},
+                  fullLegacy.title ?? '',
+                  fullLegacy.description ?? '',
+                  fullLegacy.location?.label ?? '',
+                );
+                legacyCache.set(d.eventId, cm);
+              }
+            }
+            if (cm) {
+              enriched.push({
+                _id: d._id,
+                eventId: d.eventId,
+                source: d.source,
+                category: d.category,
+                severity: d.severity,
+                title: d.title,
+                description: '',
+                timestamp: d.timestamp,
+                endTimestamp: d.endTimestamp,
+                ongoing: d.ongoing,
+                ongoingUntil: d.ongoingUntil,
+                revisionSeq: d.revisionSeq,
+                payloadBytes: d.payloadBytes,
+                candidateMeta: cm,
+                location: d.location,
+                magnitude: d.magnitude,
+                metadata: {},
+                expiresAt: d.expiresAt,
+                provenance: d.provenance,
+                createdAt: d.createdAt,
+              });
+              continue;
+            }
+          }
+          enriched.push(d);
+        }
+        mergedDocs = enriched;
+      }
 
       const dedupedDocs = this.dedupeDocs(mergedDocs);
       const boundedDocs = selectBoundedEventsWithOngoingReserve(
@@ -3386,39 +3779,9 @@ export class GlobalEventRepository implements OnModuleInit {
         return selected;
       }
 
-      const selectedSnapshotById = new Map<
-        string,
-        {
-          revisionSeq: number | undefined;
-          source: string;
-          category: string;
-          severity: string;
-          title: string;
-          timestampMs: number;
-          ongoing: boolean | undefined;
-          endTimestampMs: number | null;
-        }
-      >();
-      for (const cand of selected) {
-        const d = candidateDocById.get(cand.id);
-        if (!d) continue;
-        selectedSnapshotById.set(cand.id, {
-          revisionSeq: d.revisionSeq,
-          source: d.source,
-          category: d.category,
-          severity: d.severity,
-          title: d.title,
-          timestampMs:
-            d.timestamp instanceof Date && Number.isFinite(d.timestamp.getTime())
-              ? d.timestamp.getTime()
-              : Number.NaN,
-          ongoing: d.ongoing,
-          endTimestampMs:
-            d.endTimestamp instanceof Date && Number.isFinite(d.endTimestamp.getTime())
-              ? d.endTimestamp.getTime()
-              : null,
-        });
-      }
+      const selectedProjectedById = new Map<string, GlobalEvent>(
+        selected.map((cand) => [cand.id, cand]),
+      );
 
       const matchesRecentQueryFilter = (fd: GlobalEventDoc): boolean => {
         if (options?.category && fd.category !== options.category) return false;
@@ -3446,7 +3809,6 @@ export class GlobalEventRepository implements OnModuleInit {
         return true;
       };
 
-      const maxHydratedBytes = options?.maxHydratedBytes ?? DEFAULT_MAX_RECENT_HYDRATED_BYTES;
       const maxChunkPlannedBytes = Math.min(maxHydratedBytes, 4 * 1024 * 1024);
       const hydrated: GlobalEvent[] = [];
       let totalBytes = 0;
@@ -3457,36 +3819,31 @@ export class GlobalEventRepository implements OnModuleInit {
       while (cursor < selected.length && !budgetExhausted) {
         const chunkIds: string[] = [];
         let plannedBytes = 0;
-        let hasUnknownSize = false;
         while (cursor < selected.length) {
           const cand = selected[cursor]!;
           const rawSize = projectedBytesById.get(cand.id);
           const knownBytes =
             typeof rawSize === 'number' && Number.isFinite(rawSize) && rawSize > 0 ? rawSize : 0;
-          if (
-            chunkIds.length === 0 &&
-            knownBytes > 0 &&
-            hydrated.length > 0 &&
-            totalBytes + knownBytes > maxHydratedBytes
-          ) {
-            budgetExhausted = true;
+          if (knownBytes > maxHydratedBytes) {
+            cursor += 1;
+            continue;
+          }
+          if (knownBytes === 0) {
+            if (chunkIds.length > 0) break;
+            chunkIds.push(cand.id);
+            cursor += 1;
             break;
           }
           if (chunkIds.length > 0) {
-            const maxItems = hasUnknownSize || knownBytes === 0 ? 16 : 64;
-            if (chunkIds.length >= maxItems) break;
-            if (knownBytes > 0 && plannedBytes + knownBytes > maxChunkPlannedBytes) break;
-            if (
-              knownBytes > 0 &&
-              hydrated.length + chunkIds.length > 0 &&
-              totalBytes + plannedBytes + knownBytes > maxHydratedBytes
-            ) {
-              break;
-            }
+            if (chunkIds.length >= 64) break;
+            if (plannedBytes + knownBytes > maxChunkPlannedBytes) break;
+            if (totalBytes + plannedBytes + knownBytes > maxHydratedBytes) break;
+          } else if (totalBytes + knownBytes > maxHydratedBytes) {
+            budgetExhausted = true;
+            break;
           }
           chunkIds.push(cand.id);
           plannedBytes += knownBytes;
-          if (knownBytes === 0) hasUnknownSize = true;
           cursor += 1;
         }
         if (chunkIds.length === 0) break;
@@ -3508,37 +3865,21 @@ export class GlobalEventRepository implements OnModuleInit {
             anyDrifted = true;
             continue;
           }
-          const snap = selectedSnapshotById.get(id);
-          if (snap) {
-            const fdEndMs =
-              fd.endTimestamp instanceof Date && Number.isFinite(fd.endTimestamp.getTime())
-                ? fd.endTimestamp.getTime()
-                : null;
-            const fdTsMs =
-              fd.timestamp instanceof Date && Number.isFinite(fd.timestamp.getTime())
-                ? fd.timestamp.getTime()
-                : Number.NaN;
-            if (
-              fd.revisionSeq !== snap.revisionSeq ||
-              fd.source !== snap.source ||
-              fd.category !== snap.category ||
-              fd.severity !== snap.severity ||
-              fd.title !== snap.title ||
-              fdTsMs !== snap.timestampMs ||
-              fd.ongoing !== snap.ongoing ||
-              fdEndMs !== snap.endTimestampMs
-            ) {
-              anyDrifted = true;
-            }
-          }
           const ev = this.toGlobalEvent(fd, nowMs);
+          const snap = selectedProjectedById.get(id);
+          if (snap && hasSelectionFieldDrift(snap, ev)) {
+            anyDrifted = true;
+          }
           let evBytes = 0;
           try {
             evBytes = Buffer.byteLength(JSON.stringify(ev), 'utf8');
           } catch {
             evBytes = 1024;
           }
-          if (hydrated.length > 0 && totalBytes + evBytes > maxHydratedBytes) {
+          if (evBytes > maxHydratedBytes) {
+            continue;
+          }
+          if (totalBytes + evBytes > maxHydratedBytes) {
             budgetExhausted = true;
             break;
           }
@@ -3546,6 +3887,7 @@ export class GlobalEventRepository implements OnModuleInit {
           totalBytes += evBytes;
         }
       }
+      void candidateDocById;
       if (anyDrifted && options?.selectCandidates) {
         return options.selectCandidates(hydrated, nowMs);
       }
@@ -3630,6 +3972,17 @@ export class GlobalEventRepository implements OnModuleInit {
       }
     }
 
+    const rawLoc = doc.location;
+    const location: GlobalEvent['location'] = {
+      lat: rawLoc.lat,
+      lng: rawLoc.lng,
+      label: rawLoc.label,
+      ...(rawLoc.countryCode !== undefined && rawLoc.countryCode !== null
+        ? { countryCode: rawLoc.countryCode }
+        : {}),
+      ...(rawLoc.region !== undefined && rawLoc.region !== null ? { region: rawLoc.region } : {}),
+    };
+
     return {
       id: doc.eventId,
       source: doc.source,
@@ -3638,7 +3991,7 @@ export class GlobalEventRepository implements OnModuleInit {
       title: doc.title,
       description: doc.description ?? '',
       timestamp: doc.timestamp.toISOString(),
-      location: doc.location,
+      location,
       magnitude: doc.magnitude,
       metadata,
       expiresAt: doc.expiresAt.toISOString(),
@@ -3652,14 +4005,26 @@ export class GlobalEventRepository implements OnModuleInit {
   private dedupeDocs(docs: GlobalEventDoc[]): GlobalEventDoc[] {
     const byId = new Map<string, GlobalEventDoc>();
     const signatureToId = new Map<string, string>();
-    const toRevisionView = (d: GlobalEventDoc): GlobalEventDoc => {
-      if (
+    const toRevisionView = (d: GlobalEventDoc): EventRevisionLike => {
+      const rawProv = d.provenance;
+      const metadata =
         (!d.metadata || Object.keys(d.metadata).length === 0) &&
-        (d.candidateMeta || typeof d.ongoing === 'boolean' || d.endTimestamp instanceof Date)
-      ) {
-        return { ...d, metadata: buildCandidateMetadataView(d) };
-      }
-      return d;
+        (d.candidateMeta || d.ongoing === true || d.endTimestamp instanceof Date)
+          ? buildCandidateMetadataView(d)
+          : (d.metadata ?? {});
+      return {
+        id: d.eventId,
+        eventId: d.eventId,
+        timestamp: d.timestamp,
+        ongoing: d.ongoing,
+        endTimestamp: d.endTimestamp,
+        revisionSeq: d.revisionSeq,
+        metadata,
+        provenance:
+          rawProv && typeof rawProv === 'object'
+            ? { observedAt: rawProv.observedAt, ingestedAt: rawProv.ingestedAt }
+            : null,
+      };
     };
 
     for (const doc of docs) {

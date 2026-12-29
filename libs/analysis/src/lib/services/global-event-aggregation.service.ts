@@ -539,14 +539,46 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
   private seenTotalBytes = 0;
 
   private compactSeenEvent(event: GlobalEvent): GlobalEvent {
-    if (!this.eventRepo || !event.metadata) return event;
+    const rawLoc = event.location;
+    const plainLocation: GlobalEvent['location'] = {
+      lat: rawLoc.lat,
+      lng: rawLoc.lng,
+      label: rawLoc.label,
+      ...(rawLoc.countryCode !== undefined && rawLoc.countryCode !== null
+        ? { countryCode: rawLoc.countryCode }
+        : {}),
+      ...(rawLoc.region !== undefined && rawLoc.region !== null ? { region: rawLoc.region } : {}),
+    };
+    const rawProv = event.provenance;
+    const plainProvenance =
+      rawProv && typeof rawProv === 'object'
+        ? {
+            sourceTier: rawProv.sourceTier,
+            observationType: rawProv.observationType,
+            observedAt: rawProv.observedAt,
+            ingestedAt: rawProv.ingestedAt,
+            degradedMode: rawProv.degradedMode,
+            ...(rawProv.rawRef !== undefined && rawProv.rawRef !== null
+              ? { rawRef: rawProv.rawRef }
+              : {}),
+            ...(rawProv.privacyScope !== undefined && rawProv.privacyScope !== null
+              ? { privacyScope: rawProv.privacyScope }
+              : {}),
+          }
+        : undefined;
+    const baseEvent: GlobalEvent = {
+      ...event,
+      location: plainLocation,
+      ...(plainProvenance ? { provenance: plainProvenance } : {}),
+    };
+    if (!this.eventRepo || !event.metadata) return baseEvent;
     let metaBytes = 0;
     try {
       metaBytes = Buffer.byteLength(JSON.stringify(event.metadata), 'utf8');
     } catch {
-      return event;
+      return baseEvent;
     }
-    if (metaBytes <= COMPACT_SEEN_METADATA_BYTES) return event;
+    if (metaBytes <= COMPACT_SEEN_METADATA_BYTES) return baseEvent;
     const slimMeta: Record<string, unknown> = {};
     for (const k of [
       'ongoing',
@@ -563,7 +595,7 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
       if (k in event.metadata) slimMeta[k] = event.metadata[k];
     }
     return {
-      ...event,
+      ...baseEvent,
       description:
         event.description && event.description.length > 512
           ? event.description.slice(0, 512)

@@ -135,7 +135,7 @@ describe('MongoDBRepository', () => {
     });
 
     it('should return empty array without executing query for non-positive or sub-1 fractional limits', async () => {
-      for (const badLimit of [0, 0.5, -1]) {
+      for (const badLimit of [0, 0.5, -1, Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY]) {
         const queryMock = createQueryMock(testEntities);
         mockModel.find.mockReturnValue(queryMock);
 

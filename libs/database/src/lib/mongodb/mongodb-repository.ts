@@ -64,7 +64,10 @@ export class MongoDBRepository<T> implements Repository<T> {
         query = query.skip(Math.floor(options.skip));
       }
 
-      if (typeof options?.limit === 'number' && Number.isFinite(options.limit)) {
+      if (options?.limit !== undefined) {
+        if (typeof options.limit !== 'number' || !Number.isFinite(options.limit)) {
+          return [];
+        }
         const safeLimit = Math.floor(options.limit);
         if (safeLimit <= 0) {
           return [];

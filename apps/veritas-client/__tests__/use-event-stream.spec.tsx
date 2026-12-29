@@ -694,4 +694,67 @@ describe('useEventStream reconnect & missed-closure reconciliation', () => {
     expect(afterStale.get('active-new')?.revisionSeq).toBe(2);
     expect(afterStale.get('active-new')?.title).toBe('Fresh ongoing outage rev 2');
   });
+
+  it('evicts ordinary network point events before terminal closures or active ongoing outages', () => {
+    const nowMs = Date.now();
+    const closures: GlobalEvent[] = [0, 1, 2].map((i) =>
+      makeOngoingEvent(`c-${i}`, {
+        revisionSeq: 2,
+        metadata: {
+          ongoing: false,
+          endDate: new Date(nowMs - (1000 - i) * 1000).toISOString(),
+        },
+        provenance: {
+          sourceTier: 'tier-2',
+          observationType: 'sensor',
+          observedAt: new Date(nowMs - 3600_000).toISOString(),
+          ingestedAt: new Date(nowMs - (1000 - i) * 1000).toISOString(),
+          degradedMode: false,
+        },
+      }),
+    );
+    const activeOutage = makeOngoingEvent('active-outage', {
+      revisionSeq: 1,
+      metadata: { ongoing: true, endDate: null },
+      provenance: {
+        sourceTier: 'tier-2',
+        observationType: 'sensor',
+        observedAt: new Date(nowMs - 10_000).toISOString(),
+        ingestedAt: new Date(nowMs - 5_000).toISOString(),
+        degradedMode: false,
+      },
+    });
+    const ordinaryNetworkPoint = makeOngoingEvent('net-point', {
+      revisionSeq: 1,
+      metadata: {},
+      timestamp: new Date(nowMs).toISOString(),
+      provenance: {
+        sourceTier: 'tier-2',
+        observationType: 'sensor',
+        observedAt: new Date(nowMs).toISOString(),
+        ingestedAt: new Date(nowMs).toISOString(),
+        degradedMode: false,
+      },
+    });
+
+    const saturated = recordKnownEventRevisions(
+      new Map(),
+      [...closures, activeOutage],
+      4,
+      nowMs,
+    );
+    expect(saturated.size).toBe(4);
+    const afterOrdinary = recordKnownEventRevisions(
+      saturated,
+      [ordinaryNetworkPoint],
+      4,
+      nowMs,
+    );
+    expect(afterOrdinary.size).toBe(4);
+    expect(afterOrdinary.has('net-point')).toBe(false);
+    expect(afterOrdinary.has('active-outage')).toBe(true);
+    expect(afterOrdinary.has('c-0')).toBe(true);
+    expect(afterOrdinary.has('c-1')).toBe(true);
+    expect(afterOrdinary.has('c-2')).toBe(true);
+  });
 });
