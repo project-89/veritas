@@ -396,12 +396,16 @@ function readRecentEventsCache(scopeKey: string): RecentEventsCache | null {
   }
 }
 
+let sharedKnownRevisions = new Map<string, GlobalEvent>();
+
 function writeRecentEventsCache(
   scopeKey: string,
   events: GlobalEvent[],
   fetchedAt: number,
 ): GlobalEvent[] {
-  const normalized = mergeEvents([], events.filter(isValidEvent));
+  const validEvents = events.filter(isValidEvent);
+  const normalized = mergeEvents([], validEvents, sharedKnownRevisions);
+  sharedKnownRevisions = recordKnownEventRevisions(sharedKnownRevisions, normalized);
   const nextCache: RecentEventsCache = {
     events: normalized,
     fetchedAt,
@@ -559,8 +563,8 @@ export function useEventStream(options?: { categories?: string[]; regions?: stri
   const initialLedger = () => {
     const cached = readRecentEventsCache(scopeKey);
     return isCacheFresh(cached)
-      ? recordKnownEventRevisions(new Map(), cached!.events)
-      : new Map<string, GlobalEvent>();
+      ? recordKnownEventRevisions(sharedKnownRevisions, cached!.events)
+      : new Map<string, GlobalEvent>(sharedKnownRevisions);
   };
   const [knownRevisionsMap, setKnownRevisionsMap] = useState<Map<string, GlobalEvent>>(initialLedger);
   const knownRevisionsRef = useRef<Map<string, GlobalEvent>>(knownRevisionsMap);
@@ -571,6 +575,7 @@ export function useEventStream(options?: { categories?: string[]; regions?: stri
 
   const recordRevisions = useCallback((batch: ReadonlyArray<GlobalEvent>) => {
     if (batch.length === 0) return;
+    sharedKnownRevisions = recordKnownEventRevisions(sharedKnownRevisions, batch);
     const next = recordKnownEventRevisions(knownRevisionsRef.current, batch);
     if (next !== knownRevisionsRef.current) {
       knownRevisionsRef.current = next;
@@ -581,6 +586,7 @@ export function useEventStream(options?: { categories?: string[]; regions?: stri
   const recordOverlayRevisions = useCallback(
     (overlayEvents: ReadonlyArray<GlobalEvent>) => {
       if (overlayEvents.length === 0) return;
+      sharedKnownRevisions = recordKnownEventRevisions(sharedKnownRevisions, overlayEvents);
       const next = recordKnownEventRevisions(knownRevisionsRef.current, overlayEvents);
       if (next !== knownRevisionsRef.current) {
         knownRevisionsRef.current = next;

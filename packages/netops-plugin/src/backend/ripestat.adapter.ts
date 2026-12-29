@@ -1544,18 +1544,24 @@ export function analyzeCountryRoutingHealth(
   const isAnomaly = prefixDropPct >= prefixThreshold || asnDropPct >= asnThreshold;
   let anomalyStartedAt: string | undefined;
   if (isAnomaly) {
-    let dropStartIdx = activeSegments.length - 1;
-    while (dropStartIdx > 0) {
-      const prevSeg = activeSegments[dropStartIdx - 1]!;
+    const prefixExit = prefixThreshold * 0.6;
+    const asnExit = asnThreshold * 0.6;
+    let earliestTriggerIdx = activeSegments.length - 1;
+    let scanIdx = activeSegments.length - 1;
+    while (scanIdx > 0) {
+      const prevSeg = activeSegments[scanIdx - 1]!;
       const prevPrefixDrop = pctDrop(prevSeg.v4, baselineV4Prefixes);
       const prevAsnDrop = pctDrop(prevSeg.asns, baselineAsns);
-      if (prevPrefixDrop >= prefixThreshold || prevAsnDrop >= asnThreshold) {
-        dropStartIdx -= 1;
+      if (prevPrefixDrop >= prefixExit || prevAsnDrop >= asnExit) {
+        scanIdx -= 1;
+        if (prevPrefixDrop >= prefixThreshold || prevAsnDrop >= asnThreshold) {
+          earliestTriggerIdx = scanIdx;
+        }
       } else {
         break;
       }
     }
-    anomalyStartedAt = new Date(activeSegments[dropStartIdx]!.startMs).toISOString();
+    anomalyStartedAt = new Date(activeSegments[earliestTriggerIdx]!.startMs).toISOString();
   }
 
   return {

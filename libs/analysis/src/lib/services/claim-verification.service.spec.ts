@@ -10611,5 +10611,66 @@ describe('ClaimVerificationService', () => {
         expect({ snip, ex, status: res.status }).toEqual({ snip, ex, status: 'verified' });
       }
     });
+
+    it('Case 68 (R55): guards quoted JSON keys with newlines and numeric suffixes', async () => {
+      const fetchSpy = jest.spyOn(globalThis, 'fetch');
+      mockEvidenceFetch(fetchSpy, [], []);
+
+      const makeSingleAdapter = (source: string, excerpt: string): EvidenceAdapter => ({
+        name: source,
+        sourceType: 'network',
+        claimDomains: ['network'],
+        canVerify: () => true,
+        fetchEvidence: async () => [
+          {
+            source,
+            sourceType: 'network',
+            excerpt,
+            stance: 'neutral',
+            credibilityScore: 0.9,
+            relevance: 0.9,
+            freshness: 1,
+            retrievedAt: '2026-01-01T00:00:00.000Z',
+            data: {},
+          },
+        ],
+      });
+
+      let pairIdx = 0;
+      const runGroundingPair = async (snippet: string, excerpt: string) => {
+        const svc = new ClaimVerificationService(makeConfigService('test-key'), undefined, undefined, [
+          makeSingleAdapter('Observer', snippet),
+        ]);
+        installMockLlm(svc, {
+          status: 'verified',
+          confidence: 0.9,
+          supporting: [{ source: 'Observer', excerpt, credibility: 'high' }],
+          contradicting: [],
+          reasoning: `Case 68 check ${pairIdx}`,
+          caveats: [],
+        });
+        return svc.verifySingleClaim(makeClaim({ claim: `Case 68 check ${++pairIdx}` }));
+      };
+
+      const rejectPairs: ReadonlyArray<[string, string]> = [
+        ['{"rpki_valid":\nfalse}', 'rpki_valid'],
+        ['{"rpki_valid_2": false}', 'rpki_valid_2'],
+        ['rpki_valid_2: false', 'rpki_valid_2'],
+      ];
+      for (const [snip, ex] of rejectPairs) {
+        const res = await runGroundingPair(snip, ex);
+        expect({ snip, ex, status: res.status }).toEqual({ snip, ex, status: 'unverified' });
+      }
+
+      const acceptPairs: ReadonlyArray<[string, string]> = [
+        ['{"rpki_valid":\nfalse}', '{"rpki_valid":\nfalse}'],
+        ['{"rpki_valid_2": false}', '{"rpki_valid_2": false}'],
+        ['rpki_valid_2: false', 'rpki_valid_2: false'],
+      ];
+      for (const [snip, ex] of acceptPairs) {
+        const res = await runGroundingPair(snip, ex);
+        expect({ snip, ex, status: res.status }).toEqual({ snip, ex, status: 'verified' });
+      }
+    });
   });
 });

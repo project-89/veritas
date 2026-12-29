@@ -1422,4 +1422,101 @@ describe('VF-01 launch hygiene', () => {
     expect(remountParsed[0].metadata.endDate).toBe(endIso);
     remount.unmount();
   });
+
+  it('prevents an in-flight stale refresh from overwriting an overlay closure after unmount (R55)', async () => {
+    const nowMs = Date.now();
+    const startIso = new Date(nowMs - 2 * 60 * 60 * 1000).toISOString();
+    const endIso = new Date(nowMs - 20 * 60 * 1000).toISOString();
+    const ttlIso = new Date(nowMs + 7 * 24 * 60 * 60 * 1000).toISOString();
+    const openEvent = {
+      id: 'cf-r55-stale-refresh',
+      source: 'Cloudflare Radar',
+      category: 'network' as const,
+      severity: 'high' as const,
+      title: 'Overlay outage R55',
+      description: 'Active',
+      timestamp: startIso,
+      location: { lat: 32, lng: 53, label: 'Iran', countryCode: 'IR', region: 'r55' },
+      magnitude: 0.85,
+      metadata: { ongoing: true, endDate: null },
+      expiresAt: ttlIso,
+      provenance: {
+        sourceTier: 'tier-1' as const,
+        observationType: 'sensor' as const,
+        observedAt: startIso,
+        ingestedAt: new Date(nowMs - 60 * 60 * 1000).toISOString(),
+        degradedMode: false,
+      },
+    };
+    const closedOverlay = {
+      ...openEvent,
+      metadata: { ongoing: false, endDate: endIso },
+      provenance: {
+        ...openEvent.provenance,
+        ingestedAt: new Date(nowMs - 5 * 60 * 1000).toISOString(),
+      },
+    };
+    const overlayOnly = {
+      ...openEvent,
+      id: 'cf-r55-overlay-only',
+      title: 'Overlay only R55',
+      metadata: { ongoing: false, endDate: endIso },
+    };
+
+    // Start with fresh initial fetch returning openEvent.
+    global.fetch = jest.fn().mockResolvedValueOnce({
+      ok: true,
+      status: 200,
+      statusText: 'OK',
+      text: async () => JSON.stringify([openEvent]),
+    }) as unknown as typeof fetch;
+
+    let triggerOverlay!: (items: typeof closedOverlay[]) => void;
+    const R55Probe = () => {
+      const { events, recordOverlayRevisions } = useEventStream({
+        categories: ['network'],
+        regions: ['r55'],
+      });
+      triggerOverlay = recordOverlayRevisions;
+      return <div data-testid="r55-events">{JSON.stringify(events)}</div>;
+    };
+
+    const first = render(<R55Probe />);
+    await waitFor(() =>
+      expect(screen.getByTestId('r55-events').textContent).toContain('"ongoing":true'),
+    );
+
+    // Apply overlay closure and unmount.
+    act(() => {
+      triggerOverlay([closedOverlay, overlayOnly]);
+    });
+    await waitFor(() =>
+      expect(screen.getByTestId('r55-events').textContent).toContain('"ongoing":false'),
+    );
+    first.unmount();
+
+    // Start an in-flight forced prefetch resolving with the stale open snapshot while unmounted.
+    let resolveStale!: (value: Response) => void;
+    const stalePromise = new Promise<Response>((resolve) => {
+      resolveStale = resolve;
+    });
+    global.fetch = jest.fn().mockReturnValueOnce(stalePromise) as unknown as typeof fetch;
+    const { prefetchRecentEvents } = await import('../lib/use-event-stream');
+    const prefetchTask = prefetchRecentEvents(true);
+    resolveStale({
+      ok: true,
+      status: 200,
+      statusText: 'OK',
+      text: async () => JSON.stringify([openEvent]),
+    } as unknown as Response);
+    await prefetchTask;
+
+    // Remounting hydrates Closed from cache and does NOT inject overlay-only IDs.
+    const remount = render(<R55Probe />);
+    const parsed = JSON.parse(screen.getByTestId('r55-events').textContent || '[]');
+    expect(parsed.map((e: { id: string }) => e.id)).toEqual([openEvent.id]);
+    expect(parsed[0].metadata.ongoing).toBe(false);
+    expect(parsed[0].metadata.endDate).toBe(endIso);
+    remount.unmount();
+  });
 });

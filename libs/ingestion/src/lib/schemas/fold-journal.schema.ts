@@ -51,6 +51,14 @@ export class FoldJournalSchema {
   /** The full Fold event, exactly as emitted. */
   @Prop({ type: Object, required: true })
   event!: Record<string, unknown>;
+
+  /** Two-phase publication marker: rows staged under a distributed lease stay invisible until fenced publish succeeds. */
+  @Prop({ type: Boolean, default: true, index: true })
+  published?: boolean;
+
+  /** Monotonic lease fencing epoch that staged this row. */
+  @Prop({ type: Number, default: null })
+  leaseEpoch?: number | null;
 }
 
 export const FoldJournalModel = SchemaFactory.createForClass(FoldJournalSchema);
@@ -67,6 +75,8 @@ export interface FoldJournalEntry {
   space: string | null;
   kind: string;
   event: Record<string, unknown>;
+  published?: boolean;
+  leaseEpoch?: number | null;
   createdAt: Date;
 }
 
@@ -84,6 +94,15 @@ export class FoldJournalCursorSchema {
 
   @Prop({ type: Number, default: 0 })
   lockExpiresAt?: number;
+
+  @Prop({ type: Number, default: 0 })
+  lockEpoch?: number;
+
+  @Prop({ type: String, default: null })
+  stagedEventId?: string | null;
+
+  @Prop({ type: Number, default: null })
+  stagedT?: number | null;
 }
 
 export const FoldJournalCursorModel = SchemaFactory.createForClass(FoldJournalCursorSchema);
@@ -94,4 +113,7 @@ export interface FoldJournalCursorDoc {
   lastT?: number | null;
   lockOwner?: string | null;
   lockExpiresAt?: number;
+  lockEpoch?: number;
+  stagedEventId?: string | null;
+  stagedT?: number | null;
 }

@@ -115,6 +115,13 @@ export interface GlobalEventArchiveDoc {
   createdAt?: Date;
 }
 
+export interface GlobalEventRevisionSnapshot {
+  seq: number;
+  fingerprint: string;
+  emitTs: number;
+  event: Record<string, unknown>;
+}
+
 /**
  * Durable lifecycle ledger WITHOUT a TTL index so closed outages/events cannot
  * silently reopen AND revision sequences/fingerprints survive the 7-day live TTL.
@@ -157,6 +164,10 @@ export class GlobalEventClosureSchema {
   @Prop({ type: String, default: null })
   contentFingerprint?: string | null;
 
+  /** Ordered durable outbox snapshots (capped at 50) so Fold recovery emits every intermediate revision in sequence order. */
+  @Prop({ type: [Object], default: [] })
+  revisionSnapshots?: GlobalEventRevisionSnapshot[];
+
   @Prop({ required: true })
   source!: string;
 }
@@ -175,6 +186,7 @@ export interface GlobalEventClosureDoc {
   foldPublishedSeq?: number;
   contentPersistedAt?: Date | null;
   contentFingerprint?: string | null;
+  revisionSnapshots?: GlobalEventRevisionSnapshot[];
   source: string;
   createdAt?: Date;
 }

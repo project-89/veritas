@@ -79,15 +79,20 @@ export class FoldJournalRepository implements OnModuleInit {
       } catch {
         this.logger.debug('FoldJournalCursor model already registered');
       }
-      try {
-        this.cursorRepo =
-          this.databaseService.getRepository<FoldJournalCursorDoc>('FoldJournalCursor');
-      } catch {
-        this.cursorRepo = undefined;
+      this.cursorRepo =
+        this.databaseService.getRepository<FoldJournalCursorDoc>('FoldJournalCursor');
+      if (!this.supportsCursorLease() || typeof this.repo.updateMany !== 'function' || typeof this.repo.deleteMany !== 'function') {
+        this.initialized = false;
+        this.logger.error(
+          'Fold journal disabled: cursor lease or atomic updateMany/deleteMany storage is unavailable',
+        );
+        return;
       }
       this.initialized = true;
       this.logger.log('Fold journal initialized');
     } catch (error: unknown) {
+      this.cursorRepo = undefined;
+      this.initialized = false;
       const err = error as Error;
       this.logger.error(`Failed to initialize Fold journal: ${err.message}`, err.stack);
     }
@@ -99,7 +104,10 @@ export class FoldJournalRepository implements OnModuleInit {
 
   /** Throws on storage failure so callers never confuse a read error with an empty journal. */
   private async readDurableTailT(): Promise<number | null> {
-    const rows = await this.repo.find({}, { limit: 1, sort: { t: -1, eventId: -1 } });
+    const rows = await this.repo.find(
+      { published: { $ne: false } } as Record<string, unknown>,
+      { limit: 1, sort: { t: -1, eventId: -1 } },
+    );
     const last = rows[0];
     return last ? last.t : null;
   }
@@ -119,11 +127,18 @@ export class FoldJournalRepository implements OnModuleInit {
     );
   }
 
-  /** Acquire a distributed publication lease so cursor reservation and insert commit under mutual exclusion. */
+  /** Acquire a fenced distributed publication lease so staging and publish stay mutually exclusive. */
   private async acquirePublicationLease(
-    leaseMs = 15_000,
-    maxWaitMs = 5_000,
-  ): Promise<{ token: string; lastT: number | null; expiresAt: number }> {
+    leaseMs = 5_000,
+    maxWaitMs = 8_000,
+  ): Promise<{
+    token: string;
+    epoch: number;
+    lastT: number | null;
+    expiresAt: number;
+    prevStagedEventId: string | null;
+    prevEpoch: number;
+  }> {
     const cursorRepo = this.cursorRepo!;
     const deadline = Date.now() + maxWaitMs;
     while (Date.now() < deadline) {
@@ -139,8 +154,18 @@ export class FoldJournalRepository implements OnModuleInit {
             lastT: null,
             lockOwner: token,
             lockExpiresAt: expiresAt,
+            lockEpoch: 1,
+            stagedEventId: null,
+            stagedT: null,
           });
-          return { token, lastT: null, expiresAt };
+          return {
+            token,
+            epoch: 1,
+            lastT: null,
+            expiresAt,
+            prevStagedEventId: null,
+            prevEpoch: 0,
+          };
         } catch (err) {
           if (this.isDuplicateKeyError(err)) continue;
           throw err;
@@ -148,6 +173,8 @@ export class FoldJournalRepository implements OnModuleInit {
       }
       const expired = cursorDoc.lockOwner == null || (cursorDoc.lockExpiresAt ?? 0) <= now;
       if (expired) {
+        const prevEpoch = cursorDoc.lockEpoch ?? 0;
+        const nextEpoch = prevEpoch + 1;
         const condFilter: Record<string, unknown> = {
           key: 'tail',
           lastT: cursorDoc.lastT ?? null,
@@ -156,13 +183,27 @@ export class FoldJournalRepository implements OnModuleInit {
             typeof cursorDoc.lockExpiresAt === 'number'
               ? cursorDoc.lockExpiresAt
               : { $in: [0, null] },
+          lockEpoch: prevEpoch === 0 ? { $in: [0, null] } : prevEpoch,
         };
         const modified = await cursorRepo.updateMany(
           condFilter as Partial<FoldJournalCursorDoc> & Record<string, unknown>,
-          { lockOwner: token, lockExpiresAt: expiresAt },
+          {
+            lockOwner: token,
+            lockExpiresAt: expiresAt,
+            lockEpoch: nextEpoch,
+            stagedEventId: null,
+            stagedT: null,
+          },
         );
         if (modified === 1) {
-          return { token, lastT: cursorDoc.lastT ?? null, expiresAt };
+          return {
+            token,
+            epoch: nextEpoch,
+            lastT: cursorDoc.lastT ?? null,
+            expiresAt,
+            prevStagedEventId: cursorDoc.stagedEventId ?? null,
+            prevEpoch,
+          };
         }
         continue;
       }
@@ -171,22 +212,30 @@ export class FoldJournalRepository implements OnModuleInit {
     throw new Error('Timed out waiting for Fold journal publication lease');
   }
 
-  private async releasePublicationLease(token: string, nextLastT?: number): Promise<void> {
+  private async releasePublicationLease(
+    token: string,
+    epoch: number,
+    nextLastT?: number,
+  ): Promise<void> {
     if (!this.cursorRepo || typeof this.cursorRepo.updateMany !== 'function') return;
-    const update: Partial<FoldJournalCursorDoc> =
-      nextLastT !== undefined
-        ? { lastT: nextLastT, lockOwner: null, lockExpiresAt: 0 }
-        : { lockOwner: null, lockExpiresAt: 0 };
+    const update: Partial<FoldJournalCursorDoc> = {
+      ...(nextLastT !== undefined ? { lastT: nextLastT } : {}),
+      lockOwner: null,
+      lockExpiresAt: 0,
+      stagedEventId: null,
+      stagedT: null,
+    };
     await this.cursorRepo.updateMany(
-      { key: 'tail', lockOwner: token } as Partial<FoldJournalCursorDoc> &
+      { key: 'tail', lockOwner: token, lockEpoch: epoch } as Partial<FoldJournalCursorDoc> &
         Record<string, unknown>,
       update,
     );
   }
 
   /**
-   * Append events and report durable outcomes so callers can distinguish
-   * idempotent duplicates from transient storage failures.
+   * Append events using two-phase fenced publication (`published: false` ->
+   * cursor fence validation -> `published: true`) so expired leases can never
+   * insert behind an advancing reader cursor.
    */
   async appendChecked(
     events: FoldEvent[],
@@ -194,45 +243,117 @@ export class FoldJournalRepository implements OnModuleInit {
     if (!this.initialized || events.length === 0) {
       return { written: 0, duplicate: 0, failed: 0 };
     }
+    if (!this.supportsCursorLease()) {
+      return { written: 0, duplicate: 0, failed: events.length };
+    }
+    const cursorRepo = this.cursorRepo!;
     return this.withAppendLock(async () => {
       let written = 0;
       let duplicate = 0;
       let failed = 0;
-      const useLease = this.supportsCursorLease();
       for (const event of events) {
-        let lease: { token: string; lastT: number | null; expiresAt: number } | null = null;
+        let lease: {
+          token: string;
+          epoch: number;
+          lastT: number | null;
+          expiresAt: number;
+          prevStagedEventId: string | null;
+          prevEpoch: number;
+        } | null = null;
         let committedT: number | undefined;
         try {
-          if (useLease) {
-            lease = await this.acquirePublicationLease();
+          lease = await this.acquirePublicationLease();
+          // Clean up any abandoned unpublished staging row from an interrupted prior lease holder.
+          if (lease.prevStagedEventId) {
+            await this.repo.deleteMany({
+              eventId: lease.prevStagedEventId,
+              published: false,
+              leaseEpoch: lease.prevEpoch,
+            } as Record<string, unknown>);
           }
-          const existing = await this.repo.find({ eventId: event.id } as Record<string, unknown>, {
-            limit: 1,
-          });
+          const existing = await this.repo.find(
+            { eventId: event.id, published: { $ne: false } } as Record<string, unknown>,
+            { limit: 1 },
+          );
           if (existing.length > 0) {
             duplicate++;
             continue;
           }
 
-          // Distributed publication lease keeps cursor advancement and journal insert strictly ordered
+          // Distributed fenced publication keeps cursor advancement and visibility strictly ordered
           // across multiple writers while preserving original observation time inside `event.at`.
           const observedTail = await this.readDurableTailT();
           const baseT =
-            lease?.lastT != null
+            lease.lastT != null
               ? Math.max(lease.lastT, observedTail ?? lease.lastT)
               : observedTail;
           const journalT = baseT !== null && event.at.t <= baseT ? baseT + 1 : event.at.t;
-          if (lease && Date.now() >= lease.expiresAt) {
-            throw new Error('Fold journal publication lease expired before commit');
+          try {
+            await this.repo.create({
+              eventId: event.id,
+              t: journalT,
+              workspace: event.capture.scope.workspace,
+              space: event.capture.scope.space ?? null,
+              kind: event.kind,
+              event: event as unknown as Record<string, unknown>,
+              published: false,
+              leaseEpoch: lease.epoch,
+            });
+          } catch (createErr) {
+            if (this.isDuplicateKeyError(createErr)) {
+              const committed = await this.repo.find(
+                { eventId: event.id, published: { $ne: false } } as Record<string, unknown>,
+                { limit: 1 },
+              );
+              if (committed.length > 0) {
+                duplicate++;
+                continue;
+              }
+              await this.repo.deleteMany({
+                eventId: event.id,
+                published: false,
+              } as Record<string, unknown>);
+              throw new Error(`Cleared stale unpublished staging row for ${event.id}; retry required`);
+            }
+            throw createErr;
           }
-          await this.repo.create({
-            eventId: event.id,
-            t: journalT,
-            workspace: event.capture.scope.workspace,
-            space: event.capture.scope.space ?? null,
-            kind: event.kind,
-            event: event as unknown as Record<string, unknown>,
-          });
+
+          // Fencing check: prove this writer still owns the current epoch and extend expiry before publishing.
+          const stillOwner = await cursorRepo.updateMany(
+            {
+              key: 'tail',
+              lockOwner: lease.token,
+              lockEpoch: lease.epoch,
+            } as Partial<FoldJournalCursorDoc> & Record<string, unknown>,
+            {
+              lockExpiresAt: Date.now() + 5_000,
+              stagedEventId: event.id,
+              stagedT: journalT,
+            },
+          );
+          if (stillOwner !== 1) {
+            await this.repo
+              .deleteMany({
+                eventId: event.id,
+                published: false,
+                leaseEpoch: lease.epoch,
+              } as Record<string, unknown>)
+              .catch(() => 0);
+            throw new Error('Fold journal publication lease lost before publish');
+          }
+
+          // Publish staged row atomically only if this epoch still owns it.
+          const published = await this.repo.updateMany(
+            {
+              eventId: event.id,
+              published: false,
+              leaseEpoch: lease.epoch,
+            } as Record<string, unknown>,
+            { published: true },
+          );
+          if (published !== 1) {
+            throw new Error('Fold journal staged entry was fenced before publish');
+          }
           committedT = journalT;
           written++;
         } catch (error: unknown) {
@@ -246,7 +367,7 @@ export class FoldJournalRepository implements OnModuleInit {
         } finally {
           if (lease) {
             try {
-              await this.releasePublicationLease(lease.token, committedT);
+              await this.releasePublicationLease(lease.token, lease.epoch, committedT);
             } catch (releaseErr: unknown) {
               const err = releaseErr as Error;
               this.logger.warn(
@@ -282,7 +403,7 @@ export class FoldJournalRepository implements OnModuleInit {
     if (!this.initialized) return [];
     const limit = Math.min(Math.max(options.limit ?? 100, 1), 1000);
 
-    const filter: Record<string, unknown> = {};
+    const filter: Record<string, unknown> = { published: { $ne: false } };
     if (options.workspace) filter['workspace'] = options.workspace;
     if (options.space) filter['space'] = options.space;
     if (options.kind) filter['kind'] = options.kind;
@@ -306,7 +427,10 @@ export class FoldJournalRepository implements OnModuleInit {
   async latestCursor(): Promise<FoldCursor | null> {
     if (!this.initialized) return null;
     try {
-      const rows = await this.repo.find({}, { limit: 1, sort: { t: -1, eventId: -1 } });
+      const rows = await this.repo.find(
+        { published: { $ne: false } } as Record<string, unknown>,
+        { limit: 1, sort: { t: -1, eventId: -1 } },
+      );
       const last = rows[0];
       return last ? { t: last.t, eventId: last.eventId } : null;
     } catch {

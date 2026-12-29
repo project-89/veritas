@@ -4343,28 +4343,38 @@ Rules:
     ) {
       return true;
     }
-    // Reject colon key-value truncation (`rpki_valid: false` -> `rpki_valid`, `{"rpki_valid": false}` -> `rpki_valid`).
+    // Reject colon key-value truncation (`rpki_valid: false` -> `rpki_valid`, `{"rpki_valid":\nfalse}` -> `rpki_valid`, `{"rpki_valid_2": false}` -> `rpki_valid_2`).
     if (
       afterEnd &&
-      afterEnd.sentenceIdx === endSent &&
-      parseScalarRangeToken(endTok.rawValue) === null &&
       (/^(?:true|false|null|none|unknown|invalid|valid|yes|no)$/i.test(afterEnd.value) ||
         parseScalarRangeToken(afterEnd.rawValue) !== null)
     ) {
-      const colonBetween = /^(['"`])?[\t\p{Zs}]*:[\t\p{Zs}]*(['"`])?$/u.exec(
-        snippetNormalized.slice(endTok.end, afterEnd.start),
-      );
+      const rawBetweenColon = snippetNormalized.slice(endTok.end, afterEnd.start);
+      const colonBetween = /^(['"`])?[\t\r\n\p{Zs}]*:[\t\r\n\p{Zs}]*(['"`])?$/u.exec(rawBetweenColon);
       if (colonBetween) {
         const keyQuote = colonBetween[1];
         const valQuote = colonBetween[2];
-        let keyStart = endTok.start;
-        while (keyStart > 0 && /[\p{L}\p{N}_.-]/u.test(snippetNormalized[keyStart - 1] ?? '')) {
-          keyStart -= 1;
-        }
-        const keyBalanced = !keyQuote || snippetNormalized[keyStart - 1] === keyQuote;
-        const valBalanced = !valQuote || snippetNormalized[afterEnd.end] === valQuote;
-        if (keyBalanced && valBalanced) {
-          return true;
+        const hasNewline = /[\r\n]/.test(rawBetweenColon);
+        const sameSentence = afterEnd.sentenceIdx === endSent;
+        if (sameSentence || Boolean(keyQuote)) {
+          let keyStart = endTok.start;
+          while (keyStart > 0 && /[\p{L}\p{N}_.-]/u.test(snippetNormalized[keyStart - 1] ?? '')) {
+            keyStart -= 1;
+          }
+          const keyBalanced = !keyQuote || snippetNormalized[keyStart - 1] === keyQuote;
+          const valBalanced = !valQuote || snippetNormalized[afterEnd.end] === valQuote;
+          const allowNumericSuffixKey =
+            parseScalarRangeToken(endTok.rawValue) === null ||
+            Boolean(keyQuote && keyBalanced) ||
+            snippetNormalized[endTok.start - 1] === '_';
+          if (
+            allowNumericSuffixKey &&
+            keyBalanced &&
+            valBalanced &&
+            (!hasNewline || Boolean(keyQuote))
+          ) {
+            return true;
+          }
         }
       }
     }

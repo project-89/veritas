@@ -330,11 +330,11 @@ function readRevisionLifecycle(event: EventRevisionLike): { isClosed: boolean; i
   const meta = readRevisionMeta(event);
   const ongoingFlag = typeof event.ongoing === 'boolean' ? event.ongoing : meta['ongoing'] === true;
   const isStaleProjection = meta['ongoingStale'] === true;
-  const hasValidEnd =
-    Number.isFinite(parseRevisionMs(event.endTimestamp)) ||
-    Number.isFinite(parseRevisionMs(meta['endDate']));
+  const endMs = parseRevisionMs(event.endTimestamp ?? meta['endDate']);
+  const startMs = parseRevisionMs(event.timestamp);
+  const hasValidEnd = Number.isFinite(endMs) && (!Number.isFinite(startMs) || endMs >= startMs);
   return {
-    isClosed: !ongoingFlag && !isStaleProjection && hasValidEnd,
+    isClosed: !isStaleProjection && hasValidEnd,
     isOngoing: (ongoingFlag || isStaleProjection) && !hasValidEnd,
   };
 }

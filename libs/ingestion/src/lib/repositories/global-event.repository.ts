@@ -16,6 +16,7 @@ import {
   GlobalEventClosureModel,
   type GlobalEventHistoryDoc,
   GlobalEventHistoryModel,
+  type GlobalEventRevisionSnapshot,
 } from '../schemas/global-event-history.schema';
 import { GlobalEventModel } from '../schemas/global-event.schema';
 
@@ -904,6 +905,13 @@ export class GlobalEventRepository implements OnModuleInit {
 
       if (!existing) {
         const now = new Date();
+        const initialSnapshot = this.buildRevisionSnapshot(
+          event,
+          doc,
+          state.revisionSeq,
+          state.contentFingerprint,
+          ingestedMs,
+        );
         const createPayload: Partial<GlobalEventClosureDoc> = {
           eventId: event.id,
           closed: state.closed,
@@ -915,6 +923,7 @@ export class GlobalEventRepository implements OnModuleInit {
           foldPublishedSeq: 0,
           contentPersistedAt: now,
           contentFingerprint: state.contentFingerprint,
+          revisionSnapshots: [initialSnapshot],
           source: event.source,
         };
         try {
@@ -981,7 +990,18 @@ export class GlobalEventRepository implements OnModuleInit {
         state.contentChanged || fpChanged || !existing.contentPersistedAt
           ? new Date()
           : existing.contentPersistedAt;
-      const nextFoldPublishedSeq = existing.foldPublishedSeq ?? 0;
+      const snapshot = this.buildRevisionSnapshot(event, doc, nextSeq, nextFp, ingestedMs);
+      const existingSnapshots = Array.isArray(existing.revisionSnapshots)
+        ? existing.revisionSnapshots
+        : [];
+      const hasMatchingSnapshot = existingSnapshots.some(
+        (s) => s.seq === nextSeq && s.fingerprint === nextFp,
+      );
+      const nextSnapshots = hasMatchingSnapshot
+        ? existingSnapshots
+        : [...existingSnapshots.filter((s) => s.seq !== nextSeq), snapshot]
+            .sort((a, b) => a.seq - b.seq)
+            .slice(-50);
 
       const unchanged =
         existingClosed === isClosed &&
@@ -991,11 +1011,14 @@ export class GlobalEventRepository implements OnModuleInit {
         this.toComparableMs(existing.ingestedAt) === this.toComparableMs(nextIngested) &&
         this.toComparableMs(existing.closedIngestedAt) === this.toComparableMs(nextClosedIngested) &&
         existing.contentFingerprint === nextFp &&
+        hasMatchingSnapshot &&
         Boolean(existing.contentPersistedAt);
       if (unchanged) {
         return { accepted: true, ledger: existing };
       }
 
+      // Note: `foldPublishedSeq` is intentionally OMITTED from ledger updates so only
+      // `markFoldPublished` owns that field (prevents rolling back concurrent acknowledgments).
       const payload: Partial<GlobalEventClosureDoc> = {
         eventId: event.id,
         closed: isClosed,
@@ -1004,9 +1027,9 @@ export class GlobalEventRepository implements OnModuleInit {
         closedIngestedAt: nextClosedIngested,
         closedAt: nextClosedAt,
         revisionSeq: nextSeq,
-        foldPublishedSeq: nextFoldPublishedSeq,
         contentPersistedAt: nextContentPersistedAt,
         contentFingerprint: nextFp,
+        revisionSnapshots: nextSnapshots,
         source: event.source,
       };
 
@@ -1085,35 +1108,66 @@ export class GlobalEventRepository implements OnModuleInit {
     }
   }
 
+  private buildRevisionSnapshot(
+    event: GlobalEvent,
+    doc: Partial<GlobalEventDoc>,
+    seq: number,
+    fingerprint: string,
+    ingestedMs: number | null,
+  ): GlobalEventRevisionSnapshot {
+    const normalizedEvent: Record<string, unknown> = {
+      ...event,
+      timestamp:
+        doc.timestamp instanceof Date && Number.isFinite(doc.timestamp.getTime())
+          ? doc.timestamp.toISOString()
+          : event.timestamp,
+      metadata: doc.metadata ?? event.metadata,
+    };
+    return {
+      seq,
+      fingerprint,
+      emitTs: ingestedMs ?? Date.now(),
+      event: JSON.parse(JSON.stringify(normalizedEvent)) as Record<string, unknown>,
+    };
+  }
+
   async getLifecycleState(eventId: string): Promise<{
     revisionSeq: number;
     foldPublishedSeq: number;
     closed: boolean;
+    contentFingerprint?: string;
     contentPersistedAtMs?: number;
     contentPersistedHrNs?: bigint;
+    liveMatchesLedger: boolean;
+    revisionSnapshots: GlobalEventRevisionSnapshot[];
   } | null> {
     this.ensureInitialized();
-    if (this.closureRepo && typeof this.closureRepo.findOne === 'function') {
-      const ledger = await this.closureRepo.findOne({
-        eventId,
-      } as Partial<GlobalEventClosureDoc> & Record<string, unknown>);
-      if (ledger) {
-        return {
-          revisionSeq: ledger.revisionSeq ?? 1,
-          foldPublishedSeq: ledger.foldPublishedSeq ?? 0,
-          closed: this.isLedgerClosed(ledger),
-          contentPersistedAtMs:
-            this.toComparableMs(ledger.contentPersistedAt ?? ledger.createdAt) ?? undefined,
-          contentPersistedHrNs: this.localContentPersistedHrNs.get(eventId),
-        };
-      }
+    if (!this.closureRepo || typeof this.closureRepo.findOne !== 'function') {
+      return null;
     }
+    const ledger = await this.closureRepo.findOne({
+      eventId,
+    } as Partial<GlobalEventClosureDoc> & Record<string, unknown>);
+    if (!ledger) return null;
     const live = await this.repo.findOne({ eventId } as Partial<GlobalEventDoc> &
       Record<string, unknown>);
-    if (!live) return null;
-    // Without a durable ledger row, do not fabricate `foldPublishedSeq: 0` (which would cause
-    // spurious Fold replays on rejected stale revisions when no ledger exists).
-    return null;
+    const liveMatchesLedger = Boolean(
+      live &&
+        (live.revisionSeq ?? 1) === (ledger.revisionSeq ?? 1) &&
+        (!ledger.contentFingerprint ||
+          this.computeSubstantiveFingerprint(live) === ledger.contentFingerprint),
+    );
+    return {
+      revisionSeq: ledger.revisionSeq ?? 1,
+      foldPublishedSeq: ledger.foldPublishedSeq ?? 0,
+      closed: this.isLedgerClosed(ledger),
+      contentFingerprint: ledger.contentFingerprint ?? undefined,
+      contentPersistedAtMs:
+        this.toComparableMs(ledger.contentPersistedAt ?? ledger.createdAt) ?? undefined,
+      contentPersistedHrNs: this.localContentPersistedHrNs.get(eventId),
+      liveMatchesLedger,
+      revisionSnapshots: Array.isArray(ledger.revisionSnapshots) ? ledger.revisionSnapshots : [],
+    };
   }
 
   private isDocEquivalent(existing: GlobalEventDoc, next: Partial<GlobalEventDoc>): boolean {
@@ -1167,6 +1221,7 @@ export class GlobalEventRepository implements OnModuleInit {
     let endTimestamp: Date | null = null;
     let ongoingUntil: Date | null = null;
 
+    let metadata = event.metadata;
     if (rawOngoing === true && (rawEnd === null || rawEnd === undefined)) {
       ongoing = true;
       const staleCapMs = Number.isFinite(ingestedMs)
@@ -1179,6 +1234,9 @@ export class GlobalEventRepository implements OnModuleInit {
         ongoing = false;
         endTimestamp = new Date(endMs);
         ongoingUntil = null;
+        if (event.metadata?.['ongoing'] === true) {
+          metadata = { ...event.metadata, ongoing: false };
+        }
       }
     }
     return {
@@ -1200,7 +1258,7 @@ export class GlobalEventRepository implements OnModuleInit {
         label: event.location.label?.trim() || event.location.region?.trim() || 'Unknown',
       },
       magnitude: event.magnitude,
-      metadata: event.metadata,
+      metadata,
       expiresAt: expiresAtDate,
       ...(event.provenance !== undefined ? { provenance: event.provenance } : {}),
     };
