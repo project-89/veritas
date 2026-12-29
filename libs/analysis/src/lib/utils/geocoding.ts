@@ -138,31 +138,77 @@ export const COUNTRY_COORDS: Record<string, { lat: number; lng: number; name: st
   SI: { lat: 46.2, lng: 14.8, name: 'Slovenia' },
 };
 
+const COUNTRY_NAME_ALIASES: Record<string, string> = {
+  'democratic republic of congo': 'CD',
+  'dr congo': 'CD',
+  drc: 'CD',
+  'congo, democratic republic of the': 'CD',
+  'united states of america': 'US',
+  usa: 'US',
+  uk: 'GB',
+  'republic of korea': 'KR',
+  'korea, republic of': 'KR',
+  'korea, democratic people\'s republic of': 'KP',
+  'russian federation': 'RU',
+  'syrian arab republic': 'SY',
+  'iran, islamic republic of': 'IR',
+  'viet nam': 'VN',
+  czechia: 'CZ',
+  uae: 'AE',
+  'turkiye': 'TR',
+  'türkiye': 'TR',
+};
+
 /**
- * Resolve a country code (ISO 3166-1 alpha-2) to coordinates and label.
- * Also handles common full country names by searching the map.
+ * Resolve a country code (ISO 3166-1 alpha-2) to coordinates, label, and ISO-2 code.
+ * Also handles common full country names and aliases by searching the map.
  */
 export function resolveCountryCode(
   code: string,
-): { lat: number; lng: number; label: string } | null {
+): { lat: number; lng: number; label: string; code: string } | null {
   if (!code) return null;
 
+  const trimmed = code.trim();
+  if (!trimmed) return null;
+
   // Try direct lookup (uppercase)
-  const upper = code.trim().toUpperCase();
+  const upper = trimmed.toUpperCase();
   const direct = COUNTRY_COORDS[upper];
   if (direct) {
-    return { lat: direct.lat, lng: direct.lng, label: direct.name };
+    return { lat: direct.lat, lng: direct.lng, label: direct.name, code: upper };
+  }
+
+  // Try alias lookup (case-insensitive)
+  const lower = trimmed.toLowerCase();
+  const aliasCode = COUNTRY_NAME_ALIASES[lower];
+  if (aliasCode) {
+    const aliasEntry = COUNTRY_COORDS[aliasCode];
+    if (aliasEntry) {
+      return { lat: aliasEntry.lat, lng: aliasEntry.lng, label: aliasEntry.name, code: aliasCode };
+    }
   }
 
   // Try matching by country name (case-insensitive)
-  const lower = code.trim().toLowerCase();
-  for (const [, entry] of Object.entries(COUNTRY_COORDS)) {
+  for (const [entryCode, entry] of Object.entries(COUNTRY_COORDS)) {
     if (entry.name.toLowerCase() === lower) {
-      return { lat: entry.lat, lng: entry.lng, label: entry.name };
+      return { lat: entry.lat, lng: entry.lng, label: entry.name, code: entryCode };
     }
   }
 
   return null;
+}
+
+/**
+ * Resolve a raw country code or full country name to a canonical ISO 3166-1 alpha-2 code.
+ */
+export function resolveCountryIso2(raw: string): string | undefined {
+  if (!raw) return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  if (/^[A-Za-z]{2}$/.test(trimmed)) {
+    return trimmed.toUpperCase();
+  }
+  return resolveCountryCode(trimmed)?.code;
 }
 
 // Country names indexed for headline scanning: longest name first (so

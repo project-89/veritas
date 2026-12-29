@@ -616,8 +616,7 @@ export function recordKnownEventRevisions(
   if (!changed) {
     return ledger instanceof Map ? ledger : next;
   }
-  const isClosed = (v: GlobalEvent): boolean =>
-    v.metadata?.['ongoing'] === false || typeof v.metadata?.['endDate'] === 'string';
+  const isClosed = (v: GlobalEvent): boolean => readEventLifecycleState(v).isClosed;
   const isActiveOngoing = (v: GlobalEvent): boolean =>
     !isClosed(v) && isOngoingEventActive(v, nowMs);
   const maxActiveReserve = maxSize <= 1 ? 0 : Math.max(1, Math.floor(maxSize * 0.25));

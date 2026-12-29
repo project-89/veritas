@@ -75,6 +75,8 @@ interface GlobalEventDoc {
   ongoingUntil?: Date | null;
   revisionSeq?: number;
   payloadBytes?: number;
+  hasStoredPayloadBytes?: boolean;
+  eventIdTruncated?: boolean;
   candidateMeta?: CandidateMetaDoc;
   location: {
     lat: number;
@@ -473,12 +475,27 @@ export interface GlobalEventQueryOptions {
 
 export const MAX_PERSISTED_EVENT_BSON_BYTES = 12 * 1024 * 1024;
 export const DEFAULT_MAX_RECENT_HYDRATED_BYTES = 8 * 1024 * 1024;
-export const MAX_EVENT_ID_BYTES = 512;
-export const MAX_EVENT_SOURCE_BYTES = 256;
+export const MAX_EVENT_ID_BYTES = 1024;
+export const MAX_EVENT_SOURCE_BYTES = 1024;
 export const MAX_EVENT_TITLE_BYTES = 2048;
-export const MAX_EVENT_LOCATION_LABEL_BYTES = 512;
-export const MAX_EVENT_LOCATION_REGION_BYTES = 128;
-export const MAX_EVENT_LOCATION_COUNTRY_BYTES = 16;
+export const MAX_EVENT_LOCATION_LABEL_BYTES = 1280;
+export const MAX_EVENT_LOCATION_REGION_BYTES = 512;
+export const MAX_EVENT_LOCATION_COUNTRY_BYTES = 64;
+const FIND_CANDIDATE_PAGE_SIZE = 50;
+
+function truncateUtf8Bytes(value: string, maxBytes: number): string {
+  if (maxBytes <= 0 || !value) return '';
+  if (Buffer.byteLength(value, 'utf8') <= maxBytes) return value;
+  let bytes = 0;
+  let out = '';
+  for (const ch of value) {
+    const chBytes = Buffer.byteLength(ch, 'utf8');
+    if (bytes + chBytes > maxBytes) break;
+    out += ch;
+    bytes += chBytes;
+  }
+  return out;
+}
 
 function boundedAggStr(fieldPath: string, maxChars: number): Record<string, unknown> {
   return {
@@ -530,7 +547,31 @@ function boundedAggDate(fieldPath: string): Record<string, unknown> {
 
 const RECENT_CANDIDATE_AGGREGATE_PROJECT: Record<string, unknown> = {
   _id: 1,
-  eventId: boundedAggStr('$eventId', MAX_EVENT_ID_BYTES),
+  eventIdTruncated: {
+    $and: [
+      { $eq: [{ $type: '$eventId' }, 'string'] },
+      { $gt: [{ $strLenCP: '$eventId' }, MAX_EVENT_ID_BYTES] },
+    ],
+  },
+  eventId: {
+    $cond: [
+      { $eq: [{ $type: '$eventId' }, 'string'] },
+      {
+        $cond: [
+          { $gt: [{ $strLenCP: '$eventId' }, MAX_EVENT_ID_BYTES] },
+          {
+            $concat: [
+              { $substrCP: ['$eventId', 0, Math.max(1, MAX_EVENT_ID_BYTES - 40)] },
+              '#',
+              { $toString: '$_id' },
+            ],
+          },
+          '$eventId',
+        ],
+      },
+      '$$REMOVE',
+    ],
+  },
   source: boundedAggStr('$source', MAX_EVENT_SOURCE_BYTES),
   category: 1,
   severity: 1,
@@ -542,7 +583,8 @@ const RECENT_CANDIDATE_AGGREGATE_PROJECT: Record<string, unknown> = {
   revisionSeq: 1,
   magnitude: 1,
   expiresAt: 1,
-  payloadBytes: 1,
+  hasStoredPayloadBytes: { $isNumber: '$payloadBytes' },
+  payloadBytes: { $ifNull: ['$payloadBytes', { $bsonSize: '$$ROOT' }] },
   location: {
     lat: '$location.lat',
     lng: '$location.lng',
@@ -684,26 +726,42 @@ const RECENT_CANDIDATE_AGGREGATE_PROJECT: Record<string, unknown> = {
   },
 };
 
-function hasSelectionFieldDrift(cand: GlobalEvent, hydrated: GlobalEvent): boolean {
+function hasSelectionFieldDrift(
+  cand: GlobalEvent,
+  hydrated: GlobalEvent,
+  candDoc?: GlobalEventDoc,
+  hydratedDoc?: GlobalEventDoc,
+): boolean {
   const cMeta = cand.metadata ?? {};
   const hMeta = hydrated.metadata ?? {};
-  return (
+  const boundedEq = (a: string | undefined, b: string | undefined, maxBytes: number): boolean =>
+    truncateUtf8Bytes(a ?? '', maxBytes) === truncateUtf8Bytes(b ?? '', maxBytes);
+  const cProv = cand.provenance;
+  const hProv = hydrated.provenance;
+  const baseDrift =
     cand.revisionSeq !== hydrated.revisionSeq ||
-    cand.source !== hydrated.source ||
+    !boundedEq(cand.source, hydrated.source, MAX_EVENT_SOURCE_BYTES) ||
     cand.category !== hydrated.category ||
     cand.severity !== hydrated.severity ||
-    cand.title !== hydrated.title ||
+    !boundedEq(cand.title, hydrated.title, MAX_EVENT_TITLE_BYTES) ||
     cand.timestamp !== hydrated.timestamp ||
     cand.expiresAt !== hydrated.expiresAt ||
     cand.magnitude !== hydrated.magnitude ||
     cand.location?.lat !== hydrated.location?.lat ||
     cand.location?.lng !== hydrated.location?.lng ||
-    cand.location?.label !== hydrated.location?.label ||
-    (cand.location?.countryCode ?? null) !== (hydrated.location?.countryCode ?? null) ||
-    (cand.location?.region ?? null) !== (hydrated.location?.region ?? null) ||
-    (cand.provenance?.ingestedAt ?? null) !== (hydrated.provenance?.ingestedAt ?? null) ||
-    (cand.provenance?.observedAt ?? null) !== (hydrated.provenance?.observedAt ?? null) ||
-    (cand.provenance?.degradedMode ?? null) !== (hydrated.provenance?.degradedMode ?? null) ||
+    !boundedEq(cand.location?.label, hydrated.location?.label, MAX_EVENT_LOCATION_LABEL_BYTES) ||
+    !boundedEq(
+      cand.location?.countryCode,
+      hydrated.location?.countryCode,
+      MAX_EVENT_LOCATION_COUNTRY_BYTES,
+    ) ||
+    !boundedEq(cand.location?.region, hydrated.location?.region, MAX_EVENT_LOCATION_REGION_BYTES) ||
+    (cProv?.sourceTier ?? null) !== (hProv?.sourceTier ?? null) ||
+    (cProv?.observationType ?? null) !== (hProv?.observationType ?? null) ||
+    (cProv?.privacyScope ?? null) !== (hProv?.privacyScope ?? null) ||
+    (cProv?.ingestedAt ?? null) !== (hProv?.ingestedAt ?? null) ||
+    (cProv?.observedAt ?? null) !== (hProv?.observedAt ?? null) ||
+    (cProv?.degradedMode ?? null) !== (hProv?.degradedMode ?? null) ||
     Boolean(cMeta['ongoing'] === true) !== Boolean(hMeta['ongoing'] === true) ||
     Boolean(cMeta['ongoingStale'] === true) !== Boolean(hMeta['ongoingStale'] === true) ||
     (cMeta['ongoingUntil'] ?? null) !== (hMeta['ongoingUntil'] ?? null) ||
@@ -711,7 +769,42 @@ function hasSelectionFieldDrift(cand: GlobalEvent, hydrated: GlobalEvent): boole
     (cMeta['feedOwnership'] ?? null) !== (hMeta['feedOwnership'] ?? null) ||
     (cMeta['feedAudience'] ?? null) !== (hMeta['feedAudience'] ?? null) ||
     (readMetadataProvenanceIngestedAt(cMeta) ?? null) !==
-      (readMetadataProvenanceIngestedAt(hMeta) ?? null)
+      (readMetadataProvenanceIngestedAt(hMeta) ?? null);
+  if (baseDrift) return true;
+
+  const hCm = buildBoundedCandidateMeta(
+    hydrated.category,
+    hMeta,
+    hydratedDoc?.title ?? hydrated.title ?? '',
+    hydratedDoc?.description ?? hydrated.description ?? '',
+    hydratedDoc?.location?.label ?? hydrated.location?.label ?? '',
+  );
+  const cCm =
+    candDoc?.candidateMeta ??
+    buildBoundedCandidateMeta(
+      cand.category,
+      cMeta,
+      cand.title ?? '',
+      cand.description ?? '',
+      cand.location?.label ?? '',
+    );
+  const dateMsOrNull = (val: unknown): number | null => {
+    const d = parseCandidateDate(val);
+    return d ? d.getTime() : null;
+  };
+  return (
+    Boolean(cCm.hasExactCoordinates) !== Boolean(hCm.hasExactCoordinates) ||
+    (cCm.mag ?? null) !== (hCm.mag ?? null) ||
+    Boolean(cCm.earthquakeLike) !== Boolean(hCm.earthquakeLike) ||
+    (cCm.sourceEventId ?? null) !== (hCm.sourceEventId ?? null) ||
+    (cCm.asn ?? null) !== (hCm.asn ?? null) ||
+    (cCm.iodaDatasource ?? null) !== (hCm.iodaDatasource ?? null) ||
+    (cCm.feedOwnership ?? null) !== (hCm.feedOwnership ?? null) ||
+    (cCm.feedAudience ?? null) !== (hCm.feedAudience ?? null) ||
+    (cCm.collectorNodeId ?? null) !== (hCm.collectorNodeId ?? null) ||
+    dateMsOrNull(cCm.collectorIngestedAt) !== dateMsOrNull(hCm.collectorIngestedAt) ||
+    dateMsOrNull(cCm.metaProvenanceIngestedAt) !== dateMsOrNull(hCm.metaProvenanceIngestedAt) ||
+    dateMsOrNull(cCm.metaProvenanceObservedAt) !== dateMsOrNull(hCm.metaProvenanceObservedAt)
   );
 }
 
@@ -2090,6 +2183,31 @@ export class GlobalEventRepository implements OnModuleInit {
     ) {
       return;
     }
+    if (typeof this.closureRepo.updateMany !== 'function') {
+      this.logger.warn(
+        `Aborting outbox compaction for ${eventId}: closure repository lacks atomic updateMany CAS`,
+      );
+      return;
+    }
+    if (!this.foldJournalRepo || typeof this.foldJournalRepo.deleteMany !== 'function') {
+      try {
+        this.databaseService.registerModel('FoldJournal', FoldJournalModel);
+      } catch {
+        this.logger.debug('FoldJournal model already registered');
+      }
+      try {
+        this.foldJournalRepo =
+          this.databaseService.getRepository<FoldJournalEntry>('FoldJournal');
+      } catch {
+        this.foldJournalRepo = undefined;
+      }
+    }
+    if (!this.foldJournalRepo || typeof this.foldJournalRepo.deleteMany !== 'function') {
+      this.logger.warn(
+        `Aborting outbox compaction for ${eventId}: FoldJournal repository unavailable to purge staged rows`,
+      );
+      return;
+    }
     const pendingRows = await this.outboxRepo.find(
       {
         eventId,
@@ -2113,7 +2231,6 @@ export class GlobalEventRepository implements OnModuleInit {
     let prevCompactedSeq = 0;
     let nextCompactedSeq = 0;
     let fencedLedgerId: unknown;
-    let fencedTombId: string | undefined;
     for (let attempt = 0; attempt < 8; attempt++) {
       const ledger = await this.closureRepo.findOne({
         eventId,
@@ -2123,46 +2240,26 @@ export class GlobalEventRepository implements OnModuleInit {
       const prevEpoch = ledger.drainLeaseEpoch ?? 0;
       const nextCompacted = Math.max(prevCompacted, maxDroppedSeq);
       const nextEpoch = prevEpoch + 1;
-      if (typeof this.closureRepo.updateMany === 'function') {
-        const modified = await this.closureRepo.updateMany(
-          {
-            ...(ledger._id !== undefined ? { _id: ledger._id } : { eventId }),
-            outboxCompactedThroughSeq: prevCompacted === 0 ? { $in: [0, null] } : prevCompacted,
-            drainLeaseEpoch: prevEpoch === 0 ? { $in: [0, null] } : prevEpoch,
-          } as Partial<GlobalEventClosureDoc> & Record<string, unknown>,
-          {
-            drainLeaseEpoch: nextEpoch,
-            drainLeaseOwner: compactionOwner,
-            drainLeaseExpiresAt: compactionExpiresAt,
-          },
-        );
-        if (modified > 0) {
-          fenced = true;
-          fencedEpoch = nextEpoch;
-          prevCompactedSeq = prevCompacted;
-          nextCompactedSeq = nextCompacted;
-          fencedLedgerId = ledger._id;
-          break;
-        }
-        continue;
-      }
-      const tombId =
-        ledger._id?.toString() ??
-        ((ledger as unknown as Record<string, unknown>)['id'] as string | undefined);
-      if (tombId && typeof this.closureRepo.updateById === 'function') {
-        await this.closureRepo.updateById(tombId, {
+      const modified = await this.closureRepo.updateMany(
+        {
+          ...(ledger._id !== undefined ? { _id: ledger._id } : { eventId }),
+          outboxCompactedThroughSeq: prevCompacted === 0 ? { $in: [0, null] } : prevCompacted,
+          drainLeaseEpoch: prevEpoch === 0 ? { $in: [0, null] } : prevEpoch,
+        } as Partial<GlobalEventClosureDoc> & Record<string, unknown>,
+        {
           drainLeaseEpoch: nextEpoch,
           drainLeaseOwner: compactionOwner,
           drainLeaseExpiresAt: compactionExpiresAt,
-        });
+        },
+      );
+      if (modified > 0) {
         fenced = true;
         fencedEpoch = nextEpoch;
         prevCompactedSeq = prevCompacted;
         nextCompactedSeq = nextCompacted;
-        fencedTombId = tombId;
+        fencedLedgerId = ledger._id;
         break;
       }
-      return;
     }
     if (!fenced) {
       this.logger.warn(`Could not fence outbox compaction for ${eventId} through seq ${maxDroppedSeq}`);
@@ -2171,19 +2268,17 @@ export class GlobalEventRepository implements OnModuleInit {
     try {
       // Phase 2: Purge any unpublished staged Fold journal rows for the compacted range.
       // Fail closed: abort compaction without advancing watermark or deleting outbox rows on error.
-      if (this.foldJournalRepo && typeof this.foldJournalRepo.deleteMany === 'function') {
-        try {
-          await this.foldJournalRepo.deleteMany({
-            drainEventId: eventId,
-            published: false,
-            drainSeq: { $lte: maxDroppedSeq },
-          } as Record<string, unknown>);
-        } catch (err) {
-          this.logger.warn(
-            `Aborting outbox compaction for ${eventId}: failed to purge staged Fold rows: ${err}`,
-          );
-          return;
-        }
+      try {
+        await this.foldJournalRepo.deleteMany({
+          drainEventId: eventId,
+          published: false,
+          drainSeq: { $lte: maxDroppedSeq },
+        } as Record<string, unknown>);
+      } catch (err) {
+        this.logger.warn(
+          `Aborting outbox compaction for ${eventId}: failed to purge staged Fold rows: ${err}`,
+        );
+        return;
       }
       if (Date.now() >= compactionExpiresAt) {
         this.logger.warn(
@@ -2192,28 +2287,20 @@ export class GlobalEventRepository implements OnModuleInit {
         return;
       }
       // Phase 3: Advance outboxCompactedThroughSeq ONLY after staged Fold rows are purged and lease is valid.
-      if (typeof this.closureRepo.updateMany === 'function') {
-        const committed = await this.closureRepo.updateMany(
-          {
-            ...(fencedLedgerId !== undefined ? { _id: fencedLedgerId } : { eventId }),
-            outboxCompactedThroughSeq:
-              prevCompactedSeq === 0 ? { $in: [0, null] } : prevCompactedSeq,
-            drainLeaseOwner: compactionOwner,
-            drainLeaseEpoch: fencedEpoch,
-          } as Partial<GlobalEventClosureDoc> & Record<string, unknown>,
-          { outboxCompactedThroughSeq: nextCompactedSeq },
+      const committed = await this.closureRepo.updateMany(
+        {
+          ...(fencedLedgerId !== undefined ? { _id: fencedLedgerId } : { eventId }),
+          outboxCompactedThroughSeq:
+            prevCompactedSeq === 0 ? { $in: [0, null] } : prevCompactedSeq,
+          drainLeaseOwner: compactionOwner,
+          drainLeaseEpoch: fencedEpoch,
+        } as Partial<GlobalEventClosureDoc> & Record<string, unknown>,
+        { outboxCompactedThroughSeq: nextCompactedSeq },
+      );
+      if (committed === 0) {
+        this.logger.warn(
+          `Aborting outbox compaction for ${eventId}: compaction lease lost before advancing watermark`,
         );
-        if (committed === 0) {
-          this.logger.warn(
-            `Aborting outbox compaction for ${eventId}: compaction lease lost before advancing watermark`,
-          );
-          return;
-        }
-      } else if (fencedTombId && typeof this.closureRepo.updateById === 'function') {
-        await this.closureRepo.updateById(fencedTombId, {
-          outboxCompactedThroughSeq: nextCompactedSeq,
-        });
-      } else {
         return;
       }
       // Phase 4: Delete compacted outbox rows (including any abandoned rows <= maxDroppedSeq).
@@ -2234,21 +2321,14 @@ export class GlobalEventRepository implements OnModuleInit {
       );
     } finally {
       try {
-        if (typeof this.closureRepo.updateMany === 'function') {
-          await this.closureRepo.updateMany(
-            {
-              ...(fencedLedgerId !== undefined ? { _id: fencedLedgerId } : { eventId }),
-              drainLeaseOwner: compactionOwner,
-              drainLeaseEpoch: fencedEpoch,
-            } as Partial<GlobalEventClosureDoc> & Record<string, unknown>,
-            { drainLeaseOwner: null, drainLeaseExpiresAt: 0 },
-          );
-        } else if (fencedTombId && typeof this.closureRepo.updateById === 'function') {
-          await this.closureRepo.updateById(fencedTombId, {
-            drainLeaseOwner: null,
-            drainLeaseExpiresAt: 0,
-          });
-        }
+        await this.closureRepo.updateMany(
+          {
+            ...(fencedLedgerId !== undefined ? { _id: fencedLedgerId } : { eventId }),
+            drainLeaseOwner: compactionOwner,
+            drainLeaseEpoch: fencedEpoch,
+          } as Partial<GlobalEventClosureDoc> & Record<string, unknown>,
+          { drainLeaseOwner: null, drainLeaseExpiresAt: 0 },
+        );
       } catch (releaseErr) {
         this.logger.warn(
           `Failed to release compaction drain lease for ${eventId}: ${releaseErr}`,
@@ -3541,6 +3621,14 @@ export class GlobalEventRepository implements OnModuleInit {
       resolvedDescription,
       resolvedLabel,
     );
+    const rawCountry =
+      typeof event.location.countryCode === 'string' && event.location.countryCode.trim()
+        ? truncateUtf8Bytes(event.location.countryCode.trim(), MAX_EVENT_LOCATION_COUNTRY_BYTES)
+        : '';
+    const rawRegion =
+      typeof event.location.region === 'string' && event.location.region.trim()
+        ? truncateUtf8Bytes(event.location.region.trim(), MAX_EVENT_LOCATION_REGION_BYTES)
+        : '';
     return {
       eventId: event.id,
       source: event.source,
@@ -3556,12 +3644,8 @@ export class GlobalEventRepository implements OnModuleInit {
         lat: canonicalFiniteNumber(event.location.lat),
         lng: canonicalFiniteNumber(event.location.lng),
         label: resolvedLabel,
-        ...(typeof event.location.countryCode === 'string' && event.location.countryCode.trim()
-          ? { countryCode: event.location.countryCode.trim() }
-          : {}),
-        ...(typeof event.location.region === 'string' && event.location.region.trim()
-          ? { region: event.location.region.trim() }
-          : {}),
+        ...(rawCountry ? { countryCode: rawCountry } : {}),
+        ...(rawRegion ? { region: rawRegion } : {}),
       },
       magnitude: canonicalFiniteNumber(event.magnitude),
       metadata,
@@ -3616,17 +3700,140 @@ export class GlobalEventRepository implements OnModuleInit {
       }
 
       const rawMaxHydratedBytes = options?.maxHydratedBytes;
+      if (rawMaxHydratedBytes !== undefined) {
+        if (
+          typeof rawMaxHydratedBytes !== 'number' ||
+          !Number.isFinite(rawMaxHydratedBytes) ||
+          rawMaxHydratedBytes <= 0
+        ) {
+          return [];
+        }
+      }
       const maxHydratedBytes =
         rawMaxHydratedBytes === undefined
           ? DEFAULT_MAX_RECENT_HYDRATED_BYTES
-          : typeof rawMaxHydratedBytes === 'number' && Number.isFinite(rawMaxHydratedBytes)
-            ? rawMaxHydratedBytes
-            : DEFAULT_MAX_RECENT_HYDRATED_BYTES;
-      if (maxHydratedBytes <= 0) {
-        return [];
-      }
+          : rawMaxHydratedBytes;
+
+      const measureRawDocBytes = (doc: unknown): number => {
+        if (!doc || typeof doc !== 'object') return 0;
+        const plain =
+          (doc as { _doc?: Record<string, unknown> })._doc ?? (doc as Record<string, unknown>);
+        return this.measureBsonBytes(plain);
+      };
+
+      const sanitizeFindCandidateDoc = (raw: GlobalEventDoc): GlobalEventDoc => {
+        const rawLoc = raw.location ?? { lat: 0, lng: 0, label: 'Unknown' };
+        const rawId = typeof raw.eventId === 'string' ? raw.eventId : '';
+        const isTruncatedId = Buffer.byteLength(rawId, 'utf8') > MAX_EVENT_ID_BYTES;
+        const safeEventId = isTruncatedId
+          ? `${truncateUtf8Bytes(rawId, Math.max(1, MAX_EVENT_ID_BYTES - 40))}#${String(raw._id ?? '')}`
+          : rawId;
+        const safeSource =
+          typeof raw.source === 'string'
+            ? truncateUtf8Bytes(raw.source, MAX_EVENT_SOURCE_BYTES)
+            : '';
+        const safeTitle =
+          typeof raw.title === 'string'
+            ? truncateUtf8Bytes(raw.title, MAX_EVENT_TITLE_BYTES)
+            : '';
+        const safeLabel =
+          typeof rawLoc.label === 'string'
+            ? truncateUtf8Bytes(rawLoc.label, MAX_EVENT_LOCATION_LABEL_BYTES)
+            : 'Unknown';
+        const safeCountry =
+          typeof rawLoc.countryCode === 'string'
+            ? truncateUtf8Bytes(rawLoc.countryCode, MAX_EVENT_LOCATION_COUNTRY_BYTES)
+            : undefined;
+        const safeRegion =
+          typeof rawLoc.region === 'string'
+            ? truncateUtf8Bytes(rawLoc.region, MAX_EVENT_LOCATION_REGION_BYTES)
+            : undefined;
+        const rawProv = raw.provenance;
+        const safeProv =
+          rawProv && typeof rawProv === 'object'
+            ? {
+                sourceTier:
+                  typeof rawProv.sourceTier === 'string'
+                    ? truncateUtf8Bytes(rawProv.sourceTier, 64)
+                    : '',
+                observationType:
+                  typeof rawProv.observationType === 'string'
+                    ? truncateUtf8Bytes(rawProv.observationType, 64)
+                    : '',
+                observedAt:
+                  rawProv.observedAt instanceof Date
+                    ? rawProv.observedAt
+                    : typeof rawProv.observedAt === 'string'
+                      ? truncateUtf8Bytes(rawProv.observedAt, 64)
+                      : rawProv.observedAt,
+                ingestedAt:
+                  rawProv.ingestedAt instanceof Date
+                    ? rawProv.ingestedAt
+                    : typeof rawProv.ingestedAt === 'string'
+                      ? truncateUtf8Bytes(rawProv.ingestedAt, 64)
+                      : rawProv.ingestedAt,
+                degradedMode: Boolean(rawProv.degradedMode),
+                ...(typeof rawProv.privacyScope === 'string'
+                  ? { privacyScope: truncateUtf8Bytes(rawProv.privacyScope, 64) }
+                  : {}),
+              }
+            : undefined;
+        const hasStoredPayloadBytes =
+          typeof raw.payloadBytes === 'number' &&
+          Number.isFinite(raw.payloadBytes) &&
+          raw.payloadBytes > 0;
+        const rawMeta =
+          raw.metadata && typeof raw.metadata === 'object' && !Array.isArray(raw.metadata)
+            ? raw.metadata
+            : undefined;
+        const computedMeta =
+          raw.candidateMeta !== undefined
+            ? raw.candidateMeta
+            : rawMeta && Object.keys(rawMeta).length > 0
+              ? buildBoundedCandidateMeta(
+                  raw.category,
+                  rawMeta,
+                  raw.title ?? '',
+                  raw.description ?? '',
+                  rawLoc.label ?? '',
+                )
+              : undefined;
+        return {
+          _id: raw._id,
+          eventId: safeEventId,
+          ...(isTruncatedId ? { eventIdTruncated: true } : {}),
+          source: safeSource,
+          category: raw.category,
+          severity: raw.severity,
+          title: safeTitle,
+          description: '',
+          timestamp: raw.timestamp,
+          ...(raw.endTimestamp !== undefined ? { endTimestamp: raw.endTimestamp } : {}),
+          ...(raw.ongoing !== undefined ? { ongoing: raw.ongoing } : {}),
+          ...(raw.ongoingUntil !== undefined ? { ongoingUntil: raw.ongoingUntil } : {}),
+          ...(raw.revisionSeq !== undefined ? { revisionSeq: raw.revisionSeq } : {}),
+          ...(hasStoredPayloadBytes ? { payloadBytes: raw.payloadBytes } : {}),
+          hasStoredPayloadBytes,
+          ...(computedMeta !== undefined ? { candidateMeta: computedMeta } : {}),
+          location: {
+            lat: rawLoc.lat,
+            lng: rawLoc.lng,
+            label: safeLabel,
+            ...(safeCountry !== undefined ? { countryCode: safeCountry } : {}),
+            ...(safeRegion !== undefined ? { region: safeRegion } : {}),
+          },
+          magnitude: raw.magnitude,
+          metadata: {},
+          expiresAt: raw.expiresAt,
+          ...(safeProv !== undefined ? { provenance: safeProv } : {}),
+          createdAt: raw.createdAt,
+        };
+      };
 
       const useAggregateProjection = typeof this.repo.aggregate === 'function';
+      const maxCandidateBytes = Math.min(Math.max(maxHydratedBytes * 2, 512 * 1024), 16 * 1024 * 1024);
+      let candidateRawBytesRead = 0;
+
       const fetchCandidateBatch = async (
         queryFilter: Record<string, unknown>,
         sort: Record<string, 1 | -1>,
@@ -3640,14 +3847,95 @@ export class GlobalEventRepository implements OnModuleInit {
             { $project: RECENT_CANDIDATE_AGGREGATE_PROJECT },
           ]);
         }
-        return this.repo.find(
-          queryFilter as Partial<GlobalEventDoc> & Record<string, unknown>,
-          {
-            limit,
+        if (candidateRawBytesRead >= maxCandidateBytes) {
+          return [];
+        }
+        if (limit <= FIND_CANDIDATE_PAGE_SIZE) {
+          const rows = await this.repo.find(
+            queryFilter as Partial<GlobalEventDoc> & Record<string, unknown>,
+            {
+              limit,
+              sort,
+              projection: RECENT_CANDIDATE_PROJECTION,
+            },
+          );
+          const sanitized: GlobalEventDoc[] = [];
+          for (const row of rows) {
+            candidateRawBytesRead += measureRawDocBytes(row);
+            sanitized.push(sanitizeFindCandidateDoc(row));
+            if (candidateRawBytesRead >= maxCandidateBytes) break;
+          }
+          return sanitized;
+        }
+        const collected: GlobalEventDoc[] = [];
+        const seenKeys = new Set<string>();
+        const keyFor = (row: GlobalEventDoc, fallbackIdx: number): string => {
+          if (row._id !== undefined && row._id !== null) return `_id:${String(row._id)}`;
+          if (typeof row.eventId === 'string' && row.eventId) return `eid:${row.eventId}`;
+          return `idx:${fallbackIdx}`;
+        };
+        let offset = 0;
+        let skipIgnored = false;
+        while (collected.length < limit && candidateRawBytesRead < maxCandidateBytes) {
+          const pageLimit = Math.min(FIND_CANDIDATE_PAGE_SIZE, limit - collected.length);
+          const findOpts: {
+            limit: number;
+            skip?: number;
+            sort: Record<string, 1 | -1>;
+            projection: Record<string, 1>;
+          } = {
+            limit: pageLimit,
             sort,
             projection: RECENT_CANDIDATE_PROJECTION,
-          },
-        );
+          };
+          if (offset > 0) {
+            findOpts.skip = offset;
+          }
+          const page = await this.repo.find(
+            queryFilter as Partial<GlobalEventDoc> & Record<string, unknown>,
+            findOpts,
+          );
+          if (page.length === 0) break;
+          let addedThisPage = 0;
+          for (let i = 0; i < page.length; i += 1) {
+            const row = page[i]!;
+            candidateRawBytesRead += measureRawDocBytes(row);
+            const k = keyFor(row, offset + i);
+            if (!seenKeys.has(k)) {
+              seenKeys.add(k);
+              collected.push(sanitizeFindCandidateDoc(row));
+              addedThisPage += 1;
+            }
+            if (candidateRawBytesRead >= maxCandidateBytes) break;
+          }
+          if (offset > 0 && addedThisPage === 0) {
+            skipIgnored = true;
+            break;
+          }
+          if (page.length < pageLimit) break;
+          offset += page.length;
+        }
+        if (skipIgnored && candidateRawBytesRead < maxCandidateBytes) {
+          const fullPage = await this.repo.find(
+            queryFilter as Partial<GlobalEventDoc> & Record<string, unknown>,
+            {
+              limit,
+              sort,
+              projection: RECENT_CANDIDATE_PROJECTION,
+            },
+          );
+          for (let i = 0; i < fullPage.length && collected.length < limit; i += 1) {
+            const row = fullPage[i]!;
+            candidateRawBytesRead += measureRawDocBytes(row);
+            const k = keyFor(row, i);
+            if (!seenKeys.has(k)) {
+              seenKeys.add(k);
+              collected.push(sanitizeFindCandidateDoc(row));
+            }
+            if (candidateRawBytesRead >= maxCandidateBytes) break;
+          }
+        }
+        return collected;
       };
 
       const docs = await fetchCandidateBatch(filter, { timestamp: -1 }, requestedLimit);
@@ -3681,9 +3969,9 @@ export class GlobalEventRepository implements OnModuleInit {
 
       // Bounded legacy fallback for find-only repositories when documents lack precomputed candidateMeta.
       if (!useAggregateProjection && mergedDocs.length > 0) {
-        const legacyCache = new Map<string, CandidateMetaDoc>();
+        const legacyCache = new Map<string, { cm: CandidateMetaDoc; bytes: number }>();
         let legacyBytesRead = 0;
-        const maxLegacyBytes = Math.max(maxHydratedBytes, DEFAULT_MAX_RECENT_HYDRATED_BYTES);
+        const maxLegacyBytes = maxHydratedBytes;
         const enriched: GlobalEventDoc[] = [];
         for (const d of mergedDocs) {
           if (
@@ -3693,39 +3981,35 @@ export class GlobalEventRepository implements OnModuleInit {
             typeof d.eventId === 'string' &&
             legacyBytesRead < maxLegacyBytes
           ) {
-            let cm = legacyCache.get(d.eventId);
-            if (!cm) {
+            const lookupKey = d.eventIdTruncated ? `_id:${String(d._id ?? '')}` : `eid:${d.eventId}`;
+            let cached = legacyCache.get(lookupKey);
+            if (!cached) {
+              const legacyFilter = d.eventIdTruncated
+                ? ({ _id: d._id } as Partial<GlobalEventDoc> & Record<string, unknown>)
+                : ({ eventId: d.eventId } as Partial<GlobalEventDoc> & Record<string, unknown>);
               const fullLegacy =
                 typeof this.repo.findOne === 'function'
-                  ? await this.repo.findOne({
-                      eventId: d.eventId,
-                    } as Partial<GlobalEventDoc> & Record<string, unknown>)
-                  : (
-                      await this.repo.find(
-                        { eventId: d.eventId } as Partial<GlobalEventDoc> & Record<string, unknown>,
-                        { limit: 1 },
-                      )
-                    )[0] ?? null;
+                  ? await this.repo.findOne(legacyFilter)
+                  : (await this.repo.find(legacyFilter, { limit: 1 }))[0] ?? null;
               if (fullLegacy) {
-                try {
-                  legacyBytesRead += Buffer.byteLength(JSON.stringify(fullLegacy), 'utf8');
-                } catch {
-                  legacyBytesRead += 4096;
-                }
-                cm = buildBoundedCandidateMeta(
+                const measuredBytes = Math.max(1, measureRawDocBytes(fullLegacy));
+                legacyBytesRead += measuredBytes;
+                const cm = buildBoundedCandidateMeta(
                   fullLegacy.category,
                   fullLegacy.metadata ?? {},
                   fullLegacy.title ?? '',
                   fullLegacy.description ?? '',
                   fullLegacy.location?.label ?? '',
                 );
-                legacyCache.set(d.eventId, cm);
+                cached = { cm, bytes: measuredBytes };
+                legacyCache.set(lookupKey, cached);
               }
             }
-            if (cm) {
+            if (cached) {
               enriched.push({
                 _id: d._id,
                 eventId: d.eventId,
+                ...(d.eventIdTruncated ? { eventIdTruncated: true } : {}),
                 source: d.source,
                 category: d.category,
                 severity: d.severity,
@@ -3736,8 +4020,9 @@ export class GlobalEventRepository implements OnModuleInit {
                 ongoing: d.ongoing,
                 ongoingUntil: d.ongoingUntil,
                 revisionSeq: d.revisionSeq,
-                payloadBytes: d.payloadBytes,
-                candidateMeta: cm,
+                payloadBytes: d.payloadBytes ?? cached.bytes,
+                hasStoredPayloadBytes: d.hasStoredPayloadBytes === true,
+                candidateMeta: cached.cm,
                 location: d.location,
                 magnitude: d.magnitude,
                 metadata: {},
@@ -3764,23 +4049,25 @@ export class GlobalEventRepository implements OnModuleInit {
         (d) => resolveEventActivityMs(d, Boolean(sinceDate)),
       );
       const projectedBytesById = new Map<string, number>();
+      const hasStoredPayloadBytesById = new Map<string, boolean>();
       const candidateDocById = new Map<string, GlobalEventDoc>();
       for (const d of boundedDocs) {
         candidateDocById.set(d.eventId, d);
         if (typeof d.payloadBytes === 'number' && Number.isFinite(d.payloadBytes) && d.payloadBytes > 0) {
           projectedBytesById.set(d.eventId, d.payloadBytes);
         }
+        hasStoredPayloadBytesById.set(d.eventId, d.hasStoredPayloadBytes === true);
       }
       const projectedEvents = boundedDocs.map((d) => this.toGlobalEvent(d, nowMs, false, true));
-      const selected = options?.selectCandidates
+      let selected = options?.selectCandidates
         ? options.selectCandidates(projectedEvents, nowMs)
         : projectedEvents;
       if (options?.projectedOnly || selected.length === 0) {
         return selected;
       }
 
-      const selectedProjectedById = new Map<string, GlobalEvent>(
-        selected.map((cand) => [cand.id, cand]),
+      const projectedById = new Map<string, GlobalEvent>(
+        projectedEvents.map((cand) => [cand.id, cand]),
       );
 
       const matchesRecentQueryFilter = (fd: GlobalEventDoc): boolean => {
@@ -3810,88 +4097,242 @@ export class GlobalEventRepository implements OnModuleInit {
       };
 
       const maxChunkPlannedBytes = Math.min(maxHydratedBytes, 4 * 1024 * 1024);
-      const hydrated: GlobalEvent[] = [];
-      let totalBytes = 0;
-      let cursor = 0;
+      const hydratedByCandKey = new Map<string, GlobalEvent>();
+      const hydratedBytesByCandKey = new Map<string, number>();
+      const hydratedEventIdToCandKey = new Map<string, string>();
+      const droppedCandKeys = new Set<string>();
+      let fetchedBytes = 0;
       let budgetExhausted = false;
-      let anyDrifted = false;
 
-      while (cursor < selected.length && !budgetExhausted) {
-        const chunkIds: string[] = [];
-        let plannedBytes = 0;
-        while (cursor < selected.length) {
-          const cand = selected[cursor]!;
-          const rawSize = projectedBytesById.get(cand.id);
-          const knownBytes =
-            typeof rawSize === 'number' && Number.isFinite(rawSize) && rawSize > 0 ? rawSize : 0;
-          if (knownBytes > maxHydratedBytes) {
-            cursor += 1;
-            continue;
+      type HydrationEntry = {
+        candKey: string;
+        doc: GlobalEventDoc;
+        isTruncated: boolean;
+        lookupKey: unknown;
+        knownBytes: number;
+        hasStoredBytes: boolean;
+      };
+
+      const executeSizeFencedQuery = async (
+        entries: HydrationEntry[],
+        perDocCap: number | null,
+      ): Promise<GlobalEventDoc[]> => {
+        const isTruncated = entries[0]!.isTruncated;
+        const lookupKeys = entries.map((e) => e.lookupKey);
+        const idFilter = isTruncated
+          ? { _id: { $in: lookupKeys } }
+          : { eventId: { $in: lookupKeys } };
+        if (useAggregateProjection && this.repo.aggregate) {
+          const pipeline: Record<string, unknown>[] = [{ $match: { ...filter, ...idFilter } }];
+          if (perDocCap !== null) {
+            pipeline.push({
+              $match: {
+                $expr: {
+                  $lte: [{ $ifNull: ['$payloadBytes', { $bsonSize: '$$ROOT' }] }, perDocCap],
+                },
+              },
+            });
           }
-          if (knownBytes === 0) {
-            if (chunkIds.length > 0) break;
-            chunkIds.push(cand.id);
-            cursor += 1;
-            break;
-          }
-          if (chunkIds.length > 0) {
-            if (chunkIds.length >= 64) break;
-            if (plannedBytes + knownBytes > maxChunkPlannedBytes) break;
-            if (totalBytes + plannedBytes + knownBytes > maxHydratedBytes) break;
-          } else if (totalBytes + knownBytes > maxHydratedBytes) {
-            budgetExhausted = true;
-            break;
-          }
-          chunkIds.push(cand.id);
-          plannedBytes += knownBytes;
-          cursor += 1;
+          pipeline.push({ $limit: entries.length });
+          return this.repo.aggregate<GlobalEventDoc>(pipeline);
         }
-        if (chunkIds.length === 0) break;
-        const fullDocs = await this.repo.find(
-          { ...filter, eventId: { $in: chunkIds } } as unknown as Partial<GlobalEventDoc> &
-            Record<string, unknown>,
-          { limit: chunkIds.length },
+        const findFilter: Record<string, unknown> = { ...filter, ...idFilter };
+        if (perDocCap !== null && entries.every((e) => e.hasStoredBytes)) {
+          findFilter['payloadBytes'] = { $lte: perDocCap };
+        }
+        return this.repo.find(
+          findFilter as unknown as Partial<GlobalEventDoc> & Record<string, unknown>,
+          { limit: entries.length },
         );
-        const fullById = new Map<string, GlobalEventDoc>();
-        for (const fd of fullDocs) {
-          if (fd && typeof fd.eventId === 'string') {
-            fullById.set(fd.eventId, fd);
+      };
+
+      const hydrateCandidates = async (toHydrate: GlobalEvent[]): Promise<boolean> => {
+        let passDrifted = false;
+        const pendingEntries: HydrationEntry[] = [];
+        for (const item of toHydrate) {
+          const candKey = hydratedEventIdToCandKey.get(item.id) ?? item.id;
+          if (hydratedByCandKey.has(candKey) || droppedCandKeys.has(candKey)) {
+            continue;
           }
+          const candDoc = candidateDocById.get(candKey);
+          if (!candDoc) continue;
+          const isTruncated = candDoc.eventIdTruncated === true;
+          const rawSize = projectedBytesById.get(candKey);
+          const knownBytes =
+            typeof rawSize === 'number' && Number.isFinite(rawSize) && rawSize > 0
+              ? Math.ceil(rawSize)
+              : 0;
+          if (knownBytes > maxHydratedBytes) {
+            droppedCandKeys.add(candKey);
+            passDrifted = true;
+            continue;
+          }
+          pendingEntries.push({
+            candKey,
+            doc: candDoc,
+            isTruncated,
+            lookupKey: isTruncated ? candDoc._id : candDoc.eventId,
+            knownBytes,
+            hasStoredBytes: hasStoredPayloadBytesById.get(candKey) === true,
+          });
         }
-        for (const id of chunkIds) {
-          const fd = fullById.get(id);
-          if (!fd) continue;
-          if (!matchesRecentQueryFilter(fd)) {
-            anyDrifted = true;
-            continue;
-          }
-          const ev = this.toGlobalEvent(fd, nowMs);
-          const snap = selectedProjectedById.get(id);
-          if (snap && hasSelectionFieldDrift(snap, ev)) {
-            anyDrifted = true;
-          }
-          let evBytes = 0;
-          try {
-            evBytes = Buffer.byteLength(JSON.stringify(ev), 'utf8');
-          } catch {
-            evBytes = 1024;
-          }
-          if (evBytes > maxHydratedBytes) {
-            continue;
-          }
-          if (totalBytes + evBytes > maxHydratedBytes) {
+
+        let cursor = 0;
+        while (cursor < pendingEntries.length && !budgetExhausted) {
+          const remainingBudget = maxHydratedBytes - fetchedBytes;
+          if (remainingBudget <= 0) {
             budgetExhausted = true;
             break;
           }
-          hydrated.push(ev);
-          totalBytes += evBytes;
+          const chunkCap = Math.min(remainingBudget, maxChunkPlannedBytes);
+          const chunkEntries: HydrationEntry[] = [];
+          let chunkMaxBytes = 0;
+          let chunkIsTruncated = false;
+          let chunkKnownMode = false;
+          let chunkStoredMode = false;
+
+          while (cursor < pendingEntries.length) {
+            const entry = pendingEntries[cursor]!;
+            const canBatch =
+              entry.knownBytes > 0 && (useAggregateProjection || entry.hasStoredBytes);
+            if (!canBatch) {
+              if (chunkEntries.length > 0) break;
+              if (entry.knownBytes > remainingBudget) {
+                budgetExhausted = true;
+                break;
+              }
+              chunkEntries.push(entry);
+              chunkIsTruncated = entry.isTruncated;
+              chunkKnownMode = false;
+              chunkStoredMode = false;
+              cursor += 1;
+              break;
+            }
+            if (chunkEntries.length === 0) {
+              if (entry.knownBytes > remainingBudget) {
+                budgetExhausted = true;
+                break;
+              }
+              chunkEntries.push(entry);
+              chunkMaxBytes = entry.knownBytes;
+              chunkIsTruncated = entry.isTruncated;
+              chunkKnownMode = true;
+              chunkStoredMode = entry.hasStoredBytes;
+              cursor += 1;
+              continue;
+            }
+            if (!chunkKnownMode) break;
+            if (entry.isTruncated !== chunkIsTruncated) break;
+            if (!useAggregateProjection && entry.hasStoredBytes !== chunkStoredMode) break;
+            if (chunkEntries.length >= 64) break;
+            const nextCount = chunkEntries.length + 1;
+            const nextMax = Math.max(chunkMaxBytes, entry.knownBytes);
+            if (nextCount * nextMax > chunkCap) break;
+            chunkEntries.push(entry);
+            chunkMaxBytes = nextMax;
+            cursor += 1;
+          }
+          if (chunkEntries.length === 0) break;
+
+          const perDocCap =
+            chunkKnownMode && (useAggregateProjection || chunkStoredMode)
+              ? Math.floor(chunkCap / chunkEntries.length)
+              : null;
+          const fullDocs = await executeSizeFencedQuery(chunkEntries, perDocCap);
+          const fullByLookup = new Map<string, GlobalEventDoc>();
+          for (const fd of fullDocs) {
+            if (!fd) continue;
+            const key = chunkIsTruncated ? String(fd._id ?? '') : fd.eventId;
+            if (typeof key === 'string' && key) {
+              fullByLookup.set(key, fd);
+            }
+          }
+
+          for (const entry of chunkEntries) {
+            if (budgetExhausted) break;
+            const key = chunkIsTruncated ? String(entry.lookupKey ?? '') : String(entry.lookupKey);
+            let fd = fullByLookup.get(key);
+            const remainingNow = maxHydratedBytes - fetchedBytes;
+            if (
+              !fd &&
+              chunkEntries.length > 1 &&
+              perDocCap !== null &&
+              remainingNow > perDocCap
+            ) {
+              const retryDocs = await executeSizeFencedQuery([entry], remainingNow);
+              fd = retryDocs[0];
+            }
+            if (!fd) {
+              droppedCandKeys.add(entry.candKey);
+              passDrifted = true;
+              continue;
+            }
+            const rawDocBytes = measureRawDocBytes(fd);
+            const ev = this.toGlobalEvent(fd, nowMs);
+            let evBytes = 0;
+            try {
+              evBytes = Buffer.byteLength(JSON.stringify(ev), 'utf8');
+            } catch {
+              evBytes = 1024;
+            }
+            const accountedBytes = Math.max(evBytes, rawDocBytes);
+            const remainingBeforeDoc = maxHydratedBytes - fetchedBytes;
+            fetchedBytes += accountedBytes;
+            if (fetchedBytes >= maxHydratedBytes) {
+              budgetExhausted = true;
+            }
+            if (!matchesRecentQueryFilter(fd)) {
+              droppedCandKeys.add(entry.candKey);
+              passDrifted = true;
+              continue;
+            }
+            if (evBytes > maxHydratedBytes) {
+              droppedCandKeys.add(entry.candKey);
+              passDrifted = true;
+              continue;
+            }
+            if (evBytes > remainingBeforeDoc) {
+              budgetExhausted = true;
+              break;
+            }
+            const snap = projectedById.get(entry.candKey);
+            if (snap && hasSelectionFieldDrift(snap, ev, entry.doc, fd)) {
+              passDrifted = true;
+            }
+            hydratedByCandKey.set(entry.candKey, ev);
+            hydratedBytesByCandKey.set(entry.candKey, evBytes);
+            hydratedEventIdToCandKey.set(ev.id, entry.candKey);
+          }
+        }
+        return passDrifted;
+      };
+
+      let anyDrifted = await hydrateCandidates(selected);
+      if (anyDrifted && options?.selectCandidates) {
+        for (let round = 0; round < 2 && anyDrifted; round += 1) {
+          const reconciledPool: GlobalEvent[] = [];
+          for (const cand of projectedEvents) {
+            if (droppedCandKeys.has(cand.id)) continue;
+            reconciledPool.push(hydratedByCandKey.get(cand.id) ?? cand);
+          }
+          selected = options.selectCandidates(reconciledPool, nowMs);
+          if (budgetExhausted) break;
+          anyDrifted = await hydrateCandidates(selected);
         }
       }
-      void candidateDocById;
-      if (anyDrifted && options?.selectCandidates) {
-        return options.selectCandidates(hydrated, nowMs);
+
+      const result: GlobalEvent[] = [];
+      let returnedBytes = 0;
+      for (const item of selected) {
+        const candKey = hydratedEventIdToCandKey.get(item.id) ?? item.id;
+        const ev = hydratedByCandKey.get(candKey);
+        const evBytes = hydratedBytesByCandKey.get(candKey);
+        if (!ev || evBytes === undefined) continue;
+        if (returnedBytes + evBytes > maxHydratedBytes) break;
+        result.push(ev);
+        returnedBytes += evBytes;
       }
-      return hydrated;
+      return result;
     } catch (error: unknown) {
       const err = error as Error;
       this.logger.error(`Error in getRecentEvents: ${err.message}`, err.stack);

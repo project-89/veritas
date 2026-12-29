@@ -1,4 +1,4 @@
-import { geocodeFromText } from './geocoding';
+import { geocodeFromText, resolveCountryCode, resolveCountryIso2 } from './geocoding';
 
 describe('geocodeFromText', () => {
   it('finds a country named in a headline and returns coordinates', () => {
@@ -23,5 +23,23 @@ describe('geocodeFromText', () => {
   it('returns null when no country is present', () => {
     expect(geocodeFromText('Markets rally on tech earnings')).toBeNull();
     expect(geocodeFromText('')).toBeNull();
+  });
+});
+
+describe('resolveCountryCode and resolveCountryIso2', () => {
+  it('returns canonical ISO-2 codes for direct codes, full names, and aliases', () => {
+    expect(resolveCountryCode('US')).toMatchObject({ code: 'US', label: 'United States' });
+    expect(resolveCountryCode('Democratic Republic of Congo')).toMatchObject({
+      code: 'CD',
+      label: 'Democratic Republic of the Congo',
+    });
+    expect(resolveCountryCode('United Arab Emirates')).toMatchObject({
+      code: 'AE',
+      label: 'United Arab Emirates',
+    });
+    expect(resolveCountryIso2('us')).toBe('US');
+    expect(resolveCountryIso2('Democratic Republic of Congo')).toBe('CD');
+    expect(resolveCountryIso2('United Arab Emirates')).toBe('AE');
+    expect(resolveCountryIso2('Unlisted Long Country Name Here')).toBeUndefined();
   });
 });

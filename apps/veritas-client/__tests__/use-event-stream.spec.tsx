@@ -757,4 +757,82 @@ describe('useEventStream reconnect & missed-closure reconciliation', () => {
     expect(afterOrdinary.has('c-1')).toBe(true);
     expect(afterOrdinary.has('c-2')).toBe(true);
   });
+
+  it('evicts stale outage projections before active ongoing outages and true terminal closures', () => {
+    const nowMs = Date.now();
+    const closed = makeOngoingEvent('closed-real', {
+      revisionSeq: 2,
+      metadata: {
+        ongoing: false,
+        endDate: new Date(nowMs - 5_000).toISOString(),
+      },
+      provenance: {
+        sourceTier: 'tier-2',
+        observationType: 'sensor',
+        observedAt: new Date(nowMs - 3600_000).toISOString(),
+        ingestedAt: new Date(nowMs - 5_000).toISOString(),
+        degradedMode: false,
+      },
+    });
+    const active = makeOngoingEvent('active-real', {
+      revisionSeq: 1,
+      metadata: { ongoing: true, endDate: null },
+      provenance: {
+        sourceTier: 'tier-2',
+        observationType: 'sensor',
+        observedAt: new Date(nowMs - 10_000).toISOString(),
+        ingestedAt: new Date(nowMs - 1_000).toISOString(),
+        degradedMode: false,
+      },
+    });
+    const staleProjection = makeOngoingEvent('stale-proj', {
+      revisionSeq: 1,
+      metadata: {
+        ongoing: false,
+        ongoingStale: true,
+        ongoingUntil: new Date(nowMs - 60_000).toISOString(),
+      },
+      provenance: {
+        sourceTier: 'tier-2',
+        observationType: 'sensor',
+        observedAt: new Date(nowMs - 48 * 3600_000).toISOString(),
+        ingestedAt: new Date(nowMs - 30 * 3600_000).toISOString(),
+        degradedMode: false,
+      },
+    });
+    const extraClosed = makeOngoingEvent('closed-extra', {
+      revisionSeq: 2,
+      metadata: {
+        ongoing: false,
+        endDate: new Date(nowMs - 2_000).toISOString(),
+      },
+      provenance: {
+        sourceTier: 'tier-2',
+        observationType: 'sensor',
+        observedAt: new Date(nowMs - 3600_000).toISOString(),
+        ingestedAt: new Date(nowMs - 2_000).toISOString(),
+        degradedMode: false,
+      },
+    });
+
+    const saturated = recordKnownEventRevisions(
+      new Map(),
+      [staleProjection, closed, active],
+      3,
+      nowMs,
+    );
+    expect(saturated.size).toBe(3);
+
+    const afterExtraClosed = recordKnownEventRevisions(
+      saturated,
+      [extraClosed],
+      3,
+      nowMs,
+    );
+    expect(afterExtraClosed.size).toBe(3);
+    expect(afterExtraClosed.has('stale-proj')).toBe(false);
+    expect(afterExtraClosed.has('closed-real')).toBe(true);
+    expect(afterExtraClosed.has('closed-extra')).toBe(true);
+    expect(afterExtraClosed.has('active-real')).toBe(true);
+  });
 });

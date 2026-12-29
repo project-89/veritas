@@ -34,6 +34,14 @@ import {
 import { createHash, timingSafeEqual } from 'crypto';
 import { z } from 'zod';
 import {
+  MAX_EVENT_ID_BYTES,
+  MAX_EVENT_LOCATION_COUNTRY_BYTES,
+  MAX_EVENT_LOCATION_LABEL_BYTES,
+  MAX_EVENT_LOCATION_REGION_BYTES,
+  MAX_EVENT_SOURCE_BYTES,
+  MAX_EVENT_TITLE_BYTES,
+} from '../repositories/global-event.repository';
+import {
   InvestigationPayloadTooLargeError,
   InvestigationRepository,
   measurePersistedBsonBytes,
@@ -156,6 +164,23 @@ export const sidecarEventItemSchema = z
   })
   .strict()
   .superRefine((item, ctx) => {
+    const byteChecks: Array<[string, string | undefined, number]> = [
+      ['id', item.id, MAX_EVENT_ID_BYTES],
+      ['source', item.source, MAX_EVENT_SOURCE_BYTES],
+      ['title', item.title, MAX_EVENT_TITLE_BYTES],
+      ['location.label', item.location.label, MAX_EVENT_LOCATION_LABEL_BYTES],
+      ['location.region', item.location.region, MAX_EVENT_LOCATION_REGION_BYTES],
+      ['location.countryCode', item.location.countryCode, MAX_EVENT_LOCATION_COUNTRY_BYTES],
+    ];
+    for (const [field, value, maxBytes] of byteChecks) {
+      if (typeof value === 'string' && Buffer.byteLength(value, 'utf8') > maxBytes) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: field.split('.'),
+          message: `Field ${field} exceeds maximum UTF-8 size of ${maxBytes} bytes`,
+        });
+      }
+    }
     const totalBytes = measureSerializedUtf8Bytes(item, MAX_SIDECAR_METADATA_DEPTH + 4);
     if (totalBytes === null || totalBytes > MAX_SIDECAR_EVENT_BYTES) {
       ctx.addIssue({
@@ -281,12 +306,6 @@ export class SidecarIngestService {
   private readonly logger = new Logger(SidecarIngestService.name);
   private readonly nodes = new Map<string, InternalSidecarNodeState>();
   private readonly replayKeys = new Map<string, number>();
-  private readonly latestImplicitEventContent = new Map<
-    string,
-    { contentHash: string; ts: number; seq: number; collectorIngestedAtMs?: number }
-  >();
-  private implicitSeqCounter = 0;
-  private readonly inFlightImplicitKeys = new Map<string, number>();
 
   constructor(
     @Optional()
@@ -455,49 +474,6 @@ export class SidecarIngestService {
         if (removed >= overflow) break;
       }
     }
-    for (const [key, entry] of this.latestImplicitEventContent) {
-      if (entry.ts < cutoff) {
-        this.latestImplicitEventContent.delete(key);
-      }
-    }
-    if (this.latestImplicitEventContent.size > MAX_REPLAY_KEYS) {
-      const overflow = this.latestImplicitEventContent.size - MAX_REPLAY_KEYS;
-      let removed = 0;
-      for (const key of this.latestImplicitEventContent.keys()) {
-        this.latestImplicitEventContent.delete(key);
-        removed += 1;
-        if (removed >= overflow) break;
-      }
-    }
-  }
-
-  private recordLatestImplicitEventContent(
-    implicitKey: string,
-    contentHash: string,
-    ts: number,
-    seq: number,
-    collectorIngestedAtMs?: number,
-  ): void {
-    const existing = this.latestImplicitEventContent.get(implicitKey);
-    if (existing) {
-      if (
-        existing.collectorIngestedAtMs !== undefined &&
-        collectorIngestedAtMs !== undefined &&
-        existing.collectorIngestedAtMs !== collectorIngestedAtMs
-      ) {
-        if (collectorIngestedAtMs < existing.collectorIngestedAtMs) {
-          return;
-        }
-      } else if (existing.seq > seq) {
-        return;
-      }
-    }
-    this.latestImplicitEventContent.set(implicitKey, {
-      contentHash,
-      ts,
-      seq,
-      ...(collectorIngestedAtMs !== undefined ? { collectorIngestedAtMs } : {}),
-    });
   }
 
   private stampSidecarMetadata(
@@ -541,6 +517,20 @@ export class SidecarIngestService {
     }
 
     const batch = parsedResult.data;
+    for (const item of batch.events) {
+      const namespacedId = `sidecar:${node.nodeId}:${item.id}`;
+      const effectiveSource = item.source ?? node.name;
+      if (Buffer.byteLength(namespacedId, 'utf8') > MAX_EVENT_ID_BYTES) {
+        throw new BadRequestException(
+          `Namespaced sidecar event id exceeds maximum UTF-8 size of ${MAX_EVENT_ID_BYTES} bytes`,
+        );
+      }
+      if (Buffer.byteLength(effectiveSource, 'utf8') > MAX_EVENT_SOURCE_BYTES) {
+        throw new BadRequestException(
+          `Sidecar event source exceeds maximum UTF-8 size of ${MAX_EVENT_SOURCE_BYTES} bytes`,
+        );
+      }
+    }
     const nowMs = Date.now();
     const nowIso = new Date(nowMs).toISOString();
     this.pruneReplayKeys(nowMs);
@@ -555,31 +545,42 @@ export class SidecarIngestService {
     const eventsToEmit: GlobalEvent[] = [];
     const pendingExplicitKeys: Array<{ eventId: string; itemKey: string }> = [];
     const pendingExplicitKeySet = new Set<string>();
-    const pendingImplicitUpdates: Array<{
-      eventId: string;
-      implicitKey: string;
-      contentHash: string;
-      seq: number;
-      collectorIngestedAtMs?: number;
-    }> = [];
     const batchLatestImplicitHash = new Map<string, string>();
     let replayDeduped = 0;
 
     for (const item of batch.events) {
+      const collectorGeo = item.collectorGeo ?? batch.collectorGeo ?? node.collectorGeo;
+      const privacyScope: PrivacyScope =
+        item.privacyScope ?? item.provenance?.privacyScope ?? node.defaultPrivacyScope ?? 'local-only';
+      const source = item.source ?? node.name;
+      const canonicalTimestamp = normalizeIsoTimestamp(item.timestamp) ?? nowIso;
+      const canonicalExpiresAt =
+        (item.expiresAt ? normalizeIsoTimestamp(item.expiresAt) : null) ??
+        new Date(nowMs + DEFAULT_EVENT_TTL_MS).toISOString();
+      const observedAt =
+        (item.provenance?.observedAt ? normalizeIsoTimestamp(item.provenance.observedAt) : null) ??
+        canonicalTimestamp;
+      const collectorIngestedAt = item.provenance?.ingestedAt
+        ? normalizeIsoTimestamp(item.provenance.ingestedAt)
+        : null;
+      const namespacedId = `sidecar:${node.nodeId}:${item.id}`;
+
       const contentHash = sha256Hex(
         JSON.stringify({
           id: item.id,
-          source: item.source ?? null,
+          source,
           category: item.category,
           severity: item.severity,
           title: item.title,
           description: item.description ?? null,
-          timestamp: item.timestamp,
-          expiresAt: item.expiresAt ?? null,
+          timestamp: canonicalTimestamp,
+          expiresAt: canonicalExpiresAt,
           magnitude: item.magnitude ?? null,
           location: item.location,
-          privacyScope: item.privacyScope ?? null,
-          collectorGeo: item.collectorGeo ?? null,
+          privacyScope,
+          collectorGeo: collectorGeo ?? null,
+          observedAt,
+          collectorIngestedAt: collectorIngestedAt ?? null,
           provenance: item.provenance ?? null,
           metadata: canonicalizeSubstantiveMetadata(item.metadata ?? {}),
         }),
@@ -592,32 +593,11 @@ export class SidecarIngestService {
           replayDeduped += 1;
           continue;
         }
-      } else {
-        const hasInFlight = (this.inFlightImplicitKeys.get(implicitKey) ?? 0) > 0;
-        const prevHash = batchLatestImplicitHash.has(implicitKey)
-          ? batchLatestImplicitHash.get(implicitKey)
-          : hasInFlight
-            ? undefined
-            : this.latestImplicitEventContent.get(implicitKey)?.contentHash;
-        if (prevHash === contentHash) {
-          replayDeduped += 1;
-          continue;
-        }
+      } else if (batchLatestImplicitHash.get(implicitKey) === contentHash) {
+        replayDeduped += 1;
+        continue;
       }
 
-      const collectorGeo = item.collectorGeo ?? batch.collectorGeo ?? node.collectorGeo;
-      const privacyScope: PrivacyScope =
-        item.privacyScope ?? item.provenance?.privacyScope ?? node.defaultPrivacyScope ?? 'local-only';
-      const canonicalTimestamp = normalizeIsoTimestamp(item.timestamp) ?? nowIso;
-      const canonicalExpiresAt =
-        (item.expiresAt ? normalizeIsoTimestamp(item.expiresAt) : null) ??
-        new Date(nowMs + DEFAULT_EVENT_TTL_MS).toISOString();
-      const observedAt =
-        (item.provenance?.observedAt ? normalizeIsoTimestamp(item.provenance.observedAt) : null) ??
-        canonicalTimestamp;
-      const collectorIngestedAt = item.provenance?.ingestedAt
-        ? normalizeIsoTimestamp(item.provenance.ingestedAt)
-        : null;
       const ingestedAt = nowIso;
 
       const provenance: TelemetryProvenance = {
@@ -636,8 +616,6 @@ export class SidecarIngestService {
         collectorGeo,
         privacyScope,
       };
-      const source = item.source ?? node.name;
-      const namespacedId = `sidecar:${node.nodeId}:${item.id}`;
 
       eventsToEmit.push({
         id: namespacedId,
@@ -665,104 +643,66 @@ export class SidecarIngestService {
         pendingExplicitKeySet.add(explicitItemKey);
       }
       batchLatestImplicitHash.set(implicitKey, contentHash);
-      const parsedCollectorMs = collectorIngestedAt ? Date.parse(collectorIngestedAt) : Number.NaN;
-      pendingImplicitUpdates.push({
-        eventId: namespacedId,
-        implicitKey,
-        contentHash,
-        seq: ++this.implicitSeqCounter,
-        ...(Number.isFinite(parsedCollectorMs) ? { collectorIngestedAtMs: parsedCollectorMs } : {}),
+    }
+
+    const emitResult =
+      eventsToEmit.length > 0 ? await emitFn(eventsToEmit) : { accepted: 0, deduplicated: 0 };
+
+    const permanentFailedIdSet = new Set(emitResult.permanentFailedEventIds ?? []);
+    const rawFailedIdSet = new Set(emitResult.failedEventIds ?? []);
+    const transientFailedIdSet = new Set<string>();
+    for (const id of rawFailedIdSet) {
+      if (!permanentFailedIdSet.has(id)) {
+        transientFailedIdSet.add(id);
+      }
+    }
+    const allFailedIdSet = new Set<string>([...transientFailedIdSet, ...permanentFailedIdSet]);
+    const unaccountedFailure =
+      allFailedIdSet.size === 0 &&
+      emitResult.accepted + emitResult.deduplicated < eventsToEmit.length;
+    if (allFailedIdSet.size > 0 || unaccountedFailure) {
+      if (!unaccountedFailure) {
+        for (const pending of pendingExplicitKeys) {
+          if (!allFailedIdSet.has(pending.eventId)) {
+            this.replayKeys.set(pending.itemKey, nowMs);
+          }
+        }
+        node.eventsIngested += emitResult.accepted;
+        node.duplicatesSkipped += replayDeduped + emitResult.deduplicated;
+        node.lastSeenAt = nowMs;
+      }
+      if (transientFailedIdSet.size > 0 || unaccountedFailure) {
+        throw new ServiceUnavailableException({
+          message: `Failed to persist ${transientFailedIdSet.size || eventsToEmit.length} sidecar event(s); retry required`,
+          failedEventIds: Array.from(transientFailedIdSet),
+          ...(permanentFailedIdSet.size > 0
+            ? { permanentFailedEventIds: Array.from(permanentFailedIdSet) }
+            : {}),
+        });
+      }
+      throw new BadRequestException({
+        message: `Rejected ${permanentFailedIdSet.size} invalid sidecar event(s)`,
+        permanentFailedEventIds: Array.from(permanentFailedIdSet),
       });
     }
 
-    const trackedInFlightKeys = new Set(pendingImplicitUpdates.map((p) => p.implicitKey));
-    for (const key of trackedInFlightKeys) {
-      this.inFlightImplicitKeys.set(key, (this.inFlightImplicitKeys.get(key) ?? 0) + 1);
+    for (const pending of pendingExplicitKeys) {
+      this.replayKeys.set(pending.itemKey, nowMs);
     }
-    let replayRecorded = false;
-    let totalDeduped = replayDeduped;
-    try {
-      const emitResult =
-        eventsToEmit.length > 0 ? await emitFn(eventsToEmit) : { accepted: 0, deduplicated: 0 };
-
-      const permanentFailedIdSet = new Set(emitResult.permanentFailedEventIds ?? []);
-      const failedIdSet = new Set(emitResult.failedEventIds ?? []);
-      if (permanentFailedIdSet.size > 0) {
-        throw new BadRequestException(
-          `Rejected ${permanentFailedIdSet.size} invalid sidecar event(s)`,
-        );
-      }
-      const unaccountedFailure =
-        failedIdSet.size === 0 && emitResult.accepted + emitResult.deduplicated < eventsToEmit.length;
-      if (failedIdSet.size > 0 || unaccountedFailure) {
-        if (!unaccountedFailure) {
-          for (const pending of pendingExplicitKeys) {
-            if (!failedIdSet.has(pending.eventId)) {
-              this.replayKeys.set(pending.itemKey, nowMs);
-            }
-          }
-          if (emitResult.accepted > 0) {
-            for (const pending of pendingImplicitUpdates) {
-              if (!failedIdSet.has(pending.eventId)) {
-                this.recordLatestImplicitEventContent(
-                  pending.implicitKey,
-                  pending.contentHash,
-                  nowMs,
-                  pending.seq,
-                  pending.collectorIngestedAtMs,
-                );
-              }
-            }
-          }
-          node.eventsIngested += emitResult.accepted;
-          node.duplicatesSkipped += replayDeduped + emitResult.deduplicated;
-          node.lastSeenAt = nowMs;
-        }
-        throw new ServiceUnavailableException(
-          `Failed to persist ${failedIdSet.size || eventsToEmit.length} sidecar event(s); retry required`,
-        );
-      }
-
-      for (const pending of pendingExplicitKeys) {
-        this.replayKeys.set(pending.itemKey, nowMs);
-      }
-      if (emitResult.accepted > 0) {
-        for (const pending of pendingImplicitUpdates) {
-          this.recordLatestImplicitEventContent(
-            pending.implicitKey,
-            pending.contentHash,
-            nowMs,
-            pending.seq,
-            pending.collectorIngestedAtMs,
-          );
-        }
-      }
-      if (batchKey) {
-        this.replayKeys.set(batchKey, nowMs);
-      }
-      replayRecorded = true;
-
-      totalDeduped = replayDeduped + emitResult.deduplicated;
-      node.eventsIngested += emitResult.accepted;
-      node.duplicatesSkipped += totalDeduped;
-      node.lastSeenAt = nowMs;
-
-      return {
-        accepted: emitResult.accepted,
-        deduplicated: totalDeduped,
-        eventIds: eventsToEmit.map((ev) => ev.id),
-      };
-    } finally {
-      void replayRecorded;
-      for (const key of trackedInFlightKeys) {
-        const nextCount = (this.inFlightImplicitKeys.get(key) ?? 1) - 1;
-        if (nextCount <= 0) {
-          this.inFlightImplicitKeys.delete(key);
-        } else {
-          this.inFlightImplicitKeys.set(key, nextCount);
-        }
-      }
+    if (batchKey) {
+      this.replayKeys.set(batchKey, nowMs);
     }
+
+    const totalDeduped = replayDeduped + emitResult.deduplicated;
+    node.eventsIngested += emitResult.accepted;
+    node.duplicatesSkipped += totalDeduped;
+    node.lastSeenAt = nowMs;
+
+    return {
+      accepted: emitResult.accepted,
+      deduplicated: totalDeduped,
+      eventIds: emitResult.accepted > 0 ? eventsToEmit.map((ev) => ev.id) : [],
+    };
   }
 
   async ingestEvidenceSeeds(

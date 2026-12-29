@@ -19,7 +19,9 @@ import {
   normalizeEventLifecycleMetadata,
   normalizeIsoTimestamp,
   PLUGIN_SIGNAL_ADAPTERS,
+  readEventLifecycleState,
   readRevisionIngestedAtMs,
+  readSidecarCollectorNodeId,
   shouldAcceptEventRevision,
   validateTelemetryProvenance,
   type TelemetryProvenance,
@@ -34,7 +36,12 @@ import {
   type GeoLocation,
   type GlobalEvent,
 } from '../types/global-event';
-import { geocodeFromText, REGION_CENTROIDS, resolveCountryCode } from '../utils/geocoding';
+import {
+  geocodeFromText,
+  REGION_CENTROIDS,
+  resolveCountryCode,
+  resolveCountryIso2,
+} from '../utils/geocoding';
 import { AcledAdapter } from './signal-adapters/acled.adapter';
 import { CoinGeckoAdapter } from './signal-adapters/coingecko.adapter';
 import { EonetAdapter } from './signal-adapters/eonet.adapter';
@@ -2796,10 +2803,23 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
               }
             }
             const prevIngestedMs = this.readEventIngestedAtMs(prevSeen.event);
-            if (
-              Number.isFinite(candIngestedMs) &&
-              (!Number.isFinite(prevIngestedMs) || candIngestedMs > prevIngestedMs)
-            ) {
+            const isSidecarDurableCheck =
+              this.eventRepo !== undefined &&
+              typeof this.eventRepo.getLifecycleState === 'function' &&
+              readSidecarCollectorNodeId(normalizedEvent) !== null;
+            const isDurableRepo =
+              this.eventRepo !== undefined &&
+              (typeof this.eventRepo.getLifecycleState === 'function' ||
+                typeof this.eventRepo.getEventById === 'function');
+            const shouldRefreshRepo = isSidecarDurableCheck
+              ? Number.isFinite(candIngestedMs) &&
+                (!Number.isFinite(prevIngestedMs) || candIngestedMs >= prevIngestedMs)
+              : Number.isFinite(candIngestedMs) &&
+                (!Number.isFinite(prevIngestedMs) || candIngestedMs > prevIngestedMs) &&
+                (isDurableRepo ||
+                  readEventLifecycleState(normalizedEvent).isOngoing ||
+                  typeof normalizedEvent.metadata?.['collectorIngestedAt'] === 'string');
+            if (shouldRefreshRepo) {
               // Persist newer ingestion watermarks for ALL revision-aware events BEFORE advancing
               // in-memory state or emitting 6h heartbeats so failures remain retryable.
               let nextSeq = prevSeen.revisionSeq;
@@ -3576,6 +3596,7 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
       | { latitude?: number; longitude?: number }
       | undefined;
     const resolved = resolveCountryCode(country);
+    const countryCode = resolved?.code ?? resolveCountryIso2(country);
 
     // Prefer ACLED's exact incident coordinates — a conflict event is a
     // specific place, not a country centroid. Fall back to the country
@@ -3586,7 +3607,7 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
             lat: coords.latitude ?? 0,
             lng: coords.longitude ?? 0,
             label: place || country || 'Unknown',
-            countryCode: country || undefined,
+            ...(countryCode ? { countryCode } : {}),
             region: 'geocoded',
           }
         : resolved
@@ -3594,7 +3615,7 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
               lat: resolved.lat,
               lng: resolved.lng,
               label: place || resolved.label,
-              countryCode: country,
+              ...(countryCode ? { countryCode } : {}),
               region: (signal.metadata['region'] as string) || undefined,
             }
           : {
@@ -3635,13 +3656,14 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
   private normalizeGdelt(signal: ExternalSignal): GlobalEvent | null {
     const country = (signal.metadata['country'] as string) || '';
     const resolved = resolveCountryCode(country);
+    const countryCode = resolved?.code ?? resolveCountryIso2(country);
 
     const location: GeoLocation = resolved
       ? {
           lat: resolved.lat,
           lng: resolved.lng,
           label: resolved.label,
-          countryCode: country,
+          ...(countryCode ? { countryCode } : {}),
         }
       : {
           lat: 0,

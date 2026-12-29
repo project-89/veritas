@@ -8,7 +8,7 @@ import {
   GlobalEventAggregationService,
   type EvidenceAdapter,
 } from '@veritas/analysis';
-import { BadRequestException, PayloadTooLargeException } from '@nestjs/common';
+import { BadRequestException, PayloadTooLargeException, ServiceUnavailableException } from '@nestjs/common';
 import {
   DEFAULT_MAX_RECENT_HYDRATED_BYTES,
   EventMetadataTooDeepError,
@@ -24,7 +24,9 @@ import {
   InvestigationPayloadTooLargeError,
   InvestigationRepository,
   MAX_EVENT_ID_BYTES,
+  MAX_EVENT_LOCATION_COUNTRY_BYTES,
   MAX_EVENT_LOCATION_LABEL_BYTES,
+  MAX_EVENT_LOCATION_REGION_BYTES,
   MAX_EVENT_SOURCE_BYTES,
   MAX_EVENT_TITLE_BYTES,
   MAX_PERSISTED_EVENT_BSON_BYTES,
@@ -16768,6 +16770,17 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
     });
 
     it('accepts implicit A->B->A sidecar revisions across requests and within one batch while deduplicating consecutive replays', async () => {
+      const { dbService } = makeR64MongoDb();
+      const repo = new GlobalEventRepository(dbService as never);
+      await repo.onModuleInit();
+      const agg = new GlobalEventAggregationService(
+        { get: jest.fn() } as unknown as ModuleRef,
+        repo as never,
+        undefined,
+        [],
+        undefined,
+        [],
+      );
       const sidecar = new SidecarIngestService(undefined, undefined, [
         {
           nodeId: 'r64-aba',
@@ -16788,12 +16801,12 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         provenance: { ingestedAt: new Date(Date.parse(baseTs) + offsetMs).toISOString() },
         ...(idempotencyKey ? { idempotencyKey } : {}),
       });
-      const emit = async (evs: unknown[]) => ({ accepted: evs.length, deduplicated: 0 });
+      const emit = async (evs: unknown[]) => agg.ingestExternalEvents(evs as never);
 
       expect((await sidecar.ingestEvents('r64-aba', { events: [mkItem('low', 1000)] }, emit)).accepted).toBe(1);
       expect((await sidecar.ingestEvents('r64-aba', { events: [mkItem('low', 1000)] }, emit)).deduplicated).toBe(1);
       expect((await sidecar.ingestEvents('r64-aba', { events: [mkItem('high', 2000)] }, emit)).accepted).toBe(1);
-      expect((await sidecar.ingestEvents('r64-aba', { events: [mkItem('low', 1000)] }, emit)).accepted).toBe(1);
+      expect((await sidecar.ingestEvents('r64-aba', { events: [mkItem('low', 3000)] }, emit)).accepted).toBe(1);
 
       const emittedTitles: string[] = [];
       const batchRes = await sidecar.ingestEvents(
@@ -16815,6 +16828,7 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
       expect(batchRes.accepted).toBe(4);
       expect(batchRes.deduplicated).toBe(1);
       expect(emittedTitles).toEqual(['State high', 'State low', 'State high', 'State high']);
+      await agg.onModuleDestroy();
     });
 
     it('deduplicates already-persisted sidecar evidence seeds before preview sizing on near-ceiling investigations', async () => {
@@ -17844,6 +17858,17 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
     });
 
     it('prevents concurrent sidecar batches finishing out of order from regressing implicit replay state', async () => {
+      const { dbService } = makeR65MongoDb();
+      const repo = new GlobalEventRepository(dbService as never);
+      await repo.onModuleInit();
+      const agg = new GlobalEventAggregationService(
+        { get: jest.fn() } as unknown as ModuleRef,
+        repo as never,
+        undefined,
+        [],
+        undefined,
+        [],
+      );
       const sidecar = new SidecarIngestService(undefined, undefined, [
         {
           nodeId: 'r65-race-col',
@@ -17873,14 +17898,16 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
       const batchAInFlight = new Promise<void>((resolve) => {
         batchAStarted = resolve;
       });
+      const emit = async (evs: unknown[]) => agg.ingestExternalEvents(evs as never);
 
       const batchA = sidecar.ingestEvents(
         'r65-race-col',
         { events: [mkPayload('evt-x', 'State A'), mkPayload('evt-y', 'Slow Y')] },
-        async () => {
+        async (evs) => {
+          const res = await agg.ingestExternalEvents(evs as never);
           batchAStarted();
           await batchAGate;
-          return { accepted: 2, deduplicated: 0 };
+          return res;
         },
       );
       await batchAInFlight;
@@ -17888,7 +17915,7 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
       const batchB = await sidecar.ingestEvents(
         'r65-race-col',
         { events: [mkPayload('evt-x', 'State B')] },
-        async () => ({ accepted: 1, deduplicated: 0 }),
+        emit,
       );
       expect(batchB.accepted).toBe(1);
 
@@ -17899,16 +17926,17 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
       const batchC = await sidecar.ingestEvents(
         'r65-race-col',
         { events: [mkPayload('evt-x', 'State A')] },
-        async () => ({ accepted: 1, deduplicated: 0 }),
+        emit,
       );
       expect(batchC).toEqual(expect.objectContaining({ accepted: 1, deduplicated: 0 }));
 
       const batchD = await sidecar.ingestEvents(
         'r65-race-col',
         { events: [mkPayload('evt-x', 'State A')] },
-        async () => ({ accepted: 1, deduplicated: 0 }),
+        emit,
       );
-      expect(batchD).toEqual(expect.objectContaining({ accepted: 0, deduplicated: 1 }));
+      expect(batchD).toEqual(expect.objectContaining({ accepted: 0, deduplicated: 1, eventIds: [] }));
+      await agg.onModuleDestroy();
     });
 
     it('appends the first seed to legacy investigations missing or null evidenceSeeds and strips __v on updates', async () => {
@@ -18391,6 +18419,17 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
     });
 
     it('bypasses stale implicit cache while another batch for the same event is in flight', async () => {
+      const { dbService } = makeR66MongoDb();
+      const repo = new GlobalEventRepository(dbService as never);
+      await repo.onModuleInit();
+      const agg = new GlobalEventAggregationService(
+        { get: jest.fn() } as unknown as ModuleRef,
+        repo as never,
+        undefined,
+        [],
+        undefined,
+        [],
+      );
       const sidecar = new SidecarIngestService(undefined, undefined, [
         {
           nodeId: 'r66-inflight',
@@ -18411,19 +18450,20 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         location: { lat: 32, lng: 53, label: 'Iran', countryCode: 'IR' },
         metadata: { ongoing: true, endDate: null },
       });
+      const emit = async (evs: unknown[]) => agg.ingestExternalEvents(evs as never);
 
-      // Cache A.
+      // Persist A.
       expect(
         (
           await sidecar.ingestEvents(
             'r66-inflight',
             { events: [mkPayload('evt-x', 'State A')] },
-            async () => ({ accepted: 1, deduplicated: 0 }),
+            emit,
           )
         ).accepted,
       ).toBe(1);
 
-      // Start B (remains in flight after persisting conceptually).
+      // Start B (remains in flight after persisting).
       let releaseB!: () => void;
       const gateB = new Promise<void>((resolve) => {
         releaseB = resolve;
@@ -18435,32 +18475,34 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
       const batchB = sidecar.ingestEvents(
         'r66-inflight',
         { events: [mkPayload('evt-x', 'State B'), mkPayload('evt-slow', 'Slow')] },
-        async () => {
+        async (evs) => {
+          const res = await agg.ingestExternalEvents(evs as never);
           startedB();
           await gateB;
-          return { accepted: 2, deduplicated: 0 };
+          return res;
         },
       );
       await inFlightB;
 
-      // Incoming reversion back to A while B is still in flight MUST NOT be deduplicated against stale cached A.
+      // Incoming reversion back to A while B is still in flight MUST NOT be deduplicated against stale state.
       const revertA = await sidecar.ingestEvents(
         'r66-inflight',
         { events: [mkPayload('evt-x', 'State A')] },
-        async () => ({ accepted: 1, deduplicated: 0 }),
+        emit,
       );
       expect(revertA).toEqual(expect.objectContaining({ accepted: 1, deduplicated: 0 }));
 
       releaseB();
       await batchB;
 
-      // Once both settle, cache retains A (revertA had a higher sequence than B), so repeating A deduplicates.
+      // Once both settle, repeating A deduplicates against durable MongoDB state.
       const repeatA = await sidecar.ingestEvents(
         'r66-inflight',
         { events: [mkPayload('evt-x', 'State A')] },
-        async () => ({ accepted: 1, deduplicated: 0 }),
+        emit,
       );
-      expect(repeatA).toEqual(expect.objectContaining({ accepted: 0, deduplicated: 1 }));
+      expect(repeatA).toEqual(expect.objectContaining({ accepted: 0, deduplicated: 1, eventIds: [] }));
+      await agg.onModuleDestroy();
     });
 
     it('bounds header strings at ingest, strips extra location keys, and uses $substrCP aggregate projection in Phase 1', async () => {
@@ -18766,6 +18808,833 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
       expect(readSpy).toHaveBeenLastCalledWith({ limit: 1 });
       await ctrl.events(undefined, undefined, '5000');
       expect(readSpy).toHaveBeenLastCalledWith({ limit: 1000 });
+    });
+  });
+
+  describe('Round 67 targeted regressions', () => {
+    const makeR67MongoDb = (opts?: {
+      withAggregate?: boolean;
+      withFoldJournal?: boolean;
+      withClosureUpdateMany?: boolean;
+      ignoreSkip?: boolean;
+    }) => {
+      const docs: Array<Record<string, unknown>> = [];
+      const closures: Array<Record<string, unknown>> = [];
+      const outboxRows: Array<Record<string, unknown>> = [];
+      const foldRows: Array<Record<string, unknown>> = [];
+      const foldCursors: Array<Record<string, unknown>> = [];
+      let nextId = 1;
+
+      const readDotPath = (obj: Record<string, unknown>, path: string): unknown => {
+        const parts = path.split('.');
+        let cur: unknown = obj;
+        for (const p of parts) {
+          if (cur && typeof cur === 'object' && p in (cur as Record<string, unknown>)) {
+            cur = (cur as Record<string, unknown>)[p];
+          } else {
+            return undefined;
+          }
+        }
+        return cur;
+      };
+
+      const setDotPath = (target: Record<string, unknown>, path: string, value: unknown): void => {
+        const parts = path.split('.');
+        let cur: Record<string, unknown> = target;
+        for (let i = 0; i < parts.length - 1; i += 1) {
+          const p = parts[i]!;
+          if (!cur[p] || typeof cur[p] !== 'object' || Array.isArray(cur[p])) {
+            cur[p] = {};
+          }
+          cur = cur[p] as Record<string, unknown>;
+        }
+        cur[parts[parts.length - 1]!] = value;
+      };
+
+      const applyProjection = (
+        row: Record<string, unknown>,
+        projection: Record<string, 1>,
+      ): Record<string, unknown> => {
+        const out: Record<string, unknown> = {};
+        for (const [path, include] of Object.entries(projection)) {
+          if (include !== 1) continue;
+          const val = path.includes('.') ? readDotPath(row, path) : row[path];
+          if (val !== undefined) {
+            if (path.includes('.')) setDotPath(out, path, val);
+            else out[path] = val;
+          }
+        }
+        return out;
+      };
+
+      const matchFilter = (row: Record<string, unknown>, filter: Record<string, unknown>): boolean => {
+        for (const [k, cond] of Object.entries(filter)) {
+          if (k === '$or' && Array.isArray(cond)) {
+            if (!cond.some((sub) => matchFilter(row, sub as Record<string, unknown>))) return false;
+            continue;
+          }
+          if (k === '$expr') continue;
+          const val = k.includes('.') ? readDotPath(row, k) : row[k];
+          if (cond && typeof cond === 'object' && !(cond instanceof Date)) {
+            const c = cond as Record<string, unknown>;
+            if ('$in' in c && Array.isArray(c['$in'])) {
+              if (!c['$in'].some((item) => (item === null ? val === null || val === undefined : val === item))) {
+                return false;
+              }
+            }
+            if ('$nin' in c && Array.isArray(c['$nin'])) {
+              if (c['$nin'].some((item) => (item === null ? val === null || val === undefined : val === item))) {
+                return false;
+              }
+            }
+            if ('$ne' in c && val === c['$ne']) return false;
+            if ('$gt' in c) {
+              const a = val instanceof Date ? val.getTime() : val;
+              const b = c['$gt'] instanceof Date ? (c['$gt'] as Date).getTime() : c['$gt'];
+              if (!(typeof a === 'number' && typeof b === 'number' && a > b)) return false;
+            }
+            if ('$gte' in c) {
+              const a = val instanceof Date ? val.getTime() : val;
+              const b = c['$gte'] instanceof Date ? (c['$gte'] as Date).getTime() : c['$gte'];
+              if (!(typeof a === 'number' && typeof b === 'number' && a >= b)) return false;
+            }
+            if ('$lt' in c) {
+              const a = val instanceof Date ? val.getTime() : val;
+              const b = c['$lt'] instanceof Date ? (c['$lt'] as Date).getTime() : c['$lt'];
+              if (!(typeof a === 'number' && typeof b === 'number' && a < b)) return false;
+            }
+            if ('$lte' in c) {
+              const a = val instanceof Date ? val.getTime() : val;
+              const b = c['$lte'] instanceof Date ? (c['$lte'] as Date).getTime() : c['$lte'];
+              if (!(typeof a === 'number' && typeof b === 'number' && a <= b)) return false;
+            }
+            continue;
+          }
+          if (cond === null) {
+            if (val !== null && val !== undefined) return false;
+          } else if (cond instanceof Date) {
+            if (!(val instanceof Date) || val.getTime() !== cond.getTime()) return false;
+          } else if (val !== cond) {
+            return false;
+          }
+        }
+        return true;
+      };
+
+      const sortRows = (rows: Array<Record<string, unknown>>, sort?: Record<string, 1 | -1>) => {
+        if (!sort) return rows;
+        const entries = Object.entries(sort);
+        return [...rows].sort((a, b) => {
+          for (const [f, dir] of entries) {
+            const av = a[f] instanceof Date ? (a[f] as Date).getTime() : a[f];
+            const bv = b[f] instanceof Date ? (b[f] as Date).getTime() : b[f];
+            if (av !== bv) {
+              if (av == null) return -1 * dir;
+              if (bv == null) return 1 * dir;
+              return (av < bv ? -1 : 1) * dir;
+            }
+          }
+          return 0;
+        });
+      };
+
+      const makeCol = (rows: Array<Record<string, unknown>>, uniqueField?: string, omitUpdateMany = false) => ({
+        findOne: jest.fn(async (filter: Record<string, unknown>) => {
+          const hit = rows.find((r) => matchFilter(r, filter));
+          return hit ? { ...hit } : null;
+        }),
+        create: jest.fn(async (doc: Record<string, unknown>) => {
+          if (uniqueField && rows.some((r) => r[uniqueField] === doc[uniqueField])) {
+            throw Object.assign(new Error(`E11000 duplicate key on ${uniqueField}`), { code: 11000 });
+          }
+          const created = { _id: `r67-${nextId++}`, createdAt: new Date(), ...doc };
+          rows.push(created);
+          return { ...created };
+        }),
+        ...(omitUpdateMany
+          ? {
+              updateById: jest.fn(async (id: string, update: Record<string, unknown>) => {
+                const hit = rows.find((r) => r['_id'] === id);
+                if (!hit) return null;
+                Object.assign(hit, update);
+                return { ...hit };
+              }),
+            }
+          : {
+              updateMany: jest.fn(async (filter: Record<string, unknown>, update: Record<string, unknown>) => {
+                let modified = 0;
+                for (const row of rows) {
+                  if (!matchFilter(row, filter)) continue;
+                  let changed = false;
+                  for (const [k, v] of Object.entries(update)) {
+                    if (row[k] !== v) changed = true;
+                    row[k] = v;
+                  }
+                  if (changed) modified += 1;
+                }
+                return modified;
+              }),
+            }),
+        deleteMany: jest.fn(async (filter: Record<string, unknown>) => {
+          let deleted = 0;
+          for (let i = rows.length - 1; i >= 0; i -= 1) {
+            if (matchFilter(rows[i]!, filter)) {
+              rows.splice(i, 1);
+              deleted += 1;
+            }
+          }
+          return deleted;
+        }),
+        find: jest.fn(
+          async (
+            filter: Record<string, unknown> = {},
+            findOpts?: {
+              sort?: Record<string, 1 | -1>;
+              limit?: number;
+              skip?: number;
+              projection?: Record<string, 1>;
+            },
+          ) => {
+            let res = sortRows(
+              rows.filter((r) => matchFilter(r, filter)),
+              findOpts?.sort,
+            );
+            if (!opts?.ignoreSkip && typeof findOpts?.skip === 'number' && findOpts.skip > 0) {
+              res = res.slice(findOpts.skip);
+            }
+            if (typeof findOpts?.limit === 'number' && findOpts.limit > 0) {
+              res = res.slice(0, findOpts.limit);
+            }
+            return res.map((r) =>
+              findOpts?.projection ? applyProjection(r, findOpts.projection) : { ...r },
+            );
+          },
+        ),
+        ...(opts?.withAggregate
+          ? {
+              aggregate: jest.fn(async (pipeline: Array<Record<string, unknown>>) => {
+                const match = (pipeline[0]?.['$match'] as Record<string, unknown>) ?? {};
+                const isPhase2 = pipeline.some((s) => '$expr' in ((s['$match'] as Record<string, unknown>) ?? {}));
+                let res = rows.filter((r) => matchFilter(r, match));
+                if (isPhase2) {
+                  const exprStage = pipeline.find((s) => '$expr' in ((s['$match'] as Record<string, unknown>) ?? {}));
+                  const lteArgs = ((exprStage?.['$match'] as { $expr?: { $lte?: unknown[] } })?.$expr?.$lte) ?? [];
+                  const cap = typeof lteArgs[1] === 'number' ? lteArgs[1] : Number.POSITIVE_INFINITY;
+                  res = res.filter((r) => {
+                    const sz =
+                      typeof r['payloadBytes'] === 'number'
+                        ? (r['payloadBytes'] as number)
+                        : Buffer.byteLength(JSON.stringify(r), 'utf8');
+                    return sz <= cap;
+                  });
+                  const limStage = pipeline.find((s) => '$limit' in s);
+                  const lim = limStage?.['$limit'] as number | undefined;
+                  if (typeof lim === 'number' && lim > 0) res = res.slice(0, lim);
+                  return res.map((r) => ({ ...r }));
+                }
+                const sort = pipeline[1]?.['$sort'] as Record<string, 1 | -1> | undefined;
+                const limit = pipeline[2]?.['$limit'] as number | undefined;
+                res = sortRows(res, sort);
+                if (typeof limit === 'number' && limit > 0) res = res.slice(0, limit);
+                return res.map((r) => {
+                  const rawId = typeof r['eventId'] === 'string' ? r['eventId'] : '';
+                  const truncated = rawId.length > MAX_EVENT_ID_BYTES;
+                  const eventId = truncated
+                    ? `${rawId.slice(0, Math.max(1, MAX_EVENT_ID_BYTES - 40))}#${String(r['_id'] ?? '')}`
+                    : rawId;
+                  const hasStoredPayloadBytes = typeof r['payloadBytes'] === 'number';
+                  const payloadBytes = hasStoredPayloadBytes
+                    ? r['payloadBytes']
+                    : Buffer.byteLength(JSON.stringify(r), 'utf8');
+                  return {
+                    ...r,
+                    eventId,
+                    eventIdTruncated: truncated,
+                    hasStoredPayloadBytes,
+                    payloadBytes,
+                  };
+                });
+              }),
+            }
+          : {}),
+        ensureIndexes: jest.fn(async () => undefined),
+      });
+
+      const eventCol = makeCol(docs, 'eventId');
+      const closureCol = makeCol(closures, 'eventId', opts?.withClosureUpdateMany === false);
+      const outboxCol = makeCol(outboxRows, 'outboxKey');
+      const foldCol = makeCol(foldRows, 'eventId');
+      const foldCursorCol = makeCol(foldCursors, 'key');
+      const noopCol = makeCol([]);
+
+      const dbService = {
+        registerModel: jest.fn(),
+        getRepository: jest.fn((name: string) => {
+          if (name === 'GlobalEvent') return eventCol;
+          if (name === 'GlobalEventClosure') return closureCol;
+          if (name === 'GlobalEventFoldOutbox') return outboxCol;
+          if (name === 'FoldJournal') {
+            if (opts?.withFoldJournal === false) {
+              throw new Error('FoldJournal unavailable');
+            }
+            return foldCol;
+          }
+          if (name === 'FoldJournalCursor') return foldCursorCol;
+          return noopCol;
+        }),
+      };
+
+      return {
+        docs,
+        closures,
+        outboxRows,
+        foldRows,
+        foldCursors,
+        eventCol,
+        closureCol,
+        outboxCol,
+        foldCol,
+        foldCursorCol,
+        dbService,
+      };
+    };
+
+    const mkR67Event = (id: string, ingestedMs: number, overrides: Record<string, unknown> = {}) => ({
+      id,
+      source: 'Cloudflare Radar',
+      category: 'network' as const,
+      severity: 'high' as const,
+      title: `Event ${id}`,
+      description: `Desc ${id}`,
+      timestamp: new Date(ingestedMs - 60_000).toISOString(),
+      location: { lat: 32, lng: 53, label: 'Iran', countryCode: 'IR', region: 'me' },
+      magnitude: 0.8,
+      metadata: { ongoing: true, endDate: null },
+      expiresAt: new Date(ingestedMs + 7 * 24 * 60 * 60 * 1000).toISOString(),
+      provenance: {
+        sourceTier: 'tier-1' as const,
+        observationType: 'sensor' as const,
+        observedAt: new Date(ingestedMs - 60_000).toISOString(),
+        ingestedAt: new Date(ingestedMs).toISOString(),
+        degradedMode: false,
+      },
+      ...overrides,
+    });
+
+    it('normalizes ACLED and GDELT long country names to ISO-2 and truncates optional long countryCode/region in toDocument', async () => {
+      const { docs, dbService } = makeR67MongoDb();
+      const repo = new GlobalEventRepository(dbService as never);
+      await repo.onModuleInit();
+      const agg = new GlobalEventAggregationService(
+        { get: jest.fn() } as unknown as ModuleRef,
+        repo as never,
+        undefined,
+        [],
+        undefined,
+        [],
+      );
+      const nowIso = new Date().toISOString();
+      const normalizeAcled = (
+        agg as unknown as { normalizeAcled: (s: Record<string, unknown>) => Record<string, unknown> }
+      ).normalizeAcled.bind(agg);
+      const normalizeGdelt = (
+        agg as unknown as { normalizeGdelt: (s: Record<string, unknown>) => Record<string, unknown> }
+      ).normalizeGdelt.bind(agg);
+
+      for (const [country, expectedIso2] of [
+        ['Democratic Republic of Congo', 'CD'],
+        ['United Arab Emirates', 'AE'],
+        ['Bosnia and Herzegovina', undefined],
+      ] as const) {
+        const acledCoords = normalizeAcled({
+          id: `acled-coords-${country}`,
+          title: `Clash in ${country}`,
+          description: 'Conflict report',
+          timestamp: nowIso,
+          magnitude: 0.6,
+          metadata: {
+            country,
+            location: 'Capital',
+            coordinates: { latitude: 1.5, longitude: 15.5 },
+            fatalities: 2,
+          },
+        });
+        expect((acledCoords['location'] as Record<string, unknown>)['countryCode']).toBe(expectedIso2);
+        expect((await repo.upsertEvent(acledCoords as never)).accepted).toBe(true);
+
+        const gdeltEv = normalizeGdelt({
+          id: `gdelt-${country}`,
+          title: `News from ${country}`,
+          description: 'Report',
+          timestamp: nowIso,
+          magnitude: 0.4,
+          metadata: { country, tone: -7 },
+        });
+        expect((gdeltEv['location'] as Record<string, unknown>)['countryCode']).toBe(expectedIso2);
+        expect((await repo.upsertEvent(gdeltEv as never)).accepted).toBe(true);
+      }
+
+      const longRegion = '区'.repeat(300);
+      const longCountry = '国'.repeat(40);
+      const truncRes = await repo.upsertEvent(
+        mkR67Event('e-trunc-opt', Date.now(), {
+          location: { lat: 35, lng: 139, label: 'Tokyo', countryCode: longCountry, region: longRegion },
+        }),
+      );
+      expect(truncRes.accepted).toBe(true);
+      const storedLoc = docs.find((d) => d['eventId'] === 'e-trunc-opt')?.['location'] as Record<string, string>;
+      expect(Buffer.byteLength(storedLoc['countryCode']!, 'utf8')).toBeLessThanOrEqual(
+        MAX_EVENT_LOCATION_COUNTRY_BYTES,
+      );
+      expect(Buffer.byteLength(storedLoc['region']!, 'utf8')).toBeLessThanOrEqual(
+        MAX_EVENT_LOCATION_REGION_BYTES,
+      );
+      await agg.onModuleDestroy();
+    });
+
+    it('aligns sidecar UTF-8 byte checks with repository limits and rejects oversized namespaced ids', async () => {
+      const { dbService } = makeR67MongoDb();
+      const repo = new GlobalEventRepository(dbService as never);
+      await repo.onModuleInit();
+      const agg = new GlobalEventAggregationService(
+        { get: jest.fn() } as unknown as ModuleRef,
+        repo as never,
+        undefined,
+        [],
+        undefined,
+        [],
+      );
+      const sidecar = new SidecarIngestService(undefined, undefined, [
+        {
+          nodeId: 'utf8-node',
+          name: 'UTF8 Node',
+          token: 'utf8-node-secret-token',
+          collectorType: 'mesh-gateway',
+          defaultPrivacyScope: 'local-only',
+        },
+      ]);
+      const nowIso = new Date(Date.now() - 60_000).toISOString();
+      const cjkLabel = '東'.repeat(200);
+      const cjkSource = '源'.repeat(200);
+      const res = await sidecar.ingestEvents(
+        'utf8-node',
+        {
+          events: [
+            {
+              id: 'cjk-ok',
+              source: cjkSource,
+              category: 'network',
+              severity: 'medium',
+              title: '標'.repeat(150),
+              timestamp: nowIso,
+              location: { lat: 35.6, lng: 139.7, label: cjkLabel },
+            },
+          ],
+        },
+        async (evs) => agg.ingestExternalEvents(evs as never),
+      );
+      expect(res.accepted).toBe(1);
+
+      const longNodeId = 'n'.repeat(860);
+      const sidecarLong = new SidecarIngestService(undefined, undefined, [
+        {
+          nodeId: longNodeId,
+          name: 'Long Node',
+          token: 'long-node-secret-token',
+          collectorType: 'mesh-gateway',
+          defaultPrivacyScope: 'local-only',
+        },
+      ]);
+      const emitSpy = jest.fn(async () => ({ accepted: 1, deduplicated: 0 }));
+      await expect(
+        sidecarLong.ingestEvents(
+          longNodeId,
+          {
+            events: [
+              {
+                id: 'i'.repeat(180),
+                category: 'network',
+                severity: 'low',
+                title: 'Too long namespaced id',
+                timestamp: nowIso,
+                location: { lat: 0, lng: 0, label: 'Origin' },
+              },
+            ],
+          },
+          emitSpy,
+        ),
+      ).rejects.toBeInstanceOf(BadRequestException);
+      expect(emitSpy).not.toHaveBeenCalled();
+      await agg.onModuleDestroy();
+    });
+
+    it('aborts outbox compaction when FoldJournal is unavailable or closureRepo lacks updateMany', async () => {
+      for (const scenario of ['no-fold', 'no-updatemany'] as const) {
+        const { closures, outboxRows, dbService } = makeR67MongoDb(
+          scenario === 'no-fold'
+            ? { withFoldJournal: false }
+            : { withClosureUpdateMany: false },
+        );
+        const repo = new GlobalEventRepository(dbService as never);
+        await repo.onModuleInit();
+
+        const baseMs = Date.now() - 60_000;
+        for (let i = 1; i <= 1001; i += 1) {
+          await repo.upsertEvent(
+            mkR67Event(`cf-r67-${scenario}`, baseMs + i * 10, { title: `t-${i}` }),
+          );
+        }
+        const ledger = closures.find((c) => c['eventId'] === `cf-r67-${scenario}`)!;
+        expect(ledger['outboxCompactedThroughSeq']).toBe(0);
+        expect(outboxRows.some((r) => r['seq'] === 1)).toBe(true);
+      }
+    });
+
+    it('propagates multi-replica sidecar A->B->A reversions even in the same millisecond', async () => {
+      const { docs, dbService } = makeR67MongoDb();
+      const repoA = new GlobalEventRepository(dbService as never);
+      const repoB = new GlobalEventRepository(dbService as never);
+      await repoA.onModuleInit();
+      await repoB.onModuleInit();
+      const aggA = new GlobalEventAggregationService({ get: jest.fn() } as unknown as ModuleRef, repoA as never, undefined, [], undefined, []);
+      const aggB = new GlobalEventAggregationService({ get: jest.fn() } as unknown as ModuleRef, repoB as never, undefined, [], undefined, []);
+      const cfg = [
+        {
+          nodeId: 'r67-rep',
+          name: 'Replica Node',
+          token: 'r67-rep-secret-token',
+          collectorType: 'mesh-gateway',
+          defaultPrivacyScope: 'local-only' as const,
+        },
+      ];
+      const sc1 = new SidecarIngestService(undefined, undefined, cfg);
+      const sc2 = new SidecarIngestService(undefined, undefined, cfg);
+
+      const emittedOn1: string[] = [];
+      const sub1 = aggA.events$.subscribe((ev) => emittedOn1.push(ev.title));
+      const fixedNow = Date.now();
+      const nowSpy = jest.spyOn(Date, 'now').mockReturnValue(fixedNow);
+      try {
+        const mkP = (title: string) => ({
+          events: [
+            {
+              id: 'evt-rep',
+              category: 'network' as const,
+              severity: 'high' as const,
+              title,
+              timestamp: new Date(fixedNow - 60_000).toISOString(),
+              location: { lat: 32, lng: 53, label: 'Iran', countryCode: 'IR' },
+              metadata: { ongoing: true, endDate: null },
+            },
+          ],
+        });
+        expect((await sc1.ingestEvents('r67-rep', mkP('State A'), (evs) => aggA.ingestExternalEvents(evs))).accepted).toBe(1);
+        expect((await sc2.ingestEvents('r67-rep', mkP('State B'), (evs) => aggB.ingestExternalEvents(evs))).accepted).toBe(1);
+        const revert = await sc1.ingestEvents('r67-rep', mkP('State A'), (evs) => aggA.ingestExternalEvents(evs));
+        expect(revert.accepted).toBe(1);
+        expect(revert.deduplicated).toBe(0);
+        expect(docs.find((d) => d['eventId'] === 'sidecar:r67-rep:evt-rep')?.['title']).toBe('State A');
+        expect(docs.find((d) => d['eventId'] === 'sidecar:r67-rep:evt-rep')?.['revisionSeq']).toBe(3);
+        expect(emittedOn1).toEqual(['State A', 'State A']);
+        const repeat = await sc1.ingestEvents('r67-rep', mkP('State A'), (evs) => aggA.ingestExternalEvents(evs));
+        expect(repeat).toEqual({ accepted: 0, deduplicated: 1, eventIds: [] });
+      } finally {
+        nowSpy.mockRestore();
+        sub1.unsubscribe();
+        await aggA.onModuleDestroy();
+        await aggB.onModuleDestroy();
+      }
+    });
+
+    it('includes batch collectorGeo in content hash and reconciles mixed and permanent partial failures', async () => {
+      const sidecar = new SidecarIngestService(undefined, undefined, [
+        {
+          nodeId: 'r67-partial',
+          name: 'Partial Node',
+          token: 'r67-partial-secret-token',
+          collectorType: 'mesh-gateway',
+          defaultPrivacyScope: 'local-only',
+        },
+      ]);
+      const ts = new Date(Date.now() - 60_000).toISOString();
+      const mkEv = (id: string, extra: Record<string, unknown> = {}) => ({
+        id,
+        category: 'network' as const,
+        severity: 'high' as const,
+        title: `Event ${id}`,
+        timestamp: ts,
+        location: { lat: 32, lng: 53, label: 'Iran', countryCode: 'IR' },
+        ...extra,
+      });
+
+      // Batch-level collectorGeo differs from item override -> must NOT be deduplicated.
+      const emittedGeos: Array<unknown> = [];
+      const geoRes = await sidecar.ingestEvents(
+        'r67-partial',
+        {
+          collectorGeo: { lat: 10, lng: 20, label: 'Batch Geo' },
+          events: [
+            mkEv('geo-same'),
+            mkEv('geo-same', { collectorGeo: { lat: 30, lng: 40, label: 'Item Geo' } }),
+          ],
+        },
+        async (evs) => {
+          for (const e of evs) emittedGeos.push(e.metadata['collectorGeo']);
+          return { accepted: evs.length, deduplicated: 0 };
+        },
+      );
+      expect(geoRes.accepted).toBe(2);
+      expect(emittedGeos).toHaveLength(2);
+
+      // Mixed partial failure [ok, transient, permanent] -> 503 with both id lists, ok sibling replay key recorded.
+      let caughtMixed: unknown;
+      try {
+        await sidecar.ingestEvents(
+          'r67-partial',
+          {
+            batchId: 'mixed-batch',
+            events: [
+              mkEv('ok-1', { idempotencyKey: 'key-ok-1' }),
+              mkEv('tmp-1', { idempotencyKey: 'key-tmp-1' }),
+              mkEv('perm-1', { idempotencyKey: 'key-perm-1' }),
+            ],
+          },
+          async () => ({
+            accepted: 1,
+            deduplicated: 0,
+            failedEventIds: ['sidecar:r67-partial:tmp-1', 'sidecar:r67-partial:perm-1'],
+            permanentFailedEventIds: ['sidecar:r67-partial:perm-1'],
+          }),
+        );
+      } catch (err) {
+        caughtMixed = err;
+      }
+      expect(caughtMixed).toBeInstanceOf(ServiceUnavailableException);
+      expect((caughtMixed as ServiceUnavailableException).getResponse()).toEqual(
+        expect.objectContaining({
+          failedEventIds: ['sidecar:r67-partial:tmp-1'],
+          permanentFailedEventIds: ['sidecar:r67-partial:perm-1'],
+        }),
+      );
+
+      // Replaying ok-1 with same idempotencyKey deduplicates because sibling key was recorded; tmp-1 retries.
+      const replayAfterMixed = await sidecar.ingestEvents(
+        'r67-partial',
+        {
+          batchId: 'mixed-batch',
+          events: [
+            mkEv('ok-1', { idempotencyKey: 'key-ok-1' }),
+            mkEv('tmp-1', { idempotencyKey: 'key-tmp-1' }),
+          ],
+        },
+        async (evs) => ({ accepted: evs.length, deduplicated: 0 }),
+      );
+      expect(replayAfterMixed).toEqual({
+        accepted: 1,
+        deduplicated: 1,
+        eventIds: ['sidecar:r67-partial:tmp-1'],
+      });
+
+      // Permanent-only partial failure -> 400 with permanentFailedEventIds, ok sibling key recorded.
+      let caughtPerm: unknown;
+      try {
+        await sidecar.ingestEvents(
+          'r67-partial',
+          {
+            batchId: 'perm-batch',
+            events: [
+              mkEv('ok-2', { idempotencyKey: 'key-ok-2' }),
+              mkEv('perm-2', { idempotencyKey: 'key-perm-2' }),
+            ],
+          },
+          async () => ({
+            accepted: 1,
+            deduplicated: 0,
+            failedEventIds: ['sidecar:r67-partial:perm-2'],
+            permanentFailedEventIds: ['sidecar:r67-partial:perm-2'],
+          }),
+        );
+      } catch (err) {
+        caughtPerm = err;
+      }
+      expect(caughtPerm).toBeInstanceOf(BadRequestException);
+      expect((caughtPerm as BadRequestException).getResponse()).toEqual(
+        expect.objectContaining({
+          permanentFailedEventIds: ['sidecar:r67-partial:perm-2'],
+        }),
+      );
+      const replayOk2 = await sidecar.ingestEvents(
+        'r67-partial',
+        {
+          events: [mkEv('ok-2', { idempotencyKey: 'key-ok-2' })],
+        },
+        async (evs) => ({ accepted: evs.length, deduplicated: 0 }),
+      );
+      expect(replayOk2).toEqual({ accepted: 0, deduplicated: 1, eventIds: [] });
+    });
+
+    it('enforces finite maxHydratedBytes, stops after oversized unknown-size legacy doc, fences Phase 2 growth, handles truncated eventIds, bounds find-only headers, and restores displaced drifted candidates', async () => {
+      // 1. Explicit non-finite / non-positive maxHydratedBytes -> []
+      {
+        const { dbService } = makeR67MongoDb();
+        const repo = new GlobalEventRepository(dbService as never);
+        await repo.onModuleInit();
+        await repo.upsertEvent(mkR67Event('cf-r67-fin', Date.now()));
+        for (const bad of [Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY, 0, -10]) {
+          expect(await repo.getRecentEvents({ maxHydratedBytes: bad })).toEqual([]);
+        }
+      }
+
+      // 2. Unknown-size oversized legacy docs stop after materializing 1 doc (fetchedBytes >= maxHydratedBytes).
+      {
+        const { docs, eventCol, dbService } = makeR67MongoDb();
+        const repo = new GlobalEventRepository(dbService as never);
+        await repo.onModuleInit();
+        const now = Date.now();
+        for (let i = 0; i < 4; i += 1) {
+          docs.push({
+            _id: `ov-${i}`,
+            eventId: `ov-${i}`,
+            source: 'USGS',
+            category: 'environmental',
+            severity: 'low',
+            title: `Oversize ${i}`,
+            description: 'x'.repeat(20_000),
+            timestamp: new Date(now - i * 1000),
+            location: { lat: i * 10, lng: i * 10, label: `Site ${i}` },
+            magnitude: 2,
+            metadata: {},
+            candidateMeta: { hasExactCoordinates: false },
+            expiresAt: new Date(now + 3600_000),
+          });
+        }
+        eventCol.find.mockClear();
+        expect(await repo.getRecentEvents({ limit: 4, maxHydratedBytes: 4096 })).toEqual([]);
+        const p2Calls = eventCol.find.mock.calls.filter((c) => Boolean((c[0] as { eventId?: { $in?: unknown } })?.eventId?.$in));
+        expect(p2Calls).toHaveLength(1);
+      }
+
+      // 3. Size-fenced Phase 2 excludes a 10 MiB grown doc while recovering a modestly grown sibling.
+      {
+        const { docs, eventCol, dbService } = makeR67MongoDb();
+        const repo = new GlobalEventRepository(dbService as never);
+        await repo.onModuleInit();
+        const now = Date.now();
+        await repo.upsertEvent(mkR67Event('grow-big', now, { metadata: { ongoing: true, endDate: null, blob: 'a'.repeat(50_000) } }));
+        await repo.upsertEvent(mkR67Event('grow-modest', now - 1000, { metadata: { ongoing: true, endDate: null, blob: 'b'.repeat(50_000) } }));
+        const origFind = eventCol.find.getMockImplementation()!;
+        let mutated = false;
+        eventCol.find.mockImplementation(async (filter: Record<string, unknown> = {}, opts?: Record<string, unknown>) => {
+          if (!mutated && (filter['eventId'] as { $in?: string[] } | undefined)?.$in) {
+            mutated = true;
+            const big = docs.find((d) => d['eventId'] === 'grow-big')!;
+            big['metadata'] = { ongoing: true, endDate: null, blob: 'X'.repeat(10 * 1024 * 1024) };
+            big['payloadBytes'] = 10 * 1024 * 1024;
+            const modest = docs.find((d) => d['eventId'] === 'grow-modest')!;
+            modest['metadata'] = { ongoing: true, endDate: null, blob: 'M'.repeat(160_000) };
+            modest['payloadBytes'] = 165_000;
+          }
+          return origFind(filter, opts as never);
+        });
+        const res = await repo.getRecentEvents({ limit: 2, maxHydratedBytes: 250_000 });
+        expect(res.map((e) => e.id)).toEqual(['grow-modest']);
+      }
+
+      // 4. Aggregate projection exposes $bsonSize fallback and truncated legacy eventIds hydrate via _id.
+      {
+        const { docs, eventCol, dbService } = makeR67MongoDb({ withAggregate: true });
+        const repo = new GlobalEventRepository(dbService as never);
+        await repo.onModuleInit();
+        const longId = `legacy-${'z'.repeat(MAX_EVENT_ID_BYTES + 200)}`;
+        const now = Date.now();
+        docs.push({
+          _id: 'trunc-oid-1',
+          eventId: longId,
+          source: 'USGS',
+          category: 'environmental',
+          severity: 'medium',
+          title: 'Truncated ID event',
+          description: 'Full description',
+          timestamp: new Date(now),
+          location: { lat: 10, lng: 20, label: 'Site' },
+          magnitude: 4,
+          metadata: {},
+          candidateMeta: { hasExactCoordinates: false },
+          expiresAt: new Date(now + 3600_000),
+        });
+        const res = await repo.getRecentEvents({ limit: 5 });
+        expect(res.map((e) => e.id)).toEqual([longId]);
+        const aggMock = (eventCol as unknown as { aggregate: jest.Mock }).aggregate;
+        const p1Project = (aggMock.mock.calls[0]?.[0] as Array<Record<string, unknown>>)?.[3]?.['$project'] as Record<string, unknown>;
+        expect(JSON.stringify(p1Project['payloadBytes'])).toContain('$bsonSize');
+        expect(JSON.stringify(p1Project['eventIdTruncated'])).toContain('$strLenCP');
+        expect(JSON.stringify(p1Project['eventId'])).toContain('#');
+      }
+
+      // 5. Find-only fallback truncates oversized legacy headers and enforces ignoreSkip safety.
+      {
+        const { docs, dbService } = makeR67MongoDb({ ignoreSkip: true });
+        const repo = new GlobalEventRepository(dbService as never);
+        await repo.onModuleInit();
+        const now = Date.now();
+        docs.push({
+          _id: 'leg-hdr-1',
+          eventId: 'leg-hdr-1',
+          source: 'S'.repeat(MAX_EVENT_SOURCE_BYTES + 500),
+          category: 'environmental',
+          severity: 'low',
+          title: 'T'.repeat(MAX_EVENT_TITLE_BYTES + 500),
+          description: 'D'.repeat(2000),
+          timestamp: new Date(now),
+          location: {
+            lat: 1,
+            lng: 2,
+            label: 'L'.repeat(MAX_EVENT_LOCATION_LABEL_BYTES + 500),
+            rogue: 'X'.repeat(5000),
+          },
+          magnitude: 1,
+          metadata: {},
+          candidateMeta: { hasExactCoordinates: false },
+          expiresAt: new Date(now + 3600_000),
+        });
+        const proj = await repo.getRecentEvents({ limit: 10, projectedOnly: true });
+        expect(proj).toHaveLength(1);
+        expect(Buffer.byteLength(proj[0]!.title, 'utf8')).toBeLessThanOrEqual(MAX_EVENT_TITLE_BYTES);
+        expect(Buffer.byteLength(proj[0]!.source, 'utf8')).toBeLessThanOrEqual(MAX_EVENT_SOURCE_BYTES);
+        expect(Buffer.byteLength(proj[0]!.location.label, 'utf8')).toBeLessThanOrEqual(
+          MAX_EVENT_LOCATION_LABEL_BYTES,
+        );
+        expect((proj[0]!.location as unknown as Record<string, unknown>)['rogue']).toBeUndefined();
+      }
+
+      // 6. Drift in projected metadata (asn / sourceEventId) restores a previously displaced candidate.
+      {
+        const { docs, eventCol, dbService } = makeR67MongoDb();
+        const repo = new GlobalEventRepository(dbService as never);
+        await repo.onModuleInit();
+        const now = Date.now();
+        await repo.upsertEvent(
+          mkR67Event('cand-a', now, { metadata: { ongoing: true, endDate: null, asn: '64512' } }),
+        );
+        await repo.upsertEvent(
+          mkR67Event('cand-b', now - 1000, { metadata: { ongoing: true, endDate: null, asn: '64513' } }),
+        );
+        const origFind = eventCol.find.getMockImplementation()!;
+        let mutated = false;
+        eventCol.find.mockImplementation(async (filter: Record<string, unknown> = {}, opts?: Record<string, unknown>) => {
+          if (!mutated && (filter['eventId'] as { $in?: string[] } | undefined)?.$in) {
+            mutated = true;
+            const docA = docs.find((d) => d['eventId'] === 'cand-a')!;
+            docA['metadata'] = { ongoing: true, endDate: null, asn: '99999' };
+          }
+          return origFind(filter, opts as never);
+        });
+        const res = await repo.getRecentEvents({
+          limit: 5,
+          selectCandidates: (cands) => cands.filter((c) => c.metadata['asn'] !== '99999').slice(0, 1),
+        });
+        expect(res.map((e) => e.id)).toEqual(['cand-b']);
+      }
     });
   });
 });
