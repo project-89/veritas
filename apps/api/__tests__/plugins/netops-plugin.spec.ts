@@ -17083,14 +17083,16 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
       const reqNew = await ctrl.getRecent('50', 'network', undefined, undefined, undefined, '1');
       expect(reqNew[0]?.id).toBe('cf-r64-cache-new');
 
-      // Now reqOld resolves and must NOT overwrite reqNew's cached entry.
+      // Now reqOld resolves and must NOT overwrite reqNew's cached entry (even with 510 in-flight keys).
       resolveOld([oldEv]);
       await reqOld;
-      for (const r of fillerResolvers) r([]);
-      await Promise.all(pendingFillers);
 
       const cachedAfter = await ctrl.getRecent('50', 'network');
       expect(cachedAfter[0]?.id).toBe('cf-r64-cache-new');
+
+      // Drain the 510 filler requests cleanly (hard LRU cap may evict reqNew afterwards).
+      for (const r of fillerResolvers) r([]);
+      await Promise.all(pendingFillers);
 
       ctrl.onModuleDestroy();
       await agg.onModuleDestroy();
@@ -25128,6 +25130,10 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         const origRows = repo.getPendingFoldOutboxRows.bind(repo);
         const origIndex = repo.getPendingFoldOutboxIndex.bind(repo);
         const origGetIndex = repo.getPendingFoldOutboxIndex;
+        const origAppendBatch = foldRepo.appendBatchChecked.bind(foldRepo);
+        // Disable fresh rev-1 batching so ingest exercises drainPendingFoldRevisionsDetailed's
+        // outbox read fault-handling paths directly.
+        (foldRepo as unknown as { appendBatchChecked?: unknown }).appendBatchChecked = undefined;
         let injected = false;
         if (faultMethod === 'getPendingFoldOutboxIndex') {
           jest.spyOn(repo, 'getPendingFoldOutboxIndex').mockImplementation(async (id, after, opts) => {
@@ -25193,6 +25199,7 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         if (faultMethod === 'getPendingFoldOutboxRows') {
           repo.getPendingFoldOutboxIndex = origGetIndex;
         }
+        foldRepo.appendBatchChecked = origAppendBatch;
         await agg.drainPendingFoldOutbox();
         const publishedTitles = (await foldRepo.read({ limit: 10 }))
           .filter((r) => r.eventId.includes(faultMethod))
@@ -25617,6 +25624,18 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         { _id: new mongoose.Types.ObjectId(), eventId: 'abandoned-legacy-seq1', revisionSeq: 1, liveCommittedSeq: 0, lastAbandonedSeq: 1, source: 'SourceD' },
       );
 
+      // Missing abandonedSeqs with overflowThrough=5, lastAbandonedSeq=9, liveCommittedSeq=8, liveSeq=7 must be excluded on BOTH bounded and $lookup paths.
+      docs.push(mkZoneDoc('abandoned-missing-arr', 'SourceE', nowMs - 1 * hourMs, 7));
+      closures.push({
+        _id: new mongoose.Types.ObjectId(),
+        eventId: 'abandoned-missing-arr',
+        revisionSeq: 9,
+        liveCommittedSeq: 8,
+        lastAbandonedSeq: 9,
+        abandonedSeqsOverflowThroughSeq: 5,
+        source: 'SourceE',
+      });
+
       capturedPipelines.length = 0;
       const zones = await repo.aggregateZoneActivity({ cellDeg: 6, sinceMs: 7 * dayMs, recentMs: dayMs });
       expect(capturedPipelines[0]!.some((s) => '$lookup' in s)).toBe(false);
@@ -25637,11 +25656,33 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
       expect(surges).toHaveLength(1);
       expect(surges[0]?.recent24h).toBe(4);
 
-      // Overflow fallback: >500 abandoned ledgers cleanly fall back to $lookup for exact exclusion.
+      // 501 historical (non-live) and resolved abandoned ledgers must stay on the zero-$lookup fast path.
       for (let i = 0; i < 501; i += 1) {
         closures.push({
           _id: new mongoose.Types.ObjectId(),
-          eventId: `overflow-ledger-${i}`,
+          eventId: `historical-ledger-${i}`,
+          revisionSeq: 3,
+          liveCommittedSeq: i % 2 === 0 ? 0 : 3,
+          abandonedSeqs: [1],
+          lastAbandonedSeq: 1,
+          abandonedSeqsOverflowThroughSeq: 0,
+          source: 'SourceHist',
+        });
+      }
+      capturedPipelines.length = 0;
+      const histZones = await repo.aggregateZoneActivity({ cellDeg: 6, sinceMs: 7 * dayMs, recentMs: dayMs });
+      expect(capturedPipelines[0]!.some((s) => '$lookup' in s)).toBe(false);
+      expect(histZones).toHaveLength(1);
+      expect(histZones[0]?.recent).toBe(4);
+      expect(histZones[0]?.prior).toBe(1);
+
+      // Overflow fallback: >500 simultaneously LIVE abandoned docs fall back to $lookup with exact exclusion parity.
+      for (let i = 0; i < 501; i += 1) {
+        const eid = `overflow-live-${i}`;
+        docs.push(mkZoneDoc(eid, 'SourceOverflow', nowMs - 1 * hourMs, 1));
+        closures.push({
+          _id: new mongoose.Types.ObjectId(),
+          eventId: eid,
           revisionSeq: 1,
           liveCommittedSeq: 0,
           abandonedSeqs: [1],
@@ -26243,6 +26284,496 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
       const retried = await errCtrl.getSurgeZones();
       expect(retried).toHaveLength(1);
       expect(aggErrSpy).toHaveBeenCalledTimes(2);
+    });
+
+    it('hides uncommitted staging revisions across public reads, lifecycle snapshots, and agrees across paths', async () => {
+      const baseMs = Date.now() - 180_000;
+      const startIso = new Date(baseMs - 60_000).toISOString();
+      const { docs, closures, outboxRows, eventCol, dbService } = makeR72HydratedDb();
+      const repoA = new GlobalEventRepository(dbService as never);
+      const repoB = new GlobalEventRepository(dbService as never);
+      await repoA.onModuleInit();
+      await repoB.onModuleInit();
+      const foldRepo = new FoldJournalRepository(dbService as never);
+      await foldRepo.onModuleInit();
+      const agg = new GlobalEventAggregationService(
+        { get: jest.fn() } as unknown as ModuleRef,
+        repoA as never,
+        foldRepo,
+        [],
+        undefined,
+        [],
+      );
+
+      const eventId = 'cf-r78-uncommitted-public';
+      const rev1 = mkR72Event(eventId, baseMs, {
+        title: 'Rev 1 Committed',
+        timestamp: startIso,
+        metadata: { ongoing: true, endDate: null },
+      });
+      await agg.ingestExternalEventsDetailed([rev1]);
+      await agg.drainPendingFoldOutbox();
+
+      const rev2 = mkR72Event(eventId, baseMs + 20_000, {
+        title: 'Rev 2 Staging',
+        timestamp: startIso,
+        metadata: { ongoing: true, endDate: null },
+      });
+      const origUpdate = eventCol.updateMany.getMockImplementation()!;
+      eventCol.updateMany.mockImplementationOnce(async (filter: Record<string, unknown>, update: Record<string, unknown>) => {
+        await origUpdate(filter, update);
+        throw new Error('pause after live rev 2 write');
+      });
+      await expect(repoB.upsertEvent(rev2)).rejects.toThrow(/pause after live rev 2 write/);
+      eventCol.updateMany.mockImplementation(origUpdate);
+
+      // Default getLifecycleState excludes staging rev 2 from BOTH liveEvent and revisionSnapshots.
+      const ls = await repoA.getLifecycleState(eventId);
+      expect(ls?.liveEvent).toBeNull();
+      expect(ls?.revisionSnapshots.map((s) => s.seq)).not.toContain(2);
+
+      // Public single-event and recent-event reads hide uncommitted rev 2; raw internal read still sees it.
+      expect(await repoA.getEventById(eventId)).toBeNull();
+      expect((await repoA.getEventById(eventId, { rawLifecycle: true, includeUncommitted: true }))?.revisionSeq).toBe(2);
+      expect((await repoA.getRecentEvents({ limit: 10 })).some((e) => e.id === eventId)).toBe(false);
+      expect((await repoA.getRecentEvents({ limit: 10, projectedOnly: true })).some((e) => e.id === eventId)).toBe(false);
+
+      // Explicit lagging liveCommittedSeq=1 with outbox unavailable stays uncommitted on BOTH lifecycle and rejection paths.
+      const dbNoOutbox = {
+        registerModel: jest.fn(),
+        getRepository: jest.fn((name: string) => {
+          if (name === 'GlobalEvent') return dbService.getRepository('GlobalEvent');
+          if (name === 'GlobalEventClosure') return dbService.getRepository('GlobalEventClosure');
+          return undefined;
+        }),
+      };
+      const repoNoOutbox = new GlobalEventRepository(dbNoOutbox as never);
+      await repoNoOutbox.onModuleInit();
+      expect((await repoNoOutbox.getLifecycleState(eventId))?.liveEvent).toBeNull();
+      const rejNoOutbox = await repoNoOutbox.upsertEvent(rev1);
+      expect(rejNoOutbox.accepted).toBe(false);
+      expect(rejNoOutbox.current).toBeUndefined();
+
+      // Committed outbox row #2 with lagging liveCommittedSeq=1 is consistently visible on BOTH lifecycle and rejection paths.
+      const stagingRow = outboxRows.find((r) => r['outboxKey'] === `${eventId}#2`)!;
+      stagingRow['status'] = 'committed';
+      expect((await repoA.getLifecycleState(eventId))?.liveEvent?.revisionSeq).toBe(2);
+      expect((await repoA.getEventById(eventId))?.revisionSeq).toBe(2);
+      const rejCommitted = await repoA.upsertEvent(rev1);
+      expect(rejCommitted.accepted).toBe(false);
+      expect(rejCommitted.current?.revisionSeq).toBe(2);
+      expect(docs[0]?.['revisionSeq']).toBe(2);
+      expect(closures[0]?.['liveCommittedSeq']).toBe(1);
+
+      await agg.onModuleDestroy();
+    });
+
+    it('avoids outbox discovery starvation across bounded sweeps and preserves ready prefixes when later seqs sort earlier', async () => {
+      const nowMs = Date.now();
+      const { closures, outboxRows, dbService } = makeR72HydratedDb();
+      const repo = new GlobalEventRepository(dbService as never);
+      await repo.onModuleInit();
+      const foldRepo = new FoldJournalRepository(dbService as never);
+      await foldRepo.onModuleInit();
+      const agg = new GlobalEventAggregationService(
+        { get: jest.fn() } as unknown as ModuleRef,
+        repo as never,
+        foldRepo,
+        [],
+        undefined,
+        [],
+      );
+
+      const mkObsEvent = (id: string, title: string) =>
+        mkR72Event(id, nowMs - 60_000, {
+          title,
+          metadata: { ongoing: true, endDate: null },
+        });
+      const mkClosure = (eventId: string, revSeq: number) => ({
+        _id: new mongoose.Types.ObjectId(),
+        eventId,
+        closed: false,
+        revisionSeq: revSeq,
+        foldPublishedSeq: 0,
+        liveCommittedSeq: revSeq,
+        lastAbandonedSeq: 0,
+        abandonedSeqs: [],
+        abandonedSeqsOverflowThroughSeq: 0,
+        abandonedCount: 0,
+        outboxCompactedThroughSeq: 0,
+        drainLeaseOwner: null,
+        drainLeaseExpiresAt: 0,
+        drainLeaseEpoch: 0,
+        source: 'Cloudflare Radar',
+      });
+
+      // Scenario 1: 1 event with ready rev 1 (t-1000), deferred rev 2 (now+300s), and earlier-sorting due revs 3-5 (t-5000).
+      closures.push(mkClosure('evt-early-later-seqs', 5));
+      outboxRows.push(
+        { _id: new mongoose.Types.ObjectId(), outboxKey: 'evt-early-later-seqs#1', eventId: 'evt-early-later-seqs', seq: 1, fingerprint: '1'.repeat(64), emitTs: nowMs - 5000, event: mkObsEvent('evt-early-later-seqs', 'R1'), payloadBytes: 64, status: 'committed', attemptCount: 0, nextAttemptAt: new Date(nowMs - 1_000), createdAt: new Date(nowMs - 5000) },
+        { _id: new mongoose.Types.ObjectId(), outboxKey: 'evt-early-later-seqs#2', eventId: 'evt-early-later-seqs', seq: 2, fingerprint: '2'.repeat(64), emitTs: nowMs - 4000, event: mkObsEvent('evt-early-later-seqs', 'R2'), payloadBytes: 64, status: 'committed', attemptCount: 0, nextAttemptAt: new Date(nowMs + 300_000), createdAt: new Date(nowMs - 4000) },
+        { _id: new mongoose.Types.ObjectId(), outboxKey: 'evt-early-later-seqs#3', eventId: 'evt-early-later-seqs', seq: 3, fingerprint: '3'.repeat(64), emitTs: nowMs - 3000, event: mkObsEvent('evt-early-later-seqs', 'R3'), payloadBytes: 64, status: 'committed', attemptCount: 0, nextAttemptAt: new Date(nowMs - 5_000), createdAt: new Date(nowMs - 3000) },
+        { _id: new mongoose.Types.ObjectId(), outboxKey: 'evt-early-later-seqs#4', eventId: 'evt-early-later-seqs', seq: 4, fingerprint: '4'.repeat(64), emitTs: nowMs - 2000, event: mkObsEvent('evt-early-later-seqs', 'R4'), payloadBytes: 64, status: 'committed', attemptCount: 0, nextAttemptAt: new Date(nowMs - 5_000), createdAt: new Date(nowMs - 2000) },
+        { _id: new mongoose.Types.ObjectId(), outboxKey: 'evt-early-later-seqs#5', eventId: 'evt-early-later-seqs', seq: 5, fingerprint: '5'.repeat(64), emitTs: nowMs - 1000, event: mkObsEvent('evt-early-later-seqs', 'R5'), payloadBytes: 64, status: 'committed', attemptCount: 0, nextAttemptAt: new Date(nowMs - 5_000), createdAt: new Date(nowMs - 1000) },
+      );
+      expect(await repo.listPendingFoldOutboxEventIds(1, nowMs)).toEqual(['evt-early-later-seqs']);
+      const drainedPrefix = await agg.drainPendingFoldOutbox(1);
+      expect(drainedPrefix.publishedRevisions).toBe(1);
+      expect(outboxRows.some((r) => r['outboxKey'] === 'evt-early-later-seqs#1')).toBe(false);
+      expect(outboxRows.some((r) => r['outboxKey'] === 'evt-early-later-seqs#2')).toBe(true);
+
+      // Scenario 2: 260 blocked events (deferred rev 1 + early-due rev 2) ahead of 1 ready event.
+      outboxRows.length = 0;
+      closures.length = 0;
+      for (let i = 0; i < 260; i += 1) {
+        const eid = `blk-${String(i).padStart(4, '0')}`;
+        closures.push(mkClosure(eid, 2));
+        outboxRows.push(
+          { _id: new mongoose.Types.ObjectId(), outboxKey: `${eid}#1`, eventId: eid, seq: 1, fingerprint: 'a'.repeat(64), emitTs: nowMs - 5000, event: mkObsEvent(eid, 'B1'), payloadBytes: 64, status: 'committed', attemptCount: 0, nextAttemptAt: new Date(nowMs + 300_000), createdAt: new Date(nowMs - 5000) },
+          { _id: new mongoose.Types.ObjectId(), outboxKey: `${eid}#2`, eventId: eid, seq: 2, fingerprint: 'b'.repeat(64), emitTs: nowMs - 4000, event: mkObsEvent(eid, 'B2'), payloadBytes: 64, status: 'committed', attemptCount: 0, nextAttemptAt: new Date(nowMs - 10_000 + i), createdAt: new Date(nowMs - 4000) },
+        );
+      }
+      closures.push(mkClosure('ready-after-260', 1));
+      outboxRows.push({
+        _id: new mongoose.Types.ObjectId(),
+        outboxKey: 'ready-after-260#1',
+        eventId: 'ready-after-260',
+        seq: 1,
+        fingerprint: 'c'.repeat(64),
+        emitTs: nowMs - 1000,
+        event: mkObsEvent('ready-after-260', 'Ready'),
+        payloadBytes: 64,
+        status: 'committed',
+        attemptCount: 0,
+        nextAttemptAt: new Date(nowMs - 100),
+        createdAt: new Date(nowMs - 1000),
+      });
+
+      const found: string[] = [];
+      for (let sweep = 0; sweep < 3 && !found.includes('ready-after-260'); sweep += 1) {
+        found.push(...(await repo.listPendingFoldOutboxEventIds(1, nowMs)));
+      }
+      expect(found).toContain('ready-after-260');
+      await agg.onModuleDestroy();
+    });
+
+    it('keeps RIPEstat prolonged outage detection compression-invariant, rejects sustained upward spikes, and caps anchor pinning at 21 days', () => {
+      const startMs = Date.parse('2026-10-01T00:00:00.000Z');
+      const halfHourMs = 30 * 60 * 1000;
+      const sixHourMs = 6 * 60 * 60 * 1000;
+
+      // 1. Compression invariance: 480 half-hour obs repeating pairs vs 240 hourly spans.
+      const expanded480: Array<{ timeline: Array<{ starttime: string; endtime: string }>; v4_prefixes_ris: number; asns_ris: number }> = [];
+      const compressed240: Array<{ timeline: Array<{ starttime: string; endtime: string }>; v4_prefixes_ris: number; asns_ris: number }> = [];
+      const preCycle = [100, 99, 98, 97, 96];
+      const outCycle = [70, 69, 68, 67, 66];
+      for (let p = 0; p < 240; p += 1) {
+        const isPre = p < 45;
+        const val = isPre ? preCycle[p % 5]! : outCycle[(p - 45) % 5]!;
+        const s0 = startMs + p * 2 * halfHourMs;
+        const s1 = s0 + halfHourMs;
+        expanded480.push(
+          { timeline: [{ starttime: new Date(s0).toISOString(), endtime: new Date(s0).toISOString() }], v4_prefixes_ris: val, asns_ris: 100 },
+          { timeline: [{ starttime: new Date(s1).toISOString(), endtime: new Date(s1).toISOString() }], v4_prefixes_ris: val, asns_ris: 100 },
+        );
+        compressed240.push({
+          timeline: [{ starttime: new Date(s0).toISOString(), endtime: new Date(s1).toISOString() }],
+          v4_prefixes_ris: val,
+          asns_ris: 100,
+        });
+      }
+      const expH = analyzeCountryRoutingHealth('IR', expanded480, { detectProlongedOutage: true })!;
+      const cmpH = analyzeCountryRoutingHealth('IR', compressed240, { detectProlongedOutage: true })!;
+      expect(expH.isAnomaly).toBe(true);
+      expect(cmpH.isAnomaly).toBe(true);
+      expect(expH.baselineV4Prefixes).toBe(98);
+      expect(cmpH.baselineV4Prefixes).toBe(98);
+
+      // 2. Sustained upward spike: 4x 5000, 12x 9000, 12x 5000 must NOT report an outage.
+      const sustainedSpike = [
+        ...Array.from({ length: 4 }, (_, i) => ({
+          timeline: [{ starttime: new Date(startMs + i * sixHourMs).toISOString(), endtime: new Date(startMs + (i + 1) * sixHourMs).toISOString() }],
+          v4_prefixes_ris: 5000,
+          asns_ris: 350,
+        })),
+        ...Array.from({ length: 12 }, (_, i) => ({
+          timeline: [{ starttime: new Date(startMs + (4 + i) * sixHourMs).toISOString(), endtime: new Date(startMs + (5 + i) * sixHourMs).toISOString() }],
+          v4_prefixes_ris: 9000,
+          asns_ris: 350,
+        })),
+        ...Array.from({ length: 12 }, (_, i) => ({
+          timeline: [{ starttime: new Date(startMs + (16 + i) * sixHourMs).toISOString(), endtime: new Date(startMs + (17 + i) * sixHourMs).toISOString() }],
+          v4_prefixes_ris: 5000,
+          asns_ris: 350,
+        })),
+      ];
+      expect(analyzeCountryRoutingHealth('IR', sustainedSpike, { detectProlongedOutage: true })?.isAnomaly).toBe(false);
+
+      // 3. Permanent 10% routing change caps priorAnomaly pinning at 21 days.
+      const anchorMs = startMs + 15 * 24 * 60 * 60 * 1000;
+      const day35 = anchorMs + 20 * 24 * 60 * 60 * 1000;
+      const day40 = anchorMs + 25 * 24 * 60 * 60 * 1000;
+      const mkFlat = (endMs: number) =>
+        Array.from({ length: 10 }, (_, i) => ({
+          timeline: [{ starttime: new Date(endMs - (10 - i) * sixHourMs).toISOString(), endtime: new Date(endMs - (9 - i) * sixHourMs).toISOString() }],
+          v4_prefixes_ris: 4500,
+          asns_ris: 350,
+        }));
+      const priorAtAnchor = { anchorMs, lastObservedMs: day35 - sixHourMs, baselineV4: 5000, baselineAsns: 350 };
+      expect(analyzeCountryRoutingHealth('IR', mkFlat(day35), { priorAnomaly: priorAtAnchor, detectProlongedOutage: true })?.isAnomaly).toBe(true);
+      expect(analyzeCountryRoutingHealth('IR', mkFlat(day40), { priorAnomaly: { ...priorAtAnchor, lastObservedMs: day40 - sixHourMs }, detectProlongedOutage: true })?.isAnomaly).toBe(false);
+    });
+
+    it('enforces hard entry cap on MicroCache while fencing stale writes and rejects invalid since timestamps', async () => {
+      const { dbService } = makeR72HydratedDb();
+      const repo = new GlobalEventRepository(dbService as never);
+      await repo.onModuleInit();
+      const agg = new GlobalEventAggregationService(
+        { get: jest.fn() } as unknown as ModuleRef,
+        repo as never,
+        undefined,
+        [],
+        undefined,
+        [],
+      );
+      const ctrl = new EventsController(agg, repo);
+      ctrl.onModuleInit();
+
+      // Invalid since must reject with 400 in controller and throw in repo.
+      await expect(ctrl.getRecent('50', undefined, undefined, undefined, 'garbage')).rejects.toBeInstanceOf(BadRequestException);
+      await expect(repo.getRecentEvents({ limit: 50, since: 'garbage' })).rejects.toThrow(/Invalid 'since'/);
+
+      // Insert 1,201 distinct unexpired keys and confirm hard cap retains <= 100 entries.
+      const spy = jest.spyOn(repo, 'getRecentEvents').mockResolvedValue([]);
+      const base = Date.parse('2026-12-01T00:00:00.000Z');
+      for (let i = 0; i < 1201; i += 1) {
+        await ctrl.getRecent('5', undefined, undefined, undefined, new Date(base + i * 1000).toISOString());
+      }
+      const cacheMap = (ctrl as unknown as { cache: { entries: Map<string, unknown> } }).cache.entries;
+      expect(cacheMap.size).toBeLessThanOrEqual(100);
+
+      // Active older request resolving after fresh=1 still fails the committed-token fence even after 200+ intervening keys.
+      let resolveOld!: (rows: unknown[]) => void;
+      const oldPromise = new Promise<unknown[]>((resolve) => {
+        resolveOld = resolve;
+      });
+      const oldEv = mkR72Event('r78-old', Date.now() - 5000, { title: 'Old' });
+      const newEv = mkR72Event('r78-new', Date.now(), { title: 'New' });
+      spy.mockReturnValueOnce(oldPromise as never);
+      const reqOld = ctrl.getRecent('10', 'network');
+      await new Promise((r) => setImmediate(r));
+      spy.mockResolvedValue([]);
+      for (let i = 0; i < 210; i += 1) {
+        await ctrl.getRecent('5', undefined, undefined, undefined, new Date(base + 10_000_000 + i * 1000).toISOString());
+      }
+      spy.mockResolvedValueOnce([newEv] as never);
+      const fresh = await ctrl.getRecent('10', 'network', undefined, undefined, undefined, '1');
+      expect(fresh[0]?.id).toBe('r78-new');
+      resolveOld([oldEv]);
+      await reqOld;
+      expect((await ctrl.getRecent('10', 'network'))[0]?.id).toBe('r78-new');
+
+      ctrl.onModuleDestroy();
+      await agg.onModuleDestroy();
+    });
+
+    it('batches Fold journal cursor leases and minimizes per-event DB calls during ingest', async () => {
+      const { dbService } = makeR72HydratedDb();
+      let dbCalls = 0;
+      let cursorLeaseAcquires = 0;
+      const origGetRepo = dbService.getRepository;
+      dbService.getRepository = jest.fn((name: string) => {
+        const col = origGetRepo(name) as Record<string, jest.Mock>;
+        const wrapped: Record<string, unknown> = {};
+        for (const [fnName, fn] of Object.entries(col)) {
+          wrapped[fnName] = jest.fn(async (...args: unknown[]) => {
+            dbCalls += 1;
+            if (name === 'FoldJournalCursor' && (fnName === 'create' || fnName === 'updateMany')) {
+              const payload = (fnName === 'create' ? args[0] : args[1]) as
+                | Record<string, unknown>
+                | undefined;
+              if (payload && typeof payload['lockOwner'] === 'string') {
+                cursorLeaseAcquires += 1;
+              }
+            }
+            return fn(...args);
+          });
+        }
+        return wrapped;
+      }) as typeof dbService.getRepository;
+
+      const repo = new GlobalEventRepository(dbService as never);
+      await repo.onModuleInit();
+      const foldRepo = new FoldJournalRepository(dbService as never);
+      await foldRepo.onModuleInit();
+      const agg = new GlobalEventAggregationService(
+        { get: jest.fn() } as unknown as ModuleRef,
+        repo as never,
+        foldRepo,
+        [],
+        undefined,
+        [],
+      );
+
+      dbCalls = 0;
+      cursorLeaseAcquires = 0;
+      const now = Date.now() - 60_000;
+      const batch = Array.from({ length: 20 }, (_, i) =>
+        mkR72Event(`cf-r78-batch-${i}`, now + i * 1000, {
+          title: `Batch Event ${i}`,
+          metadata: { ongoing: true, endDate: null },
+        }),
+      );
+      const res = await agg.ingestExternalEventsDetailed(batch);
+      expect(res.accepted).toBe(20);
+      expect(cursorLeaseAcquires).toBe(1);
+      expect(dbCalls / 20).toBeLessThanOrEqual(20);
+      const rows = await foldRepo.read({ limit: 50 });
+      expect(rows).toHaveLength(20);
+      await agg.onModuleDestroy();
+    });
+
+    it('breaks appendBatchChecked chunk on post-staging failure to preserve stagedEventId cleanup pointer', async () => {
+      const { foldRows, foldCol, dbService } = makeR72HydratedDb();
+      const foldCursorCol = dbService.getRepository('FoldJournalCursor');
+      const foldRepo = new FoldJournalRepository(dbService as never);
+      await foldRepo.onModuleInit();
+
+      const now = Date.now();
+      const mkFold = (id: string, t: number) => ({
+        specVersion: '0.7' as const,
+        id,
+        kind: 'x.veritas.global-event',
+        title: `Event ${id}`,
+        at: { t, worldDate: '2026-12-29' },
+        author: { kind: 'ingest' as const, id: 'veritas' },
+        capture: {
+          scope: { workspace: 'veritas', space: 'netops' },
+          mode: 'append' as const,
+          capturedAt: new Date(t).toISOString(),
+        },
+        changes: [],
+      });
+
+      const origCreate = foldCol.create.getMockImplementation()!;
+      let failedOnce = false;
+      foldCol.create.mockImplementation(async (doc: Record<string, unknown>) => {
+        if (!failedOnce && doc['eventId'] === 'r78-batch-fail-1') {
+          failedOnce = true;
+          await origCreate(doc);
+          throw new Error('simulated crash after staging row insert');
+        }
+        return origCreate(doc);
+      });
+
+      const res = await foldRepo.appendBatchChecked([
+        { event: mkFold('r78-batch-ok-0', now) },
+        { event: mkFold('r78-batch-fail-1', now + 10) },
+        { event: mkFold('r78-batch-next-2', now + 20) },
+      ]);
+      expect(res.written).toBe(2);
+      expect(res.failed).toBe(1);
+      expect(res.results[0]?.ok).toBe(true);
+      expect(res.results[1]?.ok).toBe(false);
+      expect(res.results[2]?.ok).toBe(true);
+      expect(foldRows.some((r) => r['eventId'] === 'r78-batch-fail-1')).toBe(false);
+      expect(foldRows.some((r) => r['eventId'] === 'r78-batch-ok-0' && r['published'] === true)).toBe(true);
+      expect(foldRows.some((r) => r['eventId'] === 'r78-batch-next-2' && r['published'] === true)).toBe(true);
+      const cursorRow = await foldCursorCol.findOne({ key: 'tail' });
+      expect(cursorRow?.['stagedEventId'] ?? null).toBeNull();
+    });
+
+    it('handles unexpected appendBatchChecked rejection without failing ingest, releasing leases and deferring retry', async () => {
+      const { closures, outboxRows, dbService } = makeR72HydratedDb();
+      const repo = new GlobalEventRepository(dbService as never);
+      await repo.onModuleInit();
+      const foldRepo = new FoldJournalRepository(dbService as never);
+      await foldRepo.onModuleInit();
+      const agg = new GlobalEventAggregationService(
+        { get: jest.fn() } as unknown as ModuleRef,
+        repo as never,
+        foldRepo,
+        [],
+        undefined,
+        [],
+      );
+
+      jest
+        .spyOn(foldRepo, 'appendBatchChecked')
+        .mockRejectedValueOnce(new Error('unexpected batch journal failure'));
+
+      const now = Date.now() - 60_000;
+      const batch = [
+        mkR72Event('cf-r78-rej-0', now, {
+          title: 'Rej 0',
+          metadata: { ongoing: true, endDate: null },
+        }),
+        mkR72Event('cf-r78-rej-1', now + 1000, {
+          title: 'Rej 1',
+          metadata: { ongoing: true, endDate: null },
+        }),
+      ];
+      const res = await agg.ingestExternalEventsDetailed(batch);
+      expect(res.accepted).toBe(2);
+      expect(res.failedEventIds ?? []).toEqual([]);
+      for (const c of closures) {
+        expect(c['drainLeaseOwner']).toBeNull();
+      }
+      for (const r of outboxRows) {
+        expect(r['nextAttemptAt']).toBeInstanceOf(Date);
+        expect((r['nextAttemptAt'] as Date).getTime()).toBeGreaterThan(Date.now());
+      }
+      await agg.onModuleDestroy();
+    });
+
+    it('resumes listPendingFoldOutboxEventIds on the 3rd due event after limit=2 early stop', async () => {
+      const { closures, outboxRows, dbService } = makeR72HydratedDb();
+      const repo = new GlobalEventRepository(dbService as never);
+      await repo.onModuleInit();
+
+      const nowMs = Date.now();
+      for (let i = 0; i < 5; i += 1) {
+        const eid = `cf-r78-cur-${i}`;
+        closures.push({
+          _id: new mongoose.Types.ObjectId(),
+          eventId: eid,
+          closed: false,
+          endTimestamp: null,
+          revisionSeq: 1,
+          liveCommittedSeq: 1,
+          foldPublishedSeq: 0,
+          lastAbandonedSeq: 0,
+          abandonedSeqs: [],
+          abandonedSeqsOverflowThroughSeq: 0,
+          abandonedCount: 0,
+          outboxCompactedThroughSeq: 0,
+          drainLeaseOwner: null,
+          drainLeaseExpiresAt: 0,
+          drainLeaseEpoch: 0,
+          source: 'Cloudflare Radar',
+        });
+        outboxRows.push({
+          _id: new mongoose.Types.ObjectId(),
+          outboxKey: `${eid}#1`,
+          eventId: eid,
+          seq: 1,
+          fingerprint: String(i).repeat(64).slice(0, 64),
+          emitTs: nowMs - 10_000 + i * 100,
+          event: { id: eid, title: `Cur ${i}` },
+          payloadBytes: 64,
+          status: 'committed',
+          attemptCount: 0,
+          nextAttemptAt: new Date(nowMs - 10_000 + i * 100),
+          createdAt: new Date(nowMs - 10_000 + i * 100),
+        });
+      }
+
+      const firstSweep = await repo.listPendingFoldOutboxEventIds(2, nowMs);
+      const secondSweep = await repo.listPendingFoldOutboxEventIds(2, nowMs);
+      const thirdSweep = await repo.listPendingFoldOutboxEventIds(2, nowMs);
+      expect(firstSweep).toEqual(['cf-r78-cur-0', 'cf-r78-cur-1']);
+      expect(secondSweep).toEqual(['cf-r78-cur-2', 'cf-r78-cur-3']);
+      expect(thirdSweep).toEqual(['cf-r78-cur-4', 'cf-r78-cur-0']);
     });
   });
 });

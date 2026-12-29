@@ -1,4 +1,5 @@
 import {
+  BadRequestException,
   Controller,
   Get,
   MessageEvent,
@@ -35,7 +36,13 @@ const FEED_DEDUP_WINDOW_MS = 7 * 24 * 60 * 60 * 1000;
  * bounded well under one data refresh.
  */
 class MicroCache {
-  private readonly entries = new Map<string, { value: unknown; expires: number }>();
+  private readonly maxEntries = 100;
+  private readonly maxApproxBytes = 16 * 1024 * 1024;
+  private totalApproxBytes = 0;
+  private readonly entries = new Map<
+    string,
+    { value: unknown; expires: number; approxBytes: number }
+  >();
   private readonly inFlight = new Map<
     string,
     { promise: Promise<unknown>; startGens: Map<string, number>; token: number }
@@ -64,6 +71,22 @@ class MicroCache {
     return false;
   }
 
+  private estimateBytes(value: unknown): number {
+    try {
+      const serialized = JSON.stringify(value);
+      return typeof serialized === 'string' ? Buffer.byteLength(serialized, 'utf8') : 64;
+    } catch {
+      return 1024;
+    }
+  }
+
+  private deleteEntry(key: string): void {
+    const prev = this.entries.get(key);
+    if (!prev) return;
+    this.entries.delete(key);
+    this.totalApproxBytes = Math.max(0, this.totalApproxBytes - prev.approxBytes);
+  }
+
   async get<T>(
     key: string,
     ttlMs: number,
@@ -72,7 +95,15 @@ class MicroCache {
   ): Promise<T> {
     if (!bypass) {
       const hit = this.entries.get(key);
-      if (hit && hit.expires > Date.now()) return hit.value as T;
+      if (hit) {
+        if (hit.expires > Date.now()) {
+          // Promote to MRU tail.
+          this.entries.delete(key);
+          this.entries.set(key, hit);
+          return hit.value as T;
+        }
+        this.deleteEntry(key);
+      }
       const existing = this.inFlight.get(key);
       if (existing && !this.hasMatchingPrefixInvalidated(key, existing.startGens)) {
         return (await existing.promise) as T;
@@ -109,13 +140,34 @@ class MicroCache {
   }
 
   set(key: string, value: unknown, ttlMs: number): void {
-    this.entries.set(key, { value, expires: Date.now() + ttlMs });
-    // Opportunistic sweep so abandoned keys don't accumulate.
-    if (this.entries.size > 200 || this.latestCommittedToken.size > 200) {
-      const now = Date.now();
+    const approxBytes = this.estimateBytes(value);
+    if (approxBytes > this.maxApproxBytes) {
+      this.deleteEntry(key);
+      return;
+    }
+    this.deleteEntry(key);
+    const now = Date.now();
+    if (
+      this.entries.size >= this.maxEntries ||
+      this.totalApproxBytes + approxBytes > this.maxApproxBytes ||
+      this.latestCommittedToken.size > this.maxEntries
+    ) {
       for (const [k, v] of this.entries) {
-        if (v.expires <= now) this.entries.delete(k);
+        if (v.expires <= now) this.deleteEntry(k);
       }
+    }
+    this.entries.set(key, { value, expires: now + ttlMs, approxBytes });
+    this.totalApproxBytes += approxBytes;
+    // Hard LRU eviction bound on both entry count and approximate payload bytes.
+    while (
+      this.entries.size > 1 &&
+      (this.entries.size > this.maxEntries || this.totalApproxBytes > this.maxApproxBytes)
+    ) {
+      const oldestKey = this.entries.keys().next().value;
+      if (oldestKey === undefined || oldestKey === key) break;
+      this.deleteEntry(oldestKey);
+    }
+    if (this.latestCommittedToken.size > this.maxEntries) {
       for (const k of this.latestCommittedToken.keys()) {
         if (
           !this.entries.has(k) &&
@@ -130,9 +182,9 @@ class MicroCache {
 
   invalidatePrefix(prefix: string): void {
     this.prefixGenerations.set(prefix, (this.prefixGenerations.get(prefix) ?? 0) + 1);
-    for (const k of this.entries.keys()) {
+    for (const k of Array.from(this.entries.keys())) {
       if (k.startsWith(prefix)) {
-        this.entries.delete(k);
+        this.deleteEntry(k);
       }
     }
     for (const k of this.inFlight.keys()) {
@@ -236,9 +288,17 @@ export class EventsController implements OnModuleInit, OnModuleDestroy {
       Number.isFinite(parsedLimit) && parsedLimit > 0
         ? Math.max(1, Math.min(Math.floor(parsedLimit), 500))
         : 200;
+    let normalizedSince: string | undefined;
+    if (since !== undefined && since.trim() !== '') {
+      const parsedSince = Date.parse(since);
+      if (!Number.isFinite(parsedSince)) {
+        throw new BadRequestException(`Invalid 'since' timestamp: ${since}`);
+      }
+      normalizedSince = new Date(parsedSince).toISOString();
+    }
     const bypass = fresh === '1' || fresh === 'true';
-    const includeIntervalEnd = Boolean(since);
-    const cacheKey = `recent:${requested}:${category ?? ''}:${region ?? ''}:${severity ?? ''}:${since ?? ''}`;
+    const includeIntervalEnd = Boolean(normalizedSince);
+    const cacheKey = `recent:${requested}:${category ?? ''}:${region ?? ''}:${severity ?? ''}:${normalizedSince ?? ''}`;
     return this.cache.get(
       cacheKey,
       30_000,
@@ -260,7 +320,7 @@ export class EventsController implements OnModuleInit, OnModuleDestroy {
           category: category || undefined,
           region: region || undefined,
           severity: severity || undefined,
-          since: since || undefined,
+          since: normalizedSince,
           selectCandidates: (candidates, nowMs) => {
             selectorRan = true;
             return selectFeed(candidates, nowMs);

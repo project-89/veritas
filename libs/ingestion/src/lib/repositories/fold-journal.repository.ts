@@ -329,21 +329,106 @@ export class FoldJournalRepository implements OnModuleInit {
       drainSeq?: number;
     },
   ): Promise<{ written: number; duplicate: number; failed: number }> {
+    const res = await this.appendItemsFenced(
+      events.map((event) => ({
+        event,
+        assertFence: options?.assertFence,
+        drainEventId: options?.drainEventId,
+        drainSeq: options?.drainSeq,
+      })),
+    );
+    return { written: res.written, duplicate: res.duplicate, failed: res.failed };
+  }
+
+  /**
+   * Append heterogeneous per-event items under a shared cursor lease per chunk,
+   * preserving per-item staging pointers, fencing checks, and atomic publish.
+   */
+  async appendBatchChecked(
+    items: Array<{
+      event: FoldEvent;
+      assertFence?: () => Promise<boolean>;
+      skipPreStageFence?: boolean;
+      drainEventId?: string;
+      drainSeq?: number;
+    }>,
+  ): Promise<{
+    written: number;
+    duplicate: number;
+    failed: number;
+    results: Array<{ ok: boolean; duplicate: boolean }>;
+  }> {
+    return this.appendItemsFenced(items);
+  }
+
+  private async appendItemsFenced(
+    items: Array<{
+      event: FoldEvent;
+      assertFence?: () => Promise<boolean>;
+      skipPreStageFence?: boolean;
+      drainEventId?: string;
+      drainSeq?: number;
+    }>,
+  ): Promise<{
+    written: number;
+    duplicate: number;
+    failed: number;
+    results: Array<{ ok: boolean; duplicate: boolean }>;
+  }> {
     if ((!this.initialized || !this.indexesReady) && this.initPromise) {
       await this.initPromise;
     }
-    if (events.length === 0) {
-      return { written: 0, duplicate: 0, failed: 0 };
+    if (items.length === 0) {
+      return { written: 0, duplicate: 0, failed: 0, results: [] };
     }
     if (!this.initialized || !this.indexesReady || !this.supportsCursorLease()) {
-      return { written: 0, duplicate: 0, failed: events.length };
+      return {
+        written: 0,
+        duplicate: 0,
+        failed: items.length,
+        results: items.map(() => ({ ok: false, duplicate: false })),
+      };
     }
     const cursorRepo = this.cursorRepo!;
+    const assertDuplicateMatchesDrainIdentity = (
+      existingRow: unknown,
+      item: { event: FoldEvent; drainEventId?: string; drainSeq?: number },
+    ): void => {
+      if (!existingRow || typeof existingRow !== 'object') return;
+      const row = existingRow as { drainEventId?: unknown; drainSeq?: unknown };
+      if (
+        item.drainEventId !== undefined &&
+        row.drainEventId != null &&
+        row.drainEventId !== item.drainEventId
+      ) {
+        throw new Error(
+          `Fold journal duplicate ID collision for ${item.event.id}: existing drainEventId ${String(row.drainEventId)} != ${item.drainEventId}`,
+        );
+      }
+      if (
+        typeof item.drainSeq === 'number' &&
+        typeof row.drainSeq === 'number' &&
+        row.drainSeq !== item.drainSeq
+      ) {
+        throw new Error(
+          `Fold journal duplicate ID collision for ${item.event.id}: existing drainSeq ${row.drainSeq} != ${item.drainSeq}`,
+        );
+      }
+    };
+
+    const MAX_LEASE_BATCH = 50;
     return this.withAppendLock(async () => {
       let written = 0;
       let duplicate = 0;
       let failed = 0;
-      for (const event of events) {
+      const results: Array<{ ok: boolean; duplicate: boolean }> = items.map(() => ({
+        ok: false,
+        duplicate: false,
+      }));
+
+      let cursor = 0;
+      while (cursor < items.length) {
+        const chunkEnd = Math.min(items.length, cursor + MAX_LEASE_BATCH);
         let lease: {
           token: string;
           epoch: number;
@@ -354,6 +439,7 @@ export class FoldJournalRepository implements OnModuleInit {
         } | null = null;
         let committedT: number | undefined;
         let clearStagedOnRelease = false;
+        let chunkNextIdx = chunkEnd;
         try {
           lease = await this.acquirePublicationLease();
           let currentLeaseExpiresAt = lease.expiresAt;
@@ -387,177 +473,217 @@ export class FoldJournalRepository implements OnModuleInit {
             currentLeaseExpiresAt = nextExp;
           }
           clearStagedOnRelease = true;
-          const assertDuplicateMatchesDrainIdentity = (existingRow: unknown): void => {
-            if (!existingRow || typeof existingRow !== 'object') return;
-            const row = existingRow as { drainEventId?: unknown; drainSeq?: unknown };
-            if (
-              options?.drainEventId !== undefined &&
-              row.drainEventId != null &&
-              row.drainEventId !== options.drainEventId
-            ) {
-              throw new Error(
-                `Fold journal duplicate ID collision for ${event.id}: existing drainEventId ${String(row.drainEventId)} != ${options.drainEventId}`,
-              );
-            }
-            if (
-              typeof options?.drainSeq === 'number' &&
-              typeof row.drainSeq === 'number' &&
-              row.drainSeq !== options.drainSeq
-            ) {
-              throw new Error(
-                `Fold journal duplicate ID collision for ${event.id}: existing drainSeq ${row.drainSeq} != ${options.drainSeq}`,
-              );
-            }
-          };
-          const existing = await this.repo.find(
-            { eventId: event.id, published: { $ne: false } } as Record<string, unknown>,
-            { limit: 1 },
+
+          // Batch duplicate check across the chunk (1 query instead of N).
+          const remainingIds = Array.from(
+            new Set(items.slice(cursor, chunkEnd).map((it) => it.event.id)),
           );
-          if (existing.length > 0) {
-            assertDuplicateMatchesDrainIdentity(existing[0]);
-            duplicate++;
-            continue;
-          }
-          if (options?.assertFence && !(await options.assertFence())) {
-            throw new Error(`Fold journal fence rejected before staging ${event.id}`);
+          const existingRows =
+            remainingIds.length > 0
+              ? await this.repo.find(
+                  { eventId: { $in: remainingIds }, published: { $ne: false } } as Record<
+                    string,
+                    unknown
+                  >,
+                  { limit: remainingIds.length },
+                )
+              : [];
+          const existingById = new Map<string, unknown>();
+          if (Array.isArray(existingRows)) {
+            for (const row of existingRows) {
+              if (row && typeof row.eventId === 'string') {
+                existingById.set(row.eventId, row);
+              }
+            }
           }
 
-          // Distributed fenced publication keeps cursor advancement and visibility strictly ordered
-          // across multiple writers while clamping far-future ordering keys and preserving `event.at`.
           const observedTail = await this.readDurableTailT();
-          const baseT =
+          let baseT =
             lease.lastT != null
               ? Math.max(lease.lastT, observedTail ?? lease.lastT)
               : observedTail;
-          const nowMs = Date.now();
-          const rawEventT = Number.isFinite(event.at.t) ? event.at.t : nowMs;
-          const candidateT = rawEventT > nowMs + MAX_FUTURE_SKEW_MS ? nowMs : rawEventT;
-          const journalT = baseT !== null && candidateT <= baseT ? baseT + 1 : candidateT;
-          // Register staging ownership in the cursor BEFORE inserting the unpublished journal row
-          // so a crash immediately after `create` still leaves a durable cleanup pointer.
-          clearStagedOnRelease = false;
-          const regExp = Math.max(Date.now() + 5_000, currentLeaseExpiresAt + 1);
-          const registered = await cursorRepo.updateMany(
-            {
-              key: 'tail',
-              lockOwner: lease.token,
-              lockEpoch: lease.epoch,
-            } as Partial<FoldJournalCursorDoc> & Record<string, unknown>,
-            {
-              lockExpiresAt: regExp,
-              stagedEventId: event.id,
-              stagedEpoch: lease.epoch,
-              stagedT: journalT,
-            },
-          );
-          if (registered !== 1) {
-            throw new Error('Fold journal publication lease lost before staging');
-          }
-          currentLeaseExpiresAt = regExp;
-          try {
-            await this.repo.create({
-              eventId: event.id,
-              t: journalT,
-              workspace: event.capture.scope.workspace,
-              space: event.capture.scope.space ?? null,
-              kind: event.kind,
-              event: event as unknown as Record<string, unknown>,
-              published: false,
-              leaseEpoch: lease.epoch,
-              drainEventId: options?.drainEventId ?? null,
-              drainSeq: typeof options?.drainSeq === 'number' ? options.drainSeq : null,
-            });
-          } catch (createErr) {
-            if (this.isDuplicateKeyError(createErr)) {
-              const committed = await this.repo.find(
-                { eventId: event.id, published: { $ne: false } } as Record<string, unknown>,
-                { limit: 1 },
-              );
-              if (committed.length > 0) {
-                assertDuplicateMatchesDrainIdentity(committed[0]);
-                clearStagedOnRelease = true;
+
+          for (let idx = cursor; idx < chunkEnd; idx++) {
+            const item = items[idx]!;
+            const event = item.event;
+            let leaseLost = false;
+            let registeredStagingForItem = false;
+            try {
+              const existingHit = existingById.get(event.id);
+              if (existingHit) {
+                assertDuplicateMatchesDrainIdentity(existingHit, item);
                 duplicate++;
+                results[idx] = { ok: true, duplicate: true };
                 continue;
               }
-              const dupFenceExp = Math.max(Date.now() + 5_000, currentLeaseExpiresAt + 1);
-              const stillOwnerOnDup = await cursorRepo.updateMany(
+              if (!item.skipPreStageFence && item.assertFence && !(await item.assertFence())) {
+                this.logger.warn(`Fold journal fence rejected before staging ${event.id}`);
+                failed++;
+                continue;
+              }
+              const nowMs = Date.now();
+              const rawEventT = Number.isFinite(event.at.t) ? event.at.t : nowMs;
+              const candidateT = rawEventT > nowMs + MAX_FUTURE_SKEW_MS ? nowMs : rawEventT;
+              const journalT = baseT !== null && candidateT <= baseT ? baseT + 1 : candidateT;
+
+              // Register staging ownership in the cursor BEFORE inserting the unpublished journal row
+              // so a crash immediately after `create` still leaves a durable cleanup pointer.
+              registeredStagingForItem = true;
+              clearStagedOnRelease = false;
+              const regExp = Math.max(Date.now() + 5_000, currentLeaseExpiresAt + 1);
+              const registered = await cursorRepo.updateMany(
                 {
                   key: 'tail',
                   lockOwner: lease.token,
                   lockEpoch: lease.epoch,
                 } as Partial<FoldJournalCursorDoc> & Record<string, unknown>,
-                { lockExpiresAt: dupFenceExp },
+                {
+                  lockExpiresAt: regExp,
+                  stagedEventId: event.id,
+                  stagedEpoch: lease.epoch,
+                  stagedT: journalT,
+                },
               );
-              if (stillOwnerOnDup !== 1) {
-                throw new Error(
-                  'Fold journal publication lease lost on duplicate staging conflict',
-                );
+              if (registered !== 1) {
+                leaseLost = true;
+                throw new Error('Fold journal publication lease lost before staging');
               }
-              currentLeaseExpiresAt = dupFenceExp;
-              await this.repo.deleteMany({
+              currentLeaseExpiresAt = regExp;
+              try {
+                await this.repo.create({
+                  eventId: event.id,
+                  t: journalT,
+                  workspace: event.capture.scope.workspace,
+                  space: event.capture.scope.space ?? null,
+                  kind: event.kind,
+                  event: event as unknown as Record<string, unknown>,
+                  published: false,
+                  leaseEpoch: lease.epoch,
+                  drainEventId: item.drainEventId ?? null,
+                  drainSeq: typeof item.drainSeq === 'number' ? item.drainSeq : null,
+                });
+              } catch (createErr) {
+                if (this.isDuplicateKeyError(createErr)) {
+                  const committed = await this.repo.find(
+                    { eventId: event.id, published: { $ne: false } } as Record<string, unknown>,
+                    { limit: 1 },
+                  );
+                  if (committed.length > 0) {
+                    assertDuplicateMatchesDrainIdentity(committed[0], item);
+                    registeredStagingForItem = false;
+                    clearStagedOnRelease = true;
+                    duplicate++;
+                    results[idx] = { ok: true, duplicate: true };
+                    existingById.set(event.id, committed[0]);
+                    continue;
+                  }
+                  const dupFenceExp = Math.max(Date.now() + 5_000, currentLeaseExpiresAt + 1);
+                  const stillOwnerOnDup = await cursorRepo.updateMany(
+                    {
+                      key: 'tail',
+                      lockOwner: lease.token,
+                      lockEpoch: lease.epoch,
+                    } as Partial<FoldJournalCursorDoc> & Record<string, unknown>,
+                    { lockExpiresAt: dupFenceExp },
+                  );
+                  if (stillOwnerOnDup !== 1) {
+                    leaseLost = true;
+                    throw new Error(
+                      'Fold journal publication lease lost on duplicate staging conflict',
+                    );
+                  }
+                  currentLeaseExpiresAt = dupFenceExp;
+                  await this.repo.deleteMany({
+                    eventId: event.id,
+                    published: false,
+                    $or: [{ leaseEpoch: { $lt: lease.epoch } }, { leaseEpoch: null }],
+                  } as Record<string, unknown>);
+                  throw new Error(
+                    `Cleared stale unpublished staging row for ${event.id}; retry required`,
+                  );
+                }
+                throw createErr;
+              }
+
+              // Fencing check: prove this writer still owns the current epoch and extend expiry before publishing.
+              const fenceExp = Math.max(Date.now() + 5_000, currentLeaseExpiresAt + 1);
+              const stillOwner = await cursorRepo.updateMany(
+                {
+                  key: 'tail',
+                  lockOwner: lease.token,
+                  lockEpoch: lease.epoch,
+                } as Partial<FoldJournalCursorDoc> & Record<string, unknown>,
+                {
+                  lockExpiresAt: fenceExp,
+                },
+              );
+              if (stillOwner !== 1) {
+                await this.repo
+                  .deleteMany({
+                    eventId: event.id,
+                    published: false,
+                    leaseEpoch: lease.epoch,
+                  } as Record<string, unknown>)
+                  .catch(() => 0);
+                leaseLost = true;
+                throw new Error('Fold journal publication lease lost before publish');
+              }
+              currentLeaseExpiresAt = fenceExp;
+
+              // Re-verify caller's per-event drain fence right before making the staged row visible.
+              if (item.assertFence && !(await item.assertFence())) {
+                await this.repo.deleteMany({
+                  eventId: event.id,
+                  published: false,
+                  leaseEpoch: lease.epoch,
+                } as Record<string, unknown>);
+                registeredStagingForItem = false;
+                clearStagedOnRelease = true;
+                this.logger.warn(`Fold journal fence rejected before publish ${event.id}`);
+                failed++;
+                continue;
+              }
+
+              // Publish staged row atomically only if this epoch still owns it.
+              const published = await this.repo.updateMany(
+                {
+                  eventId: event.id,
+                  published: false,
+                  leaseEpoch: lease.epoch,
+                } as Record<string, unknown>,
+                { published: true },
+              );
+              if (published !== 1) {
+                leaseLost = true;
+                throw new Error('Fold journal staged entry was fenced before publish');
+              }
+              baseT = journalT;
+              committedT = journalT;
+              registeredStagingForItem = false;
+              clearStagedOnRelease = true;
+              written++;
+              results[idx] = { ok: true, duplicate: false };
+              existingById.set(event.id, {
                 eventId: event.id,
-                published: false,
-                $or: [{ leaseEpoch: { $lt: lease.epoch } }, { leaseEpoch: null }],
-              } as Record<string, unknown>);
-              throw new Error(`Cleared stale unpublished staging row for ${event.id}; retry required`);
+                drainEventId: item.drainEventId ?? null,
+                drainSeq: typeof item.drainSeq === 'number' ? item.drainSeq : null,
+              });
+            } catch (itemErr: unknown) {
+              const err = itemErr as Error;
+              this.logger.warn(`Fold journal append failed for ${event.id}: ${err.message}`);
+              failed++;
+              if (leaseLost || registeredStagingForItem) {
+                chunkNextIdx = idx + 1;
+                break;
+              }
             }
-            throw createErr;
           }
-
-          // Fencing check: prove this writer still owns the current epoch and extend expiry before publishing.
-          const fenceExp = Math.max(Date.now() + 5_000, currentLeaseExpiresAt + 1);
-          const stillOwner = await cursorRepo.updateMany(
-            {
-              key: 'tail',
-              lockOwner: lease.token,
-              lockEpoch: lease.epoch,
-            } as Partial<FoldJournalCursorDoc> & Record<string, unknown>,
-            {
-              lockExpiresAt: fenceExp,
-            },
-          );
-          if (stillOwner !== 1) {
-            await this.repo
-              .deleteMany({
-                eventId: event.id,
-                published: false,
-                leaseEpoch: lease.epoch,
-              } as Record<string, unknown>)
-              .catch(() => 0);
-            throw new Error('Fold journal publication lease lost before publish');
-          }
-          currentLeaseExpiresAt = fenceExp;
-
-          // Re-verify caller's per-event drain fence right before making the staged row visible.
-          if (options?.assertFence && !(await options.assertFence())) {
-            await this.repo.deleteMany({
-              eventId: event.id,
-              published: false,
-              leaseEpoch: lease.epoch,
-            } as Record<string, unknown>);
-            clearStagedOnRelease = true;
-            throw new Error(`Fold journal fence rejected before publish ${event.id}`);
-          }
-
-          // Publish staged row atomically only if this epoch still owns it.
-          const published = await this.repo.updateMany(
-            {
-              eventId: event.id,
-              published: false,
-              leaseEpoch: lease.epoch,
-            } as Record<string, unknown>,
-            { published: true },
-          );
-          if (published !== 1) {
-            throw new Error('Fold journal staged entry was fenced before publish');
-          }
-          committedT = journalT;
-          clearStagedOnRelease = true;
-          written++;
         } catch (error: unknown) {
           const err = error as Error;
-          this.logger.warn(`Fold journal append failed for ${event.id}: ${err.message}`);
-          failed++;
+          for (let idx = cursor; idx < chunkEnd; idx++) {
+            this.logger.warn(`Fold journal append failed for ${items[idx]!.event.id}: ${err.message}`);
+            failed++;
+          }
         } finally {
           if (lease) {
             try {
@@ -567,15 +693,15 @@ export class FoldJournalRepository implements OnModuleInit {
               });
             } catch (releaseErr: unknown) {
               const err = releaseErr as Error;
-              this.logger.warn(
-                `Fold journal lease release failed for ${event.id}: ${err.message}`,
-              );
+              this.logger.warn(`Fold journal lease release failed: ${err.message}`);
             }
           }
         }
+        cursor = chunkNextIdx;
       }
+
       if (written > 0) this.logger.debug(`Fold journal: appended ${written} record(s)`);
-      return { written, duplicate, failed };
+      return { written, duplicate, failed, results };
     });
   }
 

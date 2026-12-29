@@ -76,6 +76,20 @@ export interface FoldJournalSink {
       drainSeq?: number;
     },
   ): Promise<{ written: number; duplicate: number; failed: number }>;
+  appendBatchChecked?(
+    items: Array<{
+      event: FoldEvent;
+      assertFence?: () => Promise<boolean>;
+      skipPreStageFence?: boolean;
+      drainEventId?: string;
+      drainSeq?: number;
+    }>,
+  ): Promise<{
+    written: number;
+    duplicate: number;
+    failed: number;
+    results: Array<{ ok: boolean; duplicate: boolean }>;
+  }>;
 }
 export const GLOBAL_EVENT_RSS_FEEDS = Symbol('GLOBAL_EVENT_RSS_FEEDS');
 export { PLUGIN_SIGNAL_ADAPTERS };
@@ -143,7 +157,10 @@ interface PolledFeedItem {
 
 interface EventRepository {
   upsertEvent(event: GlobalEvent): Promise<unknown>;
-  getEventById?(eventId: string, options?: { rawLifecycle?: boolean }): Promise<GlobalEvent | null>;
+  getEventById?(
+    eventId: string,
+    options?: { rawLifecycle?: boolean; includeUncommitted?: boolean },
+  ): Promise<GlobalEvent | null>;
   getLifecycleState?(
     eventId: string,
     options?: { includeSnapshots?: boolean },
@@ -168,13 +185,20 @@ interface EventRepository {
   markFoldPublished?(
     eventId: string,
     revisionSeq: number,
-    options?: { abandoned?: boolean },
+    options?: {
+      abandoned?: boolean;
+      expectedPrevPublished?: number;
+      releaseLease?: { owner: string; epoch: number };
+      skipOutboxCleanup?: boolean;
+    },
   ): Promise<void>;
+  deleteFoldOutboxRowsByKeys?(outboxKeys: string[]): Promise<void>;
   listPendingFoldOutboxEventIds?(limit?: number, nowMs?: number): Promise<string[]>;
   acquireFoldDrainLease?(
     eventId: string,
     leaseMs?: number,
-  ): Promise<{ owner: string; epoch: number } | 'missing' | null>;
+    options?: { fastUncontestedForSeq?: number },
+  ): Promise<{ owner: string; epoch: number; expiresAt?: number } | 'missing' | null>;
   verifyFoldDrainLease?(
     eventId: string,
     lease: { owner: string; epoch: number },
@@ -2705,11 +2729,200 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
     }
   }
 
+  private async drainBatchFoldRevisions(
+    items: Array<{
+      eventId: string;
+      upToSeq: number;
+      createdFresh: boolean;
+      fallback: {
+        event: GlobalEvent;
+        seq: number;
+        fingerprint: string;
+        emitTs: number;
+        isRevision: boolean;
+      };
+      entry: { foldPublishedSeq: number };
+    }>,
+  ): Promise<void> {
+    if (
+      items.length === 0 ||
+      this.destroyed ||
+      !this.foldJournal?.enabled ||
+      typeof this.foldJournal.appendBatchChecked !== 'function'
+    ) {
+      return;
+    }
+    const canFastBatch =
+      typeof this.eventRepo?.acquireFoldDrainLease === 'function' &&
+      typeof this.eventRepo?.getFoldOutboxRowsByKeys === 'function' &&
+      typeof this.eventRepo?.verifyFoldDrainLease === 'function' &&
+      typeof this.eventRepo?.markFoldPublished === 'function';
+    const fastCandidates: typeof items = [];
+    const fallbackSingle: typeof items = [];
+    for (const item of items) {
+      if (canFastBatch && item.createdFresh && item.upToSeq === 1) {
+        fastCandidates.push(item);
+      } else {
+        fallbackSingle.push(item);
+      }
+    }
+
+    const CHUNK_SIZE = 50;
+    for (let i = 0; i < fastCandidates.length; i += CHUNK_SIZE) {
+      if (this.destroyed || !this.foldJournal?.enabled) break;
+      const chunk = fastCandidates.slice(i, i + CHUNK_SIZE);
+      const leased: Array<{
+        item: (typeof items)[number];
+        lease: { owner: string; epoch: number; expiresAt?: number };
+        released: boolean;
+      }> = [];
+      try {
+        for (const item of chunk) {
+          if (this.destroyed) {
+            fallbackSingle.push(item);
+            continue;
+          }
+          try {
+            const acq = await this.eventRepo!.acquireFoldDrainLease!(item.eventId, undefined, {
+              fastUncontestedForSeq: 1,
+            });
+            if (acq && acq !== 'missing') {
+              leased.push({ item, lease: acq, released: false });
+            } else {
+              fallbackSingle.push(item);
+            }
+          } catch {
+            fallbackSingle.push(item);
+          }
+        }
+        if (leased.length === 0) continue;
+        const keys = leased.map((l) => `${l.item.eventId}#1`);
+        let outboxRows: Awaited<
+          ReturnType<NonNullable<EventRepository['getFoldOutboxRowsByKeys']>>
+        > = [];
+        try {
+          outboxRows = await this.eventRepo!.getFoldOutboxRowsByKeys!(keys);
+        } catch {
+          outboxRows = [];
+        }
+        const rowByKey = new Map<string, (typeof outboxRows)[number]>();
+        for (const r of outboxRows) {
+          if (r && typeof r.outboxKey === 'string') {
+            rowByKey.set(r.outboxKey, r);
+          }
+        }
+        const readyToAppend: typeof leased = [];
+        for (const entry of leased) {
+          const row = rowByKey.get(`${entry.item.eventId}#1`);
+          if (row && row.status === 'committed') {
+            readyToAppend.push(entry);
+          } else {
+            if (typeof this.eventRepo?.releaseFoldDrainLease === 'function') {
+              await this.eventRepo
+                .releaseFoldDrainLease(entry.item.eventId, entry.lease)
+                .catch(() => undefined);
+            }
+            entry.released = true;
+            fallbackSingle.push(entry.item);
+          }
+        }
+        if (readyToAppend.length === 0) continue;
+
+        let batchRes: Awaited<
+          ReturnType<NonNullable<FoldJournalSink['appendBatchChecked']>>
+        >;
+        try {
+          batchRes = await this.foldJournal.appendBatchChecked(
+            readyToAppend.map((entry) => {
+              const row = rowByKey.get(`${entry.item.eventId}#1`)!;
+              const snapEv = row.event as unknown as GlobalEvent;
+              const foldEv = globalEventToFold(snapEv);
+              return {
+                event: foldEv,
+                assertFence: () =>
+                  this.eventRepo!.verifyFoldDrainLease!(entry.item.eventId, entry.lease, 1),
+                skipPreStageFence: true,
+                drainEventId: entry.item.eventId,
+                drainSeq: 1,
+              };
+            }),
+          );
+        } catch (err) {
+          this.logger.warn(`Fold journal batch append failed: ${err}`);
+          for (const entry of readyToAppend) {
+            await this.eventRepo
+              ?.deferFoldOutboxRetry?.(entry.item.eventId, 1)
+              .catch(() => undefined);
+          }
+          continue;
+        }
+        const publishedKeys: string[] = [];
+        const canBatchDelete = typeof this.eventRepo?.deleteFoldOutboxRowsByKeys === 'function';
+        for (let k = 0; k < readyToAppend.length; k += 1) {
+          const entry = readyToAppend[k]!;
+          const outcome = batchRes.results[k];
+          if (outcome?.ok) {
+            try {
+              await this.eventRepo!.markFoldPublished!(entry.item.eventId, 1, {
+                expectedPrevPublished: 0,
+                releaseLease: entry.lease,
+                skipOutboxCleanup: canBatchDelete,
+              });
+              entry.released = true;
+              if (1 > entry.item.entry.foldPublishedSeq) {
+                entry.item.entry.foldPublishedSeq = 1;
+              }
+              publishedKeys.push(`${entry.item.eventId}#1`);
+            } catch (err) {
+              this.logger.warn(
+                `Failed to mark Fold publication for ${entry.item.eventId}: ${err}`,
+              );
+            }
+          } else {
+            await this.eventRepo
+              ?.deferFoldOutboxRetry?.(entry.item.eventId, 1)
+              .catch(() => undefined);
+          }
+        }
+        if (canBatchDelete && publishedKeys.length > 0) {
+          await this.eventRepo!.deleteFoldOutboxRowsByKeys!(publishedKeys).catch(() => undefined);
+        }
+      } finally {
+        if (typeof this.eventRepo?.releaseFoldDrainLease === 'function') {
+          for (const entry of leased) {
+            if (!entry.released) {
+              await this.eventRepo
+                .releaseFoldDrainLease(entry.item.eventId, entry.lease)
+                .catch(() => undefined);
+              entry.released = true;
+            }
+          }
+        }
+      }
+    }
+
+    for (const item of fallbackSingle) {
+      if (this.destroyed || !this.foldJournal?.enabled) break;
+      await this.withIngestLock(item.eventId, async () => {
+        if (this.destroyed || !this.foldJournal?.enabled) return;
+        const drained = await this.drainPendingFoldRevisions(
+          item.eventId,
+          item.upToSeq,
+          item.fallback,
+        );
+        if (drained > item.entry.foldPublishedSeq) {
+          item.entry.foldPublishedSeq = drained;
+        }
+      });
+    }
+  }
+
   private parseUpsertResult(res: unknown): {
     accepted: boolean;
     current?: GlobalEvent;
     revisionSeq?: number;
     contentChanged?: boolean;
+    createdFresh?: boolean;
   } {
     if (res && typeof res === 'object' && 'accepted' in res) {
       const typed = res as {
@@ -2717,12 +2930,14 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
         current?: GlobalEvent;
         revisionSeq?: unknown;
         contentChanged?: unknown;
+        createdFresh?: unknown;
       };
       return {
         accepted: typed.accepted !== false,
         current: typed.current,
         revisionSeq: typeof typed.revisionSeq === 'number' ? typed.revisionSeq : undefined,
         contentChanged: typeof typed.contentChanged === 'boolean' ? typed.contentChanged : undefined,
+        ...(typed.createdFresh === true ? { createdFresh: true } : {}),
       };
     }
     return { accepted: true };
@@ -2799,6 +3014,24 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
         permanentFailedEventIds.push(id);
       }
     };
+
+    const batchFoldDrains: Array<{
+      eventId: string;
+      upToSeq: number;
+      createdFresh: boolean;
+      fallback: {
+        event: GlobalEvent;
+        seq: number;
+        fingerprint: string;
+        emitTs: number;
+        isRevision: boolean;
+      };
+      entry: { foldPublishedSeq: number };
+    }> = [];
+    const useBatchFoldDrain =
+      Boolean(this.foldJournal?.enabled) &&
+      typeof this.foldJournal?.appendBatchChecked === 'function' &&
+      reconciled.length > 0;
 
     for (let i = 0; i < reconciled.length; i += 1) {
       const normalizedEvent = reconciled[i];
@@ -3197,6 +3430,7 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
           try {
             existingInDb = await this.eventRepo.getEventById(normalizedEvent.id, {
               rawLifecycle: true,
+              includeUncommitted: true,
             });
           } catch (err) {
             lookupFailed = true;
@@ -3433,6 +3667,7 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
 
         // Persist BEFORE emitting; defer lifecycle-sensitive publication if persistence fails.
         let persistedNow = !this.eventRepo;
+        let createdFreshB = false;
         let acceptedEventB = normalizedEvent;
         if (this.eventRepo && !this.destroyed) {
           try {
@@ -3451,6 +3686,7 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
               return;
             }
             persistedNow = true;
+            createdFreshB = res.createdFresh === true;
             if (res.current) {
               acceptedEventB = res.current;
             }
@@ -3507,22 +3743,37 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
         // Emit to the Fold journal ONLY after durable persistence succeeds so a failed
         // initial write never permanently occupies Fold rev 1 with stale content.
         if (persistedNow && this.foldJournal?.enabled && !this.destroyed) {
-          const drained = await this.drainPendingFoldRevisions(
-            normalizedEvent.id,
-            branchBRevisionSeq,
-            {
-              event: stampedEventB,
-              seq: branchBRevisionSeq,
-              fingerprint: effectiveFpB,
-              emitTs,
-              isRevision: isRevisionOfExisting || branchBRevisionSeq > 1,
-            },
-          );
-          if (drained > entryB.foldPublishedSeq) {
-            entryB.foldPublishedSeq = drained;
+          const fallbackSpec = {
+            event: stampedEventB,
+            seq: branchBRevisionSeq,
+            fingerprint: effectiveFpB,
+            emitTs,
+            isRevision: isRevisionOfExisting || branchBRevisionSeq > 1,
+          };
+          if (useBatchFoldDrain) {
+            batchFoldDrains.push({
+              eventId: normalizedEvent.id,
+              upToSeq: branchBRevisionSeq,
+              createdFresh: createdFreshB && !isRevisionOfExisting,
+              fallback: fallbackSpec,
+              entry: entryB,
+            });
+          } else {
+            const drained = await this.drainPendingFoldRevisions(
+              normalizedEvent.id,
+              branchBRevisionSeq,
+              fallbackSpec,
+            );
+            if (drained > entryB.foldPublishedSeq) {
+              entryB.foldPublishedSeq = drained;
+            }
           }
         }
       });
+    }
+
+    if (batchFoldDrains.length > 0 && !this.destroyed && this.foldJournal?.enabled) {
+      await this.drainBatchFoldRevisions(batchFoldDrains);
     }
 
     return failedEventIds.length > 0 || permanentFailedEventIds.length > 0

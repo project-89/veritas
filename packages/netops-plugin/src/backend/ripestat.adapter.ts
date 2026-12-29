@@ -26,6 +26,7 @@ const MAX_WATCHLIST_COUNTRIES = 15;
 const DEFAULT_PREFIX_DROP_THRESHOLD_PCT = 8;
 const DEFAULT_ASN_DROP_THRESHOLD_PCT = 10;
 const RIPESTAT_POLL_BUDGET_MS = 38_000;
+const MAX_PRIOR_ANOMALY_PIN_MS = 21 * 24 * 60 * 60 * 1000;
 
 const COUNTRY_OUTAGE_CLAIM_RE =
   /\b(internet\s+(?:outages?|blackouts?|shutdowns?|disruptions?|cut\s*off)|bgp\s+(?:drops?|outages?|withdrawals?|route\s+leaks?|hijacks?)|routing\s+(?:drops?|outages?|disruptions?)|network\s+(?:outages?|blackouts?|shutdowns?)|connectivity\s+(?:outages?|blackouts?|drops?|loss(?:es)?)|country[- ]wide\s+(?:outages?|blackouts?|shutdowns?)|nationwide\s+(?:outages?|blackouts?|shutdowns?))\b/i;
@@ -1543,8 +1544,12 @@ export function analyzeCountryRoutingHealth(
   const prior = options.priorAnomaly;
   const firstSeg = activeSegments[0];
   if (prior && firstSeg) {
+    const priorAgeMs = latestItem.observedEndMs - prior.anchorMs;
     const overlapsPrior =
-      firstSeg.startMs <= prior.lastObservedMs && latestItem.observedEndMs >= prior.anchorMs;
+      priorAgeMs >= 0 &&
+      priorAgeMs <= MAX_PRIOR_ANOMALY_PIN_MS &&
+      firstSeg.startMs <= prior.lastObservedMs &&
+      latestItem.observedEndMs >= prior.anchorMs;
     if (overlapsPrior) {
       const refV4 = Math.max(rollingBaselineV4, prior.baselineV4);
       const refAsns = Math.max(rollingBaselineAsns, prior.baselineAsns);
@@ -1578,105 +1583,141 @@ export function analyzeCountryRoutingHealth(
     activeSegments.length >= 2 &&
     windowSpanMs >= 48 * 60 * 60 * 1000
   ) {
-    const minPreWeight = Math.max(2, Math.ceil(totalSamples * 0.15));
-    const prefixWeights: number[] = new Array(activeSegments.length + 1).fill(0);
-    for (let i = 0; i < activeSegments.length; i += 1) {
-      prefixWeights[i + 1] = prefixWeights[i]! + activeSegments[i]!.sampleCount;
-    }
-    let candidateSplits: number[] = [];
-    if (activeSegments.length <= 256) {
-      for (let i = 1; i < activeSegments.length; i += 1) {
-        if (prefixWeights[i]! >= minPreWeight) {
-          candidateSplits.push(i);
-        }
-      }
-    } else {
-      for (let i = 1; i < activeSegments.length; i += 1) {
-        const prev = activeSegments[i - 1]!;
-        const curr = activeSegments[i]!;
-        if (prefixWeights[i]! >= minPreWeight && (curr.v4 < prev.v4 || curr.asns < prev.asns)) {
-          candidateSplits.push(i);
-        }
-      }
-      if (candidateSplits.length > 128) {
-        const sampled: number[] = [];
-        const step = (candidateSplits.length - 1) / 127;
-        for (let k = 0; k < 128; k += 1) {
-          sampled.push(candidateSplits[Math.round(k * step)]!);
-        }
-        candidateSplits = Array.from(new Set(sampled));
+    // Coalesce contiguous identical (v4, asns) segments so expanded vs compressed inputs match identically.
+    const mergedSegments: GridSegment[] = [];
+    for (const seg of activeSegments) {
+      const prev = mergedSegments[mergedSegments.length - 1];
+      if (prev && prev.v4 === seg.v4 && prev.asns === seg.asns) {
+        mergedSegments[mergedSegments.length - 1] = {
+          ...prev,
+          endMs: Math.max(prev.endMs, seg.endMs),
+          observedEndMs: Math.max(prev.observedEndMs, seg.observedEndMs),
+          sampleCount: prev.sampleCount + seg.sampleCount,
+        };
+      } else {
+        mergedSegments.push(seg);
       }
     }
-    for (const splitIdx of candidateSplits) {
-      const preWeight = prefixWeights[splitIdx]!;
-      const preSegments = activeSegments.slice(0, splitIdx);
-      const preV4 = weightedMedian(
-        preSegments.map((s) => ({ value: s.v4, weight: s.sampleCount })),
-      );
-      const preAsns = weightedMedian(
-        preSegments.map((s) => ({ value: s.asns, weight: s.sampleCount })),
-      );
-      if (
-        pctDrop(latestV4Prefixes, preV4) < prefixThreshold &&
-        pctDrop(latestAsns, preAsns) < asnThreshold
-      ) {
-        continue;
-      }
-      const targetInitWeight = Math.max(2, Math.min(preWeight, Math.ceil(preWeight * 0.5)));
-      const initSegments: Array<{ value: number; weight: number }> = [];
-      const initAsnSegments: Array<{ value: number; weight: number }> = [];
-      let accumWeight = 0;
-      for (const s of preSegments) {
-        const takeWeight = Math.min(s.sampleCount, targetInitWeight - accumWeight);
-        if (takeWeight <= 0) break;
-        initSegments.push({ value: s.v4, weight: takeWeight });
-        initAsnSegments.push({ value: s.asns, weight: takeWeight });
-        accumWeight += takeWeight;
-        if (accumWeight >= targetInitWeight) break;
-      }
-      const initV4 = weightedMedian(initSegments);
-      const initAsns = weightedMedian(initAsnSegments);
-      if (
-        pctDrop(latestV4Prefixes, initV4) < prefixThreshold &&
-        pctDrop(latestAsns, initAsns) < asnThreshold
-      ) {
-        continue;
-      }
-      const prevSeg = activeSegments[splitIdx - 1]!;
-      if (
-        pctDrop(prevSeg.v4, preV4) >= prefixThreshold ||
-        pctDrop(prevSeg.asns, preAsns) >= asnThreshold
-      ) {
-        continue;
-      }
-      const onsetSeg = activeSegments[splitIdx]!;
-      const preSpanMs = onsetSeg.startMs - firstSeg!.startMs;
-      const outageSpanMs = latestItem.observedEndMs - onsetSeg.startMs;
-      if (preSpanMs < 18 * 60 * 60 * 1000 || outageSpanMs < 24 * 60 * 60 * 1000) {
-        continue;
-      }
-      if (
-        pctDrop(onsetSeg.v4, preV4) < prefixThreshold &&
-        pctDrop(onsetSeg.asns, preAsns) < asnThreshold
-      ) {
-        continue;
-      }
-      let allDepressed = true;
-      for (let j = splitIdx; j < activeSegments.length; j += 1) {
-        const seg = activeSegments[j]!;
-        if (pctDrop(seg.v4, preV4) < prefixExit && pctDrop(seg.asns, preAsns) < asnExit) {
-          allDepressed = false;
-          break;
+    const mergedFirst = mergedSegments[0];
+    if (mergedSegments.length >= 2 && mergedFirst) {
+      const weightedPrefixMedian = (targetWeight: number): { v4: number; asns: number } => {
+        const v4Entries: Array<{ value: number; weight: number }> = [];
+        const asnEntries: Array<{ value: number; weight: number }> = [];
+        let accum = 0;
+        for (const s of mergedSegments) {
+          const take = Math.min(s.sampleCount, targetWeight - accum);
+          if (take <= 0) break;
+          v4Entries.push({ value: s.v4, weight: take });
+          asnEntries.push({ value: s.asns, weight: take });
+          accum += take;
+          if (accum >= targetWeight) break;
         }
-      }
-      if (allDepressed) {
-        baselineV4Prefixes = preV4;
-        baselineAsns = preAsns;
-        prefixDropPct = pctDrop(latestV4Prefixes, baselineV4Prefixes);
-        asnDropPct = pctDrop(latestAsns, baselineAsns);
-        isAnomaly = true;
-        anomalyStartedAt = new Date(onsetSeg.startMs).toISOString();
-        break;
+        return {
+          v4: weightedMedian(v4Entries),
+          asns: weightedMedian(asnEntries),
+        };
+      };
+
+      const minPreWeight = Math.max(2, Math.ceil(totalSamples * 0.15));
+      const earlyOpeningWeight = Math.max(2, Math.min(minPreWeight, Math.ceil(totalSamples * 0.1)));
+      const earlyBase = weightedPrefixMedian(earlyOpeningWeight);
+      const openingBase = weightedPrefixMedian(minPreWeight);
+      const dropsBelowEarly =
+        pctDrop(latestV4Prefixes, earlyBase.v4) >= prefixThreshold ||
+        pctDrop(latestAsns, earlyBase.asns) >= asnThreshold;
+      const dropsBelowOpening =
+        pctDrop(latestV4Prefixes, openingBase.v4) >= prefixThreshold ||
+        pctDrop(latestAsns, openingBase.asns) >= asnThreshold;
+
+      if (dropsBelowEarly && dropsBelowOpening) {
+        const prefixWeights: number[] = new Array(mergedSegments.length + 1).fill(0);
+        for (let i = 0; i < mergedSegments.length; i += 1) {
+          prefixWeights[i + 1] = prefixWeights[i]! + mergedSegments[i]!.sampleCount;
+        }
+        const candidates: Array<{ idx: number; dropScore: number }> = [];
+        for (let i = 1; i < mergedSegments.length; i += 1) {
+          if (prefixWeights[i]! < minPreWeight) continue;
+          const prev = mergedSegments[i - 1]!;
+          const curr = mergedSegments[i]!;
+          if (curr.v4 >= prev.v4 && curr.asns >= prev.asns) continue;
+          const preSpanMs = curr.startMs - mergedFirst.startMs;
+          const outageSpanMs = latestItem.observedEndMs - curr.startMs;
+          if (preSpanMs < 18 * 60 * 60 * 1000 || outageSpanMs < 24 * 60 * 60 * 1000) continue;
+          const dropScore = Math.max(pctDrop(curr.v4, prev.v4), pctDrop(curr.asns, prev.asns));
+          candidates.push({ idx: i, dropScore });
+        }
+        let candidateSplits: number[];
+        if (candidates.length <= 256) {
+          candidateSplits = candidates.map((c) => c.idx);
+        } else {
+          const minSigDrop = Math.min(prefixExit, asnExit) * 0.5;
+          const sig = candidates.filter((c) => c.dropScore >= minSigDrop);
+          sig.sort((a, b) => b.dropScore - a.dropScore || a.idx - b.idx);
+          const selected = new Set<number>();
+          for (const c of sig) {
+            if (selected.size >= 192) break;
+            selected.add(c.idx);
+          }
+          const remainingSlots = 256 - selected.size;
+          if (remainingSlots > 0) {
+            const stride = (candidates.length - 1) / Math.max(1, remainingSlots - 1);
+            for (let slot = 0; slot < remainingSlots && selected.size < 256; slot += 1) {
+              const pos = Math.min(candidates.length - 1, Math.round(slot * stride));
+              selected.add(candidates[pos]!.idx);
+            }
+            for (const c of candidates) {
+              if (selected.size >= 256) break;
+              selected.add(c.idx);
+            }
+          }
+          candidateSplits = Array.from(selected).sort((a, b) => a - b);
+        }
+        for (const splitIdx of candidateSplits) {
+          const preSegments = mergedSegments.slice(0, splitIdx);
+          const preV4 = weightedMedian(
+            preSegments.map((s) => ({ value: s.v4, weight: s.sampleCount })),
+          );
+          const preAsns = weightedMedian(
+            preSegments.map((s) => ({ value: s.asns, weight: s.sampleCount })),
+          );
+          if (
+            pctDrop(latestV4Prefixes, preV4) < prefixThreshold &&
+            pctDrop(latestAsns, preAsns) < asnThreshold
+          ) {
+            continue;
+          }
+          const prevSeg = mergedSegments[splitIdx - 1]!;
+          if (
+            pctDrop(prevSeg.v4, preV4) >= prefixThreshold ||
+            pctDrop(prevSeg.asns, preAsns) >= asnThreshold
+          ) {
+            continue;
+          }
+          const onsetSeg = mergedSegments[splitIdx]!;
+          if (
+            pctDrop(onsetSeg.v4, preV4) < prefixThreshold &&
+            pctDrop(onsetSeg.asns, preAsns) < asnThreshold
+          ) {
+            continue;
+          }
+          let allDepressed = true;
+          for (let j = splitIdx; j < mergedSegments.length; j += 1) {
+            const seg = mergedSegments[j]!;
+            if (pctDrop(seg.v4, preV4) < prefixExit && pctDrop(seg.asns, preAsns) < asnExit) {
+              allDepressed = false;
+              break;
+            }
+          }
+          if (allDepressed) {
+            baselineV4Prefixes = preV4;
+            baselineAsns = preAsns;
+            prefixDropPct = pctDrop(latestV4Prefixes, baselineV4Prefixes);
+            asnDropPct = pctDrop(latestAsns, baselineAsns);
+            isAnomaly = true;
+            anomalyStartedAt = new Date(onsetSeg.startMs).toISOString();
+            break;
+          }
+        }
       }
     }
   }
