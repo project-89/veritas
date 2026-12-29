@@ -198,11 +198,18 @@ const splitAttachedSiUnits = (text: string): string =>
     digit !== undefined && unit !== undefined ? `${digit} ${unit}` : full,
   );
 
+type NestedJsonSpan = {
+  start: number;
+  end: number;
+  canonical: string;
+};
+
 type JsonSpan = {
   start: number;
   end: number;
   canonical: string;
   nestedCanonicals: Set<string>;
+  nestedSpans: NestedJsonSpan[];
 };
 
 const canonicalJsonValue = (val: unknown, depth = 0): string => {
@@ -239,6 +246,54 @@ const collectNestedJsonCanonicals = (val: unknown, out: Set<string>, depth = 0):
       collectNestedJsonCanonicals(v, out, depth + 1);
     }
   }
+};
+
+const collectNestedJsonSpans = (
+  text: string,
+  outerStart: number,
+  outerEnd: number,
+): NestedJsonSpan[] => {
+  const out: NestedJsonSpan[] = [];
+  const stack: Array<{ close: string; start: number }> = [];
+  let inStr = false;
+  let esc = false;
+  for (let idx = outerStart; idx < outerEnd; idx++) {
+    const c = text[idx]!;
+    if (inStr) {
+      if (esc) {
+        esc = false;
+      } else if (c === '\\') {
+        esc = true;
+      } else if (c === '"') {
+        inStr = false;
+      }
+      continue;
+    }
+    if (c === '"') {
+      inStr = true;
+    } else if (c === '{' || c === '[') {
+      stack.push({ close: c === '{' ? '}' : ']', start: idx });
+    } else if (c === '}' || c === ']') {
+      const top = stack[stack.length - 1];
+      if (top && top.close === c) {
+        stack.pop();
+        const slice = text.slice(top.start, idx + 1);
+        try {
+          const parsed: unknown = JSON.parse(slice);
+          if (parsed !== null && typeof parsed === 'object') {
+            out.push({
+              start: top.start,
+              end: idx + 1,
+              canonical: canonicalJsonValue(parsed),
+            });
+          }
+        } catch {
+          // ignore malformed nested segment
+        }
+      }
+    }
+  }
+  return out.sort((a, b) => a.start - b.start || a.end - b.end);
 };
 
 const extractJsonSpans = (text: string): JsonSpan[] => {
@@ -290,6 +345,7 @@ const extractJsonSpans = (text: string): JsonSpan[] => {
           end: matchedEnd,
           canonical: canonicalJsonValue(parsed),
           nestedCanonicals,
+          nestedSpans: collectNestedJsonSpans(text, i, matchedEnd),
         });
         i = matchedEnd - 1;
       }
@@ -6125,16 +6181,79 @@ Rules:
       snipEnd: number,
       citedStart: number,
       citedEnd: number,
+      matchedSnipIndices: ReadonlyArray<number> | number,
     ): boolean => {
       const sJsonSpans = getSnippetJsonSpans();
       if (cJsonSpans.length === 0 && sJsonSpans.length === 0) return true;
       const overlapping = sJsonSpans.filter((sp) => sp.end > snipStart && sp.start < snipEnd);
       if (cJsonSpans.length > 0) {
+        const getSnipIdx = (k: number): number =>
+          typeof matchedSnipIndices === 'number' ? matchedSnipIndices + k : matchedSnipIndices[k]!;
+        const allSourceSpans: NestedJsonSpan[] = overlapping.flatMap((sj) => sj.nestedSpans);
+        let prevMatchedSpanEnd = -1;
         for (const cj of cJsonSpans) {
-          const matched = overlapping.some(
-            (sj) => sj.canonical === cj.canonical || sj.nestedCanonicals.has(cj.canonical),
-          );
-          if (!matched) return false;
+          let firstK = -1;
+          let lastK = -1;
+          for (let k = 0; k < cTokensRef.length; k++) {
+            const tok = cTokensRef[k]!;
+            if (tok.start >= cj.start && tok.end <= cj.end) {
+              if (firstK === -1) firstK = k;
+              lastK = k;
+            }
+          }
+          let chosen: NestedJsonSpan | undefined;
+          if (firstK !== -1) {
+            const firstSnipIdx = getSnipIdx(firstK);
+            const lastSnipIdx = getSnipIdx(lastK);
+            const snipTokStart = snippetTokens[firstSnipIdx]!.start;
+            const snipTokEnd = snippetTokens[lastSnipIdx]!.end;
+            const prevSnipTokEnd = firstSnipIdx > 0 ? snippetTokens[firstSnipIdx - 1]!.end : -1;
+            const nextSnipTokStart =
+              lastSnipIdx + 1 < snippetTokens.length
+                ? snippetTokens[lastSnipIdx + 1]!.start
+                : Number.POSITIVE_INFINITY;
+            for (const ns of allSourceSpans) {
+              if (
+                ns.start >= prevMatchedSpanEnd &&
+                ns.start <= snipTokStart &&
+                ns.end >= snipTokEnd &&
+                ns.start >= prevSnipTokEnd &&
+                ns.end <= nextSnipTokStart &&
+                ns.canonical === cj.canonical
+              ) {
+                if (!chosen || ns.end < chosen.end) {
+                  chosen = ns;
+                }
+              }
+            }
+          } else {
+            let prevK = -1;
+            let nextK = cTokensRef.length;
+            for (let k = 0; k < cTokensRef.length; k++) {
+              const tok = cTokensRef[k]!;
+              if (tok.end <= cj.start) prevK = k;
+              else if (tok.start >= cj.end && nextK === cTokensRef.length) nextK = k;
+            }
+            const boundStart = Math.max(
+              prevMatchedSpanEnd,
+              prevK >= 0 ? snippetTokens[getSnipIdx(prevK)]!.end : snipStart,
+            );
+            const boundEnd =
+              nextK < cTokensRef.length ? snippetTokens[getSnipIdx(nextK)]!.start : snipEnd;
+            for (const ns of allSourceSpans) {
+              if (
+                ns.start >= boundStart &&
+                ns.end <= boundEnd &&
+                ns.canonical === cj.canonical
+              ) {
+                if (!chosen || ns.end < chosen.end) {
+                  chosen = ns;
+                }
+              }
+            }
+          }
+          if (!chosen) return false;
+          prevMatchedSpanEnd = chosen.end;
         }
         // Only short-circuit when every cited token lies inside verified JSON containers;
         // mixed container + partial property slices (e.g. `"active":"true","id":[1]`) must
@@ -6342,6 +6461,7 @@ Rules:
                 snippetTokens[s + m - 1]!.end,
                 cTokens[0]!.start,
                 cTokens[m - 1]!.end,
+                s,
               )
             ) {
               return { verbatim: true, overlap: 1 };
@@ -6473,6 +6593,7 @@ Rules:
             snippetTokens[cur]!.end,
             cTokens[0]!.start,
             cTokens[m - 1]!.end,
+            matchedIndices,
           )
         ) {
           const spanLen = cur - s + 1;

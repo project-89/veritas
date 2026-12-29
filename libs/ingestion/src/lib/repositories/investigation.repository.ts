@@ -1,5 +1,6 @@
 import { Injectable, Logger, OnModuleInit } from '@nestjs/common';
 import { DatabaseService, Repository } from '@veritas/database';
+import { mongo } from 'mongoose';
 import {
   EvidenceSeed,
   Investigation,
@@ -9,6 +10,53 @@ import {
   SnapshotModel,
   SnapshotSummary,
 } from '../schemas/investigation.schema';
+
+export class InvestigationPayloadTooLargeError extends Error {
+  readonly isPermanentValidationError = true;
+
+  constructor(
+    readonly investigationId: string,
+    readonly measuredBytes: number,
+    readonly maxBytes: number,
+    detail?: string,
+  ) {
+    super(
+      detail
+        ? `Investigation ${investigationId}: ${detail}`
+        : `Investigation ${investigationId} would exceed maximum persisted BSON size (${measuredBytes} > ${maxBytes} bytes)`,
+    );
+    this.name = 'InvestigationPayloadTooLargeError';
+  }
+}
+
+export function toPlainInvestigationDoc(doc: unknown): Record<string, unknown> | null {
+  if (!doc || typeof doc !== 'object') return null;
+  try {
+    const maybeMongoose = doc as {
+      toObject?: (opts?: Record<string, unknown>) => unknown;
+    };
+    const plain =
+      typeof maybeMongoose.toObject === 'function'
+        ? maybeMongoose.toObject({ depopulate: true, virtuals: false, versionKey: true })
+        : doc;
+    if (!plain || typeof plain !== 'object' || Array.isArray(plain)) {
+      return null;
+    }
+    return plain as Record<string, unknown>;
+  } catch {
+    return null;
+  }
+}
+
+export function measurePersistedBsonBytes(doc: unknown): number | null {
+  const plain = toPlainInvestigationDoc(doc);
+  if (!plain) return null;
+  try {
+    return mongo.BSON.calculateObjectSize(plain);
+  } catch {
+    return null;
+  }
+}
 
 /**
  * Repository for managing investigations and their snapshots.
@@ -249,17 +297,104 @@ export class InvestigationRepository implements OnModuleInit {
   }
 
   /**
-   * Append a new evidence seed to an investigation.
+   * Append a new evidence seed to an investigation using optimistic version CAS
+   * and optional persisted BSON size enforcement.
    */
-  async addEvidenceSeed(id: string, seed: EvidenceSeed): Promise<Investigation> {
+  async addEvidenceSeed(
+    id: string,
+    seed: EvidenceSeed,
+    options?: { maxPersistedBsonBytes?: number },
+  ): Promise<Investigation> {
     this.ensureInitialized();
-    const investigation = await this.findById(id);
-    if (!investigation) {
-      throw new Error(`Investigation not found: ${id}`);
+    for (let attempt = 0; attempt < 8; attempt++) {
+      const investigation = await this.findById(id);
+      if (!investigation) {
+        throw new Error(`Investigation not found: ${id}`);
+      }
+      const plain = toPlainInvestigationDoc(investigation);
+      if (options?.maxPersistedBsonBytes !== undefined && !plain) {
+        throw new InvestigationPayloadTooLargeError(
+          id,
+          -1,
+          options.maxPersistedBsonBytes,
+          'Unable to normalize persisted investigation document for BSON sizing',
+        );
+      }
+      const baseDoc = plain ?? (investigation as unknown as Record<string, unknown>);
+      const prevSeeds = Array.isArray(baseDoc['evidenceSeeds'])
+        ? (baseDoc['evidenceSeeds'] as unknown[])
+        : [];
+      const nextSeeds = [...prevSeeds, seed];
+
+      if (options?.maxPersistedBsonBytes !== undefined) {
+        const candidateBytes = measurePersistedBsonBytes({
+          ...baseDoc,
+          evidenceSeeds: nextSeeds,
+        });
+        if (candidateBytes === null) {
+          throw new InvestigationPayloadTooLargeError(
+            id,
+            -1,
+            options.maxPersistedBsonBytes,
+            'Unable to measure persisted BSON size',
+          );
+        }
+        if (candidateBytes > options.maxPersistedBsonBytes) {
+          throw new InvestigationPayloadTooLargeError(
+            id,
+            candidateBytes,
+            options.maxPersistedBsonBytes,
+          );
+        }
+      }
+
+      if (typeof this.investigationRepo.updateMany === 'function') {
+        const rawVersion = baseDoc['__v'];
+        const prevUpdatedAt = baseDoc['updatedAt'] instanceof Date ? baseDoc['updatedAt'] : null;
+        const nextUpdatedAt = new Date(
+          Math.max(Date.now(), (prevUpdatedAt ? prevUpdatedAt.getTime() : 0) + 1),
+        );
+        const condFilter: Record<string, unknown> = {
+          _id: baseDoc['_id'] ?? id,
+          __v: typeof rawVersion === 'number' ? rawVersion : null,
+          evidenceSeeds: { $size: prevSeeds.length },
+        };
+        const modified = await this.investigationRepo.updateMany(
+          condFilter as Record<string, unknown>,
+          {
+            $push: { evidenceSeeds: seed },
+            $inc: { __v: 1 },
+            $set: { updatedAt: nextUpdatedAt },
+          } as unknown as Partial<Investigation>,
+        );
+        if (typeof modified !== 'number') {
+          if (options?.maxPersistedBsonBytes !== undefined) {
+            throw new Error(
+              `Atomic updateMany is required for bounded seed append on investigation ${id}`,
+            );
+          }
+          return this.update(id, { evidenceSeeds: nextSeeds } as Partial<Investigation>);
+        }
+        if (modified === 1) {
+          return (
+            (await this.findById(id)) ??
+            ({ ...baseDoc, evidenceSeeds: nextSeeds } as unknown as Investigation)
+          );
+        }
+        continue;
+      }
+
+      if (options?.maxPersistedBsonBytes !== undefined) {
+        throw new Error(
+          `Atomic updateMany is required for bounded seed append on investigation ${id}`,
+        );
+      }
+      return this.update(id, { evidenceSeeds: nextSeeds } as Partial<Investigation>);
     }
 
-    const evidenceSeeds = [...(investigation.evidenceSeeds ?? []), seed];
-    return this.update(id, { evidenceSeeds } as Partial<Investigation>);
+    throw new Error(
+      `Concurrent modification conflict appending evidence seed to investigation ${id}; retry required`,
+    );
   }
 
   /**

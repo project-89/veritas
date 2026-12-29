@@ -11163,5 +11163,64 @@ describe('ClaimVerificationService', () => {
         expect({ snip, ex, status: res.status }).toEqual({ snip, ex, status: 'verified' });
       }
     });
+
+    it('Case 75 (R62): binds separate cited JSON containers to distinct ordered source spans', async () => {
+      const fetchSpy = jest.spyOn(globalThis, 'fetch');
+      mockEvidenceFetch(fetchSpy, [], []);
+      const makeSingleAdapter = (source: string, excerpt: string): EvidenceAdapter => ({
+        name: source,
+        sourceType: 'network',
+        claimDomains: ['network'],
+        canVerify: () => true,
+        fetchEvidence: async () => [
+          {
+            source,
+            sourceType: 'network',
+            excerpt,
+            stance: 'neutral',
+            credibilityScore: 0.9,
+            relevance: 0.9,
+            freshness: 1,
+            retrievedAt: '2026-01-01T00:00:00.000Z',
+            data: {},
+          },
+        ],
+      });
+      let pairIdx = 0;
+      const runGroundingPair = async (snippet: string, excerpt: string) => {
+        const svc = new ClaimVerificationService(makeConfigService('test-key'), undefined, undefined, [
+          makeSingleAdapter('Observer', snippet),
+        ]);
+        installMockLlm(svc, {
+          status: 'verified',
+          confidence: 0.9,
+          supporting: [{ source: 'Observer', excerpt, credibility: 'high' }],
+          contradicting: [],
+          reasoning: `Case 75 check ${pairIdx}`,
+          caveats: [],
+        });
+        return svc.verifySingleClaim(makeClaim({ claim: `Case 75 check ${++pairIdx}` }));
+      };
+
+      const rejectPairs: ReadonlyArray<[string, string]> = [
+        ['{"active":true} {"active":"true"}', '{"active":true} {"active":true}'],
+        ['{"name":"Alice"} {"name":"alice"}', '{"name":"Alice"} {"name":"Alice"}'],
+        ['{"items":[{"active":true},{"active":"true"}]}', '{"active":true} {"active":true}'],
+      ];
+      for (const [snip, ex] of rejectPairs) {
+        const res = await runGroundingPair(snip, ex);
+        expect({ snip, ex, status: res.status }).toEqual({ snip, ex, status: 'unverified' });
+      }
+
+      const acceptPairs: ReadonlyArray<[string, string]> = [
+        ['{"active":true} {"active":true}', '{"active":true} {"active":true}'],
+        ['{"items":[{"active":true},{"active":"true"}]}', '{"active":true}'],
+        ['{"items":[{"a":1}]}', '[{"a":1}]'],
+      ];
+      for (const [snip, ex] of acceptPairs) {
+        const res = await runGroundingPair(snip, ex);
+        expect({ snip, ex, status: res.status }).toEqual({ snip, ex, status: 'verified' });
+      }
+    });
   });
 });

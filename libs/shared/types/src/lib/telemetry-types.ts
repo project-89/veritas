@@ -466,13 +466,27 @@ function readRevisionIngestedAtMs(event: EventRevisionLike): number {
   return parseRevisionMs(event.provenance?.ingestedAt ?? metaProv?.['ingestedAt']);
 }
 
-export function readEventLifecycleState(event: EventRevisionLike): { isClosed: boolean; isOngoing: boolean } {
+function parseStrictIsoMs(val: unknown): number {
+  if (val instanceof Date) return val.getTime();
+  if (typeof val === 'string') {
+    const normalized = normalizeIsoTimestamp(val);
+    return normalized ? Date.parse(normalized) : Number.NaN;
+  }
+  return Number.NaN;
+}
+
+export function readEventLifecycleState(
+  event: EventRevisionLike,
+  maxEndMs?: number,
+): { isClosed: boolean; isOngoing: boolean } {
   const meta = readRevisionMeta(event);
   const ongoingFlag = typeof event.ongoing === 'boolean' ? event.ongoing : meta['ongoing'] === true;
   const isStaleProjection = meta['ongoingStale'] === true;
-  const endMs = parseRevisionMs(event.endTimestamp ?? meta['endDate']);
+  const endMs = parseStrictIsoMs(event.endTimestamp ?? meta['endDate']);
   const startMs = parseRevisionMs(event.timestamp);
-  const hasValidEnd = Number.isFinite(endMs) && (!Number.isFinite(startMs) || endMs >= startMs);
+  const withinSkew = maxEndMs === undefined || !Number.isFinite(maxEndMs) || endMs <= maxEndMs;
+  const hasValidEnd =
+    Number.isFinite(endMs) && (!Number.isFinite(startMs) || endMs >= startMs) && withinSkew;
   return {
     isClosed: hasValidEnd,
     isOngoing: (ongoingFlag || isStaleProjection) && !hasValidEnd,
@@ -482,6 +496,7 @@ export function readEventLifecycleState(event: EventRevisionLike): { isClosed: b
 export function normalizeEventLifecycleMetadata(
   timestamp: unknown,
   metadata?: Record<string, unknown> | null,
+  maxEndMs?: number,
 ): Record<string, unknown> {
   if (!metadata || typeof metadata !== 'object' || Array.isArray(metadata)) {
     return {};
@@ -495,9 +510,16 @@ export function normalizeEventLifecycleMetadata(
   }
   if ('endDate' in base && base['endDate'] !== null && base['endDate'] !== undefined) {
     const startMs = parseRevisionMs(timestamp);
-    const endMs = typeof base['endDate'] === 'string' ? Date.parse(base['endDate']) : Number.NaN;
-    if (Number.isFinite(endMs) && (!Number.isFinite(startMs) || endMs >= startMs)) {
-      const normalizedEnd = new Date(endMs).toISOString();
+    const normalizedEnd =
+      typeof base['endDate'] === 'string' ? normalizeIsoTimestamp(base['endDate']) : null;
+    const endMs = normalizedEnd ? Date.parse(normalizedEnd) : Number.NaN;
+    const withinSkew = maxEndMs === undefined || !Number.isFinite(maxEndMs) || endMs <= maxEndMs;
+    if (
+      normalizedEnd &&
+      Number.isFinite(endMs) &&
+      (!Number.isFinite(startMs) || endMs >= startMs) &&
+      withinSkew
+    ) {
       if (base['ongoing'] !== false || base['endDate'] !== normalizedEnd) {
         return { ...base, endDate: normalizedEnd, ongoing: false };
       }

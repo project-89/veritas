@@ -836,7 +836,9 @@ export class GlobalEventRepository implements OnModuleInit {
               effectiveContentChanged = contentChanged || ledgerRes.contentChanged;
               if (
                 allocatedByThisCallSeq === null &&
-                (ledgerRes.contentChanged || authoritativeSeq > existingSeq)
+                (ledgerRes.contentChanged ||
+                  authoritativeSeq > existingSeq ||
+                  ledgerRes.reusedUnpublished === true)
               ) {
                 allocatedByThisCallSeq = authoritativeSeq;
               }
@@ -898,14 +900,22 @@ export class GlobalEventRepository implements OnModuleInit {
                   };
                 }
                 if (
+                  !needsReallocationAfterAbandon &&
                   this.hasSameConcurrencyToken(latest, existing) &&
                   this.isDocEquivalent(latest, docToWrite)
                 ) {
                   if (isLifecycleRelevant) {
                     const matchedSeq = latest.revisionSeq ?? 1;
+                    const isAllocatedMatch =
+                      allocatedByThisCallSeq !== null && matchedSeq === allocatedByThisCallSeq;
+                    let commitOutcome: 'committed' | 'abandoned_lost' = 'committed';
                     try {
-                      await this.markRevisionLiveCommitted(canonicalEvent.id, matchedSeq);
-                      if (matchedSeq > existingSeq + 1) {
+                      commitOutcome = await this.markRevisionLiveCommitted(
+                        canonicalEvent.id,
+                        matchedSeq,
+                        isAllocatedMatch ? { requireOutbox: true } : undefined,
+                      );
+                      if (commitOutcome === 'committed' && matchedSeq > existingSeq + 1) {
                         await this.abandonStagingRevisionsBetween(
                           canonicalEvent.id,
                           existingSeq,
@@ -920,6 +930,11 @@ export class GlobalEventRepository implements OnModuleInit {
                       this.logger.warn(
                         `Failed to mark live commit for ${canonicalEvent.id}: ${err}`,
                       );
+                    }
+                    if (commitOutcome === 'abandoned_lost') {
+                      allocatedByThisCallSeq = null;
+                      needsReallocationAfterAbandon = true;
+                      continue;
                     }
                   }
                   return {
@@ -1059,7 +1074,7 @@ export class GlobalEventRepository implements OnModuleInit {
             createContentChanged = ledgerRes.contentChanged;
             if (
               allocatedByThisCallSeq === null &&
-              (!lifecycle || ledgerRes.contentChanged)
+              (!lifecycle || ledgerRes.contentChanged || ledgerRes.reusedUnpublished === true)
             ) {
               allocatedByThisCallSeq = createSeq;
             }
@@ -1562,6 +1577,7 @@ export class GlobalEventRepository implements OnModuleInit {
     ledger: GlobalEventClosureDoc;
     allocatedSeq: number;
     contentChanged: boolean;
+    reusedUnpublished?: boolean;
   }> {
     if (!this.closureRepo || typeof this.closureRepo.create !== 'function') {
       throw new Error('GlobalEventClosure lifecycle ledger repository is not initialized');
@@ -1743,10 +1759,17 @@ export class GlobalEventRepository implements OnModuleInit {
         existing.contentFingerprint === nextFp &&
         Boolean(existing.contentPersistedAt);
       if (unchanged) {
-        if (nextSeq > Math.max(prevFoldPublished, prevCompacted)) {
+        const reusedUnpublished = nextSeq > Math.max(prevFoldPublished, prevCompacted);
+        if (reusedUnpublished) {
           await this.stageOutboxRow(event, doc, nextSeq, nextFp, ingestedMs, 'staging');
         }
-        return { accepted: true, ledger: existing, allocatedSeq: prevSeq, contentChanged: false };
+        return {
+          accepted: true,
+          ledger: existing,
+          allocatedSeq: prevSeq,
+          contentChanged: false,
+          reusedUnpublished,
+        };
       }
 
       // Slim ledger update: snapshots live in GlobalEventFoldOutbox, and foldPublishedSeq,
@@ -2307,7 +2330,7 @@ export class GlobalEventRepository implements OnModuleInit {
     }
     const filter: Record<string, unknown> = {
       eventId,
-      status: { $in: ['staging', 'committed'] },
+      status: { $in: ['staging', 'committed', 'abandoned'] },
       ...(typeof seq === 'number' ? { seq: { $gte: seq } } : {}),
     };
     const headRows = await this.outboxRepo.find(
@@ -2445,7 +2468,7 @@ export class GlobalEventRepository implements OnModuleInit {
     const ids: string[] = [];
     for (let page = 0; page < 4 && ids.length < safeLimit; page++) {
       const filter: Record<string, unknown> = {
-        status: { $in: ['committed', 'staging'] },
+        status: { $in: ['committed', 'staging', 'abandoned'] },
         $or: [{ nextAttemptAt: { $lte: new Date(nowMs) } }, { nextAttemptAt: null }],
         ...(ids.length > 0 ? { eventId: { $nin: ids } } : {}),
       };
@@ -2600,12 +2623,16 @@ export class GlobalEventRepository implements OnModuleInit {
     const startMs = new Date(event.timestamp).getTime();
     const expiresAtDate = new Date(event.expiresAt);
     const expiresAtMs = expiresAtDate.getTime();
-    let metadata = normalizeEventLifecycleMetadata(event.timestamp, event.metadata);
+    const maxFutureMs = nowMs + MAX_INGESTED_AT_FUTURE_SKEW_MS;
+    let metadata = normalizeEventLifecycleMetadata(event.timestamp, event.metadata, maxFutureMs);
+    const metaProvObj =
+      metadata['provenance'] &&
+      typeof metadata['provenance'] === 'object' &&
+      !Array.isArray(metadata['provenance'])
+        ? (metadata['provenance'] as Record<string, unknown>)
+        : undefined;
     const rawProv =
-      event.provenance ??
-      (metadata['provenance'] && typeof metadata['provenance'] === 'object'
-        ? (metadata['provenance'] as { ingestedAt?: unknown })
-        : undefined);
+      event.provenance ?? (metaProvObj as { ingestedAt?: unknown } | undefined);
     const rawIngestedMs =
       typeof rawProv?.ingestedAt === 'string'
         ? Date.parse(rawProv.ingestedAt)
@@ -2617,21 +2644,27 @@ export class GlobalEventRepository implements OnModuleInit {
     if (
       Number.isFinite(rawIngestedMs) &&
       Number.isFinite(clampedIngestedMs) &&
-      rawIngestedMs > nowMs + MAX_INGESTED_AT_FUTURE_SKEW_MS
+      rawIngestedMs > maxFutureMs
     ) {
       const clampedIso = new Date(clampedIngestedMs).toISOString();
       if (metadata['collectorIngestedAt'] === undefined) {
         metadata = { ...metadata, collectorIngestedAt: new Date(rawIngestedMs).toISOString() };
+      }
+      if (metaProvObj && 'ingestedAt' in metaProvObj && metaProvObj['ingestedAt'] !== undefined) {
+        metadata = { ...metadata, provenance: { ...metaProvObj, ingestedAt: clampedIso } };
       }
       if (event.provenance !== undefined) {
         storedProvenance = { ...event.provenance, ingestedAt: clampedIso };
       }
     }
 
-    const lifecycleState = readEventLifecycleState({
-      timestamp: event.timestamp,
-      metadata,
-    });
+    const lifecycleState = readEventLifecycleState(
+      {
+        timestamp: event.timestamp,
+        metadata,
+      },
+      maxFutureMs,
+    );
     const rawEnd = metadata['endDate'];
     let ongoing = false;
     let endTimestamp: Date | null = null;
@@ -2644,8 +2677,14 @@ export class GlobalEventRepository implements OnModuleInit {
         : expiresAtMs;
       ongoingUntil = Number.isFinite(staleCapMs) ? new Date(staleCapMs) : expiresAtDate;
     } else if (lifecycleState.isClosed && typeof rawEnd === 'string') {
-      const endMs = Date.parse(rawEnd);
-      if (Number.isFinite(endMs) && (!Number.isFinite(startMs) || endMs >= startMs)) {
+      const normalizedEnd = normalizeIsoTimestamp(rawEnd);
+      const endMs = normalizedEnd ? Date.parse(normalizedEnd) : Number.NaN;
+      if (
+        normalizedEnd &&
+        Number.isFinite(endMs) &&
+        (!Number.isFinite(startMs) || endMs >= startMs) &&
+        endMs <= maxFutureMs
+      ) {
         ongoing = false;
         endTimestamp = new Date(endMs);
         ongoingUntil = null;

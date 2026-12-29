@@ -288,6 +288,7 @@ export class FoldJournalRepository implements OnModuleInit {
         let clearStagedOnRelease = false;
         try {
           lease = await this.acquirePublicationLease();
+          let currentLeaseExpiresAt = lease.expiresAt;
           // Clean up any abandoned unpublished staging row from an interrupted prior lease holder
           // BEFORE clearing the cursor's staging ownership fields.
           if (lease.prevStagedEventId) {
@@ -296,6 +297,7 @@ export class FoldJournalRepository implements OnModuleInit {
               published: false,
               ...(lease.prevStagedEpoch != null ? { leaseEpoch: lease.prevStagedEpoch } : {}),
             } as Record<string, unknown>);
+            const nextExp = Math.max(Date.now() + 5_000, currentLeaseExpiresAt + 1);
             const cleared = await cursorRepo.updateMany(
               {
                 key: 'tail',
@@ -303,7 +305,7 @@ export class FoldJournalRepository implements OnModuleInit {
                 lockEpoch: lease.epoch,
               } as Partial<FoldJournalCursorDoc> & Record<string, unknown>,
               {
-                lockExpiresAt: Date.now() + 5_000,
+                lockExpiresAt: nextExp,
                 stagedEventId: null,
                 stagedEpoch: null,
                 stagedT: null,
@@ -312,6 +314,7 @@ export class FoldJournalRepository implements OnModuleInit {
             if (cleared !== 1) {
               throw new Error('Fold journal publication lease lost during staging cleanup');
             }
+            currentLeaseExpiresAt = nextExp;
           }
           clearStagedOnRelease = true;
           const existing = await this.repo.find(
@@ -337,6 +340,27 @@ export class FoldJournalRepository implements OnModuleInit {
           const rawEventT = Number.isFinite(event.at.t) ? event.at.t : nowMs;
           const candidateT = rawEventT > nowMs + MAX_FUTURE_SKEW_MS ? nowMs : rawEventT;
           const journalT = baseT !== null && candidateT <= baseT ? baseT + 1 : candidateT;
+          // Register staging ownership in the cursor BEFORE inserting the unpublished journal row
+          // so a crash immediately after `create` still leaves a durable cleanup pointer.
+          clearStagedOnRelease = false;
+          const regExp = Math.max(Date.now() + 5_000, currentLeaseExpiresAt + 1);
+          const registered = await cursorRepo.updateMany(
+            {
+              key: 'tail',
+              lockOwner: lease.token,
+              lockEpoch: lease.epoch,
+            } as Partial<FoldJournalCursorDoc> & Record<string, unknown>,
+            {
+              lockExpiresAt: regExp,
+              stagedEventId: event.id,
+              stagedEpoch: lease.epoch,
+              stagedT: journalT,
+            },
+          );
+          if (registered !== 1) {
+            throw new Error('Fold journal publication lease lost before staging');
+          }
+          currentLeaseExpiresAt = regExp;
           try {
             await this.repo.create({
               eventId: event.id,
@@ -355,6 +379,7 @@ export class FoldJournalRepository implements OnModuleInit {
                 { limit: 1 },
               );
               if (committed.length > 0) {
+                clearStagedOnRelease = true;
                 duplicate++;
                 continue;
               }
@@ -368,7 +393,7 @@ export class FoldJournalRepository implements OnModuleInit {
           }
 
           // Fencing check: prove this writer still owns the current epoch and extend expiry before publishing.
-          clearStagedOnRelease = false;
+          const fenceExp = Math.max(Date.now() + 5_000, currentLeaseExpiresAt + 1);
           const stillOwner = await cursorRepo.updateMany(
             {
               key: 'tail',
@@ -376,10 +401,7 @@ export class FoldJournalRepository implements OnModuleInit {
               lockEpoch: lease.epoch,
             } as Partial<FoldJournalCursorDoc> & Record<string, unknown>,
             {
-              lockExpiresAt: Date.now() + 5_000,
-              stagedEventId: event.id,
-              stagedEpoch: lease.epoch,
-              stagedT: journalT,
+              lockExpiresAt: fenceExp,
             },
           );
           if (stillOwner !== 1) {
@@ -392,6 +414,7 @@ export class FoldJournalRepository implements OnModuleInit {
               .catch(() => 0);
             throw new Error('Fold journal publication lease lost before publish');
           }
+          currentLeaseExpiresAt = fenceExp;
 
           // Re-verify caller's per-event drain fence right before making the staged row visible.
           if (options?.assertFence && !(await options.assertFence())) {

@@ -11,10 +11,13 @@ import { ModuleRef } from '@nestjs/core';
 import { TranslationService } from '@veritas/content-classification/llm';
 import {
   canonicalizeSubstantiveMetadata,
+  clampIngestedAtMs,
   isOngoingEventActive,
   isRevisionAwareEvent,
   MAX_CANONICAL_METADATA_DEPTH,
+  MAX_INGESTED_AT_FUTURE_SKEW_MS,
   normalizeEventLifecycleMetadata,
+  normalizeIsoTimestamp,
   PLUGIN_SIGNAL_ADAPTERS,
   shouldAcceptEventRevision,
   validateTelemetryProvenance,
@@ -2091,7 +2094,8 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
               let expectedSeq = expectedNext;
               let budgetCappedPage = false;
               let stopAfterPage = false;
-              let handledProjectedAbandoned = false;
+              let handledProjectedStep = false;
+              let gapNeedsReindex = false;
               for (const idxRow of indexRows) {
                 if (idxRow.seq < expectedSeq) continue;
                 if (idxRow.seq > targetSeq) {
@@ -2099,10 +2103,55 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
                   break;
                 }
                 if (idxRow.seq > expectedSeq) {
-                  // Only hydrate the first row after a gap so rows behind an unresolved gap stay unmaterialized.
-                  selectedKeys.push(idxRow.outboxKey);
-                  budgetCappedPage = true;
-                  break;
+                  if (selectedKeys.length > 0) {
+                    // Drain contiguous in-budget prefix first before reconciling the gap.
+                    budgetCappedPage = true;
+                    break;
+                  }
+                  // Reconcile gaps using projected metadata without hydrating post-gap payloads.
+                  while (idxRow.seq > expectedNext) {
+                    if (typeof this.eventRepo.reconcileOutboxGap === 'function') {
+                      const gapRes = await this.eventRepo.reconcileOutboxGap(
+                        eventId,
+                        expectedNext,
+                        idxRow.createdAt,
+                      );
+                      if (gapRes === 'repaired_abandoned') {
+                        const assertGapFence =
+                          lease && typeof this.eventRepo.verifyFoldDrainLease === 'function'
+                            ? () => this.eventRepo!.verifyFoldDrainLease!(eventId, lease!, expectedNext)
+                            : undefined;
+                        if (assertGapFence && !(await assertGapFence().catch(() => false))) {
+                          stopDrain = true;
+                          break;
+                        }
+                        if (typeof this.eventRepo.markFoldPublished === 'function') {
+                          await this.eventRepo.markFoldPublished(eventId, expectedNext, {
+                            abandoned: true,
+                          });
+                        }
+                        publishedSeq = expectedNext;
+                        expectedNext += 1;
+                        expectedSeq = expectedNext;
+                        handledProjectedStep = true;
+                        continue;
+                      }
+                      if (gapRes === 'repaired_committed') {
+                        handledProjectedStep = true;
+                        budgetCappedPage = true;
+                        gapNeedsReindex = true;
+                        break;
+                      }
+                    }
+                    await this.eventRepo
+                      .deferFoldOutboxRetry?.(eventId, idxRow.seq, 5_000)
+                      .catch(() => undefined);
+                    stopDrain = true;
+                    break;
+                  }
+                  if (stopDrain || gapNeedsReindex) {
+                    break;
+                  }
                 }
                 if (idxRow.status === 'abandoned') {
                   if (selectedKeys.length > 0) {
@@ -2124,7 +2173,7 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
                   publishedSeq = idxRow.seq;
                   expectedNext = idxRow.seq + 1;
                   expectedSeq = idxRow.seq + 1;
-                  handledProjectedAbandoned = true;
+                  handledProjectedStep = true;
                   continue;
                 }
                 const knownBytes =
@@ -2159,13 +2208,13 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
                   break;
                 }
               }
-              if (handledProjectedAbandoned && selectedKeys.length === 0 && !stopDrain && !stopAfterPage) {
+              if (handledProjectedStep && selectedKeys.length === 0 && !stopDrain && !stopAfterPage) {
                 if (expectedNext <= targetSeq) {
                   continue;
                 }
                 break;
               }
-              if (selectedKeys.length === 0 && (stopDrain || stopAfterPage) && budgetCappedPage) {
+              if (selectedKeys.length === 0 && (stopDrain || stopAfterPage)) {
                 break;
               }
               rows =
@@ -2595,14 +2644,21 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
                   deduplicated += 1;
                   return;
                 }
+                const acceptedEvent = res.current ?? normalizedEvent;
+                const effectiveFp = res.current ? this.eventUpdateFingerprint(acceptedEvent) : fingerprint;
+                const effectiveIngestedMs = res.current
+                  ? this.readEventIngestedAtMs(acceptedEvent)
+                  : candIngestedMs;
                 const nextSeq = res.revisionSeq ?? prevSeen.revisionSeq;
-                const stamped = this.withRevisionSeq(normalizedEvent, nextSeq);
-                const contentChanged = prevSeen.fingerprint !== fingerprint;
-                const emitTs = Number.isFinite(candIngestedMs) ? candIngestedMs : Date.now();
+                const stamped = this.withRevisionSeq(acceptedEvent, nextSeq);
+                const contentChanged = prevSeen.fingerprint !== effectiveFp;
+                const emitTs = Number.isFinite(effectiveIngestedMs)
+                  ? effectiveIngestedMs
+                  : Date.now();
                 const updatedEntry = this.setSeenEntry(normalizedEvent.id, {
                   ts: Date.now(),
-                  fingerprint,
-                  persistedFingerprint: fingerprint,
+                  fingerprint: effectiveFp,
+                  persistedFingerprint: effectiveFp,
                   lastEmittedAtMs: contentChanged ? emitTs : prevSeen.lastEmittedAtMs,
                   revisionSeq: nextSeq,
                   foldPublishedSeq: prevSeen.foldPublishedSeq,
@@ -2624,7 +2680,7 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
                     {
                       event: stamped,
                       seq: nextSeq,
-                      fingerprint,
+                      fingerprint: effectiveFp,
                       emitTs,
                       isRevision: nextSeq > 1,
                     },
@@ -2708,6 +2764,7 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
               // in-memory state or emitting 6h heartbeats so failures remain retryable.
               let nextSeq = prevSeen.revisionSeq;
               let remoteContentChanged = false;
+              let acceptedEvent = normalizedEvent;
               if (this.eventRepo && !this.destroyed) {
                 try {
                   const res = this.parseUpsertResult(
@@ -2735,6 +2792,9 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
                     deduplicated += 1;
                     return;
                   }
+                  if (res.current) {
+                    acceptedEvent = res.current;
+                  }
                   if (typeof res.revisionSeq === 'number') {
                     nextSeq = res.revisionSeq;
                   }
@@ -2749,14 +2809,22 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
                   return;
                 }
               }
-              const stampedEvent = this.withRevisionSeq(normalizedEvent, nextSeq);
+              const effectiveFp =
+                acceptedEvent === normalizedEvent
+                  ? fingerprint
+                  : this.eventUpdateFingerprint(acceptedEvent);
+              const effectiveIngestedMs =
+                acceptedEvent === normalizedEvent
+                  ? candIngestedMs
+                  : this.readEventIngestedAtMs(acceptedEvent);
+              const stampedEvent = this.withRevisionSeq(acceptedEvent, nextSeq);
               this.updateSeenEntryEvent(prevSeen, stampedEvent);
               prevSeen.ts = nowWall;
               prevSeen.revisionSeq = nextSeq;
               if (remoteContentChanged) {
-                const emitTs = Number.isFinite(candIngestedMs) ? candIngestedMs : nowWall;
-                prevSeen.fingerprint = fingerprint;
-                prevSeen.persistedFingerprint = fingerprint;
+                const emitTs = Number.isFinite(effectiveIngestedMs) ? effectiveIngestedMs : nowWall;
+                prevSeen.fingerprint = effectiveFp;
+                prevSeen.persistedFingerprint = effectiveFp;
                 prevSeen.lastEmittedAtMs = emitTs;
                 if (!this.destroyed) {
                   this.subject.next(stampedEvent);
@@ -2773,7 +2841,7 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
                     {
                       event: stampedEvent,
                       seq: nextSeq,
-                      fingerprint,
+                      fingerprint: effectiveFp,
                       emitTs,
                       isRevision: nextSeq > 1,
                     },
@@ -2786,10 +2854,11 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
               }
               if (
                 !this.destroyed &&
-                isOngoingEventActive(stampedEvent, candIngestedMs) &&
-                candIngestedMs - prevSeen.lastEmittedAtMs >= ONGOING_REFRESH_EMIT_INTERVAL_MS
+                Number.isFinite(effectiveIngestedMs) &&
+                isOngoingEventActive(stampedEvent, effectiveIngestedMs) &&
+                effectiveIngestedMs - prevSeen.lastEmittedAtMs >= ONGOING_REFRESH_EMIT_INTERVAL_MS
               ) {
-                prevSeen.lastEmittedAtMs = candIngestedMs;
+                prevSeen.lastEmittedAtMs = effectiveIngestedMs;
                 this.subject.next(stampedEvent);
                 this.markLocallyBroadcast(normalizedEvent.id, nextSeq);
               }
@@ -2800,6 +2869,7 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
 
           // Persist BEFORE emitting; defer lifecycle-sensitive publication if persistence fails.
           let persistedNow = alreadyPersisted;
+          let acceptedEvent = normalizedEvent;
           let nextRevisionSeq = alreadyEmitted
             ? prevSeen.revisionSeq
             : prevSeen.revisionSeq + 1;
@@ -2834,6 +2904,9 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
                 return;
               }
               persistedNow = true;
+              if (res.current) {
+                acceptedEvent = res.current;
+              }
               if (typeof res.revisionSeq === 'number') {
                 nextRevisionSeq = res.revisionSeq;
               }
@@ -2848,12 +2921,20 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
           }
           if (this.destroyed) return;
 
-          const emitTs = Number.isFinite(candIngestedMs) ? candIngestedMs : Date.now();
-          const stampedEvent = this.withRevisionSeq(normalizedEvent, nextRevisionSeq);
+          const effectiveFp =
+            acceptedEvent === normalizedEvent
+              ? fingerprint
+              : this.eventUpdateFingerprint(acceptedEvent);
+          const effectiveIngestedMs =
+            acceptedEvent === normalizedEvent
+              ? candIngestedMs
+              : this.readEventIngestedAtMs(acceptedEvent);
+          const emitTs = Number.isFinite(effectiveIngestedMs) ? effectiveIngestedMs : Date.now();
+          const stampedEvent = this.withRevisionSeq(acceptedEvent, nextRevisionSeq);
           const entry = this.setSeenEntry(normalizedEvent.id, {
             ts: Date.now(),
-            fingerprint,
-            persistedFingerprint: persistedNow ? fingerprint : prevSeen.persistedFingerprint,
+            fingerprint: effectiveFp,
+            persistedFingerprint: persistedNow ? effectiveFp : prevSeen.persistedFingerprint,
             lastEmittedAtMs: alreadyEmitted ? prevSeen.lastEmittedAtMs : emitTs,
             revisionSeq: nextRevisionSeq,
             foldPublishedSeq: alreadyEmitted ? prevSeen.foldPublishedSeq : 0,
@@ -2874,9 +2955,9 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
               normalizedEvent.id,
               nextRevisionSeq,
               {
-                event: normalizedEvent,
+                event: stampedEvent,
                 seq: nextRevisionSeq,
-                fingerprint,
+                fingerprint: effectiveFp,
                 emitTs,
                 isRevision: true,
               },
@@ -2999,6 +3080,7 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
               }
               let refreshedSeq = durableSeq;
               let remoteContentChanged = false;
+              let acceptedEvent = normalizedEvent;
               // Persist newer ingestion watermarks for ALL revision-aware events (including closed ones).
               if (
                 this.eventRepo &&
@@ -3023,17 +3105,31 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
                     deduplicated += 1;
                     return;
                   }
+                  if (res.current) {
+                    acceptedEvent = res.current;
+                  }
                   if (typeof res.revisionSeq === 'number') {
                     refreshedSeq = Math.max(durableSeq, res.revisionSeq);
                   }
                   remoteContentChanged =
                     res.contentChanged === true || refreshedSeq > durableSeq;
                 } catch (err) {
+                  const isPermanent = Boolean(
+                    (err as { isPermanentValidationError?: boolean } | null)?.isPermanentValidationError,
+                  );
                   this.logger.warn(`Failed to refresh event watermark ${normalizedEvent.id}: ${err}`);
-                  markFailed(normalizedEvent.id);
+                  markFailed(normalizedEvent.id, isPermanent);
                   return;
                 }
               }
+              const effectiveFp =
+                acceptedEvent === normalizedEvent
+                  ? fingerprint
+                  : this.eventUpdateFingerprint(acceptedEvent);
+              const effectiveIngestedMs =
+                acceptedEvent === normalizedEvent
+                  ? candIngestedMs
+                  : this.readEventIngestedAtMs(acceptedEvent);
               const prevEmitMs = Number.isFinite(existingIngested) ? existingIngested : nowWall;
               let foldPublished = durableFoldSeq;
               if (
@@ -3046,9 +3142,9 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
                   normalizedEvent.id,
                   refreshedSeq,
                   {
-                    event: normalizedEvent,
+                    event: acceptedEvent,
                     seq: refreshedSeq,
-                    fingerprint,
+                    fingerprint: effectiveFp,
                     emitTs: prevEmitMs,
                     isRevision: refreshedSeq > 1,
                   },
@@ -3057,23 +3153,23 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
               }
               const shouldEmitHeartbeat =
                 !this.destroyed &&
-                isOngoingEventActive(normalizedEvent, candIngestedMs) &&
-                Number.isFinite(candIngestedMs) &&
-                candIngestedMs - prevEmitMs >= ONGOING_REFRESH_EMIT_INTERVAL_MS;
+                isOngoingEventActive(acceptedEvent, effectiveIngestedMs) &&
+                Number.isFinite(effectiveIngestedMs) &&
+                effectiveIngestedMs - prevEmitMs >= ONGOING_REFRESH_EMIT_INTERVAL_MS;
               const shouldBroadcastReplica =
                 !this.destroyed &&
                 (remoteContentChanged ||
                   this.shouldBroadcastForReplica(normalizedEvent.id, refreshedSeq, lifecycle));
-              const stampedRefresh = this.withRevisionSeq(normalizedEvent, refreshedSeq);
+              const stampedRefresh = this.withRevisionSeq(acceptedEvent, refreshedSeq);
               this.setSeenEntry(normalizedEvent.id, {
                 ts: Date.now(),
-                fingerprint,
-                persistedFingerprint: fingerprint,
+                fingerprint: effectiveFp,
+                persistedFingerprint: effectiveFp,
                 lastEmittedAtMs:
-                  remoteContentChanged && Number.isFinite(candIngestedMs)
-                    ? candIngestedMs
+                  remoteContentChanged && Number.isFinite(effectiveIngestedMs)
+                    ? effectiveIngestedMs
                     : shouldEmitHeartbeat
-                      ? candIngestedMs
+                      ? effectiveIngestedMs
                       : prevEmitMs,
                 revisionSeq: refreshedSeq,
                 foldPublishedSeq: foldPublished,
@@ -3118,6 +3214,7 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
 
         // Persist BEFORE emitting; defer lifecycle-sensitive publication if persistence fails.
         let persistedNow = !this.eventRepo;
+        let acceptedEventB = normalizedEvent;
         if (this.eventRepo && !this.destroyed) {
           try {
             const res = this.parseUpsertResult(await this.eventRepo.upsertEvent(normalizedEvent));
@@ -3135,6 +3232,9 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
               return;
             }
             persistedNow = true;
+            if (res.current) {
+              acceptedEventB = res.current;
+            }
             if (typeof res.revisionSeq === 'number') {
               branchBRevisionSeq = res.revisionSeq;
             }
@@ -3156,15 +3256,23 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
         if (this.destroyed) return;
 
         if (!isRevisionOfExisting && persistedNow) {
-          this.recordContentSignature(normalizedEvent);
+          this.recordContentSignature(acceptedEventB);
         }
 
-        const emitTs = Number.isFinite(candIngestedMs) ? candIngestedMs : Date.now();
-        const stampedEventB = this.withRevisionSeq(normalizedEvent, branchBRevisionSeq);
+        const effectiveFpB =
+          acceptedEventB === normalizedEvent
+            ? fingerprint
+            : this.eventUpdateFingerprint(acceptedEventB);
+        const effectiveIngestedMsB =
+          acceptedEventB === normalizedEvent
+            ? candIngestedMs
+            : this.readEventIngestedAtMs(acceptedEventB);
+        const emitTs = Number.isFinite(effectiveIngestedMsB) ? effectiveIngestedMsB : Date.now();
+        const stampedEventB = this.withRevisionSeq(acceptedEventB, branchBRevisionSeq);
         const entryB = this.setSeenEntry(normalizedEvent.id, {
           ts: Date.now(),
-          fingerprint,
-          persistedFingerprint: persistedNow ? fingerprint : null,
+          fingerprint: effectiveFpB,
+          persistedFingerprint: persistedNow ? effectiveFpB : null,
           lastEmittedAtMs: emitTs,
           revisionSeq: branchBRevisionSeq,
           foldPublishedSeq: 0,
@@ -3183,7 +3291,7 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
             {
               event: stampedEventB,
               seq: branchBRevisionSeq,
-              fingerprint,
+              fingerprint: effectiveFpB,
               emitTs,
               isRevision: isRevisionOfExisting || branchBRevisionSeq > 1,
             },
@@ -3308,12 +3416,53 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
   }
 
   private sanitizeEvent(event: GlobalEvent): GlobalEvent {
+    const nowMs = Date.now();
+    const maxFutureMs = nowMs + MAX_INGESTED_AT_FUTURE_SKEW_MS;
+    let metadata = normalizeEventLifecycleMetadata(event.timestamp, event.metadata, maxFutureMs);
+    const metaProvObj =
+      metadata['provenance'] &&
+      typeof metadata['provenance'] === 'object' &&
+      !Array.isArray(metadata['provenance'])
+        ? (metadata['provenance'] as Record<string, unknown>)
+        : undefined;
+    const rawProv =
+      event.provenance ?? (metaProvObj as { ingestedAt?: unknown } | undefined);
+    const rawIngestedIso =
+      typeof rawProv?.ingestedAt === 'string'
+        ? normalizeIsoTimestamp(rawProv.ingestedAt)
+        : rawProv?.ingestedAt instanceof Date
+          ? normalizeIsoTimestamp(rawProv.ingestedAt)
+          : null;
+    const rawIngestedMs = rawIngestedIso
+      ? Date.parse(rawIngestedIso)
+      : typeof rawProv?.ingestedAt === 'string'
+        ? Date.parse(rawProv.ingestedAt)
+        : Number.NaN;
+    const clampedIngestedMs = clampIngestedAtMs(rawIngestedMs, nowMs);
+    let provenance = event.provenance;
+    if (
+      Number.isFinite(rawIngestedMs) &&
+      Number.isFinite(clampedIngestedMs) &&
+      rawIngestedMs > maxFutureMs
+    ) {
+      const clampedIso = new Date(clampedIngestedMs).toISOString();
+      if (metadata['collectorIngestedAt'] === undefined) {
+        metadata = { ...metadata, collectorIngestedAt: new Date(rawIngestedMs).toISOString() };
+      }
+      if (metaProvObj && 'ingestedAt' in metaProvObj && metaProvObj['ingestedAt'] !== undefined) {
+        metadata = { ...metadata, provenance: { ...metaProvObj, ingestedAt: clampedIso } };
+      }
+      if (event.provenance !== undefined) {
+        provenance = { ...event.provenance, ingestedAt: clampedIso };
+      }
+    }
     return {
       ...event,
       title: event.title?.trim() || `${event.source} event`,
       description: this.getEventDescription(event.description, event.title, event.source),
       location: this.sanitizeLocation(event.location),
-      metadata: normalizeEventLifecycleMetadata(event.timestamp, event.metadata),
+      metadata,
+      ...(provenance !== undefined ? { provenance } : {}),
     };
   }
 

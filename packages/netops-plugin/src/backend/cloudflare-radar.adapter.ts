@@ -7,7 +7,12 @@ import {
   WELL_KNOWN_ASN_COUNTRIES,
 } from './country-centroids';
 import type { NetOpsAdapterHealth } from './ioda.adapter';
-import { isAbortError, NetOpsHttpClient, NetOpsHttpError } from './netops-http';
+import {
+  isAbortError,
+  NetOpsHttpClient,
+  NetOpsHttpError,
+  redactSecretToken,
+} from './netops-http';
 import { normalizeAsn, parseStrictIsoDate } from './netops-validation';
 
 const CF_OUTAGES_URL = 'https://api.cloudflare.com/client/v4/radar/annotations/outages';
@@ -75,8 +80,30 @@ interface CloudflareEnvelope<T> {
 }
 
 function redactToken(text: string, token: string): string {
-  if (!token || token.length < 6) return text;
-  return text.split(token).join('[REDACTED]');
+  return redactSecretToken(text, token);
+}
+
+function sanitizeCloudflareError(err: unknown, token: string): Error {
+  const rawMsg =
+    err instanceof Error
+      ? err.message
+      : err &&
+          typeof err === 'object' &&
+          typeof (err as { message?: unknown }).message === 'string'
+        ? (err as { message: string }).message
+        : String(err);
+  const safeMsg = redactToken(rawMsg, token);
+  if (isAbortError(err)) {
+    return new DOMException(safeMsg, 'AbortError');
+  }
+  if (err instanceof Error && err.name === 'TimeoutError') {
+    return new DOMException(safeMsg, 'TimeoutError');
+  }
+  const clean = new Error(safeMsg);
+  if (err instanceof Error && err.name) {
+    clean.name = err.name;
+  }
+  return clean;
 }
 
 function resolveObservedBoundsMs(
@@ -697,7 +724,7 @@ export class CloudflareRadarSignalAdapter implements SignalAdapter {
             lastError: 'Cloudflare Radar poll timed out or aborted',
             lastSuccessAt: this.health.lastSuccessAt,
           };
-          throw err;
+          throw sanitizeCloudflareError(err, token);
         }
         failed += 1;
         lastErrorMsg = redactToken(err instanceof Error ? err.message : String(err), token);
@@ -770,7 +797,7 @@ export class CloudflareRadarSignalAdapter implements SignalAdapter {
             lastError: 'Cloudflare Radar poll timed out or aborted',
             lastSuccessAt: this.health.lastSuccessAt,
           };
-          throw err;
+          throw sanitizeCloudflareError(err, token);
         }
         failed += 1;
         lastErrorMsg = redactToken(err instanceof Error ? err.message : String(err), token);

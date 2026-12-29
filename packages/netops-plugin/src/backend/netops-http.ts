@@ -232,12 +232,25 @@ function makeAbortError(signal?: AbortSignal): Error {
   return new DOMException('The operation was aborted.', 'AbortError');
 }
 
+export function redactSecretToken(msg: string, token: string): string {
+  const out = msg
+    .replace(/\bAuthorization\s*:\s*[^\r\n,;]+/gi, 'Authorization: [REDACTED]')
+    .replace(/\bBearer\s+\S+/gi, 'Bearer [REDACTED]');
+  const trimmed = token.trim();
+  if (!trimmed) return out;
+  if (trimmed.length >= 6) {
+    return out.split(trimmed).join('[REDACTED]');
+  }
+  const escaped = trimmed.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const lead = /^[A-Za-z0-9_-]/.test(trimmed) ? '(?<![A-Za-z0-9_-])' : '';
+  const trail = /[A-Za-z0-9_-]$/.test(trimmed) ? '(?![A-Za-z0-9_-])' : '';
+  return out.replace(new RegExp(`${lead}${escaped}${trail}`, 'g'), '[REDACTED]');
+}
+
 function redactAuthMessage(msg: string, headers?: Record<string, string>): string {
-  const auth = headers?.['Authorization'] ?? headers?.['authorization'];
-  if (!auth) return msg;
+  const auth = headers?.['Authorization'] ?? headers?.['authorization'] ?? '';
   const token = auth.replace(/^Bearer\s+/i, '').trim();
-  if (!token || token.length < 6) return msg;
-  return msg.split(token).join('[REDACTED]');
+  return redactSecretToken(msg, token);
 }
 
 function cancelResponseBody(response: Response | undefined): void {
@@ -662,11 +675,33 @@ export class NetOpsHttpClient {
             }
             return { kind: 'json', value: parsed };
           } catch (err) {
-            if (err instanceof NetOpsHttpError || isAbortError(err)) {
+            const rawMsg =
+              err instanceof Error
+                ? err.message
+                : err &&
+                    typeof err === 'object' &&
+                    typeof (err as { message?: unknown }).message === 'string'
+                  ? (err as { message: string }).message
+                  : String(err);
+            const redacted = redactAuthMessage(rawMsg, options.headers);
+            const rawCause =
+              err instanceof Error && 'cause' in err && err.cause !== undefined
+                ? String(err.cause)
+                : '';
+            const causeHadSecret =
+              rawCause.length > 0 && redactAuthMessage(rawCause, options.headers) !== rawCause;
+            if (isAbortError(err)) {
+              if (redacted !== rawMsg || causeHadSecret) {
+                throw new DOMException(redacted, 'AbortError');
+              }
               throw err;
             }
-            const rawMsg = err instanceof Error ? err.message : String(err);
-            const redacted = redactAuthMessage(rawMsg, options.headers);
+            if (err instanceof NetOpsHttpError) {
+              if (redacted !== rawMsg || causeHadSecret) {
+                throw new NetOpsHttpError(redacted, err.status, err.platform);
+              }
+              throw err;
+            }
             if (err instanceof Error && err.name === 'TimeoutError') {
               const timeoutErr = new DOMException(redacted, 'TimeoutError');
               throw timeoutErr;

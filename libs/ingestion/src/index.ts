@@ -51,7 +51,13 @@ export {
 } from './lib/repositories/global-event.repository';
 // Identity records
 export { IdentityRecordRepository } from './lib/repositories/identity-record.repository';
-export { InvestigationRepository } from './lib/repositories/investigation.repository';
+export {
+  InvestigationPayloadTooLargeError,
+  InvestigationRepository,
+  measurePersistedBsonBytes,
+  toPlainInvestigationDoc,
+} from './lib/repositories/investigation.repository';
+export { InvestigationModel } from './lib/schemas/investigation.schema';
 // Repositories
 export * from './lib/repositories/narrative-insight.repository';
 // RSS cache

@@ -299,4 +299,70 @@ describe('useEventStream reconnect & missed-closure reconciliation', () => {
       expect(new Set(probedIds).size).toBe(50);
     });
   });
+
+  it('prevents an older overlapping refresh from overwriting a newer snapshot in cache or state', async () => {
+    const evA = makeOngoingEvent('overlap-a', {}, 'eu-overlap');
+    const evB = makeOngoingEvent('overlap-b', {}, 'eu-overlap');
+
+    let resolveOlder!: (val: GlobalEvent[]) => void;
+    const olderPromise = new Promise<GlobalEvent[]>((resolve) => {
+      resolveOlder = resolve;
+    });
+    let resolveNewer!: (val: GlobalEvent[]) => void;
+    const newerPromise = new Promise<GlobalEvent[]>((resolve) => {
+      resolveNewer = resolve;
+    });
+
+    const recentSpy = jest
+      .spyOn(api, 'fetchRecentEventsApi')
+      .mockReturnValueOnce(olderPromise)
+      .mockReturnValueOnce(newerPromise);
+
+    let captured: ReturnType<typeof useEventStream> | undefined;
+    function Harness() {
+      captured = useEventStream({ categories: ['network'], regions: ['eu-overlap'] });
+      return null;
+    }
+
+    const first = render(<Harness />);
+    const es = MockEventSource.instances[0]!;
+
+    // Trigger forced reconnect refresh while the initial request is still in flight.
+    await act(async () => {
+      es.emitError();
+    });
+    await act(async () => {
+      es.emitOpen();
+    });
+    expect(recentSpy).toHaveBeenCalledTimes(2);
+
+    // Newer reconnect snapshot resolves first with [evA, evB].
+    await act(async () => {
+      resolveNewer([evA, evB]);
+      await newerPromise;
+    });
+    await waitFor(() => {
+      expect(captured?.events.map((e) => e.id).sort()).toEqual(['overlap-a', 'overlap-b']);
+    });
+
+    // Older initial snapshot resolves afterward missing evB.
+    await act(async () => {
+      resolveOlder([evA]);
+      await olderPromise;
+    });
+    expect(captured?.events.map((e) => e.id).sort()).toEqual(['overlap-a', 'overlap-b']);
+
+    // Remounting hydrates the preserved newer snapshot from cache without losing evB.
+    first.unmount();
+    let remounted: ReturnType<typeof useEventStream> | undefined;
+    function RemountHarness() {
+      remounted = useEventStream({ categories: ['network'], regions: ['eu-overlap'] });
+      return null;
+    }
+    render(<RemountHarness />);
+    await waitFor(() => {
+      expect(remounted?.events.map((e) => e.id).sort()).toEqual(['overlap-a', 'overlap-b']);
+    });
+    expect(recentSpy).toHaveBeenCalledTimes(2);
+  });
 });

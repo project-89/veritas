@@ -27,11 +27,15 @@ type RecentEventsCache = {
 type InFlightRecentResult = {
   snapshot: GlobalEvent[];
   liveEvents: GlobalEvent[];
+  fetchSeq: number;
 };
 const VALID_EVENT_SEVERITIES = new Set(['low', 'medium', 'high', 'critical']);
 const recentEventsMemoryCache = new Map<string, RecentEventsCache>();
 const activeFetchLiveBuffers = new Set<GlobalEvent[]>();
 let recentEventsInFlight: Promise<InFlightRecentResult> | null = null;
+let recentEventsFetchSeq = 0;
+let latestAppliedRecentFetchSeq = 0;
+const scopedCacheAppliedSeq = new Map<string, number>();
 
 function cacheKeyFor(categoriesKey: string, regionsKey: string): string {
   return `${categoriesKey}|${regionsKey}`;
@@ -445,7 +449,7 @@ async function fetchRecentEventsWithRevisions(
   categoriesKey = '',
   regionsKey = '',
   bypassServerCache = false,
-): Promise<{ events: GlobalEvent[]; observedRevisions: GlobalEvent[] }> {
+): Promise<{ events: GlobalEvent[]; observedRevisions: GlobalEvent[]; fetchSeq: number }> {
   const existingCache = readRecentEventsCache(scopeKey);
   if (!force && isCacheFresh(existingCache)) {
     const scopedKnown = Array.from(sharedKnownRevisions.values()).filter((ev) =>
@@ -454,13 +458,14 @@ async function fetchRecentEventsWithRevisions(
     return {
       events: existingCache!.events,
       observedRevisions: [...existingCache!.events, ...scopedKnown],
+      fetchSeq: latestAppliedRecentFetchSeq,
     };
   }
 
   const defaultScopeKey = cacheKeyFor('', '');
   const mergeIntoScopedCache = (
     result: InFlightRecentResult,
-  ): { events: GlobalEvent[]; observedRevisions: GlobalEvent[] } => {
+  ): { events: GlobalEvent[]; observedRevisions: GlobalEvent[]; fetchSeq: number } => {
     if (scopeKey === defaultScopeKey) {
       const allObserved = [...result.snapshot, ...result.liveEvents];
       return {
@@ -468,6 +473,7 @@ async function fetchRecentEventsWithRevisions(
           readRecentEventsCache(defaultScopeKey)?.events ??
           mergeEvents([], allObserved, sharedKnownRevisions),
         observedRevisions: allObserved,
+        fetchSeq: result.fetchSeq,
       };
     }
     const scopedSnapshot = result.snapshot.filter((ev) =>
@@ -477,10 +483,20 @@ async function fetchRecentEventsWithRevisions(
       matchesScope(ev, categoriesKey, regionsKey),
     );
     const scopedObserved = [...scopedSnapshot, ...scopedLive];
-    const fetchedAt = readRecentEventsCache(defaultScopeKey)?.fetchedAt ?? Date.now();
+    const prevApplied = scopedCacheAppliedSeq.get(scopeKey) ?? 0;
+    if (result.fetchSeq >= prevApplied) {
+      scopedCacheAppliedSeq.set(scopeKey, result.fetchSeq);
+      const fetchedAt = readRecentEventsCache(defaultScopeKey)?.fetchedAt ?? Date.now();
+      return {
+        events: writeRecentEventsCache(scopeKey, scopedObserved, fetchedAt),
+        observedRevisions: scopedObserved,
+        fetchSeq: result.fetchSeq,
+      };
+    }
     return {
-      events: writeRecentEventsCache(scopeKey, scopedObserved, fetchedAt),
+      events: readRecentEventsCache(scopeKey)?.events ?? scopedObserved,
       observedRevisions: scopedObserved,
+      fetchSeq: result.fetchSeq,
     };
   };
 
@@ -492,9 +508,10 @@ async function fetchRecentEventsWithRevisions(
   // 500, not 200: the environmental layer (EONET) is high-volume, and at 200
   // the newest-first cut starved whole categories — every non-crypto economic
   // event ranked below the cutoff and the world map showed ECON 0.
+  const fetchSeq = ++recentEventsFetchSeq;
   const liveBuffer: GlobalEvent[] = [];
   activeFetchLiveBuffers.add(liveBuffer);
-  recentEventsInFlight = fetchRecentEventsApi(
+  const promise: Promise<InFlightRecentResult> = fetchRecentEventsApi(
     bypassServerCache ? { limit: 500, fresh: true } : 500,
   )
     .then((data) => {
@@ -502,15 +519,21 @@ async function fetchRecentEventsWithRevisions(
       const liveEvents = [...liveBuffer];
       const allObserved = [...valid, ...liveEvents];
       sharedKnownRevisions = recordKnownEventRevisions(sharedKnownRevisions, allObserved);
-      writeRecentEventsCache(defaultScopeKey, allObserved, Date.now());
-      return { snapshot: valid, liveEvents };
+      if (fetchSeq >= latestAppliedRecentFetchSeq) {
+        latestAppliedRecentFetchSeq = fetchSeq;
+        writeRecentEventsCache(defaultScopeKey, allObserved, Date.now());
+      }
+      return { snapshot: valid, liveEvents, fetchSeq };
     })
     .finally(() => {
       activeFetchLiveBuffers.delete(liveBuffer);
-      recentEventsInFlight = null;
+      if (recentEventsInFlight === promise) {
+        recentEventsInFlight = null;
+      }
     });
+  recentEventsInFlight = promise;
 
-  const result = await recentEventsInFlight;
+  const result = await promise;
   return mergeIntoScopedCache(result);
 }
 
@@ -649,6 +672,7 @@ export function useEventStream(options?: { categories?: string[]; regions?: stri
   useEffect(() => {
     let cancelled = false;
     let needsReconnectRefresh = false;
+    let latestAppliedHookSeq = 0;
 
     const reconcileMissingOngoing = (
       prevEvents: GlobalEvent[],
@@ -776,8 +800,13 @@ export function useEventStream(options?: { categories?: string[]; regions?: stri
     }
 
     void fetchRecentEventsWithRevisions(false, scopeKey, categoriesKey, regionsKey)
-      .then(({ events: freshEvents, observedRevisions }) => {
+      .then(({ events: freshEvents, observedRevisions, fetchSeq }) => {
         if (cancelled) return;
+        if (fetchSeq < latestAppliedHookSeq) {
+          recordRevisions(observedRevisions);
+          return;
+        }
+        latestAppliedHookSeq = fetchSeq;
         applyFreshSnapshot(freshEvents, observedRevisions);
       })
       .catch((err) => {
@@ -822,8 +851,13 @@ export function useEventStream(options?: { categories?: string[]; regions?: stri
       if (needsReconnectRefresh && !cancelled) {
         needsReconnectRefresh = false;
         void fetchRecentEventsWithRevisions(true, scopeKey, categoriesKey, regionsKey, true)
-          .then(({ events: freshEvents, observedRevisions }) => {
+          .then(({ events: freshEvents, observedRevisions, fetchSeq }) => {
             if (cancelled) return;
+            if (fetchSeq < latestAppliedHookSeq) {
+              recordRevisions(observedRevisions);
+              return;
+            }
+            latestAppliedHookSeq = fetchSeq;
             applyFreshSnapshot(freshEvents, observedRevisions);
           })
           .catch(() => {
@@ -844,8 +878,13 @@ export function useEventStream(options?: { categories?: string[]; regions?: stri
     const refreshInterval = setInterval(() => {
       if (cancelled) return;
       void fetchRecentEventsWithRevisions(true, scopeKey, categoriesKey, regionsKey)
-        .then(({ events: freshEvents, observedRevisions }) => {
+        .then(({ events: freshEvents, observedRevisions, fetchSeq }) => {
           if (cancelled) return;
+          if (fetchSeq < latestAppliedHookSeq) {
+            recordRevisions(observedRevisions);
+            return;
+          }
+          latestAppliedHookSeq = fetchSeq;
           applyFreshSnapshot(freshEvents, observedRevisions);
         })
         .catch(() => {

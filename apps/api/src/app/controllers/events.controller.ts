@@ -36,6 +36,8 @@ const FEED_DEDUP_WINDOW_MS = 7 * 24 * 60 * 60 * 1000;
  */
 class MicroCache {
   private readonly entries = new Map<string, { value: unknown; expires: number }>();
+  private readonly keySeq = new Map<string, number>();
+  private generation = 0;
 
   async get<T>(
     key: string,
@@ -47,8 +49,18 @@ class MicroCache {
       const hit = this.entries.get(key);
       if (hit && hit.expires > Date.now()) return hit.value as T;
     }
+    const startGen = this.generation;
+    const seq = (this.keySeq.get(key) ?? 0) + 1;
+    this.keySeq.set(key, seq);
+    if (this.keySeq.size > 500) {
+      for (const k of this.keySeq.keys()) {
+        if (!this.entries.has(k) && k !== key) this.keySeq.delete(k);
+      }
+    }
     const value = await compute();
-    this.set(key, value, ttlMs);
+    if (this.generation === startGen && this.keySeq.get(key) === seq) {
+      this.set(key, value, ttlMs);
+    }
     return value;
   }
 
@@ -64,9 +76,15 @@ class MicroCache {
   }
 
   invalidatePrefix(prefix: string): void {
+    this.generation += 1;
     for (const k of this.entries.keys()) {
       if (k.startsWith(prefix)) {
         this.entries.delete(k);
+      }
+    }
+    for (const k of this.keySeq.keys()) {
+      if (k.startsWith(prefix)) {
+        this.keySeq.delete(k);
       }
     }
   }

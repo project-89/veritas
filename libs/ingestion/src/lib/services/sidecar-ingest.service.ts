@@ -15,10 +15,12 @@ import type { GlobalEvent } from '@veritas/analysis';
 import {
   CORE_EVENT_CATEGORIES,
   EVIDENCE_SEED_KINDS,
+  MAX_INGESTED_AT_FUTURE_SKEW_MS,
   OBSERVATION_TYPES,
   PRIVACY_SCOPES,
   SIDECAR_INGEST_SCOPES,
   SOURCE_TIERS,
+  normalizeEventLifecycleMetadata,
   normalizeIsoTimestamp,
   type PrivacyScope,
   type SidecarCollectorGeo,
@@ -30,7 +32,12 @@ import {
 } from '@veritas/shared/types';
 import { createHash, randomUUID, timingSafeEqual } from 'crypto';
 import { z } from 'zod';
-import { InvestigationRepository } from '../repositories/investigation.repository';
+import {
+  InvestigationPayloadTooLargeError,
+  InvestigationRepository,
+  measurePersistedBsonBytes,
+  toPlainInvestigationDoc,
+} from '../repositories/investigation.repository';
 import type { EvidenceSeed } from '../schemas/investigation.schema';
 import { InvestigationEvidenceService } from './investigation-evidence.service';
 
@@ -551,12 +558,16 @@ export class SidecarIngestService {
         timestamp: canonicalTimestamp,
         location: item.location,
         magnitude: item.magnitude ?? 0.5,
-        metadata: this.stampSidecarMetadata(item.metadata, stamp, {
-          sourceEventId: item.id,
-          ...(collectorIngestedAt && collectorIngestedAt !== nowIso
-            ? { collectorIngestedAt }
-            : {}),
-        }),
+        metadata: normalizeEventLifecycleMetadata(
+          canonicalTimestamp,
+          this.stampSidecarMetadata(item.metadata, stamp, {
+            sourceEventId: item.id,
+            ...(collectorIngestedAt && collectorIngestedAt !== nowIso
+              ? { collectorIngestedAt }
+              : {}),
+          }),
+          nowMs + MAX_INGESTED_AT_FUTURE_SKEW_MS,
+        ),
         expiresAt: canonicalExpiresAt,
         provenance,
       });
@@ -661,7 +672,15 @@ export class SidecarIngestService {
     let deduplicated = 0;
     const seedIds: string[] = [];
     const seenInBatch = new Set<string>();
-    let runningInvBytes = measureSerializedUtf8Bytes(investigation, 32) ?? 0;
+    const plainInv = toPlainInvestigationDoc(investigation);
+    if (!plainInv || measurePersistedBsonBytes(plainInv) === null) {
+      throw new BadRequestException(
+        `Unable to measure persisted BSON size for investigation ${batch.investigationId}`,
+      );
+    }
+    const previewSeeds: unknown[] = Array.isArray(plainInv['evidenceSeeds'])
+      ? [...(plainInv['evidenceSeeds'] as unknown[])]
+      : [];
 
     for (const item of batch.seeds) {
       const dedupSuffix =
@@ -720,14 +739,31 @@ export class SidecarIngestService {
         updatedAt: now,
       } satisfies EvidenceSeed);
 
-      const seedBytes = measureSerializedUtf8Bytes(prepared, 32) ?? MAX_SIDECAR_EVENT_BYTES;
-      if (runningInvBytes + seedBytes > MAX_PERSISTED_INVESTIGATION_BYTES) {
+      const nextCandidateBytes = measurePersistedBsonBytes({
+        ...plainInv,
+        evidenceSeeds: [...previewSeeds, prepared],
+      });
+      if (nextCandidateBytes === null) {
+        throw new BadRequestException(
+          `Unable to measure persisted BSON size for investigation ${batch.investigationId}`,
+        );
+      }
+      if (nextCandidateBytes > MAX_PERSISTED_INVESTIGATION_BYTES) {
         throw new BadRequestException(
           `Investigation ${batch.investigationId} would exceed maximum persisted size of ${MAX_PERSISTED_INVESTIGATION_BYTES} bytes`,
         );
       }
-      await this.investigationRepository.addEvidenceSeed(batch.investigationId, prepared);
-      runningInvBytes += seedBytes;
+      try {
+        await this.investigationRepository.addEvidenceSeed(batch.investigationId, prepared, {
+          maxPersistedBsonBytes: MAX_PERSISTED_INVESTIGATION_BYTES,
+        });
+      } catch (err) {
+        if (err instanceof InvestigationPayloadTooLargeError) {
+          throw new BadRequestException(err.message);
+        }
+        throw err;
+      }
+      previewSeeds.push(prepared);
       this.replayKeys.set(itemKey, nowMs);
       accepted += 1;
       seedIds.push(prepared.id);
