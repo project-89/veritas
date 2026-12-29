@@ -1,12 +1,13 @@
 'use client';
 
-import type {
-  GlobeLayerDefinition,
-  GlobeObjectInspection,
-  GlobeObjectSelection,
-  GlobePointObject,
-  TelemetryProvenance,
-  VeritasPluginGlobeLayerSlotProps,
+import {
+  isOngoingEventActive,
+  type GlobeLayerDefinition,
+  type GlobeObjectInspection,
+  type GlobeObjectSelection,
+  type GlobePointObject,
+  type TelemetryProvenance,
+  type VeritasPluginGlobeLayerSlotProps,
 } from '@veritas/shared/types';
 import { useEffect, useRef, useState } from 'react';
 
@@ -78,6 +79,7 @@ export function mapNetworkEventsToGlobePoints(
 
 export function formatNetOpsObjectInspection(
   selection: GlobeObjectSelection<NetOpsGlobeEvent>,
+  nowMs = Date.now(),
 ): GlobeObjectInspection {
   const ev = selection.data;
   const meta = ev?.metadata && typeof ev.metadata === 'object' ? ev.metadata : {};
@@ -111,7 +113,12 @@ export function formatNetOpsObjectInspection(
     fields.push({ label: 'Observed', value: timestamp });
   }
   if (meta['ongoing'] === true && (meta['endDate'] === null || meta['endDate'] === undefined)) {
-    fields.push({ label: 'Status', value: 'Ongoing' });
+    fields.push({
+      label: 'Status',
+      value: isOngoingEventActive(ev ?? {}, nowMs) ? 'Ongoing' : 'Stale (unconfirmed >24h)',
+    });
+  } else if (meta['ongoingStale'] === true) {
+    fields.push({ label: 'Status', value: 'Stale (unconfirmed >24h)' });
   } else if (typeof meta['endDate'] === 'string' && meta['endDate']) {
     fields.push({ label: 'Ended', value: meta['endDate'] });
   }

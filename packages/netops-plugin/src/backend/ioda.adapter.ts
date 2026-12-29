@@ -421,6 +421,10 @@ export class IodaSignalAdapter implements SignalAdapter {
     this.backfillAbort = null;
   }
 
+  dispose(): void {
+    this.stopBackgroundBackfill();
+  }
+
   private getCachedAsnCountry(asn: string, nowMs: number): { hit: boolean; cc: string | null } {
     const entry = this.resolvedAsnCountries.get(asn);
     if (!entry) return { hit: false, cc: null };

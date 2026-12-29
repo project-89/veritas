@@ -1,7 +1,12 @@
 import { Injectable, Logger, OnModuleInit } from '@nestjs/common';
 import type { GlobalEvent } from '@veritas/analysis';
 import { DatabaseService, Repository } from '@veritas/database';
-import { normalizeIsoTimestamp, type TelemetryProvenance } from '@veritas/shared/types';
+import {
+  buildNetworkEventSignatureSuffix,
+  normalizeIsoTimestamp,
+  ONGOING_EVENT_STALE_WINDOW_MS,
+  type TelemetryProvenance,
+} from '@veritas/shared/types';
 import {
   type GlobalEventArchiveDoc,
   GlobalEventArchiveModel,
@@ -13,8 +18,6 @@ import { GlobalEventModel } from '../schemas/global-event.schema';
 // ---------------------------------------------------------------------------
 // Stored document shape (what Mongo actually holds)
 // ---------------------------------------------------------------------------
-
-const ONGOING_STALE_WINDOW_MS = 24 * 60 * 60 * 1000;
 
 interface GlobalEventDoc {
   _id: string;
@@ -83,18 +86,7 @@ function eventSignature(doc: GlobalEventDoc): string {
     bucketTimestamp(doc.timestamp),
   ].join('|');
   if (doc.category === 'network') {
-    const rawSourceEventId = doc.metadata['sourceEventId'];
-    const sourceEventId =
-      typeof rawSourceEventId === 'string' && rawSourceEventId.trim()
-        ? rawSourceEventId.trim()
-        : doc.eventId;
-    const rawAsn = doc.metadata['asn'];
-    const asn =
-      typeof rawAsn === 'string' || typeof rawAsn === 'number' ? String(rawAsn).trim() : '';
-    const rawDatasource = doc.metadata['iodaDatasource'];
-    const iodaDatasource =
-      typeof rawDatasource === 'string' ? rawDatasource.trim().toLowerCase() : '';
-    return `${base}|net:${sourceEventId}|${asn}|${iodaDatasource}`;
+    return `${base}${buildNetworkEventSignatureSuffix(doc.eventId, doc.metadata)}`;
   }
   return base;
 }
@@ -261,6 +253,8 @@ export interface GlobalEventQueryOptions {
   severity?: string;
   limit?: number;
   since?: string;
+  /** Optional clock override (ISO-8601) for deterministic ongoing staleness evaluation. */
+  now?: string;
 }
 
 // ---------------------------------------------------------------------------
@@ -408,6 +402,42 @@ export class GlobalEventRepository implements OnModuleInit {
       const doc = this.toDocument(event);
 
       if (existing) {
+        const readIngestedMs = (record: {
+          provenance?: { ingestedAt?: Date | string } | null;
+          metadata?: Record<string, unknown>;
+        }): number => {
+          const metaProv =
+            record.metadata?.['provenance'] && typeof record.metadata['provenance'] === 'object'
+              ? (record.metadata['provenance'] as { ingestedAt?: unknown })
+              : undefined;
+          const raw = record.provenance?.ingestedAt ?? metaProv?.ingestedAt;
+          if (raw instanceof Date) return raw.getTime();
+          if (typeof raw === 'string') return Date.parse(raw);
+          return Number.NaN;
+        };
+        const prevTs = existing.timestamp instanceof Date ? existing.timestamp.getTime() : Number.NaN;
+        const nextTs = doc.timestamp instanceof Date ? doc.timestamp.getTime() : Number.NaN;
+        if (Number.isFinite(prevTs) && Number.isFinite(nextTs)) {
+          if (nextTs < prevTs) {
+            return;
+          }
+          if (nextTs === prevTs) {
+            const existingClosed =
+              existing.ongoing !== true && existing.endTimestamp instanceof Date;
+            if (existingClosed && doc.ongoing === true) {
+              return;
+            }
+            const prevIngestedMs = readIngestedMs(existing);
+            const nextIngestedMs = readIngestedMs(doc);
+            if (
+              Number.isFinite(prevIngestedMs) &&
+              Number.isFinite(nextIngestedMs) &&
+              nextIngestedMs < prevIngestedMs
+            ) {
+              return;
+            }
+          }
+        }
         const id =
           existing._id?.toString() ??
           ((existing as unknown as Record<string, unknown>)['id'] as string);
@@ -502,7 +532,7 @@ export class GlobalEventRepository implements OnModuleInit {
     if (rawOngoing === true && (rawEnd === null || rawEnd === undefined)) {
       ongoing = true;
       const staleCapMs = Number.isFinite(ingestedMs)
-        ? Math.min(expiresAtMs, ingestedMs + ONGOING_STALE_WINDOW_MS)
+        ? Math.min(expiresAtMs, ingestedMs + ONGOING_EVENT_STALE_WINDOW_MS)
         : expiresAtMs;
       ongoingUntil = Number.isFinite(staleCapMs) ? new Date(staleCapMs) : expiresAtDate;
     } else if (typeof rawEnd === 'string') {
@@ -560,13 +590,20 @@ export class GlobalEventRepository implements OnModuleInit {
         baseFilter['location.region'] = options.region;
       }
       const requestedLimit = options?.limit ?? 200;
+      const parsedNow = options?.now ? Date.parse(options.now) : Number.NaN;
+      const nowMs = Number.isFinite(parsedNow) ? parsedNow : Date.now();
+      const nowDate = new Date(nowMs);
       const filter: Record<string, unknown> = { ...baseFilter };
       let sinceDate: Date | undefined;
       if (options?.since) {
         sinceDate = new Date(options.since);
+      }
+      const activeOngoingCutoff =
+        sinceDate && sinceDate.getTime() > nowMs ? sinceDate : nowDate;
+      if (sinceDate) {
         filter['$or'] = [
           { timestamp: { $gte: sinceDate } },
-          { ongoing: true, ongoingUntil: { $gt: sinceDate } },
+          { ongoing: true, ongoingUntil: { $gt: activeOngoingCutoff } },
           { endTimestamp: { $gte: sinceDate } },
         ];
       }
@@ -579,47 +616,47 @@ export class GlobalEventRepository implements OnModuleInit {
         },
       );
 
-      const ongoingFilter: Record<string, unknown> | undefined = sinceDate
-        ? {
-            ...baseFilter,
-            ongoing: true,
-            ongoingUntil: { $gt: sinceDate },
-          }
-        : undefined;
-      const mergedDocs = ongoingFilter
-        ? [
-            ...docs,
-            ...(await this.repo.find(
-              ongoingFilter as Partial<GlobalEventDoc> & Record<string, unknown>,
-              {
-                limit: Math.min(requestedLimit, 50),
-                sort: { timestamp: -1 },
-              },
-            )),
-          ]
-        : docs;
+      // Always fetch bounded active ongoing outages (including on the base feed without `since`)
+      // so long-running confirmed outages are not pushed off the page by newer point-in-time events.
+      const ongoingFilter: Record<string, unknown> = {
+        ...baseFilter,
+        ongoing: true,
+        ongoingUntil: { $gt: activeOngoingCutoff },
+      };
+      const ongoingDocs = await this.repo.find(
+        ongoingFilter as Partial<GlobalEventDoc> & Record<string, unknown>,
+        {
+          limit: Math.min(requestedLimit, 50),
+          sort: { timestamp: -1 },
+        },
+      );
+      const mergedDocs = ongoingDocs.length > 0 ? [...docs, ...ongoingDocs] : docs;
 
       const dedupedDocs = this.dedupeDocs(mergedDocs);
       const boundedDocs =
         dedupedDocs.length <= requestedLimit
           ? dedupedDocs
           : (() => {
-              const ongoingDocs: GlobalEventDoc[] = [];
-              const otherDocs: GlobalEventDoc[] = [];
+              const ongoingReserve = Math.min(requestedLimit, 50);
+              const reservedOngoing: GlobalEventDoc[] = [];
+              const remaining: GlobalEventDoc[] = [];
               for (const d of dedupedDocs) {
-                if (d.ongoing === true) {
-                  ongoingDocs.push(d);
+                const isActiveOngoing =
+                  d.ongoing === true &&
+                  d.ongoingUntil instanceof Date &&
+                  d.ongoingUntil.getTime() > nowMs;
+                if (reservedOngoing.length < ongoingReserve && isActiveOngoing) {
+                  reservedOngoing.push(d);
                 } else {
-                  otherDocs.push(d);
+                  remaining.push(d);
                 }
               }
-              const keptOngoing = ongoingDocs.slice(0, Math.min(requestedLimit, 50));
-              const keptOther = otherDocs.slice(0, Math.max(0, requestedLimit - keptOngoing.length));
-              return [...keptOngoing, ...keptOther].sort(
+              const keptOther = remaining.slice(0, Math.max(0, requestedLimit - reservedOngoing.length));
+              return [...reservedOngoing, ...keptOther].sort(
                 (a, b) => b.timestamp.getTime() - a.timestamp.getTime(),
               );
             })();
-      return boundedDocs.map((d) => this.toGlobalEvent(d));
+      return boundedDocs.map((d) => this.toGlobalEvent(d, nowMs));
     } catch (error: unknown) {
       const err = error as Error;
       this.logger.error(`Error in getRecentEvents: ${err.message}`, err.stack);
@@ -647,7 +684,7 @@ export class GlobalEventRepository implements OnModuleInit {
   // Mapper
   // ---------------------------------------------------------------------------
 
-  private toGlobalEvent(doc: GlobalEventDoc): GlobalEvent {
+  private toGlobalEvent(doc: GlobalEventDoc, nowMs = Date.now()): GlobalEvent {
     const rawProv = doc.provenance;
     const provenance: TelemetryProvenance | undefined =
       rawProv && typeof rawProv === 'object'
@@ -666,6 +703,28 @@ export class GlobalEventRepository implements OnModuleInit {
           }
         : undefined;
 
+    let metadata = doc.metadata;
+    if (
+      doc.ongoing === true &&
+      doc.ongoingUntil instanceof Date &&
+      Number.isFinite(doc.ongoingUntil.getTime())
+    ) {
+      const untilIso = doc.ongoingUntil.toISOString();
+      if (doc.ongoingUntil.getTime() <= nowMs) {
+        metadata = {
+          ...doc.metadata,
+          ongoing: false,
+          ongoingStale: true,
+          ongoingUntil: untilIso,
+        };
+      } else {
+        metadata = {
+          ...doc.metadata,
+          ongoingUntil: untilIso,
+        };
+      }
+    }
+
     return {
       id: doc.eventId,
       source: doc.source,
@@ -676,7 +735,7 @@ export class GlobalEventRepository implements OnModuleInit {
       timestamp: doc.timestamp.toISOString(),
       location: doc.location,
       magnitude: doc.magnitude,
-      metadata: doc.metadata,
+      metadata,
       expiresAt: doc.expiresAt.toISOString(),
       ...(provenance ? { provenance } : {}),
     };

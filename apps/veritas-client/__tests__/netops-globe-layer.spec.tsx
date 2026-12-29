@@ -14,6 +14,7 @@ import {
   applyFiltersToEventBackedLayer,
   collectRenderedOverlayObjectIds,
   excludeOverlayOwnedEvents,
+  isEventActiveAtCutoff,
   resolveLiveObjectSelection,
 } from '../lib/worldmap-layer-sync';
 
@@ -1099,5 +1100,58 @@ describe('VF-07 NetOpsGlobeLayer', () => {
     const inspection = formatNetOpsObjectInspection(ongoingSelection);
     expect(inspection.fields).toContainEqual({ label: 'Observed', value: '2026-12-26T00:00:00.000Z' });
     expect(inspection.fields).toContainEqual({ label: 'Status', value: 'Ongoing' });
+  });
+
+  it('enforces the 24h staleness cap on ongoing outages in filtering and inspection (R49)', () => {
+    const nowMs = Date.parse('2026-12-28T05:40:00.000Z');
+    const cutoffMs = nowMs - 24 * 60 * 60 * 1000;
+    const startedIso = new Date(nowMs - 48 * 60 * 60 * 1000).toISOString();
+    const staleIngestedIso = new Date(nowMs - 30 * 60 * 60 * 1000).toISOString();
+    const staleUntilIso = new Date(nowMs - 6 * 60 * 60 * 1000).toISOString();
+
+    const staleWithProv: NetOpsGlobeEvent = {
+      id: 'stale-prov',
+      source: 'Cloudflare Radar',
+      category: 'network',
+      severity: 'high',
+      title: 'Stale outage (prov)',
+      timestamp: startedIso,
+      location: { lat: 32, lng: 53, label: 'Iran', countryCode: 'IR' },
+      metadata: { ongoing: true, endDate: null },
+      provenance: {
+        sourceTier: 'tier-1',
+        observationType: 'sensor',
+        observedAt: startedIso,
+        ingestedAt: staleIngestedIso,
+        degradedMode: false,
+      },
+    };
+    const staleWithUntil: NetOpsGlobeEvent = {
+      ...staleWithProv,
+      id: 'stale-until',
+      metadata: { ongoing: true, endDate: null, ongoingUntil: staleUntilIso },
+      provenance: undefined,
+    };
+    expect(isEventActiveAtCutoff(staleWithProv, cutoffMs, nowMs)).toBe(false);
+    expect(isEventActiveAtCutoff(staleWithUntil, cutoffMs, nowMs)).toBe(false);
+
+    const inspection = formatNetOpsObjectInspection(
+      {
+        layerId: 'netops-outages',
+        layerName: 'Network Outages',
+        objectId: 'stale-prov',
+        kind: 'points',
+        label: 'Stale outage',
+        lat: 32,
+        lng: 53,
+        accentColor: '#FF9100',
+        data: staleWithProv,
+      },
+      nowMs,
+    );
+    expect(inspection.fields).toContainEqual({
+      label: 'Status',
+      value: 'Stale (unconfirmed >24h)',
+    });
   });
 });

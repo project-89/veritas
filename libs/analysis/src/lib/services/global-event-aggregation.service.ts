@@ -367,8 +367,16 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
   private pluginInitialized = false;
   private parsedPluginRegistrations: ParsedPluginRegistration[] = [];
 
-  // Deduplication: eventId → last seen timestamp (ms) + substantive state fingerprint
-  private readonly seen = new Map<string, { ts: number; fingerprint: string }>();
+  // Deduplication: eventId → last seen timestamp (ms), emitted/persisted fingerprints, and latest accepted event
+  private readonly seen = new Map<
+    string,
+    {
+      ts: number;
+      fingerprint: string;
+      persistedFingerprint: string | null;
+      event: GlobalEvent;
+    }
+  >();
 
   // Content-level dedup: signatures of recently accepted events, so the SAME
   // real-world happening arriving from a different source (a distinct id) is
@@ -1065,6 +1073,23 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
       controller.abort();
     });
     this.pluginAbortControllers.clear();
+    const disposedAdapters = new Set<object>();
+    if (Array.isArray(this.pluginSignalAdapters)) {
+      for (let i = 0; i < this.pluginSignalAdapters.length; i++) {
+        try {
+          const reg = this.pluginSignalAdapters[i];
+          if (!reg || typeof reg !== 'object') continue;
+          const adapter = reg.adapter;
+          if (!adapter || typeof adapter !== 'object' || disposedAdapters.has(adapter)) continue;
+          disposedAdapters.add(adapter);
+          adapter.dispose?.();
+        } catch (err) {
+          this.logger.warn(
+            `Adapter dispose failed at index ${i}: ${err instanceof Error ? err.message : String(err)}`,
+          );
+        }
+      }
+    }
     this.pluginNamespaceKeys.clear();
     this.pluginInFlight.clear();
     this.pluginAvailabilityState.clear();
@@ -1504,25 +1529,90 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
     let accepted = 0;
     let deduplicated = 0;
 
+    // Reconcile duplicate IDs within the incoming batch before mutating `seen` or emitting,
+    // so an out-of-order `[closed, open]` poll cannot overwrite a closed revision.
+    const batchById = new Map<string, GlobalEvent>();
     for (const event of events) {
-      if (this.destroyed) break;
       const normalizedEvent = this.sanitizeEvent(event);
+      const prevInBatch = batchById.get(normalizedEvent.id);
+      if (!prevInBatch) {
+        batchById.set(normalizedEvent.id, normalizedEvent);
+        continue;
+      }
+      deduplicated += 1;
+      if (!this.isStaleRevision(prevInBatch, normalizedEvent)) {
+        batchById.set(normalizedEvent.id, normalizedEvent);
+      }
+    }
+
+    for (const normalizedEvent of batchById.values()) {
+      if (this.destroyed) break;
 
       const fingerprint = this.eventUpdateFingerprint(normalizedEvent);
       const prevSeen = this.seen.get(normalizedEvent.id);
       if (prevSeen) {
-        if (prevSeen.fingerprint === fingerprint) {
+        if (this.isStaleRevision(prevSeen.event, normalizedEvent)) {
           deduplicated += 1;
           continue;
         }
-        // Same ID with a substantive update (e.g., outage closure, severity/title/timestamp change):
-        // bypass cross-source content dedup and propagate the updated record to SSE + repository.
-      } else if (this.isContentDuplicate(normalizedEvent)) {
+        const alreadyEmitted = prevSeen.fingerprint === fingerprint;
+        const alreadyPersisted = !this.eventRepo || prevSeen.persistedFingerprint === fingerprint;
+        if (alreadyEmitted && alreadyPersisted) {
+          deduplicated += 1;
+          continue;
+        }
+
+        let entry = prevSeen;
+        if (!alreadyEmitted) {
+          entry = {
+            ts: Date.now(),
+            fingerprint,
+            persistedFingerprint: prevSeen.persistedFingerprint,
+            event: normalizedEvent,
+          };
+          this.seen.set(normalizedEvent.id, entry);
+          this.subject.next(normalizedEvent);
+        } else {
+          entry.ts = Date.now();
+        }
+        accepted += 1;
+
+        if (this.eventRepo && !alreadyPersisted && !this.destroyed) {
+          try {
+            await this.eventRepo.upsertEvent(normalizedEvent);
+            entry.persistedFingerprint = fingerprint;
+          } catch (err) {
+            this.logger.warn(`Failed to persist event ${normalizedEvent.id}: ${err}`);
+          }
+        }
+
+        if (!alreadyEmitted && this.foldJournal?.enabled && !this.destroyed) {
+          try {
+            await this.foldJournal.append([globalEventToFold(normalizedEvent)]);
+          } catch (err) {
+            this.logger.debug(`Fold emit failed for ${normalizedEvent.id}: ${err}`);
+          }
+        }
+        continue;
+      }
+
+      if (this.isContentDuplicate(normalizedEvent)) {
         deduplicated += 1;
         continue;
       }
 
-      this.seen.set(normalizedEvent.id, { ts: Date.now(), fingerprint });
+      const entry: {
+        ts: number;
+        fingerprint: string;
+        persistedFingerprint: string | null;
+        event: GlobalEvent;
+      } = {
+        ts: Date.now(),
+        fingerprint,
+        persistedFingerprint: null,
+        event: normalizedEvent,
+      };
+      this.seen.set(normalizedEvent.id, entry);
       this.subject.next(normalizedEvent);
       accepted += 1;
 
@@ -1530,6 +1620,7 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
       if (this.eventRepo && !this.destroyed) {
         try {
           await this.eventRepo.upsertEvent(normalizedEvent);
+          entry.persistedFingerprint = fingerprint;
         } catch (err) {
           this.logger.warn(`Failed to persist event ${normalizedEvent.id}: ${err}`);
         }
@@ -1557,19 +1648,84 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
   // Deduplication
   // ---------------------------------------------------------------------------
 
-  private eventUpdateFingerprint(event: GlobalEvent): string {
+  private readEventIngestedAtMs(event: GlobalEvent): number {
     const meta = event.metadata ?? {};
-    const ongoingState =
-      meta['ongoing'] === true ? '1' : meta['ongoing'] === false ? '0' : 'u';
-    const endDateState =
-      typeof meta['endDate'] === 'string'
-        ? meta['endDate']
-        : meta['endDate'] === null
-          ? 'null'
-          : 'u';
-    const causeState = typeof meta['outageCause'] === 'string' ? meta['outageCause'] : '';
-    const mag = Number.isFinite(event.magnitude) ? event.magnitude.toFixed(2) : '0';
-    return `${ongoingState}|${endDateState}|${event.severity}|${event.timestamp}|${event.title}|${mag}|${causeState}`;
+    const metaProv =
+      meta['provenance'] && typeof meta['provenance'] === 'object'
+        ? (meta['provenance'] as { ingestedAt?: unknown })
+        : undefined;
+    const raw = event.provenance?.ingestedAt ?? metaProv?.ingestedAt;
+    if (typeof raw === 'string') return Date.parse(raw);
+    return Number.NaN;
+  }
+
+  private isStaleRevision(current: GlobalEvent, candidate: GlobalEvent): boolean {
+    const currTs = new Date(current.timestamp).getTime();
+    const candTs = new Date(candidate.timestamp).getTime();
+    if (Number.isFinite(currTs) && Number.isFinite(candTs)) {
+      if (candTs < currTs) return true;
+      if (candTs > currTs) return false;
+    }
+    const currMeta = current.metadata ?? {};
+    const candMeta = candidate.metadata ?? {};
+    const currClosed =
+      typeof currMeta['endDate'] === 'string' &&
+      Number.isFinite(Date.parse(currMeta['endDate'])) &&
+      currMeta['ongoing'] !== true;
+    const candOpen =
+      candMeta['ongoing'] === true &&
+      (candMeta['endDate'] === null || candMeta['endDate'] === undefined);
+    if (currClosed && candOpen) return true;
+
+    const currIngestedMs = this.readEventIngestedAtMs(current);
+    const candIngestedMs = this.readEventIngestedAtMs(candidate);
+    if (
+      Number.isFinite(currIngestedMs) &&
+      Number.isFinite(candIngestedMs) &&
+      candIngestedMs < currIngestedMs
+    ) {
+      return true;
+    }
+    return false;
+  }
+
+  private canonicalizeForFingerprint(value: unknown, depth = 0): unknown {
+    if (value === null || value === undefined) return value;
+    if (depth > 6) return String(value);
+    if (value instanceof Date) return value.toISOString();
+    if (Array.isArray(value)) {
+      return value.map((item) => this.canonicalizeForFingerprint(item, depth + 1));
+    }
+    if (typeof value === 'object') {
+      const out: Record<string, unknown> = {};
+      const rec = value as Record<string, unknown>;
+      for (const key of Object.keys(rec).sort()) {
+        if (key === 'provenance' || key === 'ingestedAt') continue;
+        out[key] = this.canonicalizeForFingerprint(rec[key], depth + 1);
+      }
+      return out;
+    }
+    return value;
+  }
+
+  private eventUpdateFingerprint(event: GlobalEvent): string {
+    const loc = event.location;
+    const lat = Number.isFinite(loc?.lat) ? loc.lat.toFixed(4) : '0';
+    const lng = Number.isFinite(loc?.lng) ? loc.lng.toFixed(4) : '0';
+    const mag = Number.isFinite(event.magnitude) ? event.magnitude.toFixed(4) : '0';
+    return JSON.stringify({
+      severity: event.severity,
+      timestamp: event.timestamp,
+      title: event.title,
+      description: event.description,
+      lat,
+      lng,
+      label: loc?.label ?? '',
+      countryCode: loc?.countryCode ?? '',
+      region: loc?.region ?? '',
+      mag,
+      metadata: this.canonicalizeForFingerprint(event.metadata ?? {}),
+    });
   }
 
   /**

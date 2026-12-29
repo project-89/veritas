@@ -1,4 +1,9 @@
-import type { GlobeLayerDefinition, GlobeObjectSelection } from '@veritas/shared/types';
+import {
+  isOngoingEventActive,
+  resolveOngoingEventUntilMs,
+  type GlobeLayerDefinition,
+  type GlobeObjectSelection,
+} from '@veritas/shared/types';
 import {
   GLOBAL_MAX_OVERLAY_OBJECTS,
   normalizeHeatCellLayerObjects,
@@ -12,6 +17,7 @@ export interface WorldMapOverlayFilterState {
   categories: ReadonlySet<string>;
   severities: ReadonlySet<string>;
   cutoffMs: number;
+  nowMs?: number;
   search: string;
 }
 
@@ -20,18 +26,26 @@ interface EventLikeData {
   severity?: unknown;
   timestamp?: unknown;
   metadata?: unknown;
+  provenance?: { ingestedAt?: unknown } | null;
+  expiresAt?: unknown;
   title?: unknown;
   location?: { label?: unknown } | null;
 }
 
 /**
- * True when an event started at/after `cutoffMs`, is explicitly marked ongoing
- * (`metadata.ongoing === true` with null/missing `endDate`), or has a valid
- * `metadata.endDate` overlapping `[cutoffMs, ∞)`.
+ * True when an event started at/after `cutoffMs`, is actively ongoing
+ * (`metadata.ongoing === true` with null/missing `endDate` and freshness deadline past
+ * both `nowMs` and `cutoffMs`), or has a valid `metadata.endDate` overlapping `[cutoffMs, ∞)`.
  */
 export function isEventActiveAtCutoff(
-  event: { timestamp?: unknown; metadata?: unknown },
+  event: {
+    timestamp?: unknown;
+    metadata?: unknown;
+    provenance?: { ingestedAt?: unknown } | null;
+    expiresAt?: unknown;
+  },
   cutoffMs: number,
+  nowMs = Date.now(),
 ): boolean {
   const ts = typeof event.timestamp === 'string' ? Date.parse(event.timestamp) : Number.NaN;
   if (!Number.isFinite(ts)) return false;
@@ -39,7 +53,9 @@ export function isEventActiveAtCutoff(
   if (event.metadata && typeof event.metadata === 'object' && !Array.isArray(event.metadata)) {
     const meta = event.metadata as Record<string, unknown>;
     if (meta['ongoing'] === true && (meta['endDate'] === null || meta['endDate'] === undefined)) {
-      return true;
+      if (!isOngoingEventActive(event, nowMs)) return false;
+      const untilMs = resolveOngoingEventUntilMs(event);
+      return untilMs === null || untilMs > cutoffMs;
     }
     if (typeof meta['endDate'] === 'string') {
       const endMs = Date.parse(meta['endDate']);
@@ -93,7 +109,7 @@ export function applyFiltersToEventBackedLayer(
     if (typeof data.severity !== 'string' || !filters.severities.has(data.severity)) {
       return false;
     }
-    if (!isEventActiveAtCutoff(data, filters.cutoffMs)) {
+    if (!isEventActiveAtCutoff(data, filters.cutoffMs, filters.nowMs)) {
       return false;
     }
     if (q) {

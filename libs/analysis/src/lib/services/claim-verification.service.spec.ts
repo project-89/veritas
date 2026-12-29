@@ -9433,6 +9433,7 @@ describe('ClaimVerificationService', () => {
         ['Latency 5 ms \u2013 10 ms', 'Latency 5 ms + 10 ms'],
         ['Ratio 4:1 reported', 'Ratio 4/1 reported'],
         ['Observed at 12:30 UTC', 'Observed at 12 30 UTC'],
+        ['Revenue 5B USD', '5B'],
       ] as const).entries()) {
         const svc = new ClaimVerificationService(makeConfigService('test-key'), undefined, undefined, [
           makeSingleAdapter('Observer', snippet),
@@ -9462,7 +9463,7 @@ describe('ClaimVerificationService', () => {
         ['Market cap $5B', 'Market cap $5b'],
         ['Valuation EUR 5 B', 'Valuation EUR 5 b'],
         ['Revenue 5B USD', 'Revenue 5b USD'],
-        ['Revenue 5B USD', '5B'],
+        ['Revenue 5B USD', '5B USD'],
         ['Reached 5B users', 'Reached 5b users'],
         // Equivalent numeric separator controls.
         ['Latency 5\u201310 ms', 'Latency 5-10 ms'],
@@ -9743,6 +9744,185 @@ describe('ClaimVerificationService', () => {
         expect((await svc.verifySingleClaim(makeClaim({ claim: 'Case 61 early excerpt cap' }))).status).toBe('unverified');
         expect(Date.now() - t0).toBeLessThan(20);
         expect(tokSpy).toHaveBeenCalledTimes(0);
+      }
+    });
+
+    it('Case 62 (R49): atomic numeric scale/unit/rate truncation, IPv4 ranges, case-sensitive URLs, authoritative citation metadata, and single-pass precomputed grounding', async () => {
+      mockEvidenceFetch(fetchSpy, [], []);
+      const makeSingleAdapter = (
+        source: string,
+        excerpt: string,
+        opts: { url?: string; credibilityScore?: number; retrievedAt?: string } = {},
+      ) => ({
+        name: `R49 ${source}`,
+        sourceType: 'network' as const,
+        claimDomains: ['r49'],
+        canVerify: () => true,
+        fetchEvidence: async () => [
+          {
+            source,
+            sourceType: 'network' as const,
+            credibilityScore: opts.credibilityScore ?? 0.9,
+            url: opts.url,
+            data: {},
+            excerpt,
+            relevance: 0.9,
+            freshness: 0.95,
+            stance: 'neutral' as const,
+            retrievedAt: opts.retrievedAt ?? '2026-12-28T05:00:00.000Z',
+          },
+        ],
+      });
+
+      // 1. Atomic numeric scale/unit/percent/rate & IPv4 range rejections (Codex P1-3 + Claude IPv4).
+      for (const [idx, [snippet, cited]] of ([
+        ['AS13335 cost $2 billion', 'AS13335 cost $2'],
+        ['AS13335 traffic 1 million requests', 'AS13335 traffic 1'],
+        ['AS13335 traffic 2GB/s', 'AS13335 traffic 2GB'],
+        ['AS13335 traffic 2 GB/s', 'AS13335 traffic 2 GB'],
+        ['AS13335 traffic 10 %', 'AS13335 traffic 10'],
+        ['AS13335 capacity 100 Mbps', 'AS13335 capacity 100'],
+        ['AS13335 cost 2 million USD', 'AS13335 cost 2 million'],
+        ['Range [1.1.1.0 - 1.1.1.255] announced', 'Range [1.1.1.0'],
+        ['Range [1.1.1.0 - 1.1.1.255] announced', '1.1.1.255] announced'],
+        // Case-sensitive URL path/query & dropped query rejections (Codex P2-9).
+        ['See https://example.com/CaseSensitive?x=A for details', 'https://example.com/casesensitive?x=a'],
+        ['See https://example.com/CaseSensitive?x=A for details', 'https://example.com/CaseSensitive'],
+      ] as const).entries()) {
+        const svc = new ClaimVerificationService(makeConfigService('test-key'), undefined, undefined, [
+          makeSingleAdapter('Observer', snippet),
+        ]);
+        const cap: { calls?: number } = {};
+        installMockLlm(
+          svc,
+          {
+            status: 'verified',
+            confidence: 0.9,
+            supporting: [{ source: 'Observer', excerpt: cited, credibility: 'high' }],
+            contradicting: [],
+            reasoning: `Case 62 reject #${idx}`,
+            caveats: [],
+          },
+          cap,
+        );
+        expect((await svc.verifySingleClaim(makeClaim({ claim: `Case 62 reject #${idx}` }))).status).toBe('unverified');
+        expect(cap.calls).toBe(1);
+      }
+
+      // 2. Positive controls: full operands, non-unit English/country abbreviations, and case-sensitive URL host folding.
+      for (const [idx, [snippet, cited]] of ([
+        ['AS13335 cost $2 billion', 'AS13335 cost $2 billion'],
+        ['AS13335 traffic 1 million requests', 'AS13335 traffic 1 million'],
+        ['AS13335 traffic 2GB/s', 'AS13335 traffic 2GB/s'],
+        ['AS13335 traffic 10 %', 'AS13335 traffic 10 %'],
+        ['AS13335 capacity 100 Mbps', 'AS13335 capacity 100 Mbps'],
+        ['Range [1.1.1.0 - 1.1.1.255] announced', 'Range [1.1.1.0 - 1.1.1.255]'],
+        ['In 2025 US networks had issues', 'In 2025'],
+        ['In 2025 a blackout occurred', 'In 2025'],
+        ['Reported 10 US providers', 'Reported 10'],
+        ['Version 1 a new release', 'Version 1'],
+        ['See https://example.com/CaseSensitive?x=A for details', 'https://example.com/CaseSensitive?x=A'],
+        ['See https://example.com/CaseSensitive?x=A for details', 'https://EXAMPLE.COM/CaseSensitive?x=A'],
+      ] as const).entries()) {
+        const svc = new ClaimVerificationService(makeConfigService('test-key'), undefined, undefined, [
+          makeSingleAdapter('Observer', snippet),
+        ]);
+        installMockLlm(svc, {
+          status: 'verified',
+          confidence: 0.9,
+          supporting: [{ source: 'Observer', excerpt: cited, credibility: 'high' }],
+          contradicting: [],
+          reasoning: `Case 62 accept #${idx}`,
+          caveats: [],
+        });
+        expect((await svc.verifySingleClaim(makeClaim({ claim: `Case 62 accept #${idx}` }))).status).toBe('verified');
+      }
+
+      // 3. Authoritative citation metadata comes from matched snippet, not LLM output (Codex P2-10).
+      {
+        const svc = new ClaimVerificationService(makeConfigService('test-key'), undefined, undefined, [
+          makeSingleAdapter('Observer: AS13335', 'AS13335 announced 100 prefixes.', {
+            url: 'https://example.com/obs',
+            credibilityScore: 0.2,
+            retrievedAt: '2026-01-01T00:00:00.000Z',
+          }),
+        ]);
+        installMockLlm(svc, {
+          status: 'verified',
+          confidence: 0.9,
+          supporting: [
+            {
+              source: 'Observer',
+              excerpt: 'AS13335 announced 100 prefixes.',
+              credibility: 'high',
+              timestamp: '2045-01-01T00:00:00.000Z',
+            },
+          ],
+          contradicting: [],
+          reasoning: 'Case 62 authoritative metadata',
+          caveats: [],
+        });
+        const res = await svc.verifySingleClaim(makeClaim({ claim: 'Case 62 authoritative metadata' }));
+        expect(res.status).toBe('verified');
+        expect(res.evidence.supporting[0]).toEqual({
+          source: 'Observer: AS13335',
+          excerpt: 'AS13335 announced 100 prefixes.',
+          credibility: 'low',
+          url: 'https://example.com/obs',
+          timestamp: '2026-01-01T00:00:00.000Z',
+        });
+      }
+
+      // 4. Single-pass precomputed snippet tokenization + citation count cap (Codex P2-11).
+      {
+        const manyAdapters = Array.from({ length: 12 }, (_, i) =>
+          makeSingleAdapter(
+            `Observer-${i}`,
+            `AS13335 prefix observation ${i}. ${'filler text '.repeat(1_700)}`,
+          ),
+        );
+        const svc = new ClaimVerificationService(makeConfigService('test-key'), undefined, undefined, manyAdapters);
+        const tokSpy = jest.spyOn(
+          svc as unknown as { tokenizeForGrounding: (s: string, isSnip?: boolean) => unknown },
+          'tokenizeForGrounding',
+        );
+        installMockLlm(svc, {
+          status: 'verified',
+          confidence: 0.9,
+          supporting: Array.from({ length: 10 }, (_, i) => ({
+            source: `Observer-${i}`,
+            excerpt: `AS13335 prefix observation ${i}.`,
+            credibility: 'high' as const,
+          })),
+          contradicting: [],
+          reasoning: 'Case 62 single-pass grounding',
+          caveats: [],
+        });
+        const t0 = Date.now();
+        const res = await svc.verifySingleClaim(makeClaim({ claim: 'Case 62 single-pass grounding' }));
+        expect(Date.now() - t0).toBeLessThan(80);
+        expect(res.status).toBe('verified');
+        expect(res.evidence.supporting).toHaveLength(10);
+        expect(tokSpy.mock.calls.length).toBeLessThanOrEqual(22);
+
+        // >25 citations capped cleanly at MAX_GROUNDING_CITATIONS_PER_SIDE (25).
+        const svcCap = new ClaimVerificationService(makeConfigService('test-key'), undefined, undefined, [
+          makeSingleAdapter('Observer', 'AS13335 announced prefixes.'),
+        ]);
+        installMockLlm(svcCap, {
+          status: 'verified',
+          confidence: 0.9,
+          supporting: Array.from({ length: 40 }, () => ({
+            source: 'Observer',
+            excerpt: 'AS13335 announced prefixes.',
+            credibility: 'high' as const,
+          })),
+          contradicting: [],
+          reasoning: 'Case 62 citation cap',
+          caveats: [],
+        });
+        const cappedRes = await svcCap.verifySingleClaim(makeClaim({ claim: 'Case 62 citation cap' }));
+        expect(cappedRes.evidence.supporting).toHaveLength(25);
       }
     });
   });

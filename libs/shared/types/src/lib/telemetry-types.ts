@@ -222,3 +222,77 @@ export function validateTelemetryProvenance(
     return { ok: false, error: `Failed to read provenance fields: ${message}` };
   }
 }
+
+export const ONGOING_EVENT_STALE_WINDOW_MS = 24 * 60 * 60 * 1000;
+
+export function buildNetworkEventSignatureSuffix(
+  eventId: string,
+  metadata?: Record<string, unknown> | null,
+): string {
+  const meta = metadata && typeof metadata === 'object' ? metadata : {};
+  const rawSourceEventId = meta['sourceEventId'];
+  const sourceEventId =
+    typeof rawSourceEventId === 'string' && rawSourceEventId.trim()
+      ? rawSourceEventId.trim()
+      : eventId;
+  const rawAsn = meta['asn'];
+  const asn =
+    typeof rawAsn === 'string' || typeof rawAsn === 'number' ? String(rawAsn).trim() : '';
+  const rawDatasource = meta['iodaDatasource'];
+  const iodaDatasource =
+    typeof rawDatasource === 'string' ? rawDatasource.trim().toLowerCase() : '';
+  return `|net:${sourceEventId}|${asn}|${iodaDatasource}`;
+}
+
+export function resolveOngoingEventUntilMs(event: {
+  metadata?: unknown;
+  provenance?: { ingestedAt?: unknown } | null;
+  expiresAt?: unknown;
+}): number | null {
+  const meta =
+    event.metadata && typeof event.metadata === 'object' && !Array.isArray(event.metadata)
+      ? (event.metadata as Record<string, unknown>)
+      : {};
+  const parseMs = (val: unknown): number => {
+    if (val instanceof Date) return val.getTime();
+    if (typeof val === 'string') return Date.parse(val);
+    return Number.NaN;
+  };
+  const explicitUntilMs = parseMs(meta['ongoingUntil']);
+  if (Number.isFinite(explicitUntilMs)) {
+    return explicitUntilMs;
+  }
+  const expiresMs = parseMs(event.expiresAt);
+  const metaProv =
+    meta['provenance'] && typeof meta['provenance'] === 'object' && !Array.isArray(meta['provenance'])
+      ? (meta['provenance'] as Record<string, unknown>)
+      : undefined;
+  const ingestedMs = parseMs(event.provenance?.ingestedAt ?? metaProv?.['ingestedAt']);
+  if (Number.isFinite(ingestedMs)) {
+    const capMs = ingestedMs + ONGOING_EVENT_STALE_WINDOW_MS;
+    return Number.isFinite(expiresMs) ? Math.min(expiresMs, capMs) : capMs;
+  }
+  if (Number.isFinite(expiresMs)) {
+    return expiresMs;
+  }
+  return null;
+}
+
+export function isOngoingEventActive(
+  event: {
+    metadata?: unknown;
+    provenance?: { ingestedAt?: unknown } | null;
+    expiresAt?: unknown;
+  },
+  nowMs = Date.now(),
+): boolean {
+  const meta =
+    event.metadata && typeof event.metadata === 'object' && !Array.isArray(event.metadata)
+      ? (event.metadata as Record<string, unknown>)
+      : {};
+  if (meta['ongoing'] !== true || (meta['endDate'] !== null && meta['endDate'] !== undefined)) {
+    return false;
+  }
+  const untilMs = resolveOngoingEventUntilMs(event);
+  return untilMs === null || untilMs > nowMs;
+}

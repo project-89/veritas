@@ -1,4 +1,7 @@
-import { validateTelemetryProvenance } from '@veritas/shared/types';
+import {
+  buildNetworkEventSignatureSuffix,
+  validateTelemetryProvenance,
+} from '@veritas/shared/types';
 import { useEffect, useRef, useState } from 'react';
 import { buildEventStreamUrl, fetchRecentEventsApi } from './api';
 import type { GlobalEvent } from './global-event.types';
@@ -109,7 +112,7 @@ function bucketTimestamp(timestamp: string): string {
 }
 
 function eventSignature(event: GlobalEvent): string {
-  return [
+  const base = [
     event.source,
     event.category,
     normalizeTitle(event.title),
@@ -117,6 +120,65 @@ function eventSignature(event: GlobalEvent): string {
     roundCoord(event.location.lng),
     bucketTimestamp(event.timestamp),
   ].join('|');
+  if (event.category === 'network') {
+    return `${base}${buildNetworkEventSignatureSuffix(event.id, event.metadata)}`;
+  }
+  return base;
+}
+
+function readIngestedAtMs(event: GlobalEvent): number {
+  const rawProv =
+    event.provenance ??
+    (event.metadata?.provenance && typeof event.metadata.provenance === 'object'
+      ? (event.metadata.provenance as { ingestedAt?: unknown })
+      : undefined);
+  const raw = rawProv?.ingestedAt;
+  if (typeof raw === 'string') return Date.parse(raw);
+  return Number.NaN;
+}
+
+function isClosedOutageEvent(event: GlobalEvent): boolean {
+  const meta = event.metadata;
+  if (!meta || typeof meta !== 'object') return false;
+  const endDate = meta.endDate;
+  return (
+    typeof endDate === 'string' &&
+    Number.isFinite(Date.parse(endDate)) &&
+    meta.ongoing !== true
+  );
+}
+
+function isOngoingOutageEvent(event: GlobalEvent): boolean {
+  const meta = event.metadata;
+  if (!meta || typeof meta !== 'object') return false;
+  return meta.ongoing === true && (meta.endDate === null || meta.endDate === undefined);
+}
+
+function shouldReplaceEvent(
+  current: GlobalEvent,
+  candidate: GlobalEvent,
+  preferCandidateOnTie: boolean,
+): boolean {
+  const currentTs = new Date(current.timestamp).getTime();
+  const candidateTs = new Date(candidate.timestamp).getTime();
+  if (Number.isFinite(candidateTs) && !Number.isFinite(currentTs)) return true;
+  if (!Number.isFinite(candidateTs) && Number.isFinite(currentTs)) return false;
+  if (candidateTs !== currentTs) return candidateTs > currentTs;
+
+  const currentIngestedMs = readIngestedAtMs(current);
+  const candidateIngestedMs = readIngestedAtMs(candidate);
+  if (
+    Number.isFinite(currentIngestedMs) &&
+    Number.isFinite(candidateIngestedMs) &&
+    candidateIngestedMs !== currentIngestedMs
+  ) {
+    return candidateIngestedMs > currentIngestedMs;
+  }
+
+  if (isClosedOutageEvent(candidate) && isOngoingOutageEvent(current)) return true;
+  if (isOngoingOutageEvent(candidate) && isClosedOutageEvent(current)) return false;
+
+  return preferCandidateOnTie;
 }
 
 function hasExactCoordinates(event: GlobalEvent): boolean {
@@ -239,47 +301,49 @@ function compareEventQuality(a: GlobalEvent, b: GlobalEvent): number {
   return new Date(a.timestamp).getTime() - new Date(b.timestamp).getTime();
 }
 
-function mergeEvents(existing: GlobalEvent[], incoming: GlobalEvent[]): GlobalEvent[] {
+export function mergeEvents(existing: GlobalEvent[], incoming: GlobalEvent[]): GlobalEvent[] {
   const byId = new Map<string, GlobalEvent>();
   const signatureToId = new Map<string, string>();
 
-  for (const event of [...incoming, ...existing]) {
+  const setWithSignature = (event: GlobalEvent, previous?: GlobalEvent) => {
+    if (previous) {
+      const prevSig = eventSignature(previous);
+      if (signatureToId.get(prevSig) === previous.id) {
+        signatureToId.delete(prevSig);
+      }
+    }
+    const sig = eventSignature(event);
+    byId.set(event.id, event);
+    signatureToId.set(sig, event.id);
+  };
+
+  for (const event of [...existing, ...incoming]) {
     const signature = eventSignature(event);
     const existingBySignatureId = signatureToId.get(signature);
 
     if (existingBySignatureId && existingBySignatureId !== event.id) {
       const current = byId.get(existingBySignatureId);
       if (!current) {
-        signatureToId.set(signature, event.id);
-        byId.set(event.id, event);
+        setWithSignature(event);
         continue;
       }
 
-      const currentTs = new Date(current.timestamp).getTime();
-      const nextTs = new Date(event.timestamp).getTime();
-      const keepIncoming =
-        Number.isFinite(nextTs) && (!Number.isFinite(currentTs) || nextTs >= currentTs);
-
-      if (keepIncoming) {
+      if (shouldReplaceEvent(current, event, true)) {
         byId.delete(existingBySignatureId);
-        byId.set(event.id, event);
-        signatureToId.set(signature, event.id);
+        signatureToId.delete(signature);
+        setWithSignature(event, byId.get(event.id));
       }
       continue;
     }
 
     const existingById = byId.get(event.id);
     if (!existingById) {
-      byId.set(event.id, event);
-      signatureToId.set(signature, event.id);
+      setWithSignature(event);
       continue;
     }
 
-    const existingTs = new Date(existingById.timestamp).getTime();
-    const nextTs = new Date(event.timestamp).getTime();
-    if (Number.isFinite(nextTs) && (!Number.isFinite(existingTs) || nextTs >= existingTs)) {
-      byId.set(event.id, event);
-      signatureToId.set(signature, event.id);
+    if (shouldReplaceEvent(existingById, event, true)) {
+      setWithSignature(event, existingById);
     }
   }
 
@@ -396,7 +460,7 @@ async function fetchRecentEvents(
     if (scopeKey === defaultScopeKey) {
       return (
         readRecentEventsCache(defaultScopeKey)?.events ??
-        mergeEvents(result.liveEvents, result.snapshot)
+        mergeEvents(result.snapshot, result.liveEvents)
       );
     }
     const scopedSnapshot = result.snapshot.filter((ev) =>
@@ -406,7 +470,7 @@ async function fetchRecentEvents(
       matchesScope(ev, categoriesKey, regionsKey),
     );
     const fetchedAt = readRecentEventsCache(defaultScopeKey)?.fetchedAt ?? Date.now();
-    return writeRecentEventsCache(scopeKey, mergeEvents(scopedLive, scopedSnapshot), fetchedAt);
+    return writeRecentEventsCache(scopeKey, mergeEvents(scopedSnapshot, scopedLive), fetchedAt);
   };
 
   const defaultScopeKey = cacheKeyFor('', '');
@@ -424,7 +488,7 @@ async function fetchRecentEvents(
     .then((data) => {
       const valid = data.filter(isValidEvent);
       const liveEvents = [...liveBuffer];
-      writeRecentEventsCache(defaultScopeKey, mergeEvents(liveEvents, valid), Date.now());
+      writeRecentEventsCache(defaultScopeKey, mergeEvents(valid, liveEvents), Date.now());
       return { snapshot: valid, liveEvents };
     })
     .finally(() => {

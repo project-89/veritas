@@ -72,8 +72,9 @@ function redactToken(text: string, token: string): string {
 function resolveObservedBoundsMs(
   ingestedAt: string,
   options?: { minObservedMs?: number; maxObservedMs?: number },
-): { minObservedMs?: number; maxObservedMs?: number } {
+): { minObservedMs?: number; maxObservedMs?: number; futureBoundMs?: number } {
   const ingestedMs = Date.parse(ingestedAt);
+  // Allow up to 5 minutes of clock skew past ingestion time for observed/ended timestamps.
   const futureBoundMs = Number.isFinite(ingestedMs) ? ingestedMs + 5 * 60 * 1000 : undefined;
   const minObservedMs =
     typeof options?.minObservedMs === 'number' && Number.isFinite(options.minObservedMs)
@@ -86,7 +87,7 @@ function resolveObservedBoundsMs(
         ? Math.min(options.maxObservedMs, futureBoundMs)
         : options.maxObservedMs;
   }
-  return { minObservedMs, maxObservedMs };
+  return { minObservedMs, maxObservedMs, futureBoundMs };
 }
 
 function resolveEventInterval(
@@ -94,6 +95,7 @@ function resolveEventInterval(
   rawEndDate: string | null | undefined,
   minObservedMs: number | undefined,
   maxObservedMs: number | undefined,
+  futureBoundMs: number | undefined,
 ): { ok: true; ongoing: boolean; endDate: string | null | undefined } | { ok: false } {
   if (maxObservedMs !== undefined && observedMs > maxObservedMs) {
     return { ok: false };
@@ -113,7 +115,13 @@ function resolveEventInterval(
     const parsedEndIso = parseStrictIsoDate(rawEndDate);
     if (!parsedEndIso) return { ok: false };
     endMs = Date.parse(parsedEndIso);
-    if (!Number.isFinite(endMs) || endMs < observedMs) return { ok: false };
+    if (
+      !Number.isFinite(endMs) ||
+      endMs < observedMs ||
+      (futureBoundMs !== undefined && endMs > futureBoundMs)
+    ) {
+      return { ok: false };
+    }
     normalizedEndDate = parsedEndIso;
   }
   if (minObservedMs !== undefined && observedMs < minObservedMs) {
@@ -169,14 +177,20 @@ export function mapCloudflareOutages(
   options?: { minObservedMs?: number; maxObservedMs?: number },
 ): ExternalSignal[] {
   const out: ExternalSignal[] = [];
-  const { minObservedMs, maxObservedMs } = resolveObservedBoundsMs(ingestedAt, options);
+  const { minObservedMs, maxObservedMs, futureBoundMs } = resolveObservedBoundsMs(ingestedAt, options);
 
   for (const item of annotations) {
     if (!item || typeof item !== 'object') continue;
     const observedAt = parseStrictIsoDate(item.startDate);
     if (!observedAt) continue;
     const observedMs = Date.parse(observedAt);
-    const interval = resolveEventInterval(observedMs, item.endDate, minObservedMs, maxObservedMs);
+    const interval = resolveEventInterval(
+      observedMs,
+      item.endDate,
+      minObservedMs,
+      maxObservedMs,
+      futureBoundMs,
+    );
     if (!interval.ok) continue;
 
     const outageObj = item.outage && typeof item.outage === 'object' ? item.outage : undefined;
@@ -390,7 +404,7 @@ export function mapCloudflareAnomalies(
   options?: { minObservedMs?: number; maxObservedMs?: number },
 ): ExternalSignal[] {
   const out: ExternalSignal[] = [];
-  const { minObservedMs, maxObservedMs } = resolveObservedBoundsMs(ingestedAt, options);
+  const { minObservedMs, maxObservedMs, futureBoundMs } = resolveObservedBoundsMs(ingestedAt, options);
 
   for (const item of anomalies) {
     if (!item || typeof item !== 'object') continue;
@@ -405,7 +419,13 @@ export function mapCloudflareAnomalies(
     const observedAt = parseStrictIsoDate(item.startDate);
     if (!observedAt) continue;
     const observedMs = Date.parse(observedAt);
-    const interval = resolveEventInterval(observedMs, item.endDate, minObservedMs, maxObservedMs);
+    const interval = resolveEventInterval(
+      observedMs,
+      item.endDate,
+      minObservedMs,
+      maxObservedMs,
+      futureBoundMs,
+    );
     if (!interval.ok) continue;
 
     const asn = normalizeAsn(item.asnDetails?.asn);

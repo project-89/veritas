@@ -56,6 +56,7 @@ import {
   CAPABILITY_PROVIDER_TIMEOUT_MS,
   CapabilitiesController,
 } from '../../src/app/controllers/capabilities.controller';
+import { EventsController } from '../../src/app/controllers/events.controller';
 import {
   GENERATED_PLUGIN_CAPABILITY_PROVIDERS,
   GENERATED_PLUGIN_EVIDENCE_ADAPTERS,
@@ -7488,7 +7489,8 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
           expiresAt: '2027-01-04T05:40:00.000Z',
         });
         const sinceIso = '2026-12-27T05:40:00.000Z';
-        const recent = await repo.getRecentEvents({ category: 'network', since: sinceIso });
+        const nowIso = '2026-12-28T05:40:00.000Z';
+        const recent = await repo.getRecentEvents({ category: 'network', since: sinceIso, now: nowIso });
         expect(recent.map((e) => e.id).sort()).toEqual([
           'cf-anomaly-ongoing-anom',
           'cf-outage-ongoing-out-IR',
@@ -7505,7 +7507,7 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         ).toBe(true);
         expect(seenQueryFilters[0]?.['$or']).toEqual([
           { timestamp: { $gte: new Date(sinceIso) } },
-          { ongoing: true, ongoingUntil: { $gt: new Date(sinceIso) } },
+          { ongoing: true, ongoingUntil: { $gt: new Date(nowIso) } },
           { endTimestamp: { $gte: new Date(sinceIso) } },
         ]);
       }
@@ -7730,6 +7732,7 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
           await repo.getRecentEvents({
             category: 'network',
             since: new Date(t0 + 25 * 60 * 60 * 1000).toISOString(),
+            now: new Date(t0 + 25 * 60 * 60 * 1000).toISOString(),
           }),
         ).toEqual([]);
 
@@ -7810,6 +7813,7 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         const floodRecent = await repo.getRecentEvents({
           limit: 200,
           since: new Date(floodBase).toISOString(),
+          now: new Date(floodBase + 2 * 60 * 60 * 1000).toISOString(),
         });
         expect(floodRecent).toHaveLength(200);
         expect(floodRecent.some((e) => e.id === 'active-ongoing-survivor')).toBe(true);
@@ -7943,6 +7947,396 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         expect(emptySubSec).toEqual([]);
         expect((iodaFetch as jest.Mock).mock.calls.length).toBe(fetchCountBeforeEmpty);
         expect(cacheStore.findGlobalCache.mock.calls.length).toBe(cacheCountBeforeEmpty);
+      }
+    });
+
+    it('handles R49 staleness cap across base feed, ongoing load/reservation, persistence retry, stale replay, technical fingerprint, backfill shutdown, and future endDate', async () => {
+      const makeMemoryRepo = () => {
+        const docs: Array<Record<string, unknown>> = [];
+        let nextId = 1;
+        const matches = (doc: Record<string, unknown>, filter: Record<string, unknown>): boolean => {
+          for (const [k, cond] of Object.entries(filter)) {
+            if (k === '$or') {
+              const orClauses = cond as Array<Record<string, unknown>>;
+              if (!orClauses.some((sub) => matches(doc, sub))) return false;
+              continue;
+            }
+            const val = doc[k];
+            if (cond && typeof cond === 'object') {
+              const ops = cond as Record<string, unknown>;
+              if ('$gte' in ops) {
+                if (!(val instanceof Date) || val.getTime() < (ops['$gte'] as Date).getTime()) return false;
+              }
+              if ('$gt' in ops) {
+                if (!(val instanceof Date) || val.getTime() <= (ops['$gt'] as Date).getTime()) return false;
+              }
+            } else if (val !== cond) {
+              return false;
+            }
+          }
+          return true;
+        };
+        const dbRepo = {
+          findOne: jest.fn(async (q: Record<string, unknown>) =>
+            docs.find((d) => matches(d, q)) ?? null,
+          ),
+          create: jest.fn(async (doc: Record<string, unknown>) => {
+            const row = { _id: String(nextId++), ...doc };
+            docs.push(row);
+            return row;
+          }),
+          updateById: jest.fn(async (id: string, update: Record<string, unknown>) => {
+            const idx = docs.findIndex((d) => d['_id'] === id);
+            if (idx === -1) return null;
+            docs[idx] = { ...docs[idx], ...update };
+            return docs[idx]!;
+          }),
+          find: jest.fn(async (filter: Record<string, unknown>, opts?: { limit?: number; sort?: Record<string, number> }) => {
+            let res = docs.filter((d) => matches(d, filter));
+            if (opts?.sort?.['timestamp'] === -1) {
+              res = [...res].sort(
+                (a, b) => (b['timestamp'] as Date).getTime() - (a['timestamp'] as Date).getTime(),
+              );
+            }
+            if (typeof opts?.limit === 'number') {
+              res = res.slice(0, opts.limit);
+            }
+            return res;
+          }),
+        };
+        const noopRepo = {
+          findOne: jest.fn(async () => null),
+          create: jest.fn(async (doc: Record<string, unknown>) => doc),
+          createMany: jest.fn(async () => []),
+          updateById: jest.fn(async () => null),
+          find: jest.fn(async () => []),
+        };
+        const fakeDbService = {
+          registerModel: jest.fn(),
+          getRepository: jest.fn((name: string) => (name === 'GlobalEvent' ? dbRepo : noopRepo)),
+        };
+        return { docs, dbRepo, repo: new GlobalEventRepository(fakeDbService as never) };
+      };
+
+      // 1. Base feed (no `since`) normalizes stale ongoing outages, preserves active long-running outages under >2000 load (Codex P1-2, Claude P2-2, P2-3).
+      {
+        const { repo } = makeMemoryRepo();
+        await repo.onModuleInit();
+        const nowMs = Date.now();
+        const staleStart = new Date(nowMs - 48 * 60 * 60 * 1000).toISOString();
+        const staleIngested = new Date(nowMs - 30 * 60 * 60 * 1000).toISOString();
+        const activeStart = new Date(nowMs - 130 * 60 * 60 * 1000).toISOString();
+        const activeIngested = new Date(nowMs - 10 * 60 * 1000).toISOString();
+        const ttl = new Date(nowMs + 7 * 24 * 60 * 60 * 1000).toISOString();
+        await repo.upsertEvent({
+          id: 'stale-outage-48h',
+          source: 'Cloudflare Radar',
+          category: 'network',
+          severity: 'high',
+          title: 'Stale outage 48h',
+          description: 'Unconfirmed >24h',
+          timestamp: staleStart,
+          location: { lat: 32, lng: 53, label: 'Iran', countryCode: 'IR' },
+          magnitude: 0.8,
+          metadata: { ongoing: true, endDate: null },
+          expiresAt: ttl,
+          provenance: {
+            sourceTier: 'tier-1',
+            observationType: 'sensor',
+            observedAt: staleStart,
+            ingestedAt: staleIngested,
+            degradedMode: false,
+          },
+        });
+        await repo.upsertEvent({
+          id: 'active-long-130h',
+          source: 'Cloudflare Radar',
+          category: 'network',
+          severity: 'critical',
+          title: 'Active long outage 130h',
+          description: 'Confirmed 10m ago',
+          timestamp: activeStart,
+          location: { lat: 33, lng: 44, label: 'Iraq', countryCode: 'IQ' },
+          magnitude: 0.92,
+          metadata: { ongoing: true, endDate: null },
+          expiresAt: ttl,
+          provenance: {
+            sourceTier: 'tier-1',
+            observationType: 'sensor',
+            observedAt: activeStart,
+            ingestedAt: activeIngested,
+            degradedMode: false,
+          },
+        });
+        // Rolling 24h query excludes the stale 48h/30h outage.
+        const rolling = await repo.getRecentEvents({
+          category: 'network',
+          since: new Date(nowMs - 24 * 60 * 60 * 1000).toISOString(),
+          now: new Date(nowMs).toISOString(),
+        });
+        expect(rolling.map((e) => e.id)).toEqual(['active-long-130h']);
+
+        // Base feed without `since` marks stale outage as ongoing:false / ongoingStale:true.
+        const baseFeed = await repo.getRecentEvents({ limit: 500, now: new Date(nowMs).toISOString() });
+        const staleRead = baseFeed.find((e) => e.id === 'stale-outage-48h')!;
+        expect(staleRead.metadata['ongoing']).toBe(false);
+        expect(staleRead.metadata['ongoingStale']).toBe(true);
+
+        // Under 2,100 newer events, base feed without `since` still retains active-long-130h.
+        for (let i = 0; i < 2100; i++) {
+          const ts = new Date(nowMs - (2100 - i) * 1000).toISOString();
+          await repo.upsertEvent({
+            id: `load-${i}`,
+            source: 'USGS',
+            category: 'environmental',
+            severity: 'low',
+            title: `Load ${i}`,
+            description: 'Point event',
+            timestamp: ts,
+            location: { lat: (i % 50) - 25, lng: (i % 100) - 50, label: `Site ${i}` },
+            magnitude: 0.1,
+            metadata: {},
+            expiresAt: ttl,
+          });
+        }
+        const underLoad = await repo.getRecentEvents({ limit: 500, now: new Date(nowMs).toISOString() });
+        expect(underLoad).toHaveLength(500);
+        expect(underLoad.some((e) => e.id === 'active-long-130h')).toBe(true);
+      }
+
+      // 2. Ongoing reservation with 201 ongoing records returns 200 (not 50) across repo & controller (Codex P2-8).
+      {
+        const { repo } = makeMemoryRepo();
+        await repo.onModuleInit();
+        const nowMs = Date.now();
+        const ttl = new Date(nowMs + 7 * 24 * 60 * 60 * 1000).toISOString();
+        for (let i = 0; i < 201; i++) {
+          const ts = new Date(nowMs - (i + 1) * 60_000).toISOString();
+          await repo.upsertEvent({
+            id: `ong-${i}`,
+            source: 'Cloudflare Radar',
+            category: 'network',
+            severity: 'high',
+            title: `Ongoing outage ${i}`,
+            description: 'Active',
+            timestamp: ts,
+            location: { lat: 30 + (i % 10) * 0.5, lng: 40 + (i % 20) * 0.5, label: `Site ${i}` },
+            magnitude: 0.8,
+            metadata: { ongoing: true, endDate: null, asn: String(64500 + i) },
+            expiresAt: ttl,
+            provenance: {
+              sourceTier: 'tier-1',
+              observationType: 'sensor',
+              observedAt: ts,
+              ingestedAt: new Date(nowMs - 5 * 60_000).toISOString(),
+              degradedMode: false,
+            },
+          });
+        }
+        const repoRes = await repo.getRecentEvents({ limit: 200, now: new Date(nowMs).toISOString() });
+        expect(repoRes).toHaveLength(200);
+        const controller = new EventsController({} as GlobalEventAggregationService, repo);
+        const ctrlRes = await controller.getRecent('200');
+        expect(ctrlRes).toHaveLength(200);
+      }
+
+      // 3. Persistence retry on failed closure, stale open replay protection, and technical fingerprint update (Codex P2-4, P2-5, P2-6).
+      {
+        const { docs, dbRepo, repo } = makeMemoryRepo();
+        await repo.onModuleInit();
+        const agg = new GlobalEventAggregationService(
+          { get: jest.fn() } as unknown as ModuleRef,
+          repo as never,
+          undefined,
+          [],
+          undefined,
+          [],
+        );
+        const base = {
+          id: 'cf-anomaly-r49-uuid',
+          source: 'Cloudflare Radar',
+          category: 'network' as const,
+          severity: 'high' as const,
+          title: 'Cloudflare Radar anomaly (LOCATION): Iran',
+          description: 'Traffic anomaly',
+          timestamp: '2026-12-28T00:00:00.000Z',
+          location: { lat: 32, lng: 53, label: 'Iran', countryCode: 'IR' },
+          magnitude: 0.8,
+          metadata: { ongoing: true, endDate: null, asn: '13335' },
+          expiresAt: '2027-01-04T00:00:00.000Z',
+          provenance: {
+            sourceTier: 'tier-1' as const,
+            observationType: 'sensor' as const,
+            observedAt: '2026-12-28T00:00:00.000Z',
+            ingestedAt: '2026-12-28T00:10:00.000Z',
+            degradedMode: false,
+          },
+        };
+        expect(await agg.ingestExternalEvents([base])).toEqual({ accepted: 1, deduplicated: 0 });
+
+        // Technical correction (ASN 13335 -> 15169) with unchanged title/timestamp/magnitude must propagate.
+        const asnFixed = {
+          ...base,
+          metadata: { ...base.metadata, asn: '15169' },
+          provenance: { ...base.provenance, ingestedAt: '2026-12-28T00:15:00.000Z' },
+        };
+        expect(await agg.ingestExternalEvents([asnFixed])).toEqual({ accepted: 1, deduplicated: 0 });
+        expect((docs[0]!['metadata'] as Record<string, unknown>)['asn']).toBe('15169');
+
+        // Closure upsert fails once -> retrying the identical closure must succeed.
+        const closed = {
+          ...asnFixed,
+          metadata: { ongoing: false, endDate: '2026-12-28T00:50:00.000Z', asn: '15169' },
+          provenance: { ...base.provenance, ingestedAt: '2026-12-28T01:00:00.000Z' },
+        };
+        dbRepo.updateById.mockRejectedValueOnce(new Error('transient mongo error'));
+        expect(await agg.ingestExternalEvents([closed])).toEqual({ accepted: 1, deduplicated: 0 });
+        expect(docs[0]!['ongoing']).toBe(true);
+        expect(await agg.ingestExternalEvents([closed])).toEqual({ accepted: 1, deduplicated: 0 });
+        expect(docs[0]!['ongoing']).toBe(false);
+        expect(await agg.ingestExternalEvents([closed])).toEqual({ accepted: 0, deduplicated: 1 });
+
+        // Stale open replay must NOT reopen the closed outage in aggregation OR directly in repository.
+        const replayedOpen = {
+          ...asnFixed,
+          provenance: { ...base.provenance, ingestedAt: '2026-12-28T00:20:00.000Z' },
+        };
+        expect(await agg.ingestExternalEvents([replayedOpen])).toEqual({ accepted: 0, deduplicated: 1 });
+        expect(docs[0]!['ongoing']).toBe(false);
+        await repo.upsertEvent(replayedOpen);
+        expect(docs[0]!['ongoing']).toBe(false);
+        expect(docs[0]!['endTimestamp']).toEqual(new Date('2026-12-28T00:50:00.000Z'));
+
+        // Same-batch [closed, open] reconciles to closed.
+        const batchClosed = {
+          ...base,
+          id: 'cf-batch-order',
+          metadata: { ongoing: false, endDate: '2026-12-28T00:50:00.000Z' },
+          provenance: { ...base.provenance, ingestedAt: '2026-12-28T01:00:00.000Z' },
+        };
+        const batchOpen = {
+          ...base,
+          id: 'cf-batch-order',
+          metadata: { ongoing: true, endDate: null },
+          provenance: { ...base.provenance, ingestedAt: '2026-12-28T00:30:00.000Z' },
+        };
+        await agg.ingestExternalEvents([batchClosed, batchOpen]);
+        expect(docs.find((d) => d['eventId'] === 'cf-batch-order')!['ongoing']).toBe(false);
+      }
+
+      // 4. IODA background backfill is aborted on GlobalEventAggregationService.onModuleDestroy() (Codex P2-12).
+      {
+        const iodaNow = () => Date.parse('2026-12-28T05:40:00.000Z');
+        let backfillSignal: AbortSignal | undefined;
+        let backfillStarted!: () => void;
+        const backfillStartedPromise = new Promise<void>((resolve) => {
+          backfillStarted = resolve;
+        });
+        const iodaFetch = jest.fn(async (url: string | URL | Request, init?: RequestInit) => {
+          const u = String(url);
+          if (u.includes('ioda.inetintel.cc.gatech.edu')) {
+            return jsonResponse({
+              type: 'alerts',
+              data: [
+                {
+                  datasource: 'bgp',
+                  entity: { code: '64512', name: 'AS64512', type: 'asn' },
+                  time: Date.parse('2026-12-28T05:00:00Z') / 1000,
+                  level: 'critical',
+                  condition: '< 0.25',
+                  value: 1,
+                  historyValue: 100,
+                },
+              ],
+            });
+          }
+          backfillSignal = init?.signal ?? undefined;
+          backfillStarted();
+          return new Promise<Response>((_resolve, reject) => {
+            init?.signal?.addEventListener('abort', () => {
+              reject(new DOMException('The operation was aborted.', 'AbortError'));
+            });
+          });
+        }) as unknown as typeof fetch;
+        const iodaAdapter = new IodaSignalAdapter({
+          nowFn: iodaNow,
+          backgroundBackfill: true,
+          maxAsnLookups: 0,
+          http: new NetOpsHttpClient({ nowFn: iodaNow, fetchFn: iodaFetch, rateLimiter: fastLimiter() }),
+        });
+        const agg = new GlobalEventAggregationService(
+          { get: jest.fn() } as unknown as ModuleRef,
+          undefined,
+          undefined,
+          [],
+          undefined,
+          [
+            {
+              pluginId: 'veritas.plugin.netops',
+              name: 'IODA Outages',
+              kind: 'network',
+              intervalMinutes: 15,
+              available: () => true,
+              adapter: iodaAdapter,
+            },
+          ],
+        );
+        await iodaAdapter.fetchSignals({
+          keywords: [],
+          startDate: '2026-12-28T04:00:00Z',
+          endDate: '2026-12-28T05:40:00Z',
+        });
+        await backfillStartedPromise;
+        expect(backfillSignal?.aborted).toBe(false);
+        agg.onModuleDestroy();
+        expect(backfillSignal?.aborted).toBe(true);
+      }
+
+      // 5. Cloudflare Radar rejects future endDate beyond 5-minute clock-skew allowance (Codex P2-13).
+      {
+        const ingestedAt = '2026-12-28T05:40:00.000Z';
+        const outages = mapCloudflareOutages(
+          [
+            {
+              id: 'future-end',
+              startDate: '2026-12-28T04:00:00Z',
+              endDate: '2099-01-01T00:00:00Z',
+              locations: ['IR'],
+              outage: { outageType: 'REGIONAL' },
+            },
+            {
+              id: 'skew-ok',
+              startDate: '2026-12-28T04:00:00Z',
+              endDate: '2026-12-28T05:44:00Z',
+              locations: ['IR'],
+              outage: { outageType: 'REGIONAL' },
+            },
+          ],
+          ingestedAt,
+        );
+        expect(outages.map((s) => s.id)).toEqual(['cf-outage-skew-ok-IR']);
+        const anomalies = mapCloudflareAnomalies(
+          [
+            {
+              uuid: 'anom-future-end',
+              type: 'LOCATION',
+              status: 'VERIFIED',
+              startDate: '2026-12-28T04:00:00Z',
+              endDate: '2099-01-01T00:00:00Z',
+              locationDetails: { code: 'IR', name: 'Iran' },
+            },
+            {
+              uuid: 'anom-skew-ok',
+              type: 'LOCATION',
+              status: 'VERIFIED',
+              startDate: '2026-12-28T04:00:00Z',
+              endDate: '2026-12-28T05:44:00Z',
+              locationDetails: { code: 'IR', name: 'Iran' },
+            },
+          ],
+          ingestedAt,
+        );
+        expect(anomalies.map((s) => s.id)).toEqual(['cf-anomaly-anom-skew-ok']);
       }
     });
   });

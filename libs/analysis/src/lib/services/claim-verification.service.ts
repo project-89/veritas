@@ -164,6 +164,65 @@ const EVIDENCE_ADAPTER_GRACE_MS = 1_000;
 /** Confidence ceiling for verdicts downgraded by the grounding check. */
 const DOWNGRADED_CONFIDENCE_CAP = 0.3;
 
+const MAX_GROUNDING_SNIPPET_CHARS = 8_000;
+const MAX_GROUNDING_TOTAL_SNIPPET_CHARS = MAX_PROMPT_SNIPPETS * MAX_GROUNDING_SNIPPET_CHARS;
+const MAX_GROUNDING_CITATIONS_PER_SIDE = 25;
+const IPV4_EXACT_RE = /^(?:\d{1,3}\.){3}\d{1,3}$/;
+const SLASH_RATE_DENOM_RE =
+  /^(?:s|sec|secs|second|seconds|min|mins|minute|minutes|hr|hrs|hour|hours|day|days)$/i;
+
+type GroundingToken = {
+  value: string;
+  rawValue: string;
+  start: number;
+  end: number;
+  sentenceIdx: number;
+  skippableCountryCodeParen: boolean;
+  hasLeadingLineBullet: boolean;
+  unitCaseKey: string | null;
+  bareBNeutralized: boolean;
+  prevNumSep: string;
+};
+
+type TokenizedGroundingText = {
+  normalized: string;
+  tokens: GroundingToken[];
+};
+
+type NormalizedUrlSpan = {
+  start: number;
+  end: number;
+  normalized: string;
+};
+
+type CachedGroundingSnippet = TokenizedGroundingText & {
+  urlSpans?: NormalizedUrlSpan[];
+};
+
+type PreparedGroundingSourceMeta = {
+  parsedSnippets: Array<{
+    provider: string;
+    identifier: string | null;
+    full: string;
+    fullPreserveCase: string;
+  }>;
+  knownProviders: string[];
+  sentFullSet: Set<string>;
+  repoProviders: Set<string>;
+  hasAnyRepoProvider: boolean;
+  isSnippetRepoProvider: (provider: string) => boolean;
+  normalizedSnippetUrls: Array<string | null>;
+  normalizedSnippetUrlSet: Set<string>;
+  anySnippetHasUrl: boolean;
+  snippetOwnedIds: Set<string>[];
+};
+
+type PreparedGroundingContext = {
+  boundedSnippetTexts: string[];
+  tokenizedSnippets: Array<CachedGroundingSnippet | undefined>;
+  getSourceMeta: () => PreparedGroundingSourceMeta;
+};
+
 const GENERIC_PROVIDER_SUFFIXES = new Set([
   'api',
   'article',
@@ -2022,22 +2081,26 @@ Rules:
     sentSnippets: RetrievedSnippet[],
   ): VerificationResult {
     const citedCount = result.evidence.supporting.length + result.evidence.contradicting.length;
+    const prepared = this.prepareGroundingContext(sentSnippets);
+    const buildGroundedItem = (item: EvidenceItem, matched: RetrievedSnippet): EvidenceItem => ({
+      source: matched.source,
+      excerpt: item.excerpt,
+      credibility: matched.credibility,
+      ...(matched.url ? { url: matched.url } : {}),
+      ...(matched.timestamp ? { timestamp: matched.timestamp } : {}),
+    });
 
     const groundedSupporting: EvidenceItem[] = [];
-    for (const item of result.evidence.supporting) {
-      const matched = this.checkAndLogGrounding(item, 'supporting', sentSnippets);
+    for (const item of result.evidence.supporting.slice(0, MAX_GROUNDING_CITATIONS_PER_SIDE)) {
+      const matched = this.checkAndLogGrounding(item, 'supporting', sentSnippets, prepared);
       if (!matched) continue;
-      const rest: EvidenceItem = { ...item };
-      delete rest.url;
-      groundedSupporting.push(matched.url ? { ...rest, url: matched.url } : rest);
+      groundedSupporting.push(buildGroundedItem(item, matched));
     }
     const groundedContradicting: EvidenceItem[] = [];
-    for (const item of result.evidence.contradicting) {
-      const matched = this.checkAndLogGrounding(item, 'contradicting', sentSnippets);
+    for (const item of result.evidence.contradicting.slice(0, MAX_GROUNDING_CITATIONS_PER_SIDE)) {
+      const matched = this.checkAndLogGrounding(item, 'contradicting', sentSnippets, prepared);
       if (!matched) continue;
-      const rest: EvidenceItem = { ...item };
-      delete rest.url;
-      groundedContradicting.push(matched.url ? { ...rest, url: matched.url } : rest);
+      groundedContradicting.push(buildGroundedItem(item, matched));
     }
 
     const groundedCount = groundedSupporting.length + groundedContradicting.length;
@@ -2936,7 +2999,14 @@ Rules:
       const prevTokIsCurrency = Boolean(prevTokParsed?.dim.startsWith('currency:'));
       const unitCaseKey = canonicalUnitCaseKey(rawValue, prevTokIsNumeric, !prevTokIsCurrency);
       let prevNumSep = '';
-      if (prevTokSameSentence && parseScalarRangeToken(value) !== null) {
+      const isIpv4Dash =
+        prevTokSameSentence &&
+        IPV4_EXACT_RE.test(prevTok.value) &&
+        IPV4_EXACT_RE.test(value) &&
+        /^[\t\p{Zs}]*[-\u2010\u2011\u2012\u2013\u2014][\t\p{Zs}]*$/u.test(rawBetween);
+      if (isIpv4Dash) {
+        prevNumSep = 'range';
+      } else if (prevTokSameSentence && parseScalarRangeToken(value) !== null) {
         const prevIsDirectNum = prevTokParsed !== null;
         const prevPrevTok = tokens.length > 1 ? tokens[tokens.length - 2]! : null;
         const prevIsNumUnit =
@@ -3255,7 +3325,11 @@ Rules:
     const after = snippetTokens[idx + 1];
     if (!last || !after || after.sentenceIdx !== last.sentenceIdx) return false;
     const between = snippetNormalized.slice(last.end, after.start);
-    if (!DASH_RANGE_BETWEEN_RE.test(between) || !APPROX_OPERAND_RE.test(after.value)) return false;
+    if (!DASH_RANGE_BETWEEN_RE.test(between)) return false;
+    if (IPV4_EXACT_RE.test(last.value) && IPV4_EXACT_RE.test(after.value)) {
+      return true;
+    }
+    if (!APPROX_OPERAND_RE.test(after.value)) return false;
     const {
       lhs,
       rhs,
@@ -3518,6 +3592,42 @@ Rules:
    * and refutation analysis is intentionally out of scope for VF-07 and deferred to a
    * dedicated analysis follow-up.
    */
+  private isUnambiguousTrailingUnit(
+    rawVal: string,
+    dim: string,
+    prevIsFourDigitYear: boolean,
+  ): boolean {
+    if (dim === 'percent' || dim === 'rate') return true;
+    if (dim === 'data') {
+      return rawVal.length >= 2 || rawVal === 'B';
+    }
+    if (dim === 'time') {
+      if (rawVal === 'US' || rawVal === 'MO' || rawVal === 'MS') return false;
+      if (rawVal.length === 1) {
+        return !prevIsFourDigitYear && (rawVal === 's' || rawVal === 'h' || rawVal === 'd');
+      }
+      if (rawVal.length === 2) {
+        const lower = rawVal.toLowerCase();
+        if (lower === 'ms' || lower === 'us' || lower === 'mo') {
+          return rawVal === lower;
+        }
+      }
+      return true;
+    }
+    if (dim.startsWith('currency:')) {
+      return rawVal === rawVal.toUpperCase();
+    }
+    if (dim === 'temp') {
+      const lower = rawVal.toLowerCase();
+      return lower === 'celsius' || lower === 'fahrenheit';
+    }
+    if (rawVal === 'MA' || rawVal === 'MI') return false;
+    if (rawVal.length === 1) {
+      return rawVal === 'W' || rawVal === 'V' || rawVal === 'J' || rawVal === '\u03a9';
+    }
+    return true;
+  }
+
   private hasTrailingOperatorTruncation(
     snippetTokens: ReadonlyArray<{
       value: string;
@@ -3564,13 +3674,120 @@ Rules:
 
     if (checkTruncationAt(endIdx)) return true;
 
-    const endBase = parseScalarRangeToken(snippetTokens[endIdx]!.rawValue);
+    const endTok = snippetTokens[endIdx]!;
+    const endSent = endTok.sentenceIdx;
+    const afterEnd = snippetTokens[endIdx + 1];
+    const wsBetween = (aEnd: number, bStart: number): boolean =>
+      /^[\t\p{Zs}]+$/u.test(snippetNormalized.slice(aEnd, bStart));
+
+    // Reject dropping slash-rate denominators (e.g. `2GB/s` -> `2GB`, `2 GB/s` -> `2 GB`,
+    // `100 packets/s` -> `100 packets`).
+    if (
+      afterEnd &&
+      afterEnd.sentenceIdx === endSent &&
+      snippetNormalized.slice(endTok.end, afterEnd.start) === '/' &&
+      SLASH_RATE_DENOM_RE.test(afterEnd.value)
+    ) {
+      const prevTok = endIdx > 0 ? snippetTokens[endIdx - 1] : undefined;
+      if (
+        parseScalarRangeToken(endTok.rawValue) !== null ||
+        (prevTok &&
+          prevTok.sentenceIdx === endSent &&
+          parseScalarRangeToken(prevTok.rawValue) !== null)
+      ) {
+        return true;
+      }
+    }
+
+    // Reject dropping detached currency/unit after a bare number + scale (e.g. `2 million USD` -> `2 million`).
+    if (
+      endIdx > 0 &&
+      snippetTokens[endIdx - 1]!.sentenceIdx === endSent &&
+      parseScalarRangeToken(snippetTokens[endIdx - 1]!.rawValue)?.dim === 'bare' &&
+      CURRENCY_RANGE_SCALE_TOKEN_RE.test(endTok.value) &&
+      afterEnd &&
+      afterEnd.sentenceIdx === endSent &&
+      wsBetween(endTok.end, afterEnd.start)
+    ) {
+      const afterInfo = this.parseRangeUnitOrCurrency(afterEnd.rawValue);
+      if (afterInfo && this.isUnambiguousTrailingUnit(afterEnd.rawValue, afterInfo.dim, false)) {
+        return true;
+      }
+    }
+
+    const endBase = parseScalarRangeToken(endTok.rawValue);
     if (endBase) {
-      const endSent = snippetTokens[endIdx]!.sentenceIdx;
       let operandEndIdx = endIdx;
       let curDim = endBase.dim;
       const next1 = snippetTokens[operandEndIdx + 1];
       const next2 = snippetTokens[operandEndIdx + 2];
+      const hasWsToNext1 = Boolean(
+        next1 && next1.sentenceIdx === endSent && wsBetween(endTok.end, next1.start),
+      );
+      if (hasWsToNext1 && next1) {
+        // Reject dropping detached percent symbol/word (`10 %` -> `10`).
+        if (next1.value === '%' || next1.value === 'percent' || next1.value === 'pct') {
+          return true;
+        }
+        // Reject dropping scale suffixes (`$2 billion` -> `$2`, `1 million requests` -> `1`, `10 mm USD` -> `10`, `5 B users` -> `5`).
+        if (!endBase.hasScale) {
+          const next1IsCurrencyScale =
+            curDim === 'bare' &&
+            CURRENCY_RANGE_SCALE_TOKEN_RE.test(next1.value) &&
+            Boolean(
+              next2 &&
+                next2.sentenceIdx === endSent &&
+                ISO_CURRENCY_EXACT_RE.test(next2.value),
+            );
+          if (
+            (curDim.startsWith('currency:') || curDim === 'eth') &&
+            isRangeScaleTokenForDim(next1.value, curDim)
+          ) {
+            return true;
+          }
+          if (curDim === 'bare') {
+            if (next1.value.length >= 2 && isRangeScaleTokenForDim(next1.value, 'bare')) {
+              return true;
+            }
+            if (next1IsCurrencyScale) {
+              return true;
+            }
+            if (
+              next1.value.length === 1 &&
+              RANGE_SCALE_TOKEN_RE.test(next1.value) &&
+              next2 &&
+              next2.sentenceIdx === endSent &&
+              (BILLION_SCALE_COUNT_NOUN_RE.test(next2.value) ||
+                RANGE_NON_UNIT_COUNT_NOUN_RE.test(next2.value) ||
+                ISO_CURRENCY_EXACT_RE.test(next2.value))
+            ) {
+              return true;
+            }
+          }
+        }
+        // Reject dropping unambiguous detached units/currencies (`100 Mbps` -> `100`, `2 GB` -> `2`, `10 ms` -> `10`, `100 USD` -> `100`).
+        if (curDim === 'bare') {
+          const prevTok = endIdx > 0 ? snippetTokens[endIdx - 1] : undefined;
+          const isYearNum =
+            /^\d{4}$/.test(endTok.value) &&
+            Number(endTok.value) >= 1900 &&
+            Number(endTok.value) <= 2100;
+          const prevIsFourDigitYear =
+            isYearNum &&
+            Boolean(
+              prevTok &&
+                prevTok.sentenceIdx === endSent &&
+                /^(?:in|since|during|before|after|until|circa|year)$/i.test(prevTok.value),
+            );
+          const unitInfo = this.parseRangeUnitOrCurrency(next1.rawValue);
+          if (
+            unitInfo &&
+            this.isUnambiguousTrailingUnit(next1.rawValue, unitInfo.dim, prevIsFourDigitYear)
+          ) {
+            return true;
+          }
+        }
+      }
       if (!endBase.hasScale && next1 && next1.sentenceIdx === endSent) {
         const next1IsCurrencyScale =
           curDim === 'bare' &&
@@ -3649,21 +3866,179 @@ Rules:
    * General English-prose negation, refutation, and coreference NLP is intentionally out of
    * scope for VF-07 and deferred to a dedicated analysis follow-up.
    */
+  private extractNormalizedUrlSpans(text: string): NormalizedUrlSpan[] {
+    const rawSpans = scanUrlSpans(text);
+    if (rawSpans.length === 0) return [];
+    const out: NormalizedUrlSpan[] = [];
+    for (const span of rawSpans) {
+      const raw = text.slice(span.start, span.end);
+      const trimmed = trimTrailingChars(raw, '.,;:!?)]}');
+      const normalized =
+        this.normalizeCitationUrl(trimmed) ?? this.normalizeCitationUrl(raw);
+      if (normalized) {
+        out.push({ start: span.start, end: span.end, normalized });
+      }
+    }
+    return out;
+  }
+
+  private urlSpansMatchInRange(
+    citedUrlSpans: ReadonlyArray<NormalizedUrlSpan>,
+    snippetUrlSpans: ReadonlyArray<NormalizedUrlSpan>,
+    matchStart: number,
+    matchEnd: number,
+  ): boolean {
+    if (citedUrlSpans.length === 0) return true;
+    const inRange = snippetUrlSpans.filter((su) => su.end > matchStart && su.start < matchEnd);
+    let si = 0;
+    for (const cu of citedUrlSpans) {
+      while (si < inRange.length && inRange[si]!.normalized !== cu.normalized) {
+        si += 1;
+      }
+      if (si >= inRange.length) return false;
+      si += 1;
+    }
+    return true;
+  }
+
+  private prepareGroundingContext(sentSnippets: RetrievedSnippet[]): PreparedGroundingContext {
+    let remainingBudget = MAX_GROUNDING_TOTAL_SNIPPET_CHARS;
+    const perSnippetCap = Math.min(
+      MAX_GROUNDING_SNIPPET_CHARS,
+      Math.max(1, Math.floor(MAX_GROUNDING_TOTAL_SNIPPET_CHARS / Math.max(1, sentSnippets.length))),
+    );
+    const boundedSnippetTexts = sentSnippets.map((snippet) => {
+      const cap = Math.min(perSnippetCap, Math.max(0, remainingBudget));
+      const bounded = snippet.text.length > cap ? snippet.text.slice(0, cap) : snippet.text;
+      remainingBudget -= bounded.length;
+      return bounded;
+    });
+    const tokenizedSnippets: Array<CachedGroundingSnippet | undefined> = new Array(
+      sentSnippets.length,
+    );
+    let sourceMeta: PreparedGroundingSourceMeta | undefined;
+    const getSourceMeta = (): PreparedGroundingSourceMeta => {
+      if (sourceMeta) return sourceMeta;
+      const parsedSnippets = sentSnippets.map((s) => this.parseSentSource(s.source));
+      const knownProviders = [
+        ...new Set(
+          parsedSnippets
+            .filter((ps) => ps.identifier !== null && ps.provider.length >= 3)
+            .map((ps) => ps.provider),
+        ),
+      ].sort((a, b) => b.length - a.length);
+      const sentFullSet = new Set(parsedSnippets.map((ps) => ps.full));
+      const repoProviders = new Set<string>();
+      for (const ps of parsedSnippets) {
+        if (this.isRepoProvider(ps.provider)) {
+          repoProviders.add(ps.provider);
+          continue;
+        }
+        if (ps.identifier !== null) {
+          const slash = ps.identifier.indexOf('/');
+          if (
+            slash > 0 &&
+            slash === ps.identifier.lastIndexOf('/') &&
+            this.isPlausibleRepoSlug(
+              ps.identifier.slice(0, slash),
+              ps.identifier.slice(slash + 1),
+            )
+          ) {
+            repoProviders.add(ps.provider);
+          }
+        }
+      }
+      const hasAnyRepoProvider = repoProviders.size > 0;
+      const isSnippetRepoProvider = (provider: string): boolean =>
+        this.isRepoProvider(provider) ||
+        [...repoProviders].some((rp) => this.providerMatches(provider, rp));
+      const normalizedSnippetUrls = sentSnippets.map((s) =>
+        s.url ? this.normalizeCitationUrl(s.url) : null,
+      );
+      const normalizedSnippetUrlSet = new Set(
+        normalizedSnippetUrls.filter((u): u is string => u !== null),
+      );
+      const anySnippetHasUrl = normalizedSnippetUrlSet.size > 0;
+      const snippetOwnedIds: Set<string>[] = sentSnippets.map((snippet, i) => {
+        const owned = new Set<string>();
+        const ps = parsedSnippets[i]!;
+        if (ps.identifier !== null) owned.add(ps.identifier);
+        if (ps.full) owned.add(ps.full);
+        const includeRepos = isSnippetRepoProvider(ps.provider);
+        for (const id of this.extractTechnicalIdentifiers(
+          ps.fullPreserveCase,
+          knownProviders,
+          includeRepos,
+        )) {
+          owned.add(id);
+        }
+        if (snippet.url) {
+          try {
+            const parsedUrl = new URL(snippet.url);
+            owned.add(parsedUrl.hostname.toLowerCase());
+            const decodedPath = safeDecodePercent(
+              `${parsedUrl.pathname} ${parsedUrl.search} ${parsedUrl.hash}`,
+            ).replace(/[/?&#=]/g, ' ');
+            const urlIncludeRepos =
+              hasAnyRepoProvider && /(?:github|gitlab|bitbucket|codeberg)/i.test(parsedUrl.hostname);
+            for (const id of this.extractTechnicalIdentifiers(
+              decodedPath,
+              knownProviders,
+              urlIncludeRepos,
+            )) {
+              owned.add(id);
+            }
+          } catch {
+            // ignore invalid URL
+          }
+        }
+        return owned;
+      });
+      sourceMeta = {
+        parsedSnippets,
+        knownProviders,
+        sentFullSet,
+        repoProviders,
+        hasAnyRepoProvider,
+        isSnippetRepoProvider,
+        normalizedSnippetUrls,
+        normalizedSnippetUrlSet,
+        anySnippetHasUrl,
+        snippetOwnedIds,
+      };
+      return sourceMeta;
+    };
+    return { boundedSnippetTexts, tokenizedSnippets, getSourceMeta };
+  }
+
   private matchExcerptToSnippet(
     citedExcerpt: string,
     snippetText: string,
+    preTokenizedCited?: TokenizedGroundingText,
+    preTokenizedSnippet?: CachedGroundingSnippet,
   ): { verbatim: boolean; overlap: number } | null {
     if (citedExcerpt.length > MAX_CITATION_EXCERPT_CHARS) {
       return null;
     }
-    const { tokens: citedTokens } = this.tokenizeForGrounding(citedExcerpt);
-    const { normalized: snippetNormalized, tokens: snippetTokens } = this.tokenizeForGrounding(
-      snippetText,
-      true,
-    );
+    const citedTokResult = preTokenizedCited ?? this.tokenizeForGrounding(citedExcerpt);
+    const { normalized: citedNormalized, tokens: citedTokens } = citedTokResult;
+    const boundedSnippet =
+      preTokenizedSnippet || snippetText.length <= MAX_GROUNDING_SNIPPET_CHARS
+        ? snippetText
+        : snippetText.slice(0, MAX_GROUNDING_SNIPPET_CHARS);
+    const snipTokResult: CachedGroundingSnippet =
+      preTokenizedSnippet ?? this.tokenizeForGrounding(boundedSnippet, true);
+    const { normalized: snippetNormalized, tokens: snippetTokens } = snipTokResult;
     if (citedTokens.length === 0 || citedTokens.length > snippetTokens.length) {
       return null;
     }
+    const citedUrlSpans = this.extractNormalizedUrlSpans(citedNormalized);
+    const getSnippetUrlSpans = (): NormalizedUrlSpan[] => {
+      if (!snipTokResult.urlSpans) {
+        snipTokResult.urlSpans = this.extractNormalizedUrlSpans(snippetNormalized);
+      }
+      return snipTokResult.urlSpans;
+    };
 
     const unitCaseKeysMatch = (
       snipTok: (typeof snippetTokens)[number],
@@ -3685,6 +4060,7 @@ Rules:
 
     const runMatch = (
       cTokens: typeof citedTokens,
+      cUrlSpans: ReadonlyArray<NormalizedUrlSpan>,
     ): { verbatim: boolean; overlap: number } | null => {
       // Pass 1: exact contiguous token-sequence match preserving sentence boundaries, units, bullets, operators, signs, currencies, and digits.
       const maxStart = snippetTokens.length - cTokens.length;
@@ -3721,6 +4097,12 @@ Rules:
             snippetTokens,
             s + cTokens.length - 1,
             snippetNormalized,
+          ) &&
+          this.urlSpansMatchInRange(
+            cUrlSpans,
+            cUrlSpans.length > 0 ? getSnippetUrlSpans() : [],
+            snippetTokens[s]!.start,
+            snippetTokens[s + cTokens.length - 1]!.end,
           )
         ) {
           return { verbatim: true, overlap: 1 };
@@ -3778,7 +4160,16 @@ Rules:
           }
           cur = found;
         }
-        if (matched && !this.hasTrailingOperatorTruncation(snippetTokens, cur, snippetNormalized)) {
+        if (
+          matched &&
+          !this.hasTrailingOperatorTruncation(snippetTokens, cur, snippetNormalized) &&
+          this.urlSpansMatchInRange(
+            cUrlSpans,
+            cUrlSpans.length > 0 ? getSnippetUrlSpans() : [],
+            snippetTokens[s]!.start,
+            snippetTokens[cur]!.end,
+          )
+        ) {
           const spanLen = cur - s + 1;
           const compactness = cTokens.length / spanLen;
           if (compactness > bestCompactness) bestCompactness = compactness;
@@ -3791,13 +4182,16 @@ Rules:
       return null;
     };
 
-    const directMatch = runMatch(citedTokens);
+    const directMatch = runMatch(citedTokens, citedUrlSpans);
     if (directMatch) return directMatch;
 
     if (/^[\t\p{Zs}]*-[\t\p{Zs}]+/u.test(citedExcerpt)) {
-      const { tokens: bulletCitedTokens } = this.tokenizeForGrounding(citedExcerpt, true);
+      const { normalized: bulletCitedNorm, tokens: bulletCitedTokens } = this.tokenizeForGrounding(
+        citedExcerpt,
+        true,
+      );
       if (bulletCitedTokens.length > 0 && bulletCitedTokens.length <= snippetTokens.length) {
-        return runMatch(bulletCitedTokens);
+        return runMatch(bulletCitedTokens, this.extractNormalizedUrlSpans(bulletCitedNorm));
       }
     }
     return null;
@@ -5121,16 +5515,12 @@ Rules:
     item: EvidenceItem,
     side: 'supporting' | 'contradicting',
     sentSnippets: RetrievedSnippet[],
+    prepared?: PreparedGroundingContext,
   ): RetrievedSnippet | null {
     if (item.excerpt.length > MAX_CITATION_EXCERPT_CHARS) {
       this.logger.debug(
         `Dropping oversized ${side} citation excerpt from "${item.source}" (${item.excerpt.length} chars > ${MAX_CITATION_EXCERPT_CHARS})`,
       );
-      return null;
-    }
-
-    if (this.tokenizeForGrounding(item.excerpt).tokens.length === 0) {
-      this.logger.debug(`Dropping empty ${side} citation from "${item.source}"`);
       return null;
     }
 
@@ -5147,43 +5537,25 @@ Rules:
       );
       return null;
     }
-    const parsedSnippets = sentSnippets.map((s) => this.parseSentSource(s.source));
-    const knownProviders = [
-      ...new Set(
-        parsedSnippets
-          .filter((ps) => ps.identifier !== null && ps.provider.length >= 3)
-          .map((ps) => ps.provider),
-      ),
-    ].sort((a, b) => b.length - a.length);
-    const sentFullSet = new Set(parsedSnippets.map((ps) => ps.full));
-    const repoProviders = new Set<string>();
-    for (const ps of parsedSnippets) {
-      if (this.isRepoProvider(ps.provider)) {
-        repoProviders.add(ps.provider);
-        continue;
-      }
-      if (ps.identifier !== null) {
-        const slash = ps.identifier.indexOf('/');
-        if (
-          slash > 0 &&
-          slash === ps.identifier.lastIndexOf('/') &&
-          this.isPlausibleRepoSlug(ps.identifier.slice(0, slash), ps.identifier.slice(slash + 1))
-        ) {
-          repoProviders.add(ps.provider);
-        }
-      }
+
+    const citedTokenized = this.tokenizeForGrounding(item.excerpt);
+    if (citedTokenized.tokens.length === 0) {
+      this.logger.debug(`Dropping empty ${side} citation from "${item.source}"`);
+      return null;
     }
-    const hasAnyRepoProvider = repoProviders.size > 0;
-    const isSnippetRepoProvider = (provider: string): boolean =>
-      this.isRepoProvider(provider) ||
-      [...repoProviders].some((rp) => this.providerMatches(provider, rp));
-    const normalizedSnippetUrls = sentSnippets.map((s) =>
-      s.url ? this.normalizeCitationUrl(s.url) : null,
-    );
-    const normalizedSnippetUrlSet = new Set(
-      normalizedSnippetUrls.filter((u): u is string => u !== null),
-    );
-    const anySnippetHasUrl = normalizedSnippetUrlSet.size > 0;
+
+    const ctx = prepared ?? this.prepareGroundingContext(sentSnippets);
+    const {
+      parsedSnippets,
+      knownProviders,
+      sentFullSet,
+      hasAnyRepoProvider,
+      isSnippetRepoProvider,
+      normalizedSnippetUrls,
+      normalizedSnippetUrlSet,
+      anySnippetHasUrl,
+      snippetOwnedIds,
+    } = ctx.getSourceMeta();
 
     // Reconcile explicit item.url using an explicit placeholder allowlist; unwrap/scan everything else.
     const citationUrlSet = new Set<string>();
@@ -5528,7 +5900,17 @@ Rules:
     }> = [];
     for (let i = 0; i < sentSnippets.length; i++) {
       const snippet = sentSnippets[i]!;
-      const matched = this.matchExcerptToSnippet(item.excerpt, snippet.text);
+      let cachedSnip = ctx.tokenizedSnippets[i];
+      if (!cachedSnip) {
+        cachedSnip = this.tokenizeForGrounding(ctx.boundedSnippetTexts[i]!, true);
+        ctx.tokenizedSnippets[i] = cachedSnip;
+      }
+      const matched = this.matchExcerptToSnippet(
+        item.excerpt,
+        ctx.boundedSnippetTexts[i]!,
+        citedTokenized,
+        cachedSnip,
+      );
       if (matched) {
         matches.push({ index: i, snippet, verbatim: matched.verbatim, overlap: matched.overlap });
       }
@@ -5540,34 +5922,6 @@ Rules:
       );
       return null;
     }
-
-    const snippetOwnedIds: Set<string>[] = sentSnippets.map((snippet, i) => {
-      const owned = new Set<string>();
-      const ps = parsedSnippets[i]!;
-      if (ps.identifier !== null) owned.add(ps.identifier);
-      if (ps.full) owned.add(ps.full);
-      const includeRepos = isSnippetRepoProvider(ps.provider);
-      for (const id of this.extractTechnicalIdentifiers(ps.fullPreserveCase, knownProviders, includeRepos)) {
-        owned.add(id);
-      }
-      if (snippet.url) {
-        try {
-          const parsedUrl = new URL(snippet.url);
-          owned.add(parsedUrl.hostname.toLowerCase());
-          const decodedPath = safeDecodePercent(
-            `${parsedUrl.pathname} ${parsedUrl.search} ${parsedUrl.hash}`,
-          ).replace(/[/?&#=]/g, ' ');
-          const urlIncludeRepos =
-            hasAnyRepoProvider && /(?:github|gitlab|bitbucket|codeberg)/i.test(parsedUrl.hostname);
-          for (const id of this.extractTechnicalIdentifiers(decodedPath, knownProviders, urlIncludeRepos)) {
-            owned.add(id);
-          }
-        } catch {
-          // ignore invalid URL
-        }
-      }
-      return owned;
-    });
 
     const snippetAllowsItemUrlLabel = (idx: number): boolean => {
       const owned = snippetOwnedIds[idx]!;
@@ -6201,7 +6555,8 @@ Rules:
           : 'medium',
         timestamp: typeof item['timestamp'] === 'string' ? item['timestamp'] : undefined,
       }))
-      .filter((item) => item.excerpt.length > 0);
+      .filter((item) => item.excerpt.length > 0)
+      .slice(0, MAX_GROUNDING_CITATIONS_PER_SIDE);
   }
 
   // ---------------------------------------------------------------------------

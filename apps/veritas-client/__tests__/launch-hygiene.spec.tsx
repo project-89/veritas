@@ -4,7 +4,7 @@ import path from 'node:path';
 import PerspectivesPage from '../app/perspectives/page';
 import { EventDetailFlyout } from '../components/nerv/event-detail-flyout';
 import { NervNav } from '../components/nerv/nerv-nav';
-import { useEventStream, prefetchRecentEvents } from '../lib/use-event-stream';
+import { mergeEvents, prefetchRecentEvents, useEventStream } from '../lib/use-event-stream';
 
 jest.mock('next/navigation', () => ({
   usePathname: () => '/',
@@ -892,5 +892,103 @@ describe('VF-01 launch hygiene', () => {
     });
 
     await waitFor(() => expect(screen.getByTestId('count').textContent).toBe('2'));
+  });
+
+  it('reconciles same-ID outage closures/updates across SSE, refetch, remount cache, and snapshot races while preserving distinct network incidents (R49)', async () => {
+    const baseMs = Date.now();
+    const startIso = new Date(baseMs - 2 * 60 * 60 * 1000).toISOString();
+    const endIso = new Date(baseMs - 30 * 60 * 1000).toISOString();
+    const ttlIso = new Date(baseMs + 7 * 24 * 60 * 60 * 1000).toISOString();
+    const openEvent = {
+      id: 'cf-outage-r49-IR',
+      source: 'Cloudflare Radar',
+      category: 'network' as const,
+      severity: 'high' as const,
+      title: 'Cloudflare Radar REGIONAL: Iran',
+      description: 'Ongoing',
+      timestamp: startIso,
+      location: { lat: 32, lng: 53, label: 'Iran', countryCode: 'IR' },
+      magnitude: 0.78,
+      metadata: { ongoing: true, endDate: null, asn: '13335' },
+      expiresAt: ttlIso,
+      provenance: {
+        sourceTier: 'tier-1' as const,
+        observationType: 'sensor' as const,
+        observedAt: startIso,
+        ingestedAt: new Date(baseMs - 60 * 60 * 1000).toISOString(),
+        degradedMode: false,
+      },
+    };
+    const closedEvent = {
+      ...openEvent,
+      severity: 'critical' as const,
+      metadata: { ongoing: false, endDate: endIso, asn: '13335' },
+      provenance: {
+        ...openEvent.provenance,
+        ingestedAt: new Date(baseMs - 10 * 60 * 1000).toISOString(),
+      },
+    };
+
+    const R49Probe = () => {
+      const { events } = useEventStream({ categories: ['network'] });
+      return <div data-testid="r49-events">{JSON.stringify(events)}</div>;
+    };
+
+    // 1. Live SSE closure replaces open event in state AND survives remount from cache.
+    global.fetch = jest.fn().mockResolvedValue({
+      ok: true,
+      status: 200,
+      statusText: 'OK',
+      text: async () => JSON.stringify([openEvent]),
+    }) as unknown as typeof fetch;
+    const first = render(<R49Probe />);
+    await waitFor(() => expect(screen.getByTestId('r49-events').textContent).toContain('"ongoing":true'));
+    const es = FakeEventSource.instances[FakeEventSource.instances.length - 1]!;
+    act(() => {
+      es.emit('event', closedEvent);
+    });
+    await waitFor(() => {
+      const parsed = JSON.parse(screen.getByTestId('r49-events').textContent || '[]');
+      expect(parsed).toHaveLength(1);
+      expect(parsed[0].severity).toBe('critical');
+      expect(parsed[0].metadata.ongoing).toBe(false);
+      expect(parsed[0].metadata.endDate).toBe(endIso);
+    });
+    first.unmount();
+
+    const remount = render(<R49Probe />);
+    const remountParsed = JSON.parse(screen.getByTestId('r49-events').textContent || '[]');
+    expect(remountParsed).toHaveLength(1);
+    expect(remountParsed[0].metadata.ongoing).toBe(false);
+    expect(remountParsed[0].metadata.endDate).toBe(endIso);
+    remount.unmount();
+
+    // 2. Direct mergeEvents checks: refetch closure, live-vs-snapshot race, and distinct network ASNs.
+    const refetched = mergeEvents([openEvent], [closedEvent]);
+    expect(refetched).toHaveLength(1);
+    expect(refetched[0]!.metadata.ongoing).toBe(false);
+    expect(refetched[0]!.severity).toBe('critical');
+
+    const snapshotVsLive = mergeEvents([openEvent], [closedEvent]);
+    expect(snapshotVsLive[0]!.metadata.ongoing).toBe(false);
+
+    const closedWithoutIngested = { ...closedEvent, provenance: undefined };
+    const openWithoutIngested = { ...openEvent, provenance: undefined };
+    expect(mergeEvents([closedWithoutIngested], [openWithoutIngested])[0]!.metadata.ongoing).toBe(false);
+
+    const asnA = {
+      ...openEvent,
+      id: 'cf-outage-A-US',
+      title: 'Identical outage title',
+      location: { lat: 37.1, lng: -95.7, label: 'United States', countryCode: 'US' },
+      metadata: { ongoing: true, endDate: null, asn: '13335' },
+    };
+    const asnB = {
+      ...asnA,
+      id: 'cf-outage-B-US',
+      metadata: { ongoing: true, endDate: null, asn: '15169' },
+    };
+    const mergedDistinct = mergeEvents([asnA], [asnB]);
+    expect(mergedDistinct.map((e) => e.id).sort()).toEqual(['cf-outage-A-US', 'cf-outage-B-US']);
   });
 });

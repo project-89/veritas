@@ -15,6 +15,7 @@ import {
   type StoryCluster,
 } from '@veritas/analysis';
 import { GlobalEventRepository } from '@veritas/ingestion';
+import { isOngoingEventActive } from '@veritas/shared/types';
 import { filter, interval, map, merge, Observable } from 'rxjs';
 
 /** Feed dedup spans the retention window so repeated reports days apart collapse. */
@@ -140,18 +141,19 @@ export class EventsController {
       if (deduped.length <= requested) {
         return deduped;
       }
-      const ongoing: GlobalEvent[] = [];
-      const other: GlobalEvent[] = [];
+      const nowMs = Date.now();
+      const ongoingReserve = Math.min(requested, 50);
+      const reservedOngoing: GlobalEvent[] = [];
+      const remaining: GlobalEvent[] = [];
       for (const ev of deduped) {
-        if (ev.metadata?.['ongoing'] === true && ev.metadata?.['endDate'] == null) {
-          ongoing.push(ev);
+        if (reservedOngoing.length < ongoingReserve && isOngoingEventActive(ev, nowMs)) {
+          reservedOngoing.push(ev);
         } else {
-          other.push(ev);
+          remaining.push(ev);
         }
       }
-      const keptOngoing = ongoing.slice(0, Math.min(requested, 50));
-      const keptOther = other.slice(0, Math.max(0, requested - keptOngoing.length));
-      return [...keptOngoing, ...keptOther].sort(
+      const keptOther = remaining.slice(0, Math.max(0, requested - reservedOngoing.length));
+      return [...reservedOngoing, ...keptOther].sort(
         (a, b) => Date.parse(b.timestamp) - Date.parse(a.timestamp),
       );
     });
