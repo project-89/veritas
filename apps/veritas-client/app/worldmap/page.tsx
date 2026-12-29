@@ -559,7 +559,7 @@ export default function WorldMapPage() {
                 <LayerComponent
                   key={slotKey}
                   capabilities={capabilitiesSnapshot?.plugins}
-                  active={layerEnabledOverrides[slotKey] ?? false}
+                  active={layerEnabledOverrides[pluginLayers[slotKey]?.id ?? slotKey] ?? false}
                   onSelectObject={(item) => {
                     if (item && typeof item === 'object' && 'layerId' in item && 'objectId' in item) {
                       handleObjectClick(item as GlobeObjectSelection);

@@ -420,6 +420,77 @@ const lexJsonSlice = (slice: string): string[] | null => {
   return out.length > 0 ? out : null;
 };
 
+const lexJsonWithOffsets = (
+  text: string,
+  baseStart: number,
+  baseEnd: number,
+): Array<{ start: number; end: number; tok: string }> | null => {
+  const out: Array<{ start: number; end: number; tok: string }> = [];
+  for (let i = baseStart; i < baseEnd; ) {
+    const ch = text[i]!;
+    if (ch === ' ' || ch === '\t' || ch === '\r' || ch === '\n') {
+      i += 1;
+      continue;
+    }
+    if (ch === '{' || ch === '}' || ch === '[' || ch === ']' || ch === ':' || ch === ',') {
+      out.push({ start: i, end: i + 1, tok: ch });
+      i += 1;
+      continue;
+    }
+    if (ch === '"') {
+      let j = i + 1;
+      let esc = false;
+      while (j < baseEnd) {
+        const c = text[j]!;
+        if (esc) {
+          esc = false;
+        } else if (c === '\\') {
+          esc = true;
+        } else if (c === '"') {
+          break;
+        }
+        j += 1;
+      }
+      if (j >= baseEnd) return null;
+      try {
+        out.push({ start: i, end: j + 1, tok: `STR:${JSON.parse(text.slice(i, j + 1))}` });
+      } catch {
+        return null;
+      }
+      i = j + 1;
+      continue;
+    }
+    if (text.startsWith('true', i) && !/[\p{L}\p{Nd}_]/u.test(text[i + 4] ?? '')) {
+      out.push({ start: i, end: i + 4, tok: 'PRIM:true' });
+      i += 4;
+      continue;
+    }
+    if (text.startsWith('false', i) && !/[\p{L}\p{Nd}_]/u.test(text[i + 5] ?? '')) {
+      out.push({ start: i, end: i + 5, tok: 'PRIM:false' });
+      i += 5;
+      continue;
+    }
+    if (text.startsWith('null', i) && !/[\p{L}\p{Nd}_]/u.test(text[i + 4] ?? '')) {
+      out.push({ start: i, end: i + 4, tok: 'PRIM:null' });
+      i += 4;
+      continue;
+    }
+    const numMatch = /^-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?/.exec(text.slice(i, baseEnd));
+    if (numMatch && !/[\p{L}\p{Nd}_]/u.test(text[i + numMatch[0].length] ?? '')) {
+      const val = Number(numMatch[0]);
+      out.push({
+        start: i,
+        end: i + numMatch[0].length,
+        tok: `NUM:${Number.isFinite(val) ? (Object.is(val, -0) ? 0 : val) : numMatch[0]}`,
+      });
+      i += numMatch[0].length;
+      continue;
+    }
+    return null;
+  }
+  return out.length > 0 ? out : null;
+};
+
 const lexRelaxedJsonSlice = (slice: string): string[] | null => {
   const out: string[] = [];
   const n = slice.length;
@@ -6185,9 +6256,58 @@ Rules:
     ): boolean => {
       const sJsonSpans = getSnippetJsonSpans();
       if (cJsonSpans.length === 0 && sJsonSpans.length === 0) return true;
-      const overlapping = sJsonSpans.filter((sp) => sp.end > snipStart && sp.start < snipEnd);
       const getSnipIdx = (k: number): number =>
         typeof matchedSnipIndices === 'number' ? matchedSnipIndices + k : matchedSnipIndices[k]!;
+      let extSnipStart = snipStart;
+      let extSnipEnd = snipEnd;
+      if (cJsonSpans.length > 0 && cTokensRef.length > 0) {
+        const leadingTokenlessCited = cJsonSpans.filter((cj) => cj.end <= cTokensRef[0]!.start);
+        if (leadingTokenlessCited.length > 0) {
+          const firstMatchIdx = getSnipIdx(0);
+          const prevTokEnd = firstMatchIdx > 0 ? snippetTokens[firstMatchIdx - 1]!.end : 0;
+          const citedLeadBreak = /[.!?\n]/.test(
+            cNormalized.slice(leadingTokenlessCited[0]!.end, cTokensRef[0]!.start),
+          );
+          const leadCandidates = sJsonSpans.filter(
+            (sp) =>
+              sp.start >= prevTokEnd &&
+              sp.end <= snipStart &&
+              (citedLeadBreak || !/[.!?\n]/.test(snippetNormalized.slice(sp.end, snipStart))),
+          );
+          const chosenLead = leadCandidates.slice(-leadingTokenlessCited.length);
+          if (chosenLead.length > 0) {
+            extSnipStart = Math.min(extSnipStart, chosenLead[0]!.start);
+          }
+        }
+        const lastToken = cTokensRef[cTokensRef.length - 1]!;
+        const trailingTokenlessCited = cJsonSpans.filter((cj) => cj.start >= lastToken.end);
+        if (trailingTokenlessCited.length > 0) {
+          const lastMatchIdx = getSnipIdx(cTokensRef.length - 1);
+          const nextTokStart =
+            lastMatchIdx + 1 < snippetTokens.length
+              ? snippetTokens[lastMatchIdx + 1]!.start
+              : snippetNormalized.length;
+          const citedTrailBreak = /[.!?\n]/.test(
+            cNormalized.slice(
+              lastToken.end,
+              trailingTokenlessCited[trailingTokenlessCited.length - 1]!.start,
+            ),
+          );
+          const trailCandidates = sJsonSpans.filter(
+            (sp) =>
+              sp.start >= snipEnd &&
+              sp.end <= nextTokStart &&
+              (citedTrailBreak || !/[.!?\n]/.test(snippetNormalized.slice(snipEnd, sp.start))),
+          );
+          const chosenTrail = trailCandidates.slice(0, trailingTokenlessCited.length);
+          if (chosenTrail.length > 0) {
+            extSnipEnd = Math.max(extSnipEnd, chosenTrail[chosenTrail.length - 1]!.end);
+          }
+        }
+      }
+      const overlapping = sJsonSpans.filter(
+        (sp) => sp.end > extSnipStart && sp.start < extSnipEnd,
+      );
       const matchedSourceSpans: NestedJsonSpan[] = [];
       if (cJsonSpans.length > 0) {
         const allSourceSpans: NestedJsonSpan[] = overlapping.flatMap((sj) => sj.nestedSpans);
@@ -6237,10 +6357,10 @@ Rules:
             }
             const boundStart = Math.max(
               prevMatchedSpanEnd,
-              prevK >= 0 ? snippetTokens[getSnipIdx(prevK)]!.end : snipStart,
+              prevK >= 0 ? snippetTokens[getSnipIdx(prevK)]!.end : extSnipStart,
             );
             const boundEnd =
-              nextK < cTokensRef.length ? snippetTokens[getSnipIdx(nextK)]!.start : snipEnd;
+              nextK < cTokensRef.length ? snippetTokens[getSnipIdx(nextK)]!.start : extSnipEnd;
             for (const ns of allSourceSpans) {
               if (
                 ns.start >= boundStart &&
@@ -6270,7 +6390,16 @@ Rules:
       if (overlapping.length === 0) return true;
       const rawTrimmed = cRawText.trim();
       const rawQuotedSet = cRawText !== cNormalized ? new Set(extractRawQuotedStrings(cRawText)) : null;
+      const isStructuredLexTok = (tok: string): boolean =>
+        tok === ':' ||
+        tok === '{' ||
+        tok === '}' ||
+        tok === '[' ||
+        tok === ']' ||
+        tok.startsWith('PRIM:') ||
+        tok.startsWith('NUM:');
       for (const outer of overlapping) {
+        const outerLex = lexJsonWithOffsets(snippetNormalized, outer.start, outer.end);
         let firstOuterK = -1;
         let lastOuterK = -1;
         let allOuterTokensVerified = true;
@@ -6294,10 +6423,12 @@ Rules:
           if (matchedSourceSpans.some((ms) => ms.start <= outer.start && ms.end >= outer.end)) {
             continue;
           }
+          const sRangeStart = Math.max(outer.start, extSnipStart);
+          const sRangeEnd = Math.min(outer.end, extSnipEnd);
           const sExpanded = expandJsonBoundaries(
             snippetNormalized,
-            Math.max(outer.start, snipStart),
-            Math.min(outer.end, snipEnd),
+            sRangeStart,
+            sRangeEnd,
             outer.start,
             outer.end,
             /[{}[\]]/.test(cRawText),
@@ -6305,7 +6436,16 @@ Rules:
             /[}\]]$/.test(rawTrimmed),
           );
           const sLex = lexJsonSlice(sExpanded);
-          if (!sLex) continue;
+          if (!sLex) {
+            if (
+              outerLex?.some(
+                (t) => t.end > sRangeStart && t.start < sRangeEnd && isStructuredLexTok(t.tok),
+              )
+            ) {
+              return false;
+            }
+            continue;
+          }
           if (!(sLex.includes(':') || /[{}[\]"]/.test(cRawText))) continue;
           let cLex: string[] | null = null;
           let usedRawDirect = false;
@@ -6365,38 +6505,156 @@ Rules:
           cLo = firstOuterK > 0 ? cTokensRef[firstOuterK - 1]!.end : 0;
           cHi = lastOuterK + 1 < cTokensRef.length ? cTokensRef[lastOuterK + 1]!.start : cNormalized.length;
         }
-        const cSliceText = wholeCitationInOuter ? cRawText : cNormalized.slice(cLo, cHi);
+        const sSpanStart = wholeCitationInOuter ? Math.max(outer.start, extSnipStart) : sSubStart;
+        const sSpanEnd = wholeCitationInOuter ? Math.min(outer.end, extSnipEnd) : sSubEnd;
+        const overlapLex = outerLex
+          ? outerLex.filter((t) => t.end > sSpanStart && t.start < sSpanEnd)
+          : [];
+        const firstLex = overlapLex[0];
+        const lastLex = overlapLex[overlapLex.length - 1];
+        const leadingClipped = Boolean(
+          firstLex &&
+            firstLex.tok.startsWith('STR:') &&
+            sSpanStart > firstLex.start + 1 &&
+            /[\p{L}\p{Nd}]/u.test(snippetNormalized.slice(firstLex.start + 1, sSpanStart)),
+        );
+        const trailingClipped = Boolean(
+          lastLex &&
+            lastLex.tok.startsWith('STR:') &&
+            sSpanEnd < lastLex.end - 1 &&
+            /[\p{L}\p{Nd}]/u.test(snippetNormalized.slice(sSpanEnd, lastLex.end - 1)),
+        );
+        if (
+          firstLex &&
+          firstLex === lastLex &&
+          firstLex.tok.startsWith('STR:') &&
+          (leadingClipped || trailingClipped)
+        ) {
+          continue;
+        }
+        let effSStart = sSpanStart;
+        let effSEnd = sSpanEnd;
+        if (!leadingClipped && firstLex && firstLex.tok.startsWith('STR:')) {
+          effSStart = Math.min(effSStart, firstLex.start);
+        }
+        if (!trailingClipped && lastLex && lastLex.tok.startsWith('STR:')) {
+          effSEnd = Math.max(effSEnd, lastLex.end);
+        }
+        let effSLo = outer.start;
+        let effSHi = outer.end;
+        let effCStart = subStart;
+        let effCEnd = subEnd;
+        let effCLo = cLo;
+        let effCHi = cHi;
+        let useWholeRaw = wholeCitationInOuter;
+        if (leadingClipped || trailingClipped) {
+          useWholeRaw = false;
+          effSLo = leadingClipped ? firstLex!.end : outer.start;
+          effSHi = trailingClipped ? lastLex!.start : outer.end;
+          let firstUnclippedK = -1;
+          let lastUnclippedK = -1;
+          for (let k = firstOuterK; k <= lastOuterK; k++) {
+            const st = snippetTokens[getSnipIdx(k)]!;
+            if (st.start >= effSLo && st.end <= effSHi) {
+              if (firstUnclippedK === -1) firstUnclippedK = k;
+              lastUnclippedK = k;
+            }
+          }
+          if (firstUnclippedK === -1 || lastUnclippedK === -1 || firstUnclippedK > lastUnclippedK) {
+            if (
+              overlapLex.some(
+                (t) =>
+                  t.start >= effSLo &&
+                  t.end <= effSHi &&
+                  (t.tok.startsWith('PRIM:') ||
+                    t.tok.startsWith('NUM:') ||
+                    t.tok === '{' ||
+                    t.tok === '}' ||
+                    t.tok === '[' ||
+                    t.tok === ']'),
+              )
+            ) {
+              return false;
+            }
+            continue;
+          }
+          effSStart = snippetTokens[getSnipIdx(firstUnclippedK)]!.start;
+          effSEnd = snippetTokens[getSnipIdx(lastUnclippedK)]!.end;
+          for (const ms of matchedSourceSpans) {
+            if (
+              ms.start >= effSLo &&
+              ms.end <= effSHi &&
+              ms.end > effSStart &&
+              ms.start < effSEnd
+            ) {
+              if (ms.start < effSStart) effSStart = ms.start;
+              if (ms.end > effSEnd) effSEnd = ms.end;
+            }
+          }
+          effCStart = cTokensRef[firstUnclippedK]!.start;
+          effCEnd = cTokensRef[lastUnclippedK]!.end;
+          effCLo = firstUnclippedK > 0 ? cTokensRef[firstUnclippedK - 1]!.end : 0;
+          effCHi =
+            lastUnclippedK + 1 < cTokensRef.length
+              ? cTokensRef[lastUnclippedK + 1]!.start
+              : cNormalized.length;
+          for (const cj of cJsonSpans) {
+            if (
+              cj.start >= effCLo &&
+              cj.end <= effCHi &&
+              cj.end > effCStart &&
+              cj.start < effCEnd
+            ) {
+              if (cj.start < effCStart) effCStart = cj.start;
+              if (cj.end > effCEnd) effCEnd = cj.end;
+            }
+          }
+        }
+        const cSliceText = useWholeRaw ? cRawText : cNormalized.slice(effCLo, effCHi);
         const cHasContainer = /[{}[\]]/.test(cSliceText);
         const sExpanded = expandJsonBoundaries(
           snippetNormalized,
-          wholeCitationInOuter ? Math.max(outer.start, snipStart) : sSubStart,
-          wholeCitationInOuter ? Math.min(outer.end, snipEnd) : sSubEnd,
-          outer.start,
-          outer.end,
+          effSStart,
+          effSEnd,
+          effSLo,
+          effSHi,
           cHasContainer,
-          wholeCitationInOuter ? /^[{[]/.test(rawTrimmed) : /^[{[]/.test(cNormalized.slice(subStart, subEnd).trim()),
-          wholeCitationInOuter ? /[}\]]$/.test(rawTrimmed) : /[}\]]$/.test(cNormalized.slice(subStart, subEnd).trim()),
+          useWholeRaw ? /^[{[]/.test(rawTrimmed) : /^[{[]/.test(cNormalized.slice(effCStart, effCEnd).trim()),
+          useWholeRaw ? /[}\]]$/.test(rawTrimmed) : /[}\]]$/.test(cNormalized.slice(effCStart, effCEnd).trim()),
         );
         const sLex = lexJsonSlice(sExpanded);
-        if (!sLex) continue;
-        const isStructuredSlice = sLex.includes(':') || /[{}[\]"]/.test(cSliceText);
+        if (!sLex) {
+          if (
+            overlapLex.some(
+              (t) => t.start >= effSLo && t.end <= effSHi && isStructuredLexTok(t.tok),
+            )
+          ) {
+            return false;
+          }
+          continue;
+        }
+        const isStructuredSlice =
+          sLex.includes(':') ||
+          /[{}[\]"]/.test(cSliceText) ||
+          ((leadingClipped || trailingClipped) &&
+            sLex.some((t) => t.startsWith('PRIM:') || t.startsWith('NUM:')));
         if (!isStructuredSlice) continue;
         let cLex: string[] | null = null;
         let usedRawDirect = false;
-        if (wholeCitationInOuter && cNormalized === citedNormalized) {
+        if (useWholeRaw && cNormalized === citedNormalized) {
           cLex = lexJsonSlice(rawTrimmed) ?? lexRelaxedJsonSlice(rawTrimmed);
           if (cLex) usedRawDirect = true;
         }
         if (!cLex) {
           const cExpanded = expandJsonBoundaries(
             cNormalized,
-            subStart,
-            subEnd,
-            cLo,
-            cHi,
+            effCStart,
+            effCEnd,
+            effCLo,
+            effCHi,
             cHasContainer,
-            /^[{[]/.test(cNormalized.slice(subStart, subEnd).trim()),
-            /[}\]]$/.test(cNormalized.slice(subStart, subEnd).trim()),
+            /^[{[]/.test(cNormalized.slice(effCStart, effCEnd).trim()),
+            /[}\]]$/.test(cNormalized.slice(effCStart, effCEnd).trim()),
           );
           cLex = lexJsonSlice(cExpanded) ?? lexRelaxedJsonSlice(cExpanded);
           if (cLex && !usedRawDirect && rawQuotedSet) {

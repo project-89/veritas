@@ -11299,5 +11299,112 @@ describe('ClaimVerificationService', () => {
         (await runCase('verified', 'Alert {"active":true,"id":[1]} logged', 'Alert "active":true,"id":[1] logged')).status,
       ).toBe('verified');
     });
+
+    it('rejects clipped JSON string slices with mutated structured tokens and accepts exact edge empty containers', async () => {
+      const fetchSpy = jest.spyOn(globalThis, 'fetch');
+      mockEvidenceFetch(fetchSpy, [], []);
+
+      const makeSingleAdapter = (source: string, excerpt: string): EvidenceAdapter => ({
+        name: source,
+        sourceType: 'network',
+        claimDomains: ['network'],
+        canVerify: () => true,
+        fetchEvidence: async () => [
+          {
+            source,
+            sourceType: 'network',
+            excerpt,
+            stance: 'neutral',
+            credibilityScore: 0.9,
+            relevance: 0.9,
+            freshness: 1,
+            retrievedAt: '2026-01-01T00:00:00.000Z',
+            data: {},
+          },
+        ],
+      });
+
+      let idx = 0;
+      const runCase = async (
+        status: 'verified' | 'false',
+        snippet: string,
+        excerpt: string,
+      ) => {
+        const svc = new ClaimVerificationService(makeConfigService('test-key'), undefined, undefined, [
+          makeSingleAdapter('Observer', snippet),
+        ]);
+        const citations = [{ source: 'Observer', excerpt, credibility: 'high' as const }];
+        installMockLlm(svc, {
+          status,
+          confidence: 0.9,
+          supporting: status === 'verified' ? citations : [],
+          contradicting: status === 'false' ? citations : [],
+          reasoning: `Clipped JSON check ${idx}`,
+          caveats: [],
+        });
+        return svc.verifySingleClaim(makeClaim({ claim: `Clipped JSON check ${++idx}` }));
+      };
+
+      const rejectClipped: ReadonlyArray<[string, string]> = [
+        ['Alert {"name":"John Smith","active":true,"id":[1]} logged', 'Smith","active":"true","id":[1] logged'],
+        ['Alert {"active":true,"note":"hello world"} logged', '"active":"true","note":"hello'],
+        ['Alert {"name":"John Smith","active":true,"note":"hello world"} logged', 'Smith","active":"true","note":"hello'],
+        ['Alert {"first_key":1,"active":true} logged', 'key":1,"active":"true"'],
+        ['{"id":"1!","x":1}', '"id":1!'],
+      ];
+      for (const [snip, ex] of rejectClipped) {
+        expect({ snip, ex, status: (await runCase('verified', snip, ex)).status }).toEqual({
+          snip,
+          ex,
+          status: 'unverified',
+        });
+      }
+
+      const allowClipped: ReadonlyArray<[string, string]> = [
+        ['Alert {"name":"John Smith","active":true,"id":[1]} logged', 'Smith","active":true,"id":[1] logged'],
+        ['Alert {"active":true,"note":"hello world"} logged', '"active":true,"note":"hello'],
+        ['Alert {"note":"hello brave world"} logged', 'brave'],
+        ['{"id":"1!","x":1}', '"id":"1!"'],
+      ];
+      for (const [snip, ex] of allowClipped) {
+        expect({ snip, ex, status: (await runCase('verified', snip, ex)).status }).toEqual({
+          snip,
+          ex,
+          status: 'verified',
+        });
+      }
+
+      const allowEmptyEdge = [
+        'No routes were found []',
+        'Latest result: []',
+        '[] is the empty set',
+        'No routes were found {}',
+        '{} is the empty object',
+        'Status: [] {}',
+        '{} [] is empty',
+      ];
+      for (const text of allowEmptyEdge) {
+        expect({ text, status: (await runCase('verified', text, text)).status }).toEqual({
+          text,
+          status: 'verified',
+        });
+      }
+
+      const rejectEmptyEdge: ReadonlyArray<[string, string]> = [
+        ['No routes were found []', 'No routes were found {}'],
+        ['No routes were found []', 'No routes were found [] []'],
+        ['Status: [] {}', 'Status: {} []'],
+        ['No routes were found {} []', 'No routes were found []'],
+        ['[] {} is empty', '[] is empty'],
+        ['No routes were found. []', 'No routes were found []'],
+      ];
+      for (const [snip, ex] of rejectEmptyEdge) {
+        expect({ snip, ex, status: (await runCase('verified', snip, ex)).status }).toEqual({
+          snip,
+          ex,
+          status: 'unverified',
+        });
+      }
+    });
   });
 });
