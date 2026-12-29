@@ -93,19 +93,39 @@ function measureSerializedUtf8Bytes(value: unknown, maxDepth: number): number | 
   }
 }
 
+function containsInvalidBsonKey(value: unknown, maxDepth: number, depth = 0): boolean {
+  if (!value || typeof value !== 'object' || value instanceof Date || depth > maxDepth) {
+    return false;
+  }
+  if (Array.isArray(value)) {
+    return value.some((item) => containsInvalidBsonKey(item, maxDepth, depth + 1));
+  }
+  for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+    if (k.includes('\0') || k.startsWith('$') || containsInvalidBsonKey(v, maxDepth, depth + 1)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 function boundedSidecarMetadataSchema(
   maxBytes: number,
   maxDepth = MAX_SIDECAR_METADATA_DEPTH,
 ) {
-  return z.record(z.string(), z.unknown()).refine(
-    (val) => {
-      const size = measureSerializedUtf8Bytes(val, maxDepth);
-      return size !== null && size <= maxBytes;
-    },
-    {
-      message: `Object must be JSON-serializable, nesting <= ${maxDepth}, and serialized UTF-8 size <= ${maxBytes} bytes`,
-    },
-  );
+  return z
+    .record(z.string(), z.unknown())
+    .refine(
+      (val) => {
+        const size = measureSerializedUtf8Bytes(val, maxDepth);
+        return size !== null && size <= maxBytes;
+      },
+      {
+        message: `Object must be JSON-serializable, nesting <= ${maxDepth}, and serialized UTF-8 size <= ${maxBytes} bytes`,
+      },
+    )
+    .refine((val) => !containsInvalidBsonKey(val, maxDepth), {
+      message: 'Metadata contains BSON-incompatible key (null byte or leading "$")',
+    });
 }
 
 const isoTimestampSchema = z
@@ -129,7 +149,7 @@ const LONE_SURROGATE_RE =
 
 function containsLoneSurrogate(value: unknown, maxDepth: number, depth = 0): boolean {
   if (typeof value === 'string') return LONE_SURROGATE_RE.test(value);
-  if (!value || typeof value !== 'object' || value instanceof Date || depth >= maxDepth) {
+  if (!value || typeof value !== 'object' || value instanceof Date || depth > maxDepth) {
     return false;
   }
   if (Array.isArray(value)) {

@@ -2529,7 +2529,7 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
         foldPublished = drained;
       }
     }
-    const liveIsAuthoritative = !rejLifecycle || rejLifecycle.liveMatchesLedger;
+    const liveIsAuthoritative = !rejLookupFailed && (!rejLifecycle || rejLifecycle.liveMatchesLedger);
     const shouldBroadcast =
       !this.destroyed &&
       liveIsAuthoritative &&
@@ -2551,6 +2551,76 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
         foldPublishedSeq: foldPublished,
         event: stampedAuthoritative,
       });
+    }
+  }
+
+  private async reconcileRejectedBranchA(
+    eventId: string,
+    prevSeen: {
+      ts: number;
+      fingerprint: string;
+      persistedFingerprint: string | null;
+      lastEmittedAtMs: number;
+      revisionSeq: number;
+      foldPublishedSeq: number;
+      event: GlobalEvent;
+      approxBytes: number;
+    },
+    current: GlobalEvent,
+    resRevisionSeq: number | undefined,
+    replaceEntry: boolean,
+  ): Promise<void> {
+    let rejLifecycle: Awaited<ReturnType<NonNullable<EventRepository['getLifecycleState']>>> = null;
+    let rejLookupFailed = false;
+    if (typeof this.eventRepo?.getLifecycleState === 'function') {
+      try {
+        rejLifecycle = await this.eventRepo.getLifecycleState(eventId, {
+          includeSnapshots: false,
+        });
+      } catch (err) {
+        rejLookupFailed = true;
+        this.logger.warn(`Failed to read lifecycle state on rejected write (${eventId}): ${err}`);
+      }
+    }
+    const liveIsAuthoritative = !rejLookupFailed && (!rejLifecycle || rejLifecycle.liveMatchesLedger);
+    if (!liveIsAuthoritative) {
+      return;
+    }
+    const authoritativeCurrent =
+      rejLifecycle?.liveMatchesLedger && rejLifecycle.liveEvent
+        ? rejLifecycle.liveEvent
+        : current;
+    const cf = this.eventUpdateFingerprint(authoritativeCurrent);
+    const liveSeq =
+      typeof authoritativeCurrent.revisionSeq === 'number' && authoritativeCurrent.revisionSeq >= 1
+        ? authoritativeCurrent.revisionSeq
+        : (resRevisionSeq ?? prevSeen.revisionSeq);
+    const authoritativeSeq = rejLifecycle?.liveMatchesLedger
+      ? Math.max(liveSeq, rejLifecycle.revisionSeq)
+      : liveSeq;
+    const stampedCurrent = this.withRevisionSeq(authoritativeCurrent, authoritativeSeq);
+    const shouldReconcile = prevSeen.fingerprint !== cf || authoritativeSeq > prevSeen.revisionSeq;
+    const foldPublishedSeq = Math.max(prevSeen.foldPublishedSeq, rejLifecycle?.foldPublishedSeq ?? 0);
+    if (replaceEntry) {
+      this.setSeenEntry(eventId, {
+        ts: Date.now(),
+        fingerprint: cf,
+        persistedFingerprint: cf,
+        lastEmittedAtMs: prevSeen.lastEmittedAtMs,
+        revisionSeq: authoritativeSeq,
+        foldPublishedSeq,
+        event: stampedCurrent,
+      });
+    } else {
+      this.updateSeenEntryEvent(prevSeen, stampedCurrent);
+      prevSeen.fingerprint = cf;
+      prevSeen.persistedFingerprint = cf;
+      prevSeen.revisionSeq = authoritativeSeq;
+      prevSeen.foldPublishedSeq = foldPublishedSeq;
+    }
+    if (shouldReconcile && !this.destroyed) {
+      this.subject.next(stampedCurrent);
+      this.markLocallyBroadcast(eventId, authoritativeSeq);
     }
   }
 
@@ -2900,22 +2970,13 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
                   );
                   if (!res.accepted) {
                     if (res.current) {
-                      const cf = this.eventUpdateFingerprint(res.current);
-                      const liveSeq =
-                        typeof res.current.revisionSeq === 'number' && res.current.revisionSeq >= 1
-                          ? res.current.revisionSeq
-                          : (res.revisionSeq ?? prevSeen.revisionSeq);
-                      const stampedCurrent = this.withRevisionSeq(res.current, liveSeq);
-                      const shouldReconcile =
-                        prevSeen.fingerprint !== cf || liveSeq > prevSeen.revisionSeq;
-                      this.updateSeenEntryEvent(prevSeen, stampedCurrent);
-                      prevSeen.fingerprint = cf;
-                      prevSeen.persistedFingerprint = cf;
-                      prevSeen.revisionSeq = liveSeq;
-                      if (shouldReconcile && !this.destroyed) {
-                        this.subject.next(stampedCurrent);
-                        this.markLocallyBroadcast(normalizedEvent.id, liveSeq);
-                      }
+                      await this.reconcileRejectedBranchA(
+                        normalizedEvent.id,
+                        prevSeen,
+                        res.current,
+                        res.revisionSeq,
+                        false,
+                      );
                     }
                     deduplicated += 1;
                     return;
@@ -3006,27 +3067,13 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
               const res = this.parseUpsertResult(await this.eventRepo.upsertEvent(normalizedEvent));
               if (!res.accepted) {
                 if (res.current) {
-                  const cf = this.eventUpdateFingerprint(res.current);
-                  const liveSeq =
-                    typeof res.current.revisionSeq === 'number' && res.current.revisionSeq >= 1
-                      ? res.current.revisionSeq
-                      : (res.revisionSeq ?? prevSeen.revisionSeq);
-                  const stampedCurrent = this.withRevisionSeq(res.current, liveSeq);
-                  const shouldReconcile =
-                    prevSeen.fingerprint !== cf || liveSeq > prevSeen.revisionSeq;
-                  this.setSeenEntry(normalizedEvent.id, {
-                    ts: Date.now(),
-                    fingerprint: cf,
-                    persistedFingerprint: cf,
-                    lastEmittedAtMs: prevSeen.lastEmittedAtMs,
-                    revisionSeq: liveSeq,
-                    foldPublishedSeq: prevSeen.foldPublishedSeq,
-                    event: stampedCurrent,
-                  });
-                  if (shouldReconcile && !this.destroyed) {
-                    this.subject.next(stampedCurrent);
-                    this.markLocallyBroadcast(normalizedEvent.id, liveSeq);
-                  }
+                  await this.reconcileRejectedBranchA(
+                    normalizedEvent.id,
+                    prevSeen,
+                    res.current,
+                    res.revisionSeq,
+                    true,
+                  );
                 }
                 deduplicated += 1;
                 return;

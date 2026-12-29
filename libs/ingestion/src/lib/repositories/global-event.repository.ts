@@ -132,38 +132,53 @@ function sanitizeWellFormedValue(
   maxDepth: number,
   eventId: string,
   depth = 0,
+  seen = new WeakSet<object>(),
 ): unknown {
   if (typeof value === 'string') return toWellFormedUnicode(value);
-  if (!value || typeof value !== 'object' || value instanceof Date || depth >= maxDepth) {
+  if (!value || typeof value !== 'object' || value instanceof Date || depth > maxDepth) {
     return value;
   }
-  if (Array.isArray(value)) {
-    let changed = false;
-    const mapped = value.map((item) => {
-      const next = sanitizeWellFormedValue(item, maxDepth, eventId, depth + 1);
-      if (next !== item) changed = true;
-      return next;
-    });
-    return changed ? mapped : value;
+  if (seen.has(value)) {
+    return value;
   }
-  const rec = value as Record<string, unknown>;
-  let changed = false;
-  const out: Record<string, unknown> = {};
-  const seenKeys = new Set<string>();
-  for (const [k, v] of Object.entries(rec)) {
-    const safeKey = toWellFormedUnicode(k);
-    if (seenKeys.has(safeKey)) {
-      throw new InvalidEventPayloadError(
-        eventId,
-        'Metadata contains keys that collide after Unicode normalization',
-      );
+  seen.add(value);
+  try {
+    if (Array.isArray(value)) {
+      let changed = false;
+      const mapped = value.map((item) => {
+        const next = sanitizeWellFormedValue(item, maxDepth, eventId, depth + 1, seen);
+        if (next !== item) changed = true;
+        return next;
+      });
+      return changed ? mapped : value;
     }
-    seenKeys.add(safeKey);
-    const safeVal = sanitizeWellFormedValue(v, maxDepth, eventId, depth + 1);
-    if (safeKey !== k || safeVal !== v) changed = true;
-    out[safeKey] = safeVal;
+    const rec = value as Record<string, unknown>;
+    let changed = false;
+    const out: Record<string, unknown> = {};
+    const seenKeys = new Set<string>();
+    for (const [k, v] of Object.entries(rec)) {
+      const safeKey = toWellFormedUnicode(k);
+      if (safeKey.includes('\0') || safeKey.startsWith('$')) {
+        throw new InvalidEventPayloadError(
+          eventId,
+          'Metadata contains BSON-incompatible key (null byte or leading "$")',
+        );
+      }
+      if (seenKeys.has(safeKey)) {
+        throw new InvalidEventPayloadError(
+          eventId,
+          'Metadata contains keys that collide after Unicode normalization',
+        );
+      }
+      seenKeys.add(safeKey);
+      const safeVal = sanitizeWellFormedValue(v, maxDepth, eventId, depth + 1, seen);
+      if (safeKey !== k || safeVal !== v) changed = true;
+      out[safeKey] = safeVal;
+    }
+    return changed ? out : value;
+  } finally {
+    seen.delete(value);
   }
-  return changed ? out : value;
 }
 
 function normalizeText(value: string | undefined): string {
@@ -1230,6 +1245,86 @@ export class GlobalEventRepository implements OnModuleInit {
         },
       },
       {
+        $lookup: {
+          from: 'global_event_closures',
+          let: { eid: '$eventId', liveSeq: { $ifNull: ['$revisionSeq', 1] } },
+          pipeline: [
+            {
+              $match: {
+                $expr: {
+                  $and: [
+                    { $eq: ['$eventId', '$$eid'] },
+                    { $gt: ['$$liveSeq', 0] },
+                    {
+                      $or: [
+                        { $gt: [{ $ifNull: ['$lastAbandonedSeq', 0] }, 0] },
+                        { $gt: [{ $ifNull: ['$abandonedSeqsOverflowThroughSeq', 0] }, 0] },
+                        {
+                          $gt: [
+                            { $size: { $cond: [{ $isArray: '$abandonedSeqs' }, '$abandonedSeqs', []] } },
+                            0,
+                          ],
+                        },
+                      ],
+                    },
+                    {
+                      $cond: [
+                        {
+                          $or: [
+                            {
+                              $gt: [
+                                {
+                                  $size: {
+                                    $cond: [{ $isArray: '$abandonedSeqs' }, '$abandonedSeqs', []],
+                                  },
+                                },
+                                0,
+                              ],
+                            },
+                            { $gt: [{ $ifNull: ['$abandonedSeqsOverflowThroughSeq', 0] }, 0] },
+                          ],
+                        },
+                        {
+                          $or: [
+                            {
+                              $in: [
+                                '$$liveSeq',
+                                { $cond: [{ $isArray: '$abandonedSeqs' }, '$abandonedSeqs', []] },
+                              ],
+                            },
+                            {
+                              $and: [
+                                { $ne: [{ $ifNull: ['$liveCommittedSeq', 0] }, '$$liveSeq'] },
+                                {
+                                  $gte: [
+                                    { $ifNull: ['$abandonedSeqsOverflowThroughSeq', 0] },
+                                    '$$liveSeq',
+                                  ],
+                                },
+                              ],
+                            },
+                          ],
+                        },
+                        {
+                          $and: [
+                            { $gte: [{ $ifNull: ['$lastAbandonedSeq', 0] }, '$$liveSeq'] },
+                            { $ne: [{ $ifNull: ['$liveCommittedSeq', 0] }, '$$liveSeq'] },
+                          ],
+                        },
+                      ],
+                    },
+                  ],
+                },
+              },
+            },
+            { $project: { _id: 1 } },
+            { $limit: 1 },
+          ],
+          as: '_abandonedLedger',
+        },
+      },
+      { $match: { '_abandonedLedger.0': { $exists: false } } },
+      {
         $addFields: {
           row: {
             $floor: { $divide: [{ $subtract: [90, '$location.lat'] }, options.cellDeg] },
@@ -1729,10 +1824,32 @@ export class GlobalEventRepository implements OnModuleInit {
       },
       createdAt: new Date(),
     });
+    const maxMeasuredBytes = Math.max(liveBsonBytes, outboxBsonBytes, foldBsonBytes);
+    if (maxMeasuredBytes <= MAX_PERSISTED_EVENT_BSON_BYTES) {
+      try {
+        mongo.BSON.serialize(previewLiveDoc);
+        mongo.BSON.serialize(previewSnap);
+      } catch (err) {
+        throw new InvalidEventPayloadError(
+          canonicalEvent.id,
+          `Event payload is not valid BSON: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+    }
     return {
       persistedPayloadBytes,
-      maxMeasuredBytes: Math.max(liveBsonBytes, outboxBsonBytes, foldBsonBytes),
+      maxMeasuredBytes,
     };
+  }
+
+  private toVisibleLiveEvent(
+    doc: GlobalEventDoc,
+    ledger: GlobalEventClosureDoc | null | undefined,
+  ): GlobalEvent | undefined {
+    if (ledger && this.isSeqAbandonedInLedger(ledger, doc.revisionSeq ?? 1)) {
+      return undefined;
+    }
+    return this.toGlobalEvent(doc, Date.now(), true);
   }
 
   /**
@@ -1748,6 +1865,13 @@ export class GlobalEventRepository implements OnModuleInit {
             event.id,
             'Event id contains ill-formed UTF-16 lone surrogate',
           );
+        }
+        if (
+          event.metadata !== undefined &&
+          measureObjectNestingDepth(event.metadata, MAX_CANONICAL_METADATA_DEPTH) >
+            MAX_CANONICAL_METADATA_DEPTH
+        ) {
+          throw new EventMetadataTooDeepError(event.id, MAX_CANONICAL_METADATA_DEPTH);
         }
         const doc = this.toDocument(event);
         const canonicalEvent: GlobalEvent = {
@@ -1831,9 +1955,10 @@ export class GlobalEventRepository implements OnModuleInit {
                 (existingLifecycle?.revisionSeq ?? 0) > allocatedByThisCallSeq)
             ) {
               const liveSeq = existing.revisionSeq ?? 1;
+              const visibleCurrent = this.toVisibleLiveEvent(existing, existingLifecycle);
               return {
                 accepted: false,
-                current: this.toGlobalEvent(existing, Date.now(), true),
+                ...(visibleCurrent ? { current: visibleCurrent } : {}),
                 revisionSeq: liveSeq,
                 ...(existingLifecycle
                   ? { ledgerRevisionSeq: Math.max(liveSeq, existingLifecycle.revisionSeq ?? 1) }
@@ -1854,9 +1979,10 @@ export class GlobalEventRepository implements OnModuleInit {
                   docFp,
                 )
               ) {
+                const visibleCurrent = this.toVisibleLiveEvent(existing, existingLifecycle);
                 return {
                   accepted: false,
-                  current: this.toGlobalEvent(existing, Date.now(), true),
+                  ...(visibleCurrent ? { current: visibleCurrent } : {}),
                   revisionSeq: liveSeq,
                   ledgerRevisionSeq: ledgerSeq,
                   contentChanged: false,
@@ -1865,9 +1991,10 @@ export class GlobalEventRepository implements OnModuleInit {
             }
             if (!shouldAcceptEventRevision(existing, canonicalEvent, true)) {
               const liveSeq = existing.revisionSeq ?? 1;
+              const visibleCurrent = this.toVisibleLiveEvent(existing, existingLifecycle);
               return {
                 accepted: false,
-                current: this.toGlobalEvent(existing, Date.now(), true),
+                ...(visibleCurrent ? { current: visibleCurrent } : {}),
                 revisionSeq: liveSeq,
                 ...(existingLifecycle
                   ? { ledgerRevisionSeq: Math.max(liveSeq, existingLifecycle.revisionSeq ?? 1) }
@@ -2037,9 +2164,12 @@ export class GlobalEventRepository implements OnModuleInit {
                 } as Partial<GlobalEventDoc> & Record<string, unknown>);
                 const liveSeq = latest ? (latest.revisionSeq ?? 1) : (ledgerRes.ledger.revisionSeq ?? 1);
                 const ledgerSeq = Math.max(liveSeq, ledgerRes.ledger.revisionSeq ?? 1);
+                const visibleCurrent = latest
+                  ? this.toVisibleLiveEvent(latest, ledgerRes.ledger)
+                  : undefined;
                 return {
                   accepted: false,
-                  current: latest ? this.toGlobalEvent(latest, Date.now(), true) : undefined,
+                  ...(visibleCurrent ? { current: visibleCurrent } : {}),
                   revisionSeq: liveSeq,
                   ledgerRevisionSeq: ledgerSeq,
                   contentChanged: false,
@@ -2130,17 +2260,35 @@ export class GlobalEventRepository implements OnModuleInit {
                   allocatedByThisCallSeq !== null &&
                   (latest.revisionSeq ?? 1) > allocatedByThisCallSeq
                 ) {
+                  const latestLifecycle =
+                    this.closureRepo &&
+                    this.closureRepo !== (this.repo as unknown) &&
+                    typeof this.closureRepo.findOne === 'function'
+                      ? await this.closureRepo.findOne({
+                          eventId: canonicalEvent.id,
+                        } as Partial<GlobalEventClosureDoc> & Record<string, unknown>)
+                      : null;
+                  const visibleCurrent = this.toVisibleLiveEvent(latest, latestLifecycle);
                   return {
                     accepted: false,
-                    current: this.toGlobalEvent(latest, Date.now(), true),
+                    ...(visibleCurrent ? { current: visibleCurrent } : {}),
                     revisionSeq: latest.revisionSeq ?? 1,
                     contentChanged: false,
                   };
                 }
                 if (!shouldAcceptEventRevision(latest, effectiveCanonicalEvent, true)) {
+                  const latestLifecycle =
+                    this.closureRepo &&
+                    this.closureRepo !== (this.repo as unknown) &&
+                    typeof this.closureRepo.findOne === 'function'
+                      ? await this.closureRepo.findOne({
+                          eventId: canonicalEvent.id,
+                        } as Partial<GlobalEventClosureDoc> & Record<string, unknown>)
+                      : null;
+                  const visibleCurrent = this.toVisibleLiveEvent(latest, latestLifecycle);
                   return {
                     accepted: false,
-                    current: this.toGlobalEvent(latest, Date.now(), true),
+                    ...(visibleCurrent ? { current: visibleCurrent } : {}),
                     revisionSeq: latest.revisionSeq ?? 1,
                     contentChanged: false,
                   };
@@ -2577,9 +2725,10 @@ export class GlobalEventRepository implements OnModuleInit {
             supersededByLedger ||
             !shouldAcceptEventRevision(latest, canonicalEvent, true)
           ) {
+            const visibleCurrent = this.toVisibleLiveEvent(latest, latestLifecycle);
             return {
               accepted: false,
-              current: this.toGlobalEvent(latest, Date.now(), true),
+              ...(visibleCurrent ? { current: visibleCurrent } : {}),
               revisionSeq: liveLatestSeq,
               ...(latestLifecycle ? { ledgerRevisionSeq: latestSeq } : {}),
               contentChanged: false,
@@ -4673,35 +4822,76 @@ export class GlobalEventRepository implements OnModuleInit {
             break;
           }
           let lastSeenEventId: string | null = null;
+          let hitWrapCutoff = false;
+          const pageCandidates: Array<{ eventId: string; outboxKey: string }> = [];
           for (const c of legacyRows) {
             if (!c || typeof c.eventId !== 'string') continue;
             if (wrapped && initialCursor !== null && c.eventId > initialCursor) {
-              cursor = null;
-              done = true;
+              hitWrapCutoff = true;
               break;
             }
             lastSeenEventId = c.eventId;
             if (seen.has(c.eventId)) continue;
             if (!Array.isArray(c.revisionSnapshots) || c.revisionSnapshots.length === 0) continue;
             const minSeq = Math.max(c.foldPublishedSeq ?? 0, c.outboxCompactedThroughSeq ?? 0);
-            const hasPendingInline = c.revisionSnapshots.some(
-              (s) =>
+            const pendingSeqs: number[] = [];
+            for (const s of c.revisionSnapshots) {
+              if (
                 s &&
                 typeof s.seq === 'number' &&
                 s.seq > minSeq &&
-                !this.isSeqAbandonedInLedger(c, s.seq),
+                !this.isSeqAbandonedInLedger(c, s.seq)
+              ) {
+                pendingSeqs.push(s.seq);
+              }
+            }
+            if (pendingSeqs.length > 0) {
+              const earliestSeq = Math.min(...pendingSeqs);
+              pageCandidates.push({
+                eventId: c.eventId,
+                outboxKey: `${c.eventId}#${earliestSeq}`,
+              });
+            }
+          }
+          if (pageCandidates.length > 0) {
+            const existingByKey = new Map<string, GlobalEventFoldOutboxDoc>();
+            const existingRows = await this.outboxRepo.find(
+              {
+                outboxKey: { $in: pageCandidates.map((cand) => cand.outboxKey) },
+              } as unknown as Partial<GlobalEventFoldOutboxDoc> & Record<string, unknown>,
+              {
+                limit: pageCandidates.length,
+                projection: { outboxKey: 1, nextAttemptAt: 1, status: 1 },
+              },
             );
-            if (hasPendingInline) {
-              seen.add(c.eventId);
-              ids.push(c.eventId);
+            if (Array.isArray(existingRows)) {
+              for (const row of existingRows) {
+                if (row && typeof row.outboxKey === 'string') {
+                  existingByKey.set(row.outboxKey, row);
+                }
+              }
+            }
+            for (const cand of pageCandidates) {
+              const existing = existingByKey.get(cand.outboxKey);
+              const nextAttemptMs = existing ? this.toComparableMs(existing.nextAttemptAt) : null;
+              if (existing && nextAttemptMs !== null && nextAttemptMs > nowMs) {
+                continue;
+              }
+              seen.add(cand.eventId);
+              ids.push(cand.eventId);
               if (ids.length >= safeLimit) {
-                cursor = c.eventId;
+                cursor = cand.eventId;
                 done = true;
                 break;
               }
             }
           }
           if (done) break;
+          if (hitWrapCutoff) {
+            cursor = null;
+            done = true;
+            break;
+          }
           if (!lastSeenEventId || (cursor !== null && lastSeenEventId <= cursor)) {
             cursor = null;
             break;

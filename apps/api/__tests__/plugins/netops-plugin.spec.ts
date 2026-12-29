@@ -24041,13 +24041,12 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
       );
 
       const eventId = 'cf-r74-abandoned-live-tip';
-      await repoA.upsertEvent(
-        mkR72Event(eventId, baseMs, {
-          title: 'Rev 1',
-          timestamp: startIso,
-          metadata: { ongoing: true, endDate: null },
-        }),
-      );
+      const rev1Event = mkR72Event(eventId, baseMs, {
+        title: 'Rev 1',
+        timestamp: startIso,
+        metadata: { ongoing: true, endDate: null },
+      });
+      await agg.ingestExternalEventsDetailed([rev1Event]);
       await agg.drainPendingFoldOutbox();
 
       const rev2Event = mkR72Event(eventId, baseMs + 20_000, {
@@ -24073,6 +24072,10 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
       expect(recOutcome).toBe('abandoned');
       docs[0]!['title'] = 'Rev 2 Abandoned Before Rollback';
       docs[0]!['revisionSeq'] = 2;
+      docs[0]!['provenance'] = {
+        ...(docs[0]!['provenance'] as Record<string, unknown>),
+        ingestedAt: new Date(baseMs + 20_000).toISOString(),
+      };
       await repoA.markFoldPublished(eventId, 2, { abandoned: true });
       expect(closures[0]!['abandonedSeqs']).toEqual([2]);
       expect(closures[0]!['liveCommittedSeq']).toBe(1);
@@ -24089,6 +24092,57 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         ),
       ).toBe(false);
 
+      // Warm replica must neither emit nor cache abandoned rev 2 when stale observations arrive.
+      const sseEmitted: Array<{ title: string; revisionSeq?: number }> = [];
+      const sseSub = agg.events$.subscribe((ev) => {
+        if (ev.id === eventId) {
+          sseEmitted.push({ title: ev.title, revisionSeq: ev.revisionSeq });
+        }
+      });
+      const staleWatermarkRefresh = mkR72Event(eventId, baseMs + 5_000, {
+        title: 'Rev 1',
+        timestamp: startIso,
+        metadata: { ongoing: true, endDate: null },
+      });
+      const staleContentUpdate = mkR72Event(eventId, baseMs + 6_000, {
+        title: 'Rev 1.5 Stale',
+        timestamp: startIso,
+        metadata: { ongoing: true, endDate: null },
+      });
+      const directRejected = await repoA.upsertEvent(staleWatermarkRefresh);
+      expect(directRejected.accepted).toBe(false);
+      expect(directRejected.current).toBeUndefined();
+      const wmRes = await agg.ingestExternalEventsDetailed([staleWatermarkRefresh]);
+      expect(wmRes.deduplicated).toBe(1);
+      const ccRes = await agg.ingestExternalEventsDetailed([staleContentUpdate]);
+      expect(ccRes.deduplicated).toBe(1);
+      // Even if a repo returns `current` directly, reconcileRejectedBranchA must check lifecycle authority.
+      const origUpsert = repoA.upsertEvent.bind(repoA);
+      const origGetLifecycle = repoA.getLifecycleState.bind(repoA);
+      jest.spyOn(repoA, 'upsertEvent').mockResolvedValueOnce({
+        accepted: false,
+        current: rev2Event,
+        revisionSeq: 2,
+        contentChanged: false,
+      });
+      const forcedRes = await agg.ingestExternalEventsDetailed([
+        mkR72Event(eventId, baseMs + 7_000, {
+          title: 'Rev 1.6 Stale',
+          timestamp: startIso,
+          metadata: { ongoing: true, endDate: null },
+        }),
+      ]);
+      expect(forcedRes.deduplicated).toBe(1);
+      jest.spyOn(repoA, 'upsertEvent').mockImplementation(origUpsert);
+      jest.spyOn(repoA, 'getLifecycleState').mockImplementation(origGetLifecycle);
+      expect(sseEmitted).toEqual([]);
+      const warmSeen = (
+        agg as unknown as { seen: Map<string, { revisionSeq: number; event: { title: string } }> }
+      ).seen.get(eventId);
+      expect(warmSeen?.revisionSeq).toBe(1);
+      expect(warmSeen?.event.title).toBe('Rev 1');
+      sseSub.unsubscribe();
+
       const replay = await agg.ingestExternalEventsDetailed([rev2Event]);
       expect(replay.accepted).toBe(1);
       expect(replay.deduplicated).toBe(0);
@@ -24100,6 +24154,43 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
       const postRecent = (await repoA.getRecentEvents({ limit: 10 })).find((e) => e.id === eventId);
       expect(postRecent?.revisionSeq).toBe(3);
       expect(postRecent?.title).toBe('Rev 2 Abandoned Before Rollback');
+
+      // Also verify an abandoned closure left on live cannot reach warm-replica SSE subscribers.
+      const closedId = 'cf-r76-abandoned-closure';
+      const closedBase = mkR72Event(closedId, baseMs, {
+        title: 'Open Rev 1',
+        timestamp: startIso,
+        metadata: { ongoing: true, endDate: null },
+      });
+      await agg.ingestExternalEventsDetailed([closedBase]);
+      const closedIdx = docs.findIndex((d) => d['eventId'] === closedId);
+      const closedLedger = closures.find((c) => c['eventId'] === closedId)!;
+      docs[closedIdx]!['ongoing'] = false;
+      docs[closedIdx]!['endTimestamp'] = new Date(baseMs + 15_000);
+      docs[closedIdx]!['revisionSeq'] = 2;
+      docs[closedIdx]!['title'] = 'Abandoned Closure Rev 2';
+      docs[closedIdx]!['provenance'] = {
+        ...(docs[closedIdx]!['provenance'] as Record<string, unknown>),
+        ingestedAt: new Date(baseMs + 20_000).toISOString(),
+      };
+      closedLedger['revisionSeq'] = 2;
+      closedLedger['liveCommittedSeq'] = 1;
+      closedLedger['abandonedSeqs'] = [2];
+      closedLedger['lastAbandonedSeq'] = 2;
+      closedLedger['abandonedCount'] = 1;
+      const closedSse: string[] = [];
+      const closedSub = agg.events$.subscribe((ev) => {
+        if (ev.id === closedId) closedSse.push(ev.title);
+      });
+      await agg.ingestExternalEventsDetailed([
+        mkR72Event(closedId, baseMs + 5_000, {
+          title: 'Open Rev 1',
+          timestamp: startIso,
+          metadata: { ongoing: true, endDate: null },
+        }),
+      ]);
+      expect(closedSse).toEqual([]);
+      closedSub.unsubscribe();
 
       // Also verify an abandoned initial rev 1 (liveCommittedSeq === 0) is hidden from public reads.
       const initId = 'cf-r75-abandoned-rev1';
@@ -24920,6 +25011,45 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
       expect(r2[0]?.id).toBe(outage2Id);
       expect(r2[0]?.id).not.toBe(outage1Id);
       expect(r3[0]?.id).toBe(outage3Id);
+
+      // Upstream correction exactly at the prior anchor (midnight corrected to 1000, new drop at 08:00).
+      const corrPoll1 = [
+        ...Array.from({ length: 21 }, (_, k) => mkPoint(k, 1000)),
+        mkPoint(21, 800),
+      ];
+      const corrPoll2 = [
+        ...Array.from({ length: 20 }, (_, k) => mkPoint(k + 1, 1000)),
+        mkPoint(21, 1000),
+        mkPoint(22, 800),
+      ];
+      let corrPoll = 0;
+      const corrHttp = {
+        getJson: jest.fn(async () => {
+          corrPoll += 1;
+          return {
+            status: 'ok',
+            status_code: 200,
+            data: { resource: 'IR', stats: corrPoll === 1 ? corrPoll1 : corrPoll2 },
+          };
+        }),
+      };
+      const corrAdapter = new RipeStatSignalAdapter({
+        watchlist: () => ['IR'],
+        http: corrHttp as never,
+        nowFn: () => startMs + 100 * stepMs,
+      });
+      const cr1 = await corrAdapter.fetchSignals({
+        keywords: [],
+        startDate: new Date(startMs).toISOString(),
+        endDate: new Date(startMs + 21 * stepMs).toISOString(),
+      });
+      const cr2 = await corrAdapter.fetchSignals({
+        keywords: [],
+        startDate: new Date(startMs + 1 * stepMs).toISOString(),
+        endDate: new Date(startMs + 22 * stepMs).toISOString(),
+      });
+      expect(cr1[0]?.id).toBe(`ripestat-country-IR-${Math.floor((startMs + 21 * stepMs) / 1000)}`);
+      expect(cr2[0]?.id).toBe(`ripestat-country-IR-${Math.floor((startMs + 22 * stepMs) / 1000)}`);
     });
 
     it('rejects metadata keys that collide after Unicode lone-surrogate normalization', async () => {
@@ -25077,6 +25207,378 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
 
       await runCase('getPendingFoldOutboxIndex');
       await runCase('getPendingFoldOutboxRows');
+    });
+
+    it('rejects BSON-incompatible metadata keys at sidecar and repository boundaries before mutating the ledger', async () => {
+      const sidecar = new SidecarIngestService(undefined, undefined, [
+        {
+          nodeId: 'r76-bson-keys',
+          name: 'BSON Key Node',
+          token: 'r76-bson-secret-token',
+          collectorType: 'mesh-gateway',
+          defaultPrivacyScope: 'local-only',
+        },
+      ]);
+      const baseMs = Date.now() - 60_000;
+      const startIso = new Date(baseMs - 30_000).toISOString();
+      const endIso = new Date(baseMs).toISOString();
+
+      for (const badMeta of [{ nested: { 'bad\0key': 1 } }, { nested: { $gt: 1 } }]) {
+        await expect(
+          sidecar.ingestEvents(
+            'r76-bson-keys',
+            {
+              events: [
+                {
+                  id: 'bad-bson-evt',
+                  category: 'network',
+                  severity: 'high',
+                  title: 'Invalid key event',
+                  timestamp: startIso,
+                  location: { lat: 32, lng: 53, label: 'Iran', countryCode: 'IR' },
+                  metadata: badMeta,
+                },
+              ],
+            },
+            async () => ({ accepted: 0, deduplicated: 0 }),
+          ),
+        ).rejects.toBeInstanceOf(BadRequestException);
+
+        await expect(
+          sidecar.ingestEvidenceSeeds('r76-bson-keys', {
+            investigationId: 'inv-r76-bson',
+            seeds: [{ kind: 'domain', value: 'example.com', metadata: badMeta }],
+          }),
+        ).rejects.toBeInstanceOf(BadRequestException);
+      }
+
+      const { docs, closures, dbService } = makeR72HydratedDb();
+      const repo = new GlobalEventRepository(dbService as never);
+      await repo.onModuleInit();
+      const agg = new GlobalEventAggregationService(
+        { get: jest.fn() } as unknown as ModuleRef,
+        repo as never,
+        undefined,
+        [],
+        undefined,
+        [],
+      );
+
+      // 1. Initial closure with nested NUL or $-prefixed key must reject permanently with NO ledger mutation.
+      const initNulId = 'cf-r76-init-nul-close';
+      const initDollarId = 'cf-r76-init-dollar-close';
+      const initRes = await agg.ingestExternalEventsDetailed([
+        mkR72Event(initNulId, baseMs, {
+          title: 'Bad NUL closure',
+          timestamp: startIso,
+          metadata: { ongoing: false, endDate: endIso, nested: { 'x\0y': 1 } },
+        }),
+        mkR72Event(initDollarId, baseMs, {
+          title: 'Bad dollar closure',
+          timestamp: startIso,
+          metadata: { ongoing: false, endDate: endIso, nested: { $set: 1 } },
+        }),
+      ]);
+      expect(initRes.accepted).toBe(0);
+      expect(initRes.permanentFailedEventIds).toEqual([initNulId, initDollarId]);
+      expect(closures).toHaveLength(0);
+      expect(docs).toHaveLength(0);
+
+      // Subsequent valid open observation for the same ID must be accepted cleanly.
+      const validOpen = await repo.upsertEvent(
+        mkR72Event(initNulId, baseMs + 5_000, {
+          title: 'Valid Open After Rejected Bad Closure',
+          timestamp: startIso,
+          metadata: { ongoing: true, endDate: null },
+        }),
+      );
+      expect(validOpen.accepted).toBe(true);
+      expect(closures.find((c) => c['eventId'] === initNulId)?.['closed']).toBe(false);
+
+      // 2. Closure with invalid BSON key on an existing open event must leave it open and accept valid open updates.
+      let caughtUpdateErr: unknown;
+      try {
+        await repo.upsertEvent(
+          mkR72Event(initNulId, baseMs + 10_000, {
+            title: 'Bad Update Closure',
+            timestamp: startIso,
+            metadata: { ongoing: false, endDate: endIso, nested: { 'k\0v': true } },
+          }),
+        );
+      } catch (err) {
+        caughtUpdateErr = err;
+      }
+      expect(caughtUpdateErr).toBeInstanceOf(InvalidEventPayloadError);
+      expect((caughtUpdateErr as InvalidEventPayloadError).isPermanentValidationError).toBe(true);
+      expect(closures.find((c) => c['eventId'] === initNulId)?.['closed']).toBe(false);
+      expect(docs.find((d) => d['eventId'] === initNulId)?.['ongoing']).toBe(true);
+
+      const followUpOpen = await repo.upsertEvent(
+        mkR72Event(initNulId, baseMs + 15_000, {
+          title: 'Valid Follow-up Open',
+          timestamp: startIso,
+          metadata: { ongoing: true, endDate: null },
+        }),
+      );
+      expect(followUpOpen.accepted).toBe(true);
+      expect(followUpOpen.current?.title).toBe('Valid Follow-up Open');
+      await agg.onModuleDestroy();
+    });
+
+    it('respects outbox retry backoff during legacy inline snapshot discovery', async () => {
+      const nowMs = Date.now();
+      const { closures, outboxRows, dbService } = makeR72HydratedDb();
+      const repo = new GlobalEventRepository(dbService as never);
+      await repo.onModuleInit();
+      const eventId = 'cf-r76-legacy-backoff';
+      const ev = mkR72Event(eventId, nowMs - 60_000, { title: 'Legacy Backoff Rev 1' });
+      closures.push({
+        _id: new mongoose.Types.ObjectId(),
+        eventId,
+        closed: false,
+        revisionSeq: 1,
+        foldPublishedSeq: 0,
+        lastAbandonedSeq: 0,
+        abandonedSeqs: [],
+        abandonedSeqsOverflowThroughSeq: 0,
+        abandonedCount: 0,
+        liveCommittedSeq: 1,
+        outboxCompactedThroughSeq: 0,
+        source: 'Cloudflare Radar',
+        revisionSnapshots: [
+          {
+            seq: 1,
+            fingerprint: 'a'.repeat(64),
+            emitTs: nowMs - 60_000,
+            event: ev as unknown as Record<string, unknown>,
+          },
+        ],
+      });
+
+      // Materialize inline snapshot into outbox and defer its retry by 5 minutes.
+      await repo.getLifecycleState(eventId);
+      expect(outboxRows).toHaveLength(1);
+      await repo.deferFoldOutboxRetry(eventId, 1, 5 * 60_000);
+
+      expect(await repo.listPendingFoldOutboxEventIds(10, nowMs + 30_000)).toEqual([]);
+      expect(await repo.listPendingFoldOutboxEventIds(10, nowMs + 6 * 60_000)).toEqual([eventId]);
+
+      // When the outbox row is genuinely missing, legacy discovery selects the event immediately.
+      outboxRows.splice(0, outboxRows.length);
+      expect(await repo.listPendingFoldOutboxEventIds(10, nowMs + 30_000)).toEqual([eventId]);
+    });
+
+    it('excludes abandoned live revisions from aggregateZoneActivity and surge detection', async () => {
+      const nowMs = Date.now();
+      const hourMs = 60 * 60 * 1000;
+      const dayMs = 24 * hourMs;
+      const { docs, closures, eventCol, dbService } = makeR72HydratedDb();
+
+      const evalExpr = (expr: unknown, doc: Record<string, unknown>, vars: Record<string, unknown>): unknown => {
+        if (typeof expr === 'string') {
+          if (expr.startsWith('$$')) return vars[expr.slice(2)];
+          if (expr.startsWith('$')) return doc[expr.slice(1)];
+          return expr;
+        }
+        if (expr === null || typeof expr !== 'object' || expr instanceof Date) return expr;
+        const opObj = expr as Record<string, unknown>;
+        if ('$ifNull' in opObj) {
+          const [a, b] = opObj['$ifNull'] as [unknown, unknown];
+          const av = evalExpr(a, doc, vars);
+          return av === null || av === undefined ? evalExpr(b, doc, vars) : av;
+        }
+        if ('$eq' in opObj) {
+          const [a, b] = opObj['$eq'] as [unknown, unknown];
+          return evalExpr(a, doc, vars) === evalExpr(b, doc, vars);
+        }
+        if ('$ne' in opObj) {
+          const [a, b] = opObj['$ne'] as [unknown, unknown];
+          return evalExpr(a, doc, vars) !== evalExpr(b, doc, vars);
+        }
+        if ('$gt' in opObj) {
+          const [a, b] = opObj['$gt'] as [unknown, unknown];
+          const av = evalExpr(a, doc, vars);
+          const bv = evalExpr(b, doc, vars);
+          const an = av instanceof Date ? av.getTime() : (av as number);
+          const bn = bv instanceof Date ? bv.getTime() : (bv as number);
+          return an > bn;
+        }
+        if ('$gte' in opObj) {
+          const [a, b] = opObj['$gte'] as [unknown, unknown];
+          const av = evalExpr(a, doc, vars);
+          const bv = evalExpr(b, doc, vars);
+          const an = av instanceof Date ? av.getTime() : (av as number);
+          const bn = bv instanceof Date ? bv.getTime() : (bv as number);
+          return an >= bn;
+        }
+        if ('$and' in opObj) {
+          return (opObj['$and'] as unknown[]).every((sub) => Boolean(evalExpr(sub, doc, vars)));
+        }
+        if ('$or' in opObj) {
+          return (opObj['$or'] as unknown[]).some((sub) => Boolean(evalExpr(sub, doc, vars)));
+        }
+        if ('$isArray' in opObj) {
+          return Array.isArray(evalExpr(opObj['$isArray'], doc, vars));
+        }
+        if ('$size' in opObj) {
+          const v = evalExpr(opObj['$size'], doc, vars);
+          return Array.isArray(v) ? v.length : 0;
+        }
+        if ('$in' in opObj) {
+          const [needle, arr] = opObj['$in'] as [unknown, unknown];
+          const nv = evalExpr(needle, doc, vars);
+          const av = evalExpr(arr, doc, vars);
+          return Array.isArray(av) && av.includes(nv);
+        }
+        if ('$cond' in opObj) {
+          const [cond, tBranch, fBranch] = opObj['$cond'] as [unknown, unknown, unknown];
+          return evalExpr(cond, doc, vars)
+            ? evalExpr(tBranch, doc, vars)
+            : evalExpr(fBranch, doc, vars);
+        }
+        if ('$floor' in opObj) return Math.floor(evalExpr(opObj['$floor'], doc, vars) as number);
+        if ('$divide' in opObj) {
+          const [a, b] = opObj['$divide'] as [unknown, unknown];
+          return (evalExpr(a, doc, vars) as number) / (evalExpr(b, doc, vars) as number);
+        }
+        if ('$subtract' in opObj) {
+          const [a, b] = opObj['$subtract'] as [unknown, unknown];
+          return (evalExpr(a, doc, vars) as number) - (evalExpr(b, doc, vars) as number);
+        }
+        if ('$add' in opObj) {
+          const [a, b] = opObj['$add'] as [unknown, unknown];
+          return (evalExpr(a, doc, vars) as number) + (evalExpr(b, doc, vars) as number);
+        }
+        return undefined;
+      };
+
+      (eventCol as unknown as { aggregate: jest.Mock }).aggregate = jest.fn(
+        async (pipeline: Array<Record<string, unknown>>) => {
+          let current: Array<Record<string, unknown>> = docs.map((d) => ({ ...d }));
+          for (const stage of pipeline) {
+            if ('$match' in stage) {
+              const cond = stage['$match'] as Record<string, unknown>;
+              current = current.filter((d) => {
+                if ('timestamp' in cond) {
+                  const ts = d['timestamp'] instanceof Date ? (d['timestamp'] as Date).getTime() : 0;
+                  const bound = (cond['timestamp'] as { $gte: Date }).$gte.getTime();
+                  if (ts < bound) return false;
+                }
+                if ('_abandonedLedger.0' in cond) {
+                  const arr = d['_abandonedLedger'] as unknown[] | undefined;
+                  if (arr && arr.length > 0) return false;
+                }
+                if ('$expr' in cond && !evalExpr(cond['$expr'], d, {})) return false;
+                return true;
+              });
+            } else if ('$lookup' in stage) {
+              const spec = stage['$lookup'] as {
+                from: string;
+                let: Record<string, unknown>;
+                pipeline: Array<Record<string, unknown>>;
+                as: string;
+              };
+              expect(spec.from).toBe('global_event_closures');
+              current = current.map((d) => {
+                const vars: Record<string, unknown> = {};
+                for (const [k, expr] of Object.entries(spec.let)) {
+                  vars[k] = evalExpr(expr, d, {});
+                }
+                const matchStage = spec.pipeline[0]?.['$match'] as { $expr: unknown };
+                const hits = closures.filter((c) => Boolean(evalExpr(matchStage.$expr, c, vars)));
+                return { ...d, [spec.as]: hits.slice(0, 1) };
+              });
+            } else if ('$addFields' in stage) {
+              const spec = stage['$addFields'] as Record<string, unknown>;
+              current = current.map((d) => {
+                const loc = d['location'] as { lat: number; lng: number };
+                const row = Math.floor((90 - loc.lat) / 6);
+                const col = Math.floor((loc.lng + 180) / 6);
+                const isRecent = evalExpr(spec['isRecent'], d, {}) as boolean;
+                return { ...d, row, col, isRecent };
+              });
+            } else if ('$group' in stage) {
+              const groups = new Map<string, { _id: { row: number; col: number }; recent: number; prior: number; recentSources: Set<string>; oldest: Date }>();
+              for (const d of current) {
+                const r = d['row'] as number;
+                const c = d['col'] as number;
+                const key = `${r}:${c}`;
+                let g = groups.get(key);
+                if (!g) {
+                  g = { _id: { row: r, col: c }, recent: 0, prior: 0, recentSources: new Set(), oldest: d['timestamp'] as Date };
+                  groups.set(key, g);
+                }
+                if (d['isRecent']) {
+                  g.recent += 1;
+                  g.recentSources.add(d['source'] as string);
+                } else {
+                  g.prior += 1;
+                }
+                if ((d['timestamp'] as Date).getTime() < g.oldest.getTime()) {
+                  g.oldest = d['timestamp'] as Date;
+                }
+              }
+              current = Array.from(groups.values()).map((g) => ({
+                ...g,
+                recentSources: Array.from(g.recentSources),
+              }));
+            }
+          }
+          return current;
+        },
+      );
+
+      const mkZoneDoc = (eventId: string, source: string, tsMs: number, revisionSeq = 1) => ({
+        _id: `z-${eventId}`,
+        eventId,
+        source,
+        category: 'network',
+        severity: 'high',
+        title: eventId,
+        description: eventId,
+        timestamp: new Date(tsMs),
+        location: { lat: 32, lng: 53, label: 'Tehran', countryCode: 'IR', region: 'me' },
+        magnitude: 0.8,
+        metadata: {},
+        revisionSeq,
+        expiresAt: new Date(nowMs + 7 * dayMs),
+      });
+
+      // Keep Source A count = 3 (2 rev-1 + 1 committed rev-3 with rev-2 abandoned) so abandoned Source B alone would trigger surge.
+      docs.push(
+        mkZoneDoc('valid-recent-1', 'SourceA', nowMs - 2 * hourMs, 1),
+        mkZoneDoc('valid-recent-2', 'SourceA', nowMs - 3 * hourMs, 1),
+        mkZoneDoc('valid-recent-rev3', 'SourceA', nowMs - 4 * hourMs, 3),
+        mkZoneDoc('abandoned-recent-srcb', 'SourceB', nowMs - 1 * hourMs, 2),
+        mkZoneDoc('abandoned-overflow-recent', 'SourceC', nowMs - 1 * hourMs, 2),
+        mkZoneDoc('valid-prior', 'SourceA', nowMs - 3 * dayMs, 1),
+        mkZoneDoc('abandoned-prior-oldest', 'SourceA', nowMs - 5 * dayMs, 1),
+      );
+      closures.push(
+        { _id: new mongoose.Types.ObjectId(), eventId: 'valid-recent-rev3', revisionSeq: 3, liveCommittedSeq: 3, abandonedSeqs: [2], lastAbandonedSeq: 2, abandonedSeqsOverflowThroughSeq: 0, source: 'SourceA' },
+        { _id: new mongoose.Types.ObjectId(), eventId: 'abandoned-recent-srcb', revisionSeq: 2, liveCommittedSeq: 1, abandonedSeqs: [2], lastAbandonedSeq: 2, abandonedSeqsOverflowThroughSeq: 0, source: 'SourceB' },
+        { _id: new mongoose.Types.ObjectId(), eventId: 'abandoned-overflow-recent', revisionSeq: 2, liveCommittedSeq: 1, abandonedSeqs: [5], lastAbandonedSeq: 5, abandonedSeqsOverflowThroughSeq: 3, source: 'SourceC' },
+        { _id: new mongoose.Types.ObjectId(), eventId: 'abandoned-prior-oldest', revisionSeq: 1, liveCommittedSeq: 0, abandonedSeqs: [1], lastAbandonedSeq: 1, abandonedSeqsOverflowThroughSeq: 0, source: 'SourceA' },
+      );
+
+      const repo = new GlobalEventRepository(dbService as never);
+      await repo.onModuleInit();
+      const zones = await repo.aggregateZoneActivity({ cellDeg: 6, sinceMs: 7 * dayMs, recentMs: dayMs });
+      expect(zones).toHaveLength(1);
+      expect(zones[0]?.recent).toBe(3);
+      expect(zones[0]?.prior).toBe(1);
+      expect(zones[0]?.recentSources).toEqual(['SourceA']);
+      expect(zones[0]?.oldest.getTime()).toBeGreaterThan(nowMs - 4 * dayMs);
+
+      const controller = new EventsController({} as GlobalEventAggregationService, repo);
+      expect(await controller.getSurgeZones()).toEqual([]);
+
+      // Adding a 4th committed event from SourceB now triggers the surge alert.
+      docs.push(mkZoneDoc('valid-recent-srcb', 'SourceB', nowMs - 30 * 60 * 1000, 1));
+      const controller2 = new EventsController({} as GlobalEventAggregationService, repo);
+      const surges = await controller2.getSurgeZones();
+      expect(surges).toHaveLength(1);
+      expect(surges[0]?.recent24h).toBe(4);
     });
   });
 });

@@ -1600,7 +1600,7 @@ export function analyzeCountryRoutingHealth(
       const refAsns = Math.max(baselineAsns, prior.baselineAsns);
       const hasInterveningHealthy = activeSegments.slice(0, -1).some(
         (seg) =>
-          seg.observedEndMs > prior.anchorMs &&
+          seg.observedEndMs >= prior.anchorMs &&
           pctDrop(seg.v4, refV4) < prefixExit &&
           pctDrop(seg.asns, refAsns) < asnExit,
       );
