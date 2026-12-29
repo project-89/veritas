@@ -148,11 +148,11 @@ export class GlobalEventClosureSchema {
   closedIngestedAt?: Date | null;
 
   /** Server ingestion timestamp paired with `collectorOrderAt` for same-collector tie breaks. */
-  @Prop({ type: Date, default: null })
+  @Prop({ type: Date, required: false })
   collectorOrderIngestedAt?: Date | null;
 
   /** Server ingestion timestamp paired with `closedCollectorOrderAt` for same-collector closed tie breaks. */
-  @Prop({ type: Date, default: null })
+  @Prop({ type: Date, required: false })
   closedCollectorOrderIngestedAt?: Date | null;
 
   /** Sidecar collector node identity for same-collector revision ordering. */

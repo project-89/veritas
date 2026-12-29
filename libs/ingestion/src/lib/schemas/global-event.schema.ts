@@ -126,9 +126,13 @@ export class GlobalEventSchema {
   @Prop({ type: Number, required: false })
   revisionSeq?: number;
 
-  /** Persisted BSON size estimate so projected candidate queries can budget hydration. */
+  /** Persisted BSON/JSON size estimate so projected candidate queries can budget hydration. */
   @Prop({ type: Number, required: false })
   payloadBytes?: number;
+
+  /** Version tag for `payloadBytes` semantics (2 = max(BSON bytes, serialized JSON bytes)). */
+  @Prop({ type: Number, required: false })
+  payloadBytesVersion?: number;
 
   /** Bounded scalar summary fields used by Phase 1 candidate projection without reading arbitrary metadata. */
   @Prop({ type: CandidateMetaEmbed, required: false })

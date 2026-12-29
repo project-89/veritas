@@ -333,10 +333,10 @@ export class FoldJournalRepository implements OnModuleInit {
     if ((!this.initialized || !this.indexesReady) && this.initPromise) {
       await this.initPromise;
     }
-    if (!this.initialized || !this.indexesReady || events.length === 0) {
+    if (events.length === 0) {
       return { written: 0, duplicate: 0, failed: 0 };
     }
-    if (!this.supportsCursorLease()) {
+    if (!this.initialized || !this.indexesReady || !this.supportsCursorLease()) {
       return { written: 0, duplicate: 0, failed: events.length };
     }
     const cursorRepo = this.cursorRepo!;

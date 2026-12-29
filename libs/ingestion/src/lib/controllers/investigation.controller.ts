@@ -1,6 +1,7 @@
 import {
   BadRequestException,
   Body,
+  ConflictException,
   Controller,
   Delete,
   Get,
@@ -22,6 +23,8 @@ import { randomUUID } from 'crypto';
 import { AlertRepository } from '../repositories/alert.repository';
 import { AnalysisJobRepository } from '../repositories/analysis-job.repository';
 import {
+  InvestigationConcurrentModificationError,
+  InvestigationNotFoundError,
   InvestigationPayloadTooLargeError,
   InvestigationRepository,
 } from '../repositories/investigation.repository';
@@ -217,7 +220,7 @@ export class InvestigationController {
     try {
       updated = await this.investigationRepository.update(id, patch);
     } catch (err) {
-      this.rethrowPayloadTooLarge(err);
+      this.rethrowRepositoryError(err);
     }
     const projectDossier = await this.projectDossierRepository.findByInvestigationId(id);
     return this.withEvidenceDossier(updated, projectDossier);
@@ -235,7 +238,11 @@ export class InvestigationController {
       throw new NotFoundException(`Investigation not found: ${id}`);
     }
 
-    await this.investigationRepository.archive(id);
+    try {
+      await this.investigationRepository.archive(id);
+    } catch (err) {
+      this.rethrowRepositoryError(err);
+    }
     return { success: true };
   }
 
@@ -284,7 +291,7 @@ export class InvestigationController {
     try {
       await this.investigationRepository.saveSessionState(id, body.sessionState);
     } catch (err) {
-      this.rethrowPayloadTooLarge(err);
+      this.rethrowRepositoryError(err);
     }
     return { success: true };
   }
@@ -304,7 +311,7 @@ export class InvestigationController {
     try {
       await this.investigationRepository.update(id, { name: body.name });
     } catch (err) {
-      this.rethrowPayloadTooLarge(err);
+      this.rethrowRepositoryError(err);
     }
     return { success: true };
   }
@@ -365,7 +372,7 @@ export class InvestigationController {
     try {
       investigation = await this.investigationRepository.addEvidenceSeed(id, seed);
     } catch (err) {
-      this.rethrowPayloadTooLarge(err);
+      this.rethrowRepositoryError(err);
     }
     const projectDossier = await this.projectDossierRepository.findByInvestigationId(id);
     return {
@@ -410,7 +417,7 @@ export class InvestigationController {
           linkedProjectDossierId: projectDossierId,
         } as Partial<Investigation>);
       } catch (err) {
-        this.rethrowPayloadTooLarge(err);
+        this.rethrowRepositoryError(err);
       }
     }
 
@@ -532,9 +539,15 @@ export class InvestigationController {
     return snapshot;
   }
 
-  private rethrowPayloadTooLarge(error: unknown): never {
+  private rethrowRepositoryError(error: unknown): never {
     if (error instanceof InvestigationPayloadTooLargeError) {
       throw new PayloadTooLargeException(error.message);
+    }
+    if (error instanceof InvestigationConcurrentModificationError) {
+      throw new ConflictException(error.message);
+    }
+    if (error instanceof InvestigationNotFoundError) {
+      throw new NotFoundException(error.message);
     }
     throw error;
   }

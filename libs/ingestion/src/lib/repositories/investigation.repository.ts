@@ -58,6 +58,24 @@ export class InvestigationPayloadTooLargeError extends Error {
   }
 }
 
+export class InvestigationConcurrentModificationError extends Error {
+  readonly isRetryableConflict = true;
+
+  constructor(readonly investigationId: string, action = 'updating') {
+    super(
+      `Concurrent modification conflict ${action} investigation ${investigationId}; retry required`,
+    );
+    this.name = 'InvestigationConcurrentModificationError';
+  }
+}
+
+export class InvestigationNotFoundError extends Error {
+  constructor(readonly investigationId: string) {
+    super(`Investigation not found: ${investigationId}`);
+    this.name = 'InvestigationNotFoundError';
+  }
+}
+
 export function toPlainInvestigationDoc(doc: unknown): Record<string, unknown> | null {
   if (!doc || typeof doc !== 'object') return null;
   try {
@@ -371,9 +389,7 @@ export class InvestigationRepository implements OnModuleInit {
       }
       return this.investigationRepo.updateById(id, cleanPatch);
     }
-    throw new Error(
-      `Concurrent modification conflict updating investigation ${id}; retry required`,
-    );
+    throw new InvestigationConcurrentModificationError(id, 'updating');
   }
 
   /**
@@ -393,7 +409,7 @@ export class InvestigationRepository implements OnModuleInit {
         { allowSmallMetadataOverSoftCap: options?.maxPersistedBsonBytes === undefined },
       );
       if (!updated) {
-        throw new Error(`Investigation not found: ${id}`);
+        throw new InvestigationNotFoundError(id);
       }
       this.logger.debug(`Updated investigation: ${id}`);
       return updated;
@@ -414,18 +430,19 @@ export class InvestigationRepository implements OnModuleInit {
   ): Promise<void> {
     this.ensureInitialized();
     try {
-      await this.updateVersionedChecked(
+      const updated = await this.updateVersionedChecked(
         id,
         { sessionState } as Partial<Investigation>,
         options?.maxPersistedBsonBytes ?? DEFAULT_MAX_PERSISTED_INVESTIGATION_BYTES,
         { allowSmallMetadataOverSoftCap: options?.maxPersistedBsonBytes === undefined },
       );
-    } catch (error: unknown) {
-      if (error instanceof InvestigationPayloadTooLargeError) {
-        throw error;
+      if (!updated) {
+        throw new InvestigationNotFoundError(id);
       }
+    } catch (error: unknown) {
       const err = error as Error;
       this.logger.error(`Error saving session state: ${err.message}`);
+      throw error;
     }
   }
 
@@ -577,9 +594,7 @@ export class InvestigationRepository implements OnModuleInit {
       return this.update(id, { evidenceSeeds: nextSeeds } as Partial<Investigation>);
     }
 
-    throw new Error(
-      `Concurrent modification conflict appending evidence seed to investigation ${id}; retry required`,
-    );
+    throw new InvestigationConcurrentModificationError(id, 'appending evidence seed to');
   }
 
   /**

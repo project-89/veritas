@@ -1,7 +1,7 @@
 import { act, render, waitFor } from '@testing-library/react';
 import * as api from '../lib/api';
 import type { GlobalEvent } from '../lib/global-event.types';
-import { recordKnownEventRevisions, useEventStream } from '../lib/use-event-stream';
+import { mergeEvents, recordKnownEventRevisions, useEventStream } from '../lib/use-event-stream';
 
 class MockEventSource {
   static CLOSED = 2;
@@ -834,5 +834,54 @@ describe('useEventStream reconnect & missed-closure reconciliation', () => {
     expect(afterExtraClosed.has('closed-real')).toBe(true);
     expect(afterExtraClosed.has('closed-extra')).toBe(true);
     expect(afterExtraClosed.has('active-real')).toBe(true);
+  });
+
+  it('enforces same-ID revision order before cross-ID signature deduplication in mergeEvents', () => {
+    const baseMs = Date.parse('2026-12-28T12:00:00.000Z');
+    const mkEnv = (id: string, source: string, rev: number, ingestedOffsetMs: number) => ({
+      id,
+      source,
+      category: 'conflict' as const,
+      severity: 'high' as const,
+      magnitude: 0.8,
+      title: 'Shared border incident',
+      description: 'Regional report',
+      timestamp: new Date(baseMs).toISOString(),
+      expiresAt: new Date(baseMs + 7 * 24 * 60 * 60 * 1000).toISOString(),
+      location: { lat: 35.68, lng: 139.69, label: 'Tokyo', countryCode: 'JP', region: 'ap' },
+      revisionSeq: rev,
+      metadata: {},
+      provenance: {
+        sourceTier: 'tier-1' as const,
+        observationType: 'sensor' as const,
+        observedAt: new Date(baseMs).toISOString(),
+        ingestedAt: new Date(baseMs + ingestedOffsetMs).toISOString(),
+        degradedMode: false,
+      },
+    });
+
+    // Case 1: Holding A rev3 (distinct title) and B (same source, different signature than A rev3).
+    // Late A rev2 arrives matching B's signature and preferred over B; it must NOT overwrite A rev3 or drop B.
+    const aRev3 = {
+      ...mkEnv('a-evt', 'ACLED', 3, 30_000),
+      title: 'Distinct updated headline',
+    };
+    const bLowerQuality = mkEnv('b-evt', 'ACLED', 1, 10_000);
+    const staleARev2 = mkEnv('a-evt', 'ACLED', 2, 20_000);
+    const mergedNoOverwrite = mergeEvents([aRev3, bLowerQuality], [staleARev2]);
+    expect(mergedNoOverwrite.find((e) => e.id === 'a-evt')?.revisionSeq).toBe(3);
+    expect(mergedNoOverwrite.find((e) => e.id === 'a-evt')?.title).toBe('Distinct updated headline');
+    expect(mergedNoOverwrite.some((e) => e.id === 'b-evt')).toBe(true);
+
+    // Case 2: Holding A rev1 (distinct title) and B (same source, preferred over A rev2 on signature collision).
+    // Newer A rev2 arrives matching B's signature and loses to B; stale A rev1 must be dropped so only B stays.
+    const aRev1 = {
+      ...mkEnv('a-low', 'ACLED', 1, 10_000),
+      title: 'Initial distinct headline',
+    };
+    const bHigherQuality = mkEnv('b-new', 'ACLED', 1, 35_000);
+    const newerARev2 = mkEnv('a-low', 'ACLED', 2, 25_000);
+    const mergedDroppedStale = mergeEvents([aRev1, bHigherQuality], [newerARev2]);
+    expect(mergedDroppedStale.map((e) => e.id)).toEqual(['b-new']);
   });
 });

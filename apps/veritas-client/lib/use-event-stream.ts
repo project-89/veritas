@@ -315,6 +315,16 @@ export function mergeEvents(
   const byId = new Map<string, GlobalEvent>();
   const signatureToId = new Map<string, string>();
 
+  const deleteById = (id: string) => {
+    const prev = byId.get(id);
+    if (!prev) return;
+    const prevSig = eventSignature(prev);
+    if (signatureToId.get(prevSig) === id) {
+      signatureToId.delete(prevSig);
+    }
+    byId.delete(id);
+  };
+
   const setWithSignature = (event: GlobalEvent, previous?: GlobalEvent) => {
     if (previous) {
       const prevSig = eventSignature(previous);
@@ -329,33 +339,31 @@ export function mergeEvents(
 
   for (const rawEvent of [...existing, ...incoming]) {
     const event = reconcileWithLedger(rawEvent);
+    const existingById = byId.get(event.id);
+    if (existingById && !shouldAcceptEventRevision(existingById, event, true)) {
+      continue;
+    }
+
     const signature = eventSignature(event);
     const existingBySignatureId = signatureToId.get(signature);
 
     if (existingBySignatureId && existingBySignatureId !== event.id) {
       const current = byId.get(existingBySignatureId);
       if (!current) {
-        setWithSignature(event);
+        setWithSignature(event, existingById);
         continue;
       }
 
       if (shouldPreferCrossIdDuplicateEvent(current, event)) {
-        byId.delete(existingBySignatureId);
-        signatureToId.delete(signature);
-        setWithSignature(event, byId.get(event.id));
+        deleteById(existingBySignatureId);
+        setWithSignature(event, existingById);
+      } else if (existingById) {
+        deleteById(event.id);
       }
       continue;
     }
 
-    const existingById = byId.get(event.id);
-    if (!existingById) {
-      setWithSignature(event);
-      continue;
-    }
-
-    if (shouldAcceptEventRevision(existingById, event, true)) {
-      setWithSignature(event, existingById);
-    }
+    setWithSignature(event, existingById);
   }
 
   const exactDeduped = Array.from(byId.values());

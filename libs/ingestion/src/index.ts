@@ -62,6 +62,8 @@ export {
 export { IdentityRecordRepository } from './lib/repositories/identity-record.repository';
 export {
   DEFAULT_MAX_PERSISTED_INVESTIGATION_BYTES,
+  InvestigationConcurrentModificationError,
+  InvestigationNotFoundError,
   InvestigationPayloadTooLargeError,
   InvestigationRepository,
   measurePersistedBsonBytes,
