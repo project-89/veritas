@@ -157,6 +157,10 @@ export class GlobalEventClosureSchema {
   @Prop({ type: Number, default: 0 })
   foldPublishedSeq?: number;
 
+  /** Highest revisionSeq abandoned without publishing to the Fold journal. */
+  @Prop({ type: Number, default: 0 })
+  lastAbandonedSeq?: number;
+
   /** Highest revisionSeq durably committed to the live `globalevents` collection. */
   @Prop({ type: Number, default: 0 })
   liveCommittedSeq?: number;
@@ -208,6 +212,7 @@ export interface GlobalEventClosureDoc {
   closedAt?: Date | null;
   revisionSeq?: number;
   foldPublishedSeq?: number;
+  lastAbandonedSeq?: number;
   liveCommittedSeq?: number;
   hasPendingFoldSnapshots?: boolean;
   outboxCompactedThroughSeq?: number;

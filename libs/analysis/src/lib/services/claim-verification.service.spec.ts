@@ -10894,5 +10894,92 @@ describe('ClaimVerificationService', () => {
         expect({ snip, ex, status: res.status }).toEqual({ snip, ex, status: 'verified' });
       }
     });
+
+    it('Case 72 (R59): preserves JSON structure/types/case, atomic SemVer build metadata, C++/C# identifiers, label/bracket SI units, space/times unit products, clock AM/PM exemption, attached SI units, and micro sign normalization', async () => {
+      const fetchSpy = jest.spyOn(globalThis, 'fetch');
+      mockEvidenceFetch(fetchSpy, [], []);
+
+      const makeSingleAdapter = (source: string, excerpt: string): EvidenceAdapter => ({
+        name: source,
+        sourceType: 'network',
+        claimDomains: ['network'],
+        canVerify: () => true,
+        fetchEvidence: async () => [
+          {
+            source,
+            sourceType: 'network',
+            excerpt,
+            stance: 'neutral',
+            credibilityScore: 0.9,
+            relevance: 0.9,
+            freshness: 1,
+            retrievedAt: '2026-01-01T00:00:00.000Z',
+            data: {},
+          },
+        ],
+      });
+
+      let pairIdx = 0;
+      const runGroundingPair = async (snippet: string, excerpt: string) => {
+        const svc = new ClaimVerificationService(makeConfigService('test-key'), undefined, undefined, [
+          makeSingleAdapter('Observer', snippet),
+        ]);
+        installMockLlm(svc, {
+          status: 'verified',
+          confidence: 0.9,
+          supporting: [{ source: 'Observer', excerpt, credibility: 'high' }],
+          contradicting: [],
+          reasoning: `Case 72 check ${pairIdx}`,
+          caveats: [],
+        });
+        return svc.verifySingleClaim(makeClaim({ claim: `Case 72 check ${++pairIdx}` }));
+      };
+
+      const rejectPairs: ReadonlyArray<[string, string]> = [
+        ['{"rpki_valid":"false"}', '{"rpki_valid":false}'],
+        ['{"rpki_valid":false}', '{"rpki valid":false}'],
+        ['{"bgp":{"active":false}}', '{"bgp active":false}'],
+        ['{"id":"Foo"}', '{"id":"foo"}'],
+        ['{"rpki_valid":"false", "asn": 13335}', '"rpki_valid":false'],
+        ['The service ran v1.2.3+build.14', 'The service ran v1.2.3'],
+        ['The service ran v1.2.3-rc.4+build.14', 'The service ran v1.2.3-rc.4'],
+        ['The service ran 1.2.3+build.14', 'The service ran 1.2.3'],
+        ['Compiled using a C++ compiler', 'Compiled using a C compiler'],
+        ['Built with C#', 'Built with C'],
+        ['Written in F#', 'Written in F'],
+        ['Load (MW): 25', 'Load (mW): 25'],
+        ['Pressure [MPa]: 10', 'Pressure [mPa]: 10'],
+        ['5 kW h', '5 kW'],
+        ['5 N m', '5 N'],
+        ['5 N\u00d7m', '5 N'],
+        ['500 pm', '500 PM'],
+        ['50MPa', '50'],
+      ];
+      for (const [snip, ex] of rejectPairs) {
+        const res = await runGroundingPair(snip, ex);
+        expect({ snip, ex, status: res.status }).toEqual({ snip, ex, status: 'unverified' });
+      }
+
+      const acceptPairs: ReadonlyArray<[string, string]> = [
+        ['{"rpki_valid": false}', '{"rpki_valid":false}'],
+        ['{"id":"Foo"}', '{"id": "Foo"}'],
+        ['The service ran v1.2.3+build.14', 'The service ran v1.2.3+build.14'],
+        ['Compiled using a C++ compiler', 'Compiled using a C++ compiler'],
+        ['Built with C#', 'Built with C#'],
+        ['Load (MW): 25', 'Load (MW): 25'],
+        ['Meeting at 5 PM', 'Meeting at 5 pm'],
+        ['Meeting at 5:30 PM', 'Meeting at 5:30 pm'],
+        ['Alarm at 5 AM', 'Alarm at 5 am'],
+        ['Output was 10 MW', 'Output was 10MW'],
+        ['Output was 10MW', 'Output was 10 MW'],
+        ['Wavelength 50 \u00b5m', 'Wavelength 50 \u03bcm'],
+        ['Latency 5 ms in the logs', 'Latency 5 ms'],
+        ['It drew 5 kW a day', 'It drew 5 kW'],
+      ];
+      for (const [snip, ex] of acceptPairs) {
+        const res = await runGroundingPair(snip, ex);
+        expect({ snip, ex, status: res.status }).toEqual({ snip, ex, status: 'verified' });
+      }
+    });
   });
 });

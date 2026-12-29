@@ -259,23 +259,23 @@ export function resolveOngoingEventUntilMs(event: {
     return Number.NaN;
   };
   const explicitUntilMs = parseMs(meta['ongoingUntil']);
-  if (Number.isFinite(explicitUntilMs)) {
-    return explicitUntilMs;
-  }
   const expiresMs = parseMs(event.expiresAt);
   const metaProv =
     meta['provenance'] && typeof meta['provenance'] === 'object' && !Array.isArray(meta['provenance'])
       ? (meta['provenance'] as Record<string, unknown>)
       : undefined;
   const ingestedMs = parseMs(event.provenance?.ingestedAt ?? metaProv?.['ingestedAt']);
+  let trustedCapMs: number | null = null;
   if (Number.isFinite(ingestedMs)) {
-    const capMs = ingestedMs + ONGOING_EVENT_STALE_WINDOW_MS;
-    return Number.isFinite(expiresMs) ? Math.min(expiresMs, capMs) : capMs;
+    const staleCapMs = ingestedMs + ONGOING_EVENT_STALE_WINDOW_MS;
+    trustedCapMs = Number.isFinite(expiresMs) ? Math.min(expiresMs, staleCapMs) : staleCapMs;
+  } else if (Number.isFinite(expiresMs)) {
+    trustedCapMs = expiresMs;
   }
-  if (Number.isFinite(expiresMs)) {
-    return expiresMs;
+  if (Number.isFinite(explicitUntilMs)) {
+    return trustedCapMs !== null ? Math.min(explicitUntilMs, trustedCapMs) : explicitUntilMs;
   }
-  return null;
+  return trustedCapMs;
 }
 
 export function isOngoingEventActive(
@@ -298,6 +298,8 @@ export function isOngoingEventActive(
 }
 
 export interface EventRevisionLike {
+  id?: unknown;
+  eventId?: unknown;
   timestamp?: unknown;
   ongoing?: unknown;
   endTimestamp?: unknown;
@@ -335,7 +337,7 @@ export function readEventLifecycleState(event: EventRevisionLike): { isClosed: b
   const startMs = parseRevisionMs(event.timestamp);
   const hasValidEnd = Number.isFinite(endMs) && (!Number.isFinite(startMs) || endMs >= startMs);
   return {
-    isClosed: !isStaleProjection && hasValidEnd,
+    isClosed: hasValidEnd,
     isOngoing: (ongoingFlag || isStaleProjection) && !hasValidEnd,
   };
 }
@@ -347,14 +349,21 @@ export function normalizeEventLifecycleMetadata(
   if (!metadata || typeof metadata !== 'object' || Array.isArray(metadata)) {
     return {};
   }
-  if (metadata['ongoing'] === true && typeof metadata['endDate'] === 'string') {
+  let base: Record<string, unknown> = metadata;
+  if ('ongoingStale' in metadata || 'ongoingUntil' in metadata) {
+    const rest = { ...metadata };
+    delete rest['ongoingStale'];
+    delete rest['ongoingUntil'];
+    base = rest;
+  }
+  if (base['ongoing'] === true && typeof base['endDate'] === 'string') {
     const startMs = parseRevisionMs(timestamp);
-    const endMs = Date.parse(metadata['endDate']);
+    const endMs = Date.parse(base['endDate']);
     if (Number.isFinite(endMs) && Number.isFinite(startMs) && endMs >= startMs) {
-      return { ...metadata, ongoing: false };
+      return { ...base, ongoing: false };
     }
   }
-  return metadata;
+  return base;
 }
 
 export function isRevisionAwareEvent(event: {
@@ -383,13 +392,54 @@ function readRevisionSeq(event: EventRevisionLike): number | null {
   return typeof raw === 'number' && Number.isInteger(raw) && raw >= 1 ? raw : null;
 }
 
+function readRevisionEntityId(event: EventRevisionLike): string | null {
+  const raw = event.id ?? event.eventId;
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  return trimmed.length > 0 ? trimmed : null;
+}
+
+/**
+ * Shared cross-ID duplicate comparator used identically by backend repository
+ * dedup and client stream merge. Never compares `revisionSeq` across distinct
+ * durable event IDs.
+ */
+export function shouldPreferCrossIdDuplicateEvent(
+  current: EventRevisionLike,
+  candidate: EventRevisionLike,
+): boolean {
+  const currState = readEventLifecycleState(current);
+  const candState = readEventLifecycleState(candidate);
+  if (currState.isClosed && !candState.isClosed) {
+    return false;
+  }
+  if (currState.isOngoing && candState.isClosed) {
+    return true;
+  }
+  const currIngestedMs = readRevisionIngestedAtMs(current);
+  const candIngestedMs = readRevisionIngestedAtMs(candidate);
+  if (
+    Number.isFinite(currIngestedMs) &&
+    Number.isFinite(candIngestedMs) &&
+    candIngestedMs !== currIngestedMs
+  ) {
+    return candIngestedMs > currIngestedMs;
+  }
+  const currTs = parseRevisionMs(current.timestamp);
+  const candTs = parseRevisionMs(candidate.timestamp);
+  if (Number.isFinite(currTs) && Number.isFinite(candTs)) {
+    return candTs >= currTs;
+  }
+  return true;
+}
+
 /**
  * Shared revision comparator used identically across DB upsert, aggregator,
  * SSE stream merge, and worldmap overlay reconciliation.
  *
  * Rules:
  * 1. Closed is terminal vs any non-closed revision (ongoing or unknown) for the same event ID.
- * 2. When both sides carry positive integer `revisionSeq`, compare sequence numbers.
+ * 2. When both sides refer to the same event ID (or lack IDs) and carry positive integer `revisionSeq`, compare sequence numbers.
  * 3. Never reject solely on `timestamp` (allows backward origin/start corrections).
  * 4. Compare `provenance.ingestedAt` when both sides carry finite timestamps.
  * 5. On tie or missing `ingestedAt`, return `preferCandidateOnTie`.
@@ -408,11 +458,15 @@ export function shouldAcceptEventRevision(
     return true;
   }
 
-  const currSeq = readRevisionSeq(current);
-  const candSeq = readRevisionSeq(candidate);
-  if (currSeq !== null && candSeq !== null) {
-    if (candSeq < currSeq) return false;
-    if (candSeq > currSeq) return true;
+  const currId = readRevisionEntityId(current);
+  const candId = readRevisionEntityId(candidate);
+  if (currId === null || candId === null || currId === candId) {
+    const currSeq = readRevisionSeq(current);
+    const candSeq = readRevisionSeq(candidate);
+    if (currSeq !== null && candSeq !== null) {
+      if (candSeq < currSeq) return false;
+      if (candSeq > currSeq) return true;
+    }
   }
 
   const currIngestedMs = readRevisionIngestedAtMs(current);

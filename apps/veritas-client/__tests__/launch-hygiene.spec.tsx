@@ -1799,4 +1799,41 @@ describe('VF-01 launch hygiene', () => {
     expect(filteredMixed.points).toHaveLength(0);
     expect(filteredMixed.itemCount).toBe(0);
   });
+
+  it('never compares revisionSeq across distinct sidecar event IDs during mergeEvents', () => {
+    const baseMs = Date.UTC(2026, 5, 1, 12, 0, 0);
+    const olderHighSeq: GlobalEvent = {
+      id: 'sidecar:node-a:ev1',
+      source: 'Cloudflare Radar',
+      category: 'network',
+      severity: 'high',
+      title: 'Outage IR',
+      description: 'Older collector report',
+      timestamp: new Date(baseMs).toISOString(),
+      location: { lat: 32, lng: 53, label: 'Iran', countryCode: 'IR' },
+      magnitude: 0.8,
+      metadata: { ongoing: true, sourceEventId: 'ev1' },
+      expiresAt: new Date(baseMs + 86_400_000).toISOString(),
+      revisionSeq: 5,
+      provenance: {
+        sourceTier: 'tier-1',
+        observationType: 'sensor',
+        observedAt: new Date(baseMs).toISOString(),
+        ingestedAt: new Date(baseMs).toISOString(),
+        degradedMode: false,
+      },
+    };
+    const newerLowSeq: GlobalEvent = {
+      ...olderHighSeq,
+      id: 'sidecar:node-b:ev1',
+      description: 'Newer collector report',
+      revisionSeq: 1,
+      provenance: {
+        ...olderHighSeq.provenance!,
+        ingestedAt: new Date(baseMs + 60_000).toISOString(),
+      },
+    };
+    const merged = mergeEvents([olderHighSeq], [newerLowSeq]);
+    expect(merged.map((e) => e.id)).toEqual(['sidecar:node-b:ev1']);
+  });
 });

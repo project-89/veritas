@@ -3,6 +3,7 @@ import {
   isOngoingEventActive,
   selectBoundedEventsWithOngoingReserve,
   shouldAcceptEventRevision,
+  shouldPreferCrossIdDuplicateEvent,
   validateTelemetryProvenance,
 } from '@veritas/shared/types';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
@@ -309,13 +310,7 @@ export function mergeEvents(
         continue;
       }
 
-      if (
-        shouldAcceptEventRevision(
-          current,
-          event,
-          new Date(event.timestamp).getTime() >= new Date(current.timestamp).getTime(),
-        )
-      ) {
+      if (shouldPreferCrossIdDuplicateEvent(current, event)) {
         byId.delete(existingBySignatureId);
         signatureToId.delete(signature);
         setWithSignature(event, byId.get(event.id));

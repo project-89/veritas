@@ -126,7 +126,10 @@ interface PolledFeedItem {
 interface EventRepository {
   upsertEvent(event: GlobalEvent): Promise<unknown>;
   getEventById?(eventId: string, options?: { rawLifecycle?: boolean }): Promise<GlobalEvent | null>;
-  getLifecycleState?(eventId: string): Promise<{
+  getLifecycleState?(
+    eventId: string,
+    options?: { includeSnapshots?: boolean },
+  ): Promise<{
     revisionSeq: number;
     foldPublishedSeq: number;
     liveCommittedSeq?: number;
@@ -144,7 +147,11 @@ interface EventRepository {
       event: Record<string, unknown>;
     }>;
   } | null>;
-  markFoldPublished?(eventId: string, revisionSeq: number): Promise<void>;
+  markFoldPublished?(
+    eventId: string,
+    revisionSeq: number,
+    options?: { abandoned?: boolean },
+  ): Promise<void>;
   listPendingFoldOutboxEventIds?(limit?: number, nowMs?: number): Promise<string[]>;
   acquireFoldDrainLease?(
     eventId: string,
@@ -163,6 +170,7 @@ interface EventRepository {
   getPendingFoldOutboxRows?(
     eventId: string,
     afterSeq: number,
+    options?: { upToSeq?: number; limit?: number },
   ): Promise<
     Array<{
       outboxKey: string;
@@ -177,6 +185,13 @@ interface EventRepository {
       createdAt?: Date;
     }>
   >;
+  reconcileOutboxGap?(
+    eventId: string,
+    missingSeq: number,
+    nextRowCreatedAt?: Date,
+    nowMs?: number,
+  ): Promise<'repaired_committed' | 'repaired_abandoned' | 'in_flight'>;
+  cleanupCoveredFoldOutboxRows?(eventId: string, coveredThroughSeq: number): Promise<number>;
   reconcileStagingOutboxRow?(
     eventId: string,
     row: {
@@ -198,6 +213,8 @@ interface EventRepository {
 
 const ONGOING_REFRESH_EMIT_INTERVAL_MS = 6 * 60 * 60 * 1000;
 const FOLD_OUTBOX_SWEEP_INTERVAL_MS = 30_000;
+const OUTBOX_DRAIN_PAGE_SIZE = 25;
+const OUTBOX_DRAIN_BYTE_BUDGET = 4 * 1024 * 1024;
 
 // ---------------------------------------------------------------------------
 // Constants
@@ -1827,9 +1844,13 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
     }
     try {
       if (typeof this.eventRepo?.getLifecycleState === 'function') {
+        const usePagedOutbox = typeof this.eventRepo.getPendingFoldOutboxRows === 'function';
         let lifecycle: Awaited<ReturnType<NonNullable<EventRepository['getLifecycleState']>>> = null;
         try {
-          lifecycle = await this.eventRepo.getLifecycleState(eventId);
+          lifecycle = await this.eventRepo.getLifecycleState(
+            eventId,
+            usePagedOutbox ? { includeSnapshots: false } : undefined,
+          );
         } catch (err) {
           this.logger.warn(`Failed to read lifecycle state for Fold drain (${eventId}): ${err}`);
           await this.eventRepo?.deferFoldOutboxRetry?.(eventId).catch(() => undefined);
@@ -1842,6 +1863,19 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
           let publishedSeq = lifecycle.foldPublishedSeq;
           const targetSeq = Math.min(upToSeq, lifecycle.revisionSeq);
           const compactedThrough = lifecycle.outboxCompactedThroughSeq ?? 0;
+          const coveredThrough = Math.max(publishedSeq, compactedThrough);
+          if (
+            coveredThrough > 0 &&
+            typeof this.eventRepo.cleanupCoveredFoldOutboxRows === 'function'
+          ) {
+            try {
+              await this.eventRepo.cleanupCoveredFoldOutboxRows(eventId, coveredThrough);
+            } catch (err) {
+              this.logger.warn(`Failed to clean covered Fold outbox rows for ${eventId}: ${err}`);
+              await this.eventRepo.deferFoldOutboxRetry?.(eventId).catch(() => undefined);
+              return { highestSeq: -1, publishedCount: 0 };
+            }
+          }
           const startSeq =
             compactedThrough > publishedSeq ? compactedThrough + 1 : publishedSeq + 1;
           if (targetSeq < startSeq) {
@@ -1860,83 +1894,164 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
             emitTs: number;
             event: Record<string, unknown>;
             status?: 'staging' | 'committed' | 'abandoned';
+            createdAt?: Date;
           };
-          let rows: OutboxLike[];
-          if (typeof this.eventRepo.getPendingFoldOutboxRows === 'function') {
-            rows = await this.eventRepo.getPendingFoldOutboxRows(
-              eventId,
-              Math.max(publishedSeq, compactedThrough),
-            );
-          } else {
-            rows = [...lifecycle.revisionSnapshots].sort((a, b) => a.seq - b.seq);
-          }
-          if (rows.length === 0 && fallback && fallback.seq >= startSeq && fallback.seq <= targetSeq) {
-            rows = [
-              {
-                seq: fallback.seq,
-                fingerprint: fallback.fingerprint,
-                emitTs: fallback.emitTs,
-                event: fallback.event as unknown as Record<string, unknown>,
-                status: 'committed',
-              },
-            ];
-          }
-
           let publishedCount = 0;
           let expectedNext = startSeq;
-          for (const row of rows) {
-            if (row.seq < expectedNext) continue;
-            if (row.seq > targetSeq) break;
-            if (row.seq > expectedNext) {
-              // Stop at an unexpected gap so we never advance watermark past an unpublished revision.
+          let bytesRead = 0;
+          let usedFallbackOnce = false;
+          let stopDrain = false;
+          while (!stopDrain && expectedNext <= targetSeq && bytesRead < OUTBOX_DRAIN_BYTE_BUDGET) {
+            let rows: OutboxLike[];
+            if (usePagedOutbox) {
+              rows = await this.eventRepo.getPendingFoldOutboxRows!(eventId, expectedNext - 1, {
+                upToSeq: targetSeq,
+                limit: OUTBOX_DRAIN_PAGE_SIZE,
+              });
+            } else {
+              rows = [...lifecycle.revisionSnapshots].sort((a, b) => a.seq - b.seq);
+            }
+            if (
+              rows.length === 0 &&
+              !usedFallbackOnce &&
+              fallback &&
+              fallback.seq >= expectedNext &&
+              fallback.seq <= targetSeq
+            ) {
+              usedFallbackOnce = true;
+              rows = [
+                {
+                  seq: fallback.seq,
+                  fingerprint: fallback.fingerprint,
+                  emitTs: fallback.emitTs,
+                  event: fallback.event as unknown as Record<string, unknown>,
+                  status: 'committed',
+                },
+              ];
+            }
+            if (rows.length === 0) {
+              if (usePagedOutbox && publishedCount === 0 && !usedFallbackOnce) {
+                await this.eventRepo
+                  .deferFoldOutboxRetry?.(eventId, undefined, 5_000)
+                  .catch(() => undefined);
+              }
               break;
             }
-            let effectiveStatus: 'staging' | 'committed' | 'abandoned' | 'in_flight' =
-              row.status ?? 'committed';
-            if (effectiveStatus === 'staging') {
-              if (typeof this.eventRepo.reconcileStagingOutboxRow === 'function') {
-                effectiveStatus = await this.eventRepo.reconcileStagingOutboxRow(
-                  eventId,
-                  row as Parameters<NonNullable<EventRepository['reconcileStagingOutboxRow']>>[1],
-                );
-              } else {
-                effectiveStatus = lifecycle.liveMatchesLedger ? 'committed' : 'in_flight';
+
+            let retryPage = false;
+            for (const row of rows) {
+              if (row.seq < expectedNext) continue;
+              if (row.seq > targetSeq) {
+                stopDrain = true;
+                break;
               }
-              if (effectiveStatus === 'in_flight') {
+              try {
+                bytesRead += JSON.stringify(row.event).length;
+              } catch {
+                bytesRead += 1024;
+              }
+              while (row.seq > expectedNext) {
+                if (typeof this.eventRepo.reconcileOutboxGap === 'function') {
+                  const gapRes = await this.eventRepo.reconcileOutboxGap(
+                    eventId,
+                    expectedNext,
+                    row.createdAt,
+                  );
+                  if (gapRes === 'repaired_abandoned') {
+                    const assertGapFence =
+                      lease && typeof this.eventRepo.verifyFoldDrainLease === 'function'
+                        ? () => this.eventRepo!.verifyFoldDrainLease!(eventId, lease!, expectedNext)
+                        : undefined;
+                    if (assertGapFence && !(await assertGapFence().catch(() => false))) {
+                      stopDrain = true;
+                      break;
+                    }
+                    if (typeof this.eventRepo.markFoldPublished === 'function') {
+                      await this.eventRepo.markFoldPublished(eventId, expectedNext, {
+                        abandoned: true,
+                      });
+                    }
+                    publishedSeq = expectedNext;
+                    expectedNext += 1;
+                    continue;
+                  }
+                  if (gapRes === 'repaired_committed') {
+                    retryPage = true;
+                    break;
+                  }
+                }
+                await this.eventRepo.deferFoldOutboxRetry?.(eventId, row.seq, 5_000).catch(
+                  () => undefined,
+                );
+                stopDrain = true;
+                break;
+              }
+              if (stopDrain || retryPage) break;
+
+              let effectiveStatus: 'staging' | 'committed' | 'abandoned' | 'in_flight' =
+                row.status ?? 'committed';
+              if (effectiveStatus === 'staging') {
+                if (typeof this.eventRepo.reconcileStagingOutboxRow === 'function') {
+                  effectiveStatus = await this.eventRepo.reconcileStagingOutboxRow(
+                    eventId,
+                    row as Parameters<NonNullable<EventRepository['reconcileStagingOutboxRow']>>[1],
+                  );
+                } else {
+                  effectiveStatus = lifecycle.liveMatchesLedger ? 'committed' : 'in_flight';
+                }
+                if (effectiveStatus === 'in_flight') {
+                  await this.eventRepo.deferFoldOutboxRetry?.(eventId, row.seq, 5_000).catch(
+                    () => undefined,
+                  );
+                  stopDrain = true;
+                  break;
+                }
+              }
+              const assertFence =
+                lease && typeof this.eventRepo.verifyFoldDrainLease === 'function'
+                  ? () => this.eventRepo!.verifyFoldDrainLease!(eventId, lease!, row.seq)
+                  : undefined;
+              if (effectiveStatus === 'abandoned') {
+                if (assertFence && !(await assertFence().catch(() => false))) {
+                  stopDrain = true;
+                  break;
+                }
+                if (typeof this.eventRepo.markFoldPublished === 'function') {
+                  await this.eventRepo.markFoldPublished(eventId, row.seq, { abandoned: true });
+                }
+                publishedSeq = row.seq;
+                expectedNext = row.seq + 1;
+                continue;
+              }
+              const snapEvent = row.event as unknown as GlobalEvent;
+              const ok = await this.emitToFoldAndMark(
+                snapEvent,
+                row.seq,
+                this.eventUpdateFingerprint(snapEvent),
+                row.emitTs,
+                row.seq > 1,
+                assertFence,
+              );
+              if (!ok) {
+                const stillFenced = assertFence ? await assertFence().catch(() => false) : true;
+                if (stillFenced) {
+                  await this.eventRepo.deferFoldOutboxRetry?.(eventId, row.seq).catch(
+                    () => undefined,
+                  );
+                }
+                stopDrain = true;
+                break;
+              }
+              publishedSeq = row.seq;
+              publishedCount += 1;
+              expectedNext = row.seq + 1;
+              if (bytesRead >= OUTBOX_DRAIN_BYTE_BUDGET) {
+                stopDrain = true;
                 break;
               }
             }
-            if (effectiveStatus === 'abandoned') {
-              if (typeof this.eventRepo.markFoldPublished === 'function') {
-                await this.eventRepo.markFoldPublished(eventId, row.seq);
-              }
-              publishedSeq = row.seq;
-              expectedNext = row.seq + 1;
-              continue;
-            }
-            const snapEvent = row.event as unknown as GlobalEvent;
-            const assertFence =
-              lease && typeof this.eventRepo.verifyFoldDrainLease === 'function'
-                ? () => this.eventRepo!.verifyFoldDrainLease!(eventId, lease!, row.seq)
-                : undefined;
-            const ok = await this.emitToFoldAndMark(
-              snapEvent,
-              row.seq,
-              this.eventUpdateFingerprint(snapEvent),
-              row.emitTs,
-              row.seq > 1,
-              assertFence,
-            );
-            if (!ok) {
-              const stillFenced = assertFence ? await assertFence().catch(() => false) : true;
-              if (stillFenced) {
-                await this.eventRepo.deferFoldOutboxRetry?.(eventId, row.seq).catch(() => undefined);
-              }
-              break;
-            }
-            publishedSeq = row.seq;
-            publishedCount += 1;
-            expectedNext = row.seq + 1;
+            if (!usePagedOutbox && !retryPage) break;
+            if (!retryPage && rows.length < OUTBOX_DRAIN_PAGE_SIZE) break;
           }
           return { highestSeq: publishedSeq, publishedCount };
         }
@@ -1968,7 +2083,9 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
     let rejLookupFailed = false;
     if (typeof this.eventRepo?.getLifecycleState === 'function') {
       try {
-        rejLifecycle = await this.eventRepo.getLifecycleState(eventId);
+        rejLifecycle = await this.eventRepo.getLifecycleState(eventId, {
+          includeSnapshots: false,
+        });
       } catch (err) {
         rejLookupFailed = true;
         this.logger.warn(`Failed to read lifecycle state on rejected write (${eventId}): ${err}`);
@@ -2429,7 +2546,9 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
             let lifecycleLookupFailed = false;
             if (typeof this.eventRepo?.getLifecycleState === 'function') {
               try {
-                lifecycle = await this.eventRepo.getLifecycleState(normalizedEvent.id);
+                lifecycle = await this.eventRepo.getLifecycleState(normalizedEvent.id, {
+                  includeSnapshots: false,
+                });
               } catch (err) {
                 lifecycleLookupFailed = true;
                 this.logger.warn(`getLifecycleState failed for ${normalizedEvent.id}: ${err}`);
@@ -2608,7 +2727,9 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
             // Live doc may have expired via TTL while the no-TTL ledger persists; never drop a
             // post-TTL closure or revision as a cross-source content duplicate.
             try {
-              const postTtlLifecycle = await this.eventRepo.getLifecycleState(normalizedEvent.id);
+              const postTtlLifecycle = await this.eventRepo.getLifecycleState(normalizedEvent.id, {
+                includeSnapshots: false,
+              });
               if (postTtlLifecycle) {
                 isRevisionOfExisting = true;
                 branchBRevisionSeq = postTtlLifecycle.revisionSeq + 1;
@@ -2761,9 +2882,11 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
 
   private eventUpdateFingerprint(event: GlobalEvent): string {
     const loc = event.location;
-    const lat = Number.isFinite(loc?.lat) ? loc.lat.toFixed(4) : '0';
-    const lng = Number.isFinite(loc?.lng) ? loc.lng.toFixed(4) : '0';
-    const mag = Number.isFinite(event.magnitude) ? event.magnitude.toFixed(4) : '0';
+    const canonNum = (v: unknown): number =>
+      typeof v === 'number' && Number.isFinite(v) ? (Object.is(v, -0) ? 0 : v) : 0;
+    const lat = canonNum(loc?.lat);
+    const lng = canonNum(loc?.lng);
+    const mag = canonNum(event.magnitude);
     const tsMs = Date.parse(event.timestamp);
     return JSON.stringify({
       source: event.source,
