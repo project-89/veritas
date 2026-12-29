@@ -5,7 +5,7 @@ import {
   shouldAcceptEventRevision,
   validateTelemetryProvenance,
 } from '@veritas/shared/types';
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { buildEventStreamUrl, fetchRecentEventsApi } from './api';
 import type { GlobalEvent } from './global-event.types';
 
@@ -578,22 +578,27 @@ export function useEventStream(options?: { categories?: string[]; regions?: stri
     }
   }, []);
 
-  const recordOverlayRevisions = useCallback((overlayEvents: ReadonlyArray<GlobalEvent>) => {
-    if (overlayEvents.length === 0) return;
-    const next = recordKnownEventRevisions(knownRevisionsRef.current, overlayEvents);
-    if (next !== knownRevisionsRef.current) {
-      knownRevisionsRef.current = next;
-      setKnownRevisionsMap(next);
-      setEvents((prev) =>
-        prev.some((ev) => {
-          const k = next.get(ev.id);
-          return Boolean(k && k !== ev && !shouldAcceptEventRevision(k, ev, true));
-        })
-          ? mergeEvents(prev, [], next)
-          : prev,
-      );
-    }
-  }, []);
+  const recordOverlayRevisions = useCallback(
+    (overlayEvents: ReadonlyArray<GlobalEvent>) => {
+      if (overlayEvents.length === 0) return;
+      const next = recordKnownEventRevisions(knownRevisionsRef.current, overlayEvents);
+      if (next !== knownRevisionsRef.current) {
+        knownRevisionsRef.current = next;
+        setKnownRevisionsMap(next);
+        const supersedesAny = (list: ReadonlyArray<GlobalEvent>) =>
+          list.some((ev) => {
+            const k = next.get(ev.id);
+            return Boolean(k && k !== ev && !shouldAcceptEventRevision(k, ev, true));
+          });
+        setEvents((prev) => (supersedesAny(prev) ? mergeEvents(prev, [], next) : prev));
+        const cached = readRecentEventsCache(scopeKey);
+        if (cached && supersedesAny(cached.events)) {
+          writeRecentEventsCache(scopeKey, mergeEvents(cached.events, [], next), cached.fetchedAt);
+        }
+      }
+    },
+    [scopeKey],
+  );
 
   useEffect(() => {
     let cancelled = false;
@@ -612,7 +617,17 @@ export function useEventStream(options?: { categories?: string[]; regions?: stri
         if (cancelled) return;
         setRecentError(null);
         recordRevisions(freshEvents);
-        setEvents((prev) => mergeEvents(prev, freshEvents, knownRevisionsRef.current));
+        const ledger = knownRevisionsRef.current;
+        const superseded = freshEvents.some((ev) => {
+          const k = ledger.get(ev.id);
+          return Boolean(k && k !== ev && !shouldAcceptEventRevision(k, ev, true));
+        });
+        if (superseded) {
+          const reconciled = mergeEvents(freshEvents, [], ledger);
+          const existingFetchedAt = readRecentEventsCache(scopeKey)?.fetchedAt ?? 0;
+          writeRecentEventsCache(scopeKey, reconciled, existingFetchedAt);
+        }
+        setEvents((prev) => mergeEvents(prev, freshEvents, ledger));
       })
       .catch((err) => {
         if (cancelled) return;
@@ -670,7 +685,17 @@ export function useEventStream(options?: { categories?: string[]; regions?: stri
           if (cancelled) return;
           setRecentError(null);
           recordRevisions(freshEvents);
-          setEvents((prev) => mergeEvents(prev, freshEvents, knownRevisionsRef.current));
+          const ledger = knownRevisionsRef.current;
+          const superseded = freshEvents.some((ev) => {
+            const k = ledger.get(ev.id);
+            return Boolean(k && k !== ev && !shouldAcceptEventRevision(k, ev, true));
+          });
+          if (superseded) {
+            const reconciled = mergeEvents(freshEvents, [], ledger);
+            const existingFetchedAt = readRecentEventsCache(scopeKey)?.fetchedAt ?? 0;
+            writeRecentEventsCache(scopeKey, reconciled, existingFetchedAt);
+          }
+          setEvents((prev) => mergeEvents(prev, freshEvents, ledger));
         })
         .catch(() => {
           // Keep existing state during transient background refresh errors.
@@ -684,7 +709,7 @@ export function useEventStream(options?: { categories?: string[]; regions?: stri
     };
   }, [scopeKey, categoriesKey, regionsKey, recordRevisions]);
 
-  const knownRevisions = Array.from(knownRevisionsMap.values());
+  const knownRevisions = useMemo(() => Array.from(knownRevisionsMap.values()), [knownRevisionsMap]);
   return {
     events,
     knownRevisions,

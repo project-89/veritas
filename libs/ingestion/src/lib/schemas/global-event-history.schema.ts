@@ -136,11 +136,23 @@ export class GlobalEventClosureSchema {
   @Prop({ type: Date, default: null })
   ingestedAt?: Date | null;
 
+  /** Ingestion watermark of the latest accepted closed observation (separate from open refreshes). */
+  @Prop({ type: Date, default: null })
+  closedIngestedAt?: Date | null;
+
   @Prop({ type: Date, default: null })
   closedAt?: Date | null;
 
   @Prop({ type: Number, default: 1 })
   revisionSeq!: number;
+
+  /** Highest revisionSeq durably published to the Fold journal for this event. */
+  @Prop({ type: Number, default: 0 })
+  foldPublishedSeq?: number;
+
+  /** Wall-clock timestamp when substantive content was created or changed (not bumped on watermark-only refresh). */
+  @Prop({ type: Date, default: null })
+  contentPersistedAt?: Date | null;
 
   @Prop({ type: String, default: null })
   contentFingerprint?: string | null;
@@ -157,8 +169,11 @@ export interface GlobalEventClosureDoc {
   closed?: boolean;
   endTimestamp?: Date | null;
   ingestedAt?: Date | null;
+  closedIngestedAt?: Date | null;
   closedAt?: Date | null;
   revisionSeq?: number;
+  foldPublishedSeq?: number;
+  contentPersistedAt?: Date | null;
   contentFingerprint?: string | null;
   source: string;
   createdAt?: Date;

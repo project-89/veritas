@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { Injectable, Logger, OnModuleInit, Optional } from '@nestjs/common';
 import { DatabaseService, Repository } from '@veritas/database';
 import type { FoldEvent } from '@veritas/shared/utils';
@@ -42,6 +43,7 @@ export class FoldJournalRepository implements OnModuleInit {
   private cursorRepo?: Repository<FoldJournalCursorDoc>;
   private initialized = false;
   private appendChain: Promise<void> = Promise.resolve();
+  private readonly instanceId = randomUUID();
 
   constructor(@Optional() private readonly databaseService?: DatabaseService) {}
 
@@ -102,47 +104,161 @@ export class FoldJournalRepository implements OnModuleInit {
     return last ? last.t : null;
   }
 
-  /** Allocate a strictly monotonic publication timestamp coordinated through shared storage. */
-  private async allocateMonotonicT(requestedT: number): Promise<number> {
-    const cursorRepo = this.cursorRepo;
-    if (
-      cursorRepo &&
-      typeof cursorRepo.findOne === 'function' &&
-      typeof cursorRepo.create === 'function' &&
-      typeof cursorRepo.updateMany === 'function'
-    ) {
-      for (let attempt = 0; attempt < 16; attempt++) {
-        const cursorDoc = await cursorRepo.findOne({ key: 'tail' } as Partial<FoldJournalCursorDoc> &
-          Record<string, unknown>);
-        const observedTail = await this.readDurableTailT();
-        const baseT = cursorDoc
-          ? Math.max(cursorDoc.lastT, observedTail ?? cursorDoc.lastT)
-          : observedTail;
-        const nextT = baseT !== null && requestedT <= baseT ? baseT + 1 : requestedT;
-        if (!cursorDoc) {
-          try {
-            await cursorRepo.create({ key: 'tail', lastT: nextT });
-            return nextT;
-          } catch (err) {
-            const errCode = (err as { code?: unknown } | null)?.code;
-            const isDuplicate = errCode === 11000 || /E11000|duplicate key/i.test(String(err));
-            if (isDuplicate) continue;
-            throw err;
-          }
-        }
-        const modified = await cursorRepo.updateMany(
-          { key: 'tail', lastT: cursorDoc.lastT } as Partial<FoldJournalCursorDoc> &
-            Record<string, unknown>,
-          { lastT: nextT },
-        );
-        if (modified === 1) {
-          return nextT;
+  private isDuplicateKeyError(err: unknown): boolean {
+    const errCode = (err as { code?: unknown } | null)?.code;
+    return errCode === 11000 || /E11000|duplicate key/i.test(String(err));
+  }
+
+  private supportsCursorLease(): boolean {
+    const c = this.cursorRepo;
+    return Boolean(
+      c &&
+        typeof c.findOne === 'function' &&
+        typeof c.create === 'function' &&
+        typeof c.updateMany === 'function',
+    );
+  }
+
+  /** Acquire a distributed publication lease so cursor reservation and insert commit under mutual exclusion. */
+  private async acquirePublicationLease(
+    leaseMs = 15_000,
+    maxWaitMs = 5_000,
+  ): Promise<{ token: string; lastT: number | null; expiresAt: number }> {
+    const cursorRepo = this.cursorRepo!;
+    const deadline = Date.now() + maxWaitMs;
+    while (Date.now() < deadline) {
+      const now = Date.now();
+      const token = `${this.instanceId}:${now}:${Math.random().toString(36).slice(2, 8)}`;
+      const expiresAt = now + leaseMs;
+      const cursorDoc = await cursorRepo.findOne({ key: 'tail' } as Partial<FoldJournalCursorDoc> &
+        Record<string, unknown>);
+      if (!cursorDoc) {
+        try {
+          await cursorRepo.create({
+            key: 'tail',
+            lastT: null,
+            lockOwner: token,
+            lockExpiresAt: expiresAt,
+          });
+          return { token, lastT: null, expiresAt };
+        } catch (err) {
+          if (this.isDuplicateKeyError(err)) continue;
+          throw err;
         }
       }
-      throw new Error('Failed to allocate monotonic Fold journal cursor after retries');
+      const expired = cursorDoc.lockOwner == null || (cursorDoc.lockExpiresAt ?? 0) <= now;
+      if (expired) {
+        const condFilter: Record<string, unknown> = {
+          key: 'tail',
+          lastT: cursorDoc.lastT ?? null,
+          lockOwner: cursorDoc.lockOwner ?? null,
+          lockExpiresAt:
+            typeof cursorDoc.lockExpiresAt === 'number'
+              ? cursorDoc.lockExpiresAt
+              : { $in: [0, null] },
+        };
+        const modified = await cursorRepo.updateMany(
+          condFilter as Partial<FoldJournalCursorDoc> & Record<string, unknown>,
+          { lockOwner: token, lockExpiresAt: expiresAt },
+        );
+        if (modified === 1) {
+          return { token, lastT: cursorDoc.lastT ?? null, expiresAt };
+        }
+        continue;
+      }
+      await new Promise<void>((resolve) => setTimeout(resolve, 5));
     }
-    const observedTail = await this.readDurableTailT();
-    return observedTail !== null && requestedT <= observedTail ? observedTail + 1 : requestedT;
+    throw new Error('Timed out waiting for Fold journal publication lease');
+  }
+
+  private async releasePublicationLease(token: string, nextLastT?: number): Promise<void> {
+    if (!this.cursorRepo || typeof this.cursorRepo.updateMany !== 'function') return;
+    const update: Partial<FoldJournalCursorDoc> =
+      nextLastT !== undefined
+        ? { lastT: nextLastT, lockOwner: null, lockExpiresAt: 0 }
+        : { lockOwner: null, lockExpiresAt: 0 };
+    await this.cursorRepo.updateMany(
+      { key: 'tail', lockOwner: token } as Partial<FoldJournalCursorDoc> &
+        Record<string, unknown>,
+      update,
+    );
+  }
+
+  /**
+   * Append events and report durable outcomes so callers can distinguish
+   * idempotent duplicates from transient storage failures.
+   */
+  async appendChecked(
+    events: FoldEvent[],
+  ): Promise<{ written: number; duplicate: number; failed: number }> {
+    if (!this.initialized || events.length === 0) {
+      return { written: 0, duplicate: 0, failed: 0 };
+    }
+    return this.withAppendLock(async () => {
+      let written = 0;
+      let duplicate = 0;
+      let failed = 0;
+      const useLease = this.supportsCursorLease();
+      for (const event of events) {
+        let lease: { token: string; lastT: number | null; expiresAt: number } | null = null;
+        let committedT: number | undefined;
+        try {
+          if (useLease) {
+            lease = await this.acquirePublicationLease();
+          }
+          const existing = await this.repo.find({ eventId: event.id } as Record<string, unknown>, {
+            limit: 1,
+          });
+          if (existing.length > 0) {
+            duplicate++;
+            continue;
+          }
+
+          // Distributed publication lease keeps cursor advancement and journal insert strictly ordered
+          // across multiple writers while preserving original observation time inside `event.at`.
+          const observedTail = await this.readDurableTailT();
+          const baseT =
+            lease?.lastT != null
+              ? Math.max(lease.lastT, observedTail ?? lease.lastT)
+              : observedTail;
+          const journalT = baseT !== null && event.at.t <= baseT ? baseT + 1 : event.at.t;
+          if (lease && Date.now() >= lease.expiresAt) {
+            throw new Error('Fold journal publication lease expired before commit');
+          }
+          await this.repo.create({
+            eventId: event.id,
+            t: journalT,
+            workspace: event.capture.scope.workspace,
+            space: event.capture.scope.space ?? null,
+            kind: event.kind,
+            event: event as unknown as Record<string, unknown>,
+          });
+          committedT = journalT;
+          written++;
+        } catch (error: unknown) {
+          if (this.isDuplicateKeyError(error)) {
+            duplicate++;
+          } else {
+            const err = error as Error;
+            this.logger.warn(`Fold journal append failed for ${event.id}: ${err.message}`);
+            failed++;
+          }
+        } finally {
+          if (lease) {
+            try {
+              await this.releasePublicationLease(lease.token, committedT);
+            } catch (releaseErr: unknown) {
+              const err = releaseErr as Error;
+              this.logger.warn(
+                `Fold journal lease release failed for ${event.id}: ${err.message}`,
+              );
+            }
+          }
+        }
+      }
+      if (written > 0) this.logger.debug(`Fold journal: appended ${written} record(s)`);
+      return { written, duplicate, failed };
+    });
   }
 
   /**
@@ -152,38 +268,8 @@ export class FoldJournalRepository implements OnModuleInit {
    * fail the ingest that produced the event.
    */
   async append(events: FoldEvent[]): Promise<number> {
-    if (!this.initialized || events.length === 0) return 0;
-    return this.withAppendLock(async () => {
-      let written = 0;
-      for (const event of events) {
-        try {
-          const existing = await this.repo.find({ eventId: event.id } as Record<string, unknown>, {
-            limit: 1,
-          });
-          if (existing.length > 0) continue;
-
-          // Shared monotonic publication key: keeps delayed closures visible to forward cursors
-          // across multiple writers while preserving original observation time inside `event.at`.
-          const journalT = await this.allocateMonotonicT(event.at.t);
-          await this.repo.create({
-            eventId: event.id,
-            t: journalT,
-            workspace: event.capture.scope.workspace,
-            space: event.capture.scope.space ?? null,
-            kind: event.kind,
-            event: event as unknown as Record<string, unknown>,
-          });
-          written++;
-        } catch (error: unknown) {
-          const err = error as Error;
-          // A unique-index collision means a concurrent writer got there first,
-          // which is the idempotent outcome we wanted anyway.
-          this.logger.debug(`Fold journal append skipped for ${event.id}: ${err.message}`);
-        }
-      }
-      if (written > 0) this.logger.debug(`Fold journal: appended ${written} record(s)`);
-      return written;
-    });
+    const res = await this.appendChecked(events);
+    return res.written;
   }
 
   /**

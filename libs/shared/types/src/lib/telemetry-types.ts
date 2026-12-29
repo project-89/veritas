@@ -335,7 +335,7 @@ function readRevisionLifecycle(event: EventRevisionLike): { isClosed: boolean; i
     Number.isFinite(parseRevisionMs(meta['endDate']));
   return {
     isClosed: !ongoingFlag && !isStaleProjection && hasValidEnd,
-    isOngoing: ongoingFlag && !hasValidEnd,
+    isOngoing: (ongoingFlag || isStaleProjection) && !hasValidEnd,
   };
 }
 
@@ -375,8 +375,9 @@ export function shouldAcceptEventRevision(
 
 /**
  * Keep up to `limit` items sorted newest-first while reserving up to
- * `min(limit, reserveCap)` slots for actively ongoing items so long-running
- * outages are not evicted by bursts of newer point-in-time events.
+ * `min(reserveCap, floor(limit / 4))` slots for actively ongoing items so
+ * long-running outages are not evicted by bursts of newer point-in-time events
+ * without starving recent events at small limits.
  */
 export function selectBoundedEventsWithOngoingReserve<T>(
   items: ReadonlyArray<T>,
@@ -394,7 +395,7 @@ export function selectBoundedEventsWithOngoingReserve<T>(
   if (sorted.length <= limit) {
     return sorted;
   }
-  const ongoingReserve = Math.min(limit, reserveCap);
+  const ongoingReserve = Math.min(reserveCap, Math.floor(limit / 4));
   const reservedOngoing: T[] = [];
   const remaining: T[] = [];
   for (const item of sorted) {

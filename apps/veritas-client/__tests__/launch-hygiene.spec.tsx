@@ -1319,4 +1319,107 @@ describe('VF-01 launch hygiene', () => {
     expect(afterReplay.some((e) => e.id === oldOngoing.id && e.metadata.ongoing === true)).toBe(false);
     expect(afterReplay.find((e) => e.id === oldOngoing.id)?.metadata.ongoing ?? false).toBe(false);
   });
+
+  it('persists overlay closures across remount without caching overlay-only IDs and memoizes knownRevisions (R54)', async () => {
+    const nowMs = Date.now();
+    const startIso = new Date(nowMs - 2 * 60 * 60 * 1000).toISOString();
+    const endIso = new Date(nowMs - 30 * 60 * 1000).toISOString();
+    const ttlIso = new Date(nowMs + 7 * 24 * 60 * 60 * 1000).toISOString();
+    const openEvent = {
+      id: 'cf-r54-overlay-remount',
+      source: 'Cloudflare Radar',
+      category: 'network' as const,
+      severity: 'high' as const,
+      title: 'Overlay outage R54',
+      description: 'Active',
+      timestamp: startIso,
+      location: { lat: 32, lng: 53, label: 'Iran', countryCode: 'IR', region: 'r54' },
+      magnitude: 0.85,
+      metadata: { ongoing: true, endDate: null },
+      expiresAt: ttlIso,
+      provenance: {
+        sourceTier: 'tier-1' as const,
+        observationType: 'sensor' as const,
+        observedAt: startIso,
+        ingestedAt: new Date(nowMs - 60 * 60 * 1000).toISOString(),
+        degradedMode: false,
+      },
+    };
+    const closedOverlay = {
+      ...openEvent,
+      metadata: { ongoing: false, endDate: endIso },
+      provenance: {
+        ...openEvent.provenance,
+        ingestedAt: new Date(nowMs - 10 * 60 * 1000).toISOString(),
+      },
+    };
+    const overlayOnly = {
+      ...openEvent,
+      id: 'cf-r54-overlay-only',
+      title: 'Overlay only item',
+      metadata: { ongoing: false, endDate: endIso },
+    };
+
+    const seenKnownRefs: Array<unknown> = [];
+    let triggerOverlay!: (items: typeof closedOverlay[]) => void;
+    const R54Probe = ({ tick }: { tick: number }) => {
+      const { events, knownRevisions, recordOverlayRevisions } = useEventStream({
+        categories: ['network'],
+        regions: ['r54'],
+      });
+      seenKnownRefs.push(knownRevisions);
+      triggerOverlay = recordOverlayRevisions;
+      return (
+        <div data-testid="r54-events" data-tick={String(tick)}>
+          {JSON.stringify(events)}
+        </div>
+      );
+    };
+
+    global.fetch = jest.fn().mockResolvedValue({
+      ok: true,
+      status: 200,
+      statusText: 'OK',
+      text: async () => JSON.stringify([openEvent]),
+    }) as unknown as typeof fetch;
+
+    const first = render(<R54Probe tick={0} />);
+    await waitFor(() =>
+      expect(screen.getByTestId('r54-events').textContent).toContain('"ongoing":true'),
+    );
+
+    // Claude P2-6: unrelated rerender keeps knownRevisions referentially stable.
+    const refBeforeRerender = seenKnownRefs[seenKnownRefs.length - 1];
+    first.rerender(<R54Probe tick={1} />);
+    expect(seenKnownRefs[seenKnownRefs.length - 1]).toBe(refBeforeRerender);
+
+    // Codex P2-9: overlay closure updates state AND fresh cache (preserving fetchedAt) without adding overlay-only IDs.
+    const cacheKey = 'veritas:worldmap:recent-events:network|r54';
+    const fetchedAtBefore = JSON.parse(window.sessionStorage.getItem(cacheKey) || '{}').fetchedAt;
+    expect(typeof fetchedAtBefore).toBe('number');
+    expect(fetchedAtBefore).toBeGreaterThan(0);
+
+    act(() => {
+      triggerOverlay([closedOverlay, overlayOnly]);
+    });
+    await waitFor(() => {
+      const parsed = JSON.parse(screen.getByTestId('r54-events').textContent || '[]');
+      expect(parsed).toHaveLength(1);
+      expect(parsed[0].id).toBe(openEvent.id);
+      expect(parsed[0].metadata.ongoing).toBe(false);
+    });
+    const cacheAfter = JSON.parse(window.sessionStorage.getItem(cacheKey) || '{}');
+    expect(cacheAfter.fetchedAt).toBe(fetchedAtBefore);
+    expect(cacheAfter.events.map((e: { id: string }) => e.id)).toEqual([openEvent.id]);
+    expect(cacheAfter.events[0].metadata.ongoing).toBe(false);
+    first.unmount();
+
+    // Remount reads Closed directly from the reconciled cache.
+    const remount = render(<R54Probe tick={2} />);
+    const remountParsed = JSON.parse(screen.getByTestId('r54-events').textContent || '[]');
+    expect(remountParsed).toHaveLength(1);
+    expect(remountParsed[0].metadata.ongoing).toBe(false);
+    expect(remountParsed[0].metadata.endDate).toBe(endIso);
+    remount.unmount();
+  });
 });

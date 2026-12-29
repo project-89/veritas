@@ -175,6 +175,8 @@ const SLASH_RATE_DENOM_RE =
   /^(?:s|sec|secs|second|seconds|min|mins|minute|minutes|hr|hrs|hour|hours|day|days)$/i;
 const PER_RATE_TIME_UNIT_RE =
   /^(?:ns|us|\u00b5s|\u03bcs|ms|s|sec|secs|second|seconds|min|mins|minute|minutes|hr|hrs|hour|hours|h|d|day|days|wk|wks|week|weeks|mo|mos|month|months|yr|yrs|year|years)$/i;
+const RATIO_DENOM_COUNT_NOUN_RE =
+  /^(?:packets?|requests?|routes?|prefixes|hosts?|nodes?|servers?|users?|connections?|sessions?|samples?|events?|probes?|tests?|cases?|patients?|people|records?|blocks?|frames?|cells?|queries|attempts?|trials?|units?|items?|devices?|clients?|peers?|links?|paths?|asns?|domains?|ips?|drops?|errors?|failures?|outages?|incidents?|alerts?|messages?|calls?|jobs?|tasks?|runs?|cycles?|steps?|hits?|misses|checks?|scans?|pings?|hops?|ports?|flows?|streams?|chunks?|segments?|shards?|replicas?|instances?|workers?|threads?|processes|cores?|rows?|entries|files?|lines?|words?|chars?|characters?|tokens?|pages?|views?|clicks?|visits?|orders?|trades?|transactions?|accounts?|customers?|subscribers?|members?|citizens?|residents?|voters?|students?|households?|vehicles?|flights?|vessels?|ships?|satellites?|sensors?|sites?|regions?|countries|cities|zones?|networks?|isps?|carriers?|providers?|operators?)$/i;
 const CHANGE_AMOUNT_VERB_RE =
   /^(?:rose|risen|rises|rising|grew|grown|grows|growing|increased|increases|increasing|jumped|jumps|jumping|surged|surges|surging|climbed|climbs|climbing|gained|gains|gaining|expanded|expands|expanding|fell|fallen|falls|falling|dropped|drops|dropping|decreased|decreases|decreasing|declined|declines|declining|slipped|slips|slipping|plunged|plunges|plunging|tumbled|tumbles|tumbling|shrank|shrunk|shrinks|shrinking|lost|loses|losing|added|adds|adding|cut|cuts|cutting|trimmed|trims|reduced|reduces|reducing|up|down)$/i;
 const SPACED_SLASH_BETWEEN_RE = /^[\t\p{Zs}]*\/[\t\p{Zs}]*$/u;
@@ -844,7 +846,7 @@ const RANGE_UNIT_DIM_MAP: ReadonlyMap<string, string> = new Map([
 ]);
 
 const SCALAR_RANGE_TOKEN_RE = new RegExp(
-  `^([-+\\u00b1\\u2213])?(?:((?:[a-z]{1,3})?\\p{Sc})|(${ISO_CURRENCY_CODE_SRC}))?((?:\\p{Nd}+(?:,\\p{Nd}{3})*(?:\\.\\p{Nd}+)?|\\.\\p{Nd}+)(?:(?:e|\\^)[+-]?\\p{Nd}+|x10\\^[+-]?\\p{Nd}+)?)(%|[\\p{L}]+)?$`,
+  `^([-+\\u00b1\\u2213])?(?:((?:[a-z]{1,3})?\\p{Sc})|(${ISO_CURRENCY_CODE_SRC}))?((?:\\p{Nd}+(?:,\\p{Nd}{3})*(?:\\.\\p{Nd}+)?|\\.\\p{Nd}+)(?:(?:e|\\^)[+-]?\\p{Nd}+|x10\\^[+-]?\\p{Nd}+)?)(%|\\u00d7|[\\p{L}]+)?(\\+)?$`,
   'iu',
 );
 
@@ -1139,7 +1141,7 @@ const VERSION_PREFIX_RE =
   /^(?:v|ver|version|release|build|rev|revision|patch|kernel|php|node|python|ruby|java|go|rust|gcc|openssl|ubuntu|debian|centos|rhel|alpine|linux|macos|ios|android)$/i;
 
 const APPROX_OPERAND_RE = new RegExp(
-  `^[-+\\u00b1\\u2213]?(?:(?:[a-z]{1,3})?\\p{Sc}|${ISO_CURRENCY_CODE_SRC})?(?:\\p{Nd}+(?:,\\p{Nd}{3})*(?:\\.\\p{Nd}+)?|\\.\\p{Nd}+)(?:(?:e|\\^)[+-]?\\p{Nd}+|x10\\^[+-]?\\p{Nd}+)?(?:%|[\\p{L}]+)?$`,
+  `^[-+\\u00b1\\u2213]?(?:(?:[a-z]{1,3})?\\p{Sc}|${ISO_CURRENCY_CODE_SRC})?(?:\\p{Nd}+(?:,\\p{Nd}{3})*(?:\\.\\p{Nd}+)?|\\.\\p{Nd}+)(?:(?:e|\\^)[+-]?\\p{Nd}+|x10\\^[+-]?\\p{Nd}+)?(?:%|\\u00d7|[\\p{L}]+)?(?:\\+)?$`,
   'iu',
 );
 
@@ -2925,13 +2927,19 @@ Rules:
       .replace(/(?<!\p{Nd})(\p{Nd}{1,3}(?:[\u00a0\u202f\u2009]\p{Nd}{3})+)(?!\p{Nd})/gu, (m) =>
         m.replace(/[\u00a0\u202f\u2009]/g, ','),
       )
-      .replace(/(?<![\p{L}\p{Nd}.])(\p{Nd}{1,3}(?:\.\p{Nd}{3}){2,})(?!\.\p{Nd})(?!\p{Nd})/gu, (m) => {
-        const parts = m.split('.');
-        if (parts.length === 4 && parts.every((p) => Number(p) <= 255)) {
-          return m;
-        }
-        return parts.join(',');
-      });
+      .replace(
+        /(?<![\p{L}\p{Nd}.])(\p{Nd}{1,3}(?:\.\p{Nd}{3})+)(?:,(\p{Nd}+))?(?!\.\p{Nd})(?!\p{Nd})/gu,
+        (m, intPart: string, fracPart?: string) => {
+          const parts = intPart.split('.');
+          if (!fracPart && parts.length < 3) {
+            return m;
+          }
+          if (!fracPart && parts.length === 4 && parts.every((p) => Number(p) <= 255)) {
+            return m;
+          }
+          return fracPart ? `${parts.join(',')}.${fracPart}` : parts.join(',');
+        },
+      );
     const tokens: Array<{
       value: string;
       rawValue: string;
@@ -2968,10 +2976,18 @@ Rules:
         let isNonBreakingPeriod = false;
         let isPeriodBoundary = false;
         if (between.includes('.')) {
+          const prevTokObj = tokens[tokens.length - 1]!;
+          const prevPrevTokObj = tokens.length > 1 ? tokens[tokens.length - 2] : undefined;
+          const prevIsScalarOrNumUnit =
+            parseScalarRangeToken(prevTokObj.rawValue) !== null ||
+            (prevPrevTokObj !== undefined &&
+              prevPrevTokObj.sentenceIdx === prevTokObj.sentenceIdx &&
+              parseScalarRangeToken(prevPrevTokObj.rawValue) !== null &&
+              RANGE_UNIT_DIM_MAP.has(prevTokObj.value));
           const isDotRangeBetweenNums =
             /^[\t\p{Zs}]*\.\.[\t\p{Zs}]*$/u.test(rawBetween) &&
-            /\p{Nd}$/u.test(prevVal) &&
-            /^\p{Nd}/u.test(value);
+            (/\p{Nd}$/u.test(prevVal) || prevIsScalarOrNumUnit) &&
+            (/^\p{Nd}/u.test(value) || parseScalarRangeToken(rawValue) !== null);
           const isInitialism = /^(?:[a-z]\.)+[a-z]$/.test(prevVal);
           const isTitleAbbr = NON_SENTENCE_END_ABBREVIATIONS.has(prevVal);
           const isCompanyAbbr = COMPANY_SUFFIX_ABBREVIATIONS.has(prevVal) && nextStartsLower;
@@ -3188,7 +3204,7 @@ Rules:
           ) {
             prevNumSep = 'colon';
           } else if (
-            prevIsDirectNum &&
+            (prevIsDirectNum || prevIsNumUnit) &&
             /^[\t\p{Zs}]*\.\.[\t\p{Zs}]*$/u.test(rawBetween)
           ) {
             prevNumSep = 'dotrange';
@@ -3981,6 +3997,14 @@ Rules:
       if (/^[\u221a-\u221c]$/.test(prev.value) && /\p{Nd}/u.test(first.value)) {
         return true;
       }
+      // Reject starting right at a fractional/patch dot split off a preceding numeric token (`3.0.7` -> `.7`).
+      if (
+        first.rawValue.startsWith('.') &&
+        snippetNormalized.slice(prev.end, first.start) === '' &&
+        /\p{Nd}$/u.test(prev.rawValue)
+      ) {
+        return true;
+      }
       // Reject dropping a leading comparison/inequality/negation operator on the left of a
       // numeric operand (or negated equality/inequality before any value): e.g.
       // `Loss < 10%` -> `10%`, `Latency ≤ 10 ms` -> `10 ms`, `Peak <5 ms` -> `5 ms`.
@@ -4049,12 +4073,17 @@ Rules:
     if (!first || !t1 || !t2 || t1.sentenceIdx !== first.sentenceIdx || t2.sentenceIdx !== first.sentenceIdx) {
       return false;
     }
-    if (parseScalarRangeToken(first.rawValue) === null) return false;
+    const firstParsed = parseScalarRangeToken(first.rawValue);
+    if (firstParsed === null) return false;
     if (t1.value === 'out' && t2.value === 'of') {
       const t3 = snippetTokens[idx + 3];
       return Boolean(t3 && t3.sentenceIdx === first.sentenceIdx && parseScalarRangeToken(t3.rawValue) !== null);
     }
-    if (t1.value === 'in' && parseScalarRangeToken(t2.rawValue) !== null) {
+    if (t1.value === 'in') {
+      const secondParsed = parseScalarRangeToken(t2.rawValue);
+      if (firstParsed.dim !== 'bare' || secondParsed?.dim !== 'bare') {
+        return false;
+      }
       const rawDen = t2.rawValue.replace(/,/g, '');
       const isBareYear =
         !t2.rawValue.includes(',') &&
@@ -4063,7 +4092,9 @@ Rules:
         Number(rawDen) <= 2100;
       const t3 = snippetTokens[idx + 3];
       const hasDenomUnit = Boolean(
-        t3 && t3.sentenceIdx === first.sentenceIdx && /^\p{L}[\p{L}\p{N}_-]*$/u.test(t3.rawValue),
+        t3 &&
+          t3.sentenceIdx === first.sentenceIdx &&
+          (RANGE_UNIT_DIM_MAP.has(t3.value) || RATIO_DENOM_COUNT_NOUN_RE.test(t3.value)),
       );
       if (isBareYear && !hasDenomUnit) return false;
       return true;
@@ -4312,19 +4343,50 @@ Rules:
     ) {
       return true;
     }
-    // Reject colon key-value truncation (`rpki_valid: false` -> `rpki_valid`, `AS13335 announced: false` -> `AS13335 announced`).
+    // Reject colon key-value truncation (`rpki_valid: false` -> `rpki_valid`, `{"rpki_valid": false}` -> `rpki_valid`).
     if (
       afterEnd &&
       afterEnd.sentenceIdx === endSent &&
       parseScalarRangeToken(endTok.rawValue) === null &&
-      /^[\t\p{Zs}]*:[\t\p{Zs}]*$/u.test(snippetNormalized.slice(endTok.end, afterEnd.start)) &&
       (/^(?:true|false|null|none|unknown|invalid|valid|yes|no)$/i.test(afterEnd.value) ||
         parseScalarRangeToken(afterEnd.rawValue) !== null)
     ) {
-      return true;
+      const colonBetween = /^(['"`])?[\t\p{Zs}]*:[\t\p{Zs}]*(['"`])?$/u.exec(
+        snippetNormalized.slice(endTok.end, afterEnd.start),
+      );
+      if (colonBetween) {
+        const keyQuote = colonBetween[1];
+        const valQuote = colonBetween[2];
+        let keyStart = endTok.start;
+        while (keyStart > 0 && /[\p{L}\p{N}_.-]/u.test(snippetNormalized[keyStart - 1] ?? '')) {
+          keyStart -= 1;
+        }
+        const keyBalanced = !keyQuote || snippetNormalized[keyStart - 1] === keyQuote;
+        const valBalanced = !valQuote || snippetNormalized[afterEnd.end] === valQuote;
+        if (keyBalanced && valBalanced) {
+          return true;
+        }
+      }
     }
     // Reject dropping a detached multiplier glyph or trailing plus (`5 ×` -> `5`, `40% +` -> `40%`).
     const afterEndRawTail = snippetNormalized.slice(endTok.end);
+    // Reject shortened version numbers (`OpenSSL 3.0.7` -> `OpenSSL 3.0`, `version 1.2.3-rc1` -> `version 1.2.3`).
+    if (/\p{Nd}$/u.test(endTok.rawValue)) {
+      if (/^\.\p{Nd}/u.test(afterEndRawTail)) {
+        return true;
+      }
+      if (
+        /^-(?:alpha|beta|rc|pre|dev|post|patch|p|build|final|snapshot|lts|esr|u|b)\d*(?:[.-][a-z0-9]+)*/i.test(
+          afterEndRawTail,
+        ) &&
+        (endTok.rawValue.includes('.') ||
+          (endIdx > 0 &&
+            snippetTokens[endIdx - 1]!.sentenceIdx === endSent &&
+            VERSION_PREFIX_RE.test(snippetTokens[endIdx - 1]!.value)))
+      ) {
+        return true;
+      }
+    }
     const endBase = parseScalarRangeToken(endTok.rawValue);
     if (endBase) {
       // Reject truncating a numeric denominator right after `per` (`10 drops per 5 minutes` -> `10 drops per 5`).

@@ -51,6 +51,7 @@ export const FOLD_JOURNAL_SINK = Symbol('FOLD_JOURNAL_SINK');
 export interface FoldJournalSink {
   readonly enabled: boolean;
   append(events: FoldEvent[]): Promise<number>;
+  appendChecked?(events: FoldEvent[]): Promise<{ written: number; duplicate: number; failed: number }>;
 }
 export const GLOBAL_EVENT_RSS_FEEDS = Symbol('GLOBAL_EVENT_RSS_FEEDS');
 export { PLUGIN_SIGNAL_ADAPTERS };
@@ -119,6 +120,14 @@ interface PolledFeedItem {
 interface EventRepository {
   upsertEvent(event: GlobalEvent): Promise<unknown>;
   getEventById?(eventId: string, options?: { rawLifecycle?: boolean }): Promise<GlobalEvent | null>;
+  getLifecycleState?(eventId: string): Promise<{
+    revisionSeq: number;
+    foldPublishedSeq: number;
+    closed: boolean;
+    contentPersistedAtMs?: number;
+    contentPersistedHrNs?: bigint;
+  } | null>;
+  markFoldPublished?(eventId: string, revisionSeq: number): Promise<void>;
 }
 
 const ONGOING_REFRESH_EMIT_INTERVAL_MS = 6 * 60 * 60 * 1000;
@@ -374,7 +383,11 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
   private pluginInitialized = false;
   private parsedPluginRegistrations: ParsedPluginRegistration[] = [];
 
-  // Deduplication: eventId → last seen timestamp (ms), emitted/persisted fingerprints, and latest accepted event
+  private readonly processStartedAtMs = Date.now();
+  private readonly processStartedHrNs = process.hrtime.bigint();
+  private readonly locallyBroadcastSeq = new Map<string, number>();
+
+  // Deduplication: eventId → last seen timestamp (ms), emitted/persisted/fold fingerprints, and latest accepted event
   private readonly seen = new Map<
     string,
     {
@@ -383,6 +396,7 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
       persistedFingerprint: string | null;
       lastEmittedAtMs: number;
       revisionSeq: number;
+      foldPublishedSeq: number;
       event: GlobalEvent;
     }
   >();
@@ -1582,6 +1596,78 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
     return { reconciled: Array.from(batchById.values()), droppedDuplicates };
   }
 
+  private markLocallyBroadcast(eventId: string, revisionSeq: number): void {
+    const prev = this.locallyBroadcastSeq.get(eventId) ?? 0;
+    if (revisionSeq > prev) {
+      if (this.locallyBroadcastSeq.has(eventId)) {
+        this.locallyBroadcastSeq.delete(eventId);
+      }
+      this.locallyBroadcastSeq.set(eventId, revisionSeq);
+      if (this.locallyBroadcastSeq.size > MAX_CONTENT_SIGNATURES) {
+        const oldest = this.locallyBroadcastSeq.keys().next().value;
+        if (oldest !== undefined) {
+          this.locallyBroadcastSeq.delete(oldest);
+        }
+      }
+    }
+  }
+
+  private shouldBroadcastForReplica(
+    eventId: string,
+    durableSeq: number,
+    lifecycle: {
+      contentPersistedAtMs?: number;
+      contentPersistedHrNs?: bigint;
+    } | null,
+  ): boolean {
+    if ((this.locallyBroadcastSeq.get(eventId) ?? 0) >= durableSeq) return false;
+    if (lifecycle?.contentPersistedAtMs === undefined) return false;
+    if (lifecycle.contentPersistedAtMs > this.processStartedAtMs) return true;
+    return (
+      lifecycle.contentPersistedAtMs === this.processStartedAtMs &&
+      lifecycle.contentPersistedHrNs !== undefined &&
+      lifecycle.contentPersistedHrNs > this.processStartedHrNs
+    );
+  }
+
+  private async emitToFoldAndMark(
+    event: GlobalEvent,
+    revisionSeq: number,
+    fingerprint: string,
+    emitTs: number,
+    isRevision: boolean,
+  ): Promise<boolean> {
+    if (!this.foldJournal?.enabled || this.destroyed) return false;
+    try {
+      const foldEv = isRevision
+        ? globalEventToFold(event, {
+            revisionSeq,
+            revisionHash: createHash('sha256').update(fingerprint).digest('hex').slice(0, 12),
+            revisedAtMs: emitTs,
+          })
+        : globalEventToFold(event);
+      let ok = true;
+      if (typeof this.foldJournal.appendChecked === 'function') {
+        const res = await this.foldJournal.appendChecked([foldEv]);
+        ok = res.failed === 0;
+      } else {
+        await this.foldJournal.append([foldEv]);
+      }
+      if (!ok) return false;
+      if (typeof this.eventRepo?.markFoldPublished === 'function') {
+        try {
+          await this.eventRepo.markFoldPublished(event.id, revisionSeq);
+        } catch (err) {
+          this.logger.warn(`Failed to mark Fold publication for ${event.id}: ${err}`);
+        }
+      }
+      return true;
+    } catch (err) {
+      this.logger.warn(`Fold emit failed for ${event.id}: ${err}`);
+      return false;
+    }
+  }
+
   private parseUpsertResult(res: unknown): {
     accepted: boolean;
     current?: GlobalEvent;
@@ -1659,6 +1745,7 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
                       persistedFingerprint: cf,
                       lastEmittedAtMs: prevSeen.lastEmittedAtMs,
                       revisionSeq: res.revisionSeq ?? prevSeen.revisionSeq,
+                      foldPublishedSeq: prevSeen.foldPublishedSeq,
                       event: res.current,
                     });
                   }
@@ -1686,6 +1773,22 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
           const alreadyEmitted = prevSeen.fingerprint === fingerprint;
           const alreadyPersisted = !this.eventRepo || prevSeen.persistedFingerprint === fingerprint;
           if (alreadyEmitted && alreadyPersisted) {
+            if (
+              this.foldJournal?.enabled &&
+              !this.destroyed &&
+              prevSeen.foldPublishedSeq < prevSeen.revisionSeq
+            ) {
+              const recovered = await this.emitToFoldAndMark(
+                prevSeen.event,
+                prevSeen.revisionSeq,
+                prevSeen.fingerprint,
+                prevSeen.lastEmittedAtMs,
+                prevSeen.revisionSeq > 1,
+              );
+              if (recovered) {
+                prevSeen.foldPublishedSeq = prevSeen.revisionSeq;
+              }
+            }
             const prevIngestedMs = this.readEventIngestedAtMs(prevSeen.event);
             if (
               Number.isFinite(candIngestedMs) &&
@@ -1709,6 +1812,7 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
                       prevSeen.revisionSeq = res.revisionSeq ?? prevSeen.revisionSeq;
                       if (shouldReconcile && !this.destroyed) {
                         this.subject.next(res.current);
+                        this.markLocallyBroadcast(normalizedEvent.id, prevSeen.revisionSeq);
                       }
                     }
                     deduplicated += 1;
@@ -1732,6 +1836,7 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
               ) {
                 prevSeen.lastEmittedAtMs = candIngestedMs;
                 this.subject.next(normalizedEvent);
+                this.markLocallyBroadcast(normalizedEvent.id, nextSeq);
               }
             }
             deduplicated += 1;
@@ -1750,16 +1855,19 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
                 if (res.current) {
                   const cf = this.eventUpdateFingerprint(res.current);
                   const shouldReconcile = prevSeen.fingerprint !== cf;
+                  const rejSeq = res.revisionSeq ?? prevSeen.revisionSeq;
                   this.seen.set(normalizedEvent.id, {
                     ts: Date.now(),
                     fingerprint: cf,
                     persistedFingerprint: cf,
                     lastEmittedAtMs: prevSeen.lastEmittedAtMs,
-                    revisionSeq: res.revisionSeq ?? prevSeen.revisionSeq,
+                    revisionSeq: rejSeq,
+                    foldPublishedSeq: prevSeen.foldPublishedSeq,
                     event: res.current,
                   });
                   if (shouldReconcile && !this.destroyed) {
                     this.subject.next(res.current);
+                    this.markLocallyBroadcast(normalizedEvent.id, rejSeq);
                   }
                 }
                 deduplicated += 1;
@@ -1777,34 +1885,36 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
           if (this.destroyed) return;
 
           const emitTs = Number.isFinite(candIngestedMs) ? candIngestedMs : Date.now();
-          this.seen.set(normalizedEvent.id, {
+          const entry = {
             ts: Date.now(),
             fingerprint,
             persistedFingerprint: persistedNow ? fingerprint : prevSeen.persistedFingerprint,
             lastEmittedAtMs: alreadyEmitted ? prevSeen.lastEmittedAtMs : emitTs,
             revisionSeq: nextRevisionSeq,
+            foldPublishedSeq: alreadyEmitted ? prevSeen.foldPublishedSeq : 0,
             event: normalizedEvent,
-          });
+          };
+          this.seen.set(normalizedEvent.id, entry);
           if (!alreadyEmitted) {
             this.subject.next(normalizedEvent);
+            this.markLocallyBroadcast(normalizedEvent.id, nextRevisionSeq);
           }
           accepted += 1;
 
-          if (!alreadyEmitted && this.foldJournal?.enabled && !this.destroyed) {
-            try {
-              const revisionHash = createHash('sha256')
-                .update(fingerprint)
-                .digest('hex')
-                .slice(0, 12);
-              await this.foldJournal.append([
-                globalEventToFold(normalizedEvent, {
-                  revisionSeq: nextRevisionSeq,
-                  revisionHash,
-                  revisedAtMs: emitTs,
-                }),
-              ]);
-            } catch (err) {
-              this.logger.debug(`Fold emit failed for ${normalizedEvent.id}: ${err}`);
+          if (
+            this.foldJournal?.enabled &&
+            !this.destroyed &&
+            (!alreadyEmitted || entry.foldPublishedSeq < nextRevisionSeq)
+          ) {
+            const ok = await this.emitToFoldAndMark(
+              normalizedEvent,
+              nextRevisionSeq,
+              fingerprint,
+              emitTs,
+              true,
+            );
+            if (ok) {
+              entry.foldPublishedSeq = nextRevisionSeq;
             }
           }
           return;
@@ -1831,22 +1941,51 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
           }
           if (existingInDb) {
             const existingIngested = this.readEventIngestedAtMs(existingInDb);
+            const lifecycle =
+              typeof this.eventRepo?.getLifecycleState === 'function'
+                ? await this.eventRepo.getLifecycleState(normalizedEvent.id).catch(() => null)
+                : null;
+            const durableSeq = lifecycle?.revisionSeq ?? 1;
+            const durableFoldSeq = lifecycle?.foldPublishedSeq ?? 0;
+
             if (!shouldAcceptEventRevision(existingInDb, normalizedEvent, true)) {
               const cf = this.eventUpdateFingerprint(existingInDb);
+              const existingEmitTs = Number.isFinite(existingIngested) ? existingIngested : nowWall;
+              let foldPublished = durableFoldSeq;
+              if (
+                lifecycle &&
+                this.foldJournal?.enabled &&
+                !this.destroyed &&
+                durableFoldSeq < durableSeq
+              ) {
+                const ok = await this.emitToFoldAndMark(
+                  existingInDb,
+                  durableSeq,
+                  cf,
+                  existingEmitTs,
+                  durableSeq > 1,
+                );
+                if (ok) foldPublished = durableSeq;
+              }
               this.seen.set(normalizedEvent.id, {
                 ts: Date.now(),
                 fingerprint: cf,
                 persistedFingerprint: cf,
-                lastEmittedAtMs: Number.isFinite(existingIngested) ? existingIngested : Date.now(),
-                revisionSeq: 1,
+                lastEmittedAtMs: existingEmitTs,
+                revisionSeq: durableSeq,
+                foldPublishedSeq: foldPublished,
                 event: existingInDb,
               });
+              if (!this.destroyed && this.shouldBroadcastForReplica(normalizedEvent.id, durableSeq, lifecycle)) {
+                this.subject.next(existingInDb);
+                this.markLocallyBroadcast(normalizedEvent.id, durableSeq);
+              }
               deduplicated += 1;
               return;
             }
             const existingFp = this.eventUpdateFingerprint(existingInDb);
             if (existingFp === fingerprint) {
-              let refreshedSeq = 1;
+              let refreshedSeq = durableSeq;
               // Persist newer ingestion watermarks for ALL revision-aware events (including closed ones).
               if (
                 this.eventRepo &&
@@ -1862,12 +2001,14 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
                     if (res.current) {
                       const cf = this.eventUpdateFingerprint(res.current);
                       const currIngested = this.readEventIngestedAtMs(res.current);
+                      const rejSeq = res.revisionSeq ?? durableSeq;
                       this.seen.set(normalizedEvent.id, {
                         ts: Date.now(),
                         fingerprint: cf,
                         persistedFingerprint: cf,
                         lastEmittedAtMs: Number.isFinite(currIngested) ? currIngested : nowWall,
-                        revisionSeq: res.revisionSeq ?? 1,
+                        revisionSeq: rejSeq,
+                        foldPublishedSeq: durableFoldSeq,
                         event: res.current,
                       });
                     }
@@ -1875,7 +2016,7 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
                     return;
                   }
                   if (typeof res.revisionSeq === 'number') {
-                    refreshedSeq = res.revisionSeq;
+                    refreshedSeq = Math.max(durableSeq, res.revisionSeq);
                   }
                 } catch (err) {
                   this.logger.warn(`Failed to refresh event watermark ${normalizedEvent.id}: ${err}`);
@@ -1883,27 +2024,48 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
                 }
               }
               const prevEmitMs = Number.isFinite(existingIngested) ? existingIngested : nowWall;
+              let foldPublished = durableFoldSeq;
+              if (
+                lifecycle &&
+                this.foldJournal?.enabled &&
+                !this.destroyed &&
+                durableFoldSeq < refreshedSeq
+              ) {
+                const ok = await this.emitToFoldAndMark(
+                  normalizedEvent,
+                  refreshedSeq,
+                  fingerprint,
+                  prevEmitMs,
+                  refreshedSeq > 1,
+                );
+                if (ok) foldPublished = refreshedSeq;
+              }
               const shouldEmitHeartbeat =
                 !this.destroyed &&
                 isOngoingEventActive(normalizedEvent, candIngestedMs) &&
                 Number.isFinite(candIngestedMs) &&
                 candIngestedMs - prevEmitMs >= ONGOING_REFRESH_EMIT_INTERVAL_MS;
+              const shouldBroadcastReplica =
+                !this.destroyed &&
+                this.shouldBroadcastForReplica(normalizedEvent.id, refreshedSeq, lifecycle);
               this.seen.set(normalizedEvent.id, {
                 ts: Date.now(),
                 fingerprint,
                 persistedFingerprint: fingerprint,
                 lastEmittedAtMs: shouldEmitHeartbeat ? candIngestedMs : prevEmitMs,
                 revisionSeq: refreshedSeq,
+                foldPublishedSeq: foldPublished,
                 event: normalizedEvent,
               });
-              if (shouldEmitHeartbeat) {
+              if (shouldEmitHeartbeat || shouldBroadcastReplica) {
                 this.subject.next(normalizedEvent);
+                this.markLocallyBroadcast(normalizedEvent.id, refreshedSeq);
               }
               deduplicated += 1;
               return;
             }
             isRevisionOfExisting = true;
-            branchBRevisionSeq = 2;
+            branchBRevisionSeq = durableSeq + 1;
           }
         }
 
@@ -1921,12 +2083,14 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
               if (res.current) {
                 const cf = this.eventUpdateFingerprint(res.current);
                 const currIngested = this.readEventIngestedAtMs(res.current);
+                const rejSeq = res.revisionSeq ?? 1;
                 this.seen.set(normalizedEvent.id, {
                   ts: Date.now(),
                   fingerprint: cf,
                   persistedFingerprint: cf,
                   lastEmittedAtMs: Number.isFinite(currIngested) ? currIngested : Date.now(),
-                  revisionSeq: res.revisionSeq ?? 1,
+                  revisionSeq: rejSeq,
+                  foldPublishedSeq: 0,
                   event: res.current,
                 });
               }
@@ -1947,38 +2111,32 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
         if (this.destroyed) return;
 
         const emitTs = Number.isFinite(candIngestedMs) ? candIngestedMs : Date.now();
-        this.seen.set(normalizedEvent.id, {
+        const entryB = {
           ts: Date.now(),
           fingerprint,
           persistedFingerprint: persistedNow ? fingerprint : null,
           lastEmittedAtMs: emitTs,
           revisionSeq: branchBRevisionSeq,
+          foldPublishedSeq: 0,
           event: normalizedEvent,
-        });
+        };
+        this.seen.set(normalizedEvent.id, entryB);
         this.subject.next(normalizedEvent);
+        this.markLocallyBroadcast(normalizedEvent.id, branchBRevisionSeq);
         accepted += 1;
 
-        // Emit to the Fold journal. A side channel: consumers read it, nothing
-        // in Veritas depends on it, and a failure here must never affect ingest.
+        // Emit to the Fold journal and record durable publication sequence so transient
+        // failures retry automatically on subsequent polls or restarts.
         if (this.foldJournal?.enabled && !this.destroyed) {
-          try {
-            if (isRevisionOfExisting || branchBRevisionSeq > 1) {
-              const revisionHash = createHash('sha256')
-                .update(fingerprint)
-                .digest('hex')
-                .slice(0, 12);
-              await this.foldJournal.append([
-                globalEventToFold(normalizedEvent, {
-                  revisionSeq: branchBRevisionSeq,
-                  revisionHash,
-                  revisedAtMs: emitTs,
-                }),
-              ]);
-            } else {
-              await this.foldJournal.append([globalEventToFold(normalizedEvent)]);
-            }
-          } catch (err) {
-            this.logger.debug(`Fold emit failed for ${normalizedEvent.id}: ${err}`);
+          const ok = await this.emitToFoldAndMark(
+            normalizedEvent,
+            branchBRevisionSeq,
+            fingerprint,
+            emitTs,
+            isRevisionOfExisting || branchBRevisionSeq > 1,
+          );
+          if (ok) {
+            entryB.foldPublishedSeq = branchBRevisionSeq;
           }
         }
       });

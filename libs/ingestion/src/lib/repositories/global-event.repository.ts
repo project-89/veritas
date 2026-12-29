@@ -281,9 +281,38 @@ export class GlobalEventRepository implements OnModuleInit {
   private archiveRepo?: Repository<GlobalEventArchiveDoc>;
   private closureRepo?: Repository<GlobalEventClosureDoc>;
   private readonly writeLocks = new Map<string, Promise<void>>();
+  private readonly localContentPersistedHrNs = new Map<string, bigint>();
   private initialized = false;
 
   constructor(private readonly databaseService: DatabaseService) {}
+
+  private recordLocalContentPersistedHrNs(eventId: string): void {
+    if (this.localContentPersistedHrNs.has(eventId)) {
+      this.localContentPersistedHrNs.delete(eventId);
+    }
+    this.localContentPersistedHrNs.set(eventId, process.hrtime.bigint());
+    if (this.localContentPersistedHrNs.size > 2000) {
+      const oldest = this.localContentPersistedHrNs.keys().next().value;
+      if (oldest !== undefined) {
+        this.localContentPersistedHrNs.delete(oldest);
+      }
+    }
+  }
+
+  private isLedgerClosed(doc: GlobalEventClosureDoc): boolean {
+    return Boolean(
+      doc.closed === true ||
+        doc.closedAt instanceof Date ||
+        doc.endTimestamp instanceof Date,
+    );
+  }
+
+  private readClosedWatermarkMs(doc: GlobalEventClosureDoc): number | null {
+    if (doc.closedIngestedAt !== undefined && doc.closedIngestedAt !== null) {
+      return this.toComparableMs(doc.closedIngestedAt);
+    }
+    return this.isLedgerClosed(doc) ? this.toComparableMs(doc.ingestedAt) : null;
+  }
 
   private async withEventWriteLock<T>(eventId: string, fn: () => Promise<T>): Promise<T> {
     const prev = this.writeLocks.get(eventId) ?? Promise.resolve();
@@ -328,17 +357,16 @@ export class GlobalEventRepository implements OnModuleInit {
         this.databaseService.getRepository<GlobalEventHistoryDoc>('GlobalEventHistory');
       this.archiveRepo =
         this.databaseService.getRepository<GlobalEventArchiveDoc>('GlobalEventArchive');
-      try {
-        this.closureRepo =
-          this.databaseService.getRepository<GlobalEventClosureDoc>('GlobalEventClosure');
-      } catch {
-        this.closureRepo = undefined;
-      }
+      this.closureRepo =
+        this.databaseService.getRepository<GlobalEventClosureDoc>('GlobalEventClosure');
       this.initialized = true;
       this.logger.log('GlobalEvent repository initialized');
     } catch (error: unknown) {
+      this.closureRepo = undefined;
+      this.initialized = false;
       const err = error as Error;
       this.logger.error(`Failed to initialize GlobalEvent repository: ${err.message}`, err.stack);
+      throw error;
     }
   }
 
@@ -442,25 +470,63 @@ export class GlobalEventRepository implements OnModuleInit {
         const candClosed =
           doc.ongoing !== true &&
           (doc.endTimestamp instanceof Date || event.metadata?.['ongoing'] === false);
+        const isLifecycleRelevantEvent =
+          candClosed || doc.ongoing === true || event.category === 'network';
         const candIngestedMs = this.toComparableMs(doc.provenance?.ingestedAt);
         for (let attempt = 0; attempt < 3; attempt++) {
           const existing = await this.repo.findOne({ eventId: event.id } as Partial<GlobalEventDoc> &
             Record<string, unknown>);
 
           if (existing) {
-            if (!shouldAcceptEventRevision(existing, event, true)) {
-              return {
-                accepted: false,
-                current: this.toGlobalEvent(existing),
-                revisionSeq: existing.revisionSeq ?? 1,
-                contentChanged: false,
-              };
+            if (isLifecycleRelevantEvent && (!this.closureRepo || typeof this.closureRepo.create !== 'function')) {
+              throw new Error('GlobalEventClosure lifecycle ledger repository is not initialized');
             }
             const existingLifecycle =
               this.closureRepo && typeof this.closureRepo.findOne === 'function'
                 ? await this.closureRepo.findOne({ eventId: event.id } as Partial<GlobalEventClosureDoc> &
                     Record<string, unknown>)
                 : null;
+            if (existingLifecycle) {
+              const ledgerClosed = this.isLedgerClosed(existingLifecycle);
+              const ledgerSeq = Math.max(existing.revisionSeq ?? 1, existingLifecycle.revisionSeq ?? 1);
+              if (ledgerClosed && !candClosed) {
+                return {
+                  accepted: false,
+                  current: this.toGlobalEvent(existing, Date.now(), true),
+                  revisionSeq: ledgerSeq,
+                  contentChanged: false,
+                };
+              }
+              if (ledgerClosed && candClosed) {
+                const closedWm = this.readClosedWatermarkMs(existingLifecycle);
+                if (closedWm !== null && candIngestedMs !== null && candIngestedMs < closedWm) {
+                  return {
+                    accepted: false,
+                    current: this.toGlobalEvent(existing, Date.now(), true),
+                    revisionSeq: ledgerSeq,
+                    contentChanged: false,
+                  };
+                }
+              } else if (!ledgerClosed && !candClosed) {
+                const openWm = this.toComparableMs(existingLifecycle.ingestedAt);
+                if (openWm !== null && candIngestedMs !== null && candIngestedMs < openWm) {
+                  return {
+                    accepted: false,
+                    current: this.toGlobalEvent(existing, Date.now(), true),
+                    revisionSeq: ledgerSeq,
+                    contentChanged: false,
+                  };
+                }
+              }
+            }
+            if (!shouldAcceptEventRevision(existing, event, true)) {
+              return {
+                accepted: false,
+                current: this.toGlobalEvent(existing, Date.now(), true),
+                revisionSeq: existing.revisionSeq ?? 1,
+                contentChanged: false,
+              };
+            }
             const baseSeq = Math.max(existing.revisionSeq ?? 1, existingLifecycle?.revisionSeq ?? 1);
             const contentChanged = !this.hasSameSubstantiveContent(existing, doc);
             const docFp = this.computeSubstantiveFingerprint(doc);
@@ -470,11 +536,7 @@ export class GlobalEventRepository implements OnModuleInit {
               existingLifecycle!.contentFingerprint === docFp;
             const nextSeq = contentChanged && !ledgerAheadOfLive ? baseSeq + 1 : baseSeq;
             const isLifecycleRelevant =
-              candClosed ||
-              doc.ongoing === true ||
-              event.category === 'network' ||
-              nextSeq > 1 ||
-              Boolean(existingLifecycle);
+              isLifecycleRelevantEvent || nextSeq > 1 || Boolean(existingLifecycle);
             const docToWrite: Partial<GlobalEventDoc> = {
               ...doc,
               revisionSeq: nextSeq,
@@ -483,13 +545,26 @@ export class GlobalEventRepository implements OnModuleInit {
               existing._id?.toString() ??
               ((existing as unknown as Record<string, unknown>)['id'] as string);
 
-            // Persist durable closure tombstone BEFORE closing the live document so failures stay retryable.
-            if (candClosed) {
-              await this.upsertLifecycleLedger(event, docToWrite, {
-                closed: true,
+            // Persist durable lifecycle ledger BEFORE updating the live document so failures stay retryable
+            // and concurrent stale writes cannot overwrite committed closures.
+            if (isLifecycleRelevant) {
+              const ledgerRes = await this.upsertLifecycleLedger(event, docToWrite, {
+                closed: candClosed || Boolean(existingLifecycle && this.isLedgerClosed(existingLifecycle)),
                 revisionSeq: nextSeq,
                 contentFingerprint: docFp,
+                contentChanged,
               });
+              if (!ledgerRes.accepted) {
+                const latest = await this.repo.findOne({
+                  eventId: event.id,
+                } as Partial<GlobalEventDoc> & Record<string, unknown>);
+                return {
+                  accepted: false,
+                  current: latest ? this.toGlobalEvent(latest, Date.now(), true) : undefined,
+                  revisionSeq: ledgerRes.ledger.revisionSeq ?? 1,
+                  contentChanged: false,
+                };
+              }
             }
 
             if (typeof this.repo.updateMany === 'function') {
@@ -538,12 +613,8 @@ export class GlobalEventRepository implements OnModuleInit {
               await this.repo.updateById(id, docToWrite);
             }
 
-            if (!candClosed && isLifecycleRelevant) {
-              await this.upsertLifecycleLedger(event, docToWrite, {
-                closed: Boolean(existingLifecycle?.closed),
-                revisionSeq: nextSeq,
-                contentFingerprint: docFp,
-              });
+            if (contentChanged) {
+              this.recordLocalContentPersistedHrNs(event.id);
             }
 
             // Append-only edit history: record substantive editorial changes.
@@ -577,7 +648,10 @@ export class GlobalEventRepository implements OnModuleInit {
             };
           }
 
-          // Check durable no-TTL lifecycle ledger before inserting (post-TTL closure & revisionSeq continuity).
+          // Check durable no-TTL lifecycle ledger before inserting (post-TTL closure, watermark & revisionSeq continuity).
+          if (isLifecycleRelevantEvent && (!this.closureRepo || typeof this.closureRepo.create !== 'function')) {
+            throw new Error('GlobalEventClosure lifecycle ledger repository is not initialized');
+          }
           let lifecycle: GlobalEventClosureDoc | null = null;
           if (this.closureRepo && typeof this.closureRepo.findOne === 'function') {
             lifecycle = await this.closureRepo.findOne({ eventId: event.id } as Partial<GlobalEventClosureDoc> &
@@ -588,22 +662,20 @@ export class GlobalEventRepository implements OnModuleInit {
           let createContentChanged = true;
           let ledgerClosed = candClosed;
           if (lifecycle) {
-            const isDurablyClosed =
-              lifecycle.closed === true ||
-              lifecycle.closedAt instanceof Date ||
-              lifecycle.endTimestamp instanceof Date;
+            const isDurablyClosed = this.isLedgerClosed(lifecycle);
             if (isDurablyClosed && !candClosed) {
               return { accepted: false, contentChanged: false };
             }
-            const tombIngestedMs = this.toComparableMs(lifecycle.ingestedAt);
-            if (
-              isDurablyClosed &&
-              candClosed &&
-              tombIngestedMs !== null &&
-              candIngestedMs !== null &&
-              candIngestedMs < tombIngestedMs
-            ) {
-              return { accepted: false, contentChanged: false };
+            if (isDurablyClosed && candClosed) {
+              const closedWm = this.readClosedWatermarkMs(lifecycle);
+              if (closedWm !== null && candIngestedMs !== null && candIngestedMs < closedWm) {
+                return { accepted: false, contentChanged: false };
+              }
+            } else if (!isDurablyClosed && !candClosed) {
+              const openWm = this.toComparableMs(lifecycle.ingestedAt);
+              if (openWm !== null && candIngestedMs !== null && candIngestedMs < openWm) {
+                return { accepted: false, contentChanged: false };
+              }
             }
             ledgerClosed = isDurablyClosed || candClosed;
             createContentChanged = lifecycle.contentFingerprint
@@ -617,12 +689,16 @@ export class GlobalEventRepository implements OnModuleInit {
             ...doc,
             revisionSeq: createSeq,
           };
-          if (candClosed || lifecycle) {
-            await this.upsertLifecycleLedger(event, docToCreate, {
+          if (isLifecycleRelevantEvent || Boolean(lifecycle)) {
+            const ledgerRes = await this.upsertLifecycleLedger(event, docToCreate, {
               closed: ledgerClosed,
               revisionSeq: createSeq,
               contentFingerprint: docFp,
+              contentChanged: createContentChanged,
             });
+            if (!ledgerRes.accepted) {
+              return { accepted: false, contentChanged: false };
+            }
           }
           try {
             await this.repo.create(docToCreate);
@@ -636,12 +712,8 @@ export class GlobalEventRepository implements OnModuleInit {
             throw createErr;
           }
 
-          if (!candClosed && !lifecycle && (doc.ongoing === true || event.category === 'network')) {
-            await this.upsertLifecycleLedger(event, docToCreate, {
-              closed: false,
-              revisionSeq: createSeq,
-              contentFingerprint: docFp,
-            });
+          if (createContentChanged) {
+            this.recordLocalContentPersistedHrNs(event.id);
           }
 
           // Slim no-TTL archive row on first sight — the long-term memory the
@@ -810,107 +882,238 @@ export class GlobalEventRepository implements OnModuleInit {
   private async upsertLifecycleLedger(
     event: GlobalEvent,
     doc: Partial<GlobalEventDoc>,
-    state: { closed: boolean; revisionSeq: number; contentFingerprint: string },
-  ): Promise<void> {
-    if (!this.closureRepo || typeof this.closureRepo.create !== 'function') return;
+    state: {
+      closed: boolean;
+      revisionSeq: number;
+      contentFingerprint: string;
+      contentChanged: boolean;
+    },
+  ): Promise<{ accepted: boolean; ledger: GlobalEventClosureDoc }> {
+    if (!this.closureRepo || typeof this.closureRepo.create !== 'function') {
+      throw new Error('GlobalEventClosure lifecycle ledger repository is not initialized');
+    }
     const ingestedMs = this.toComparableMs(doc.provenance?.ingestedAt);
     const ingestedDate = ingestedMs !== null ? new Date(ingestedMs) : null;
-    const writeExisting = async (existing: GlobalEventClosureDoc) => {
-      const prevMs = this.toComparableMs(existing.ingestedAt);
-      const existingClosed = Boolean(
-        existing.closed ||
-          existing.closedAt instanceof Date ||
-          existing.endTimestamp instanceof Date,
-      );
+
+    for (let attempt = 0; attempt < 8; attempt++) {
+      const existing =
+        typeof this.closureRepo.findOne === 'function'
+          ? await this.closureRepo.findOne({ eventId: event.id } as Partial<GlobalEventClosureDoc> &
+              Record<string, unknown>)
+          : null;
+
+      if (!existing) {
+        const now = new Date();
+        const createPayload: Partial<GlobalEventClosureDoc> = {
+          eventId: event.id,
+          closed: state.closed,
+          endTimestamp: state.closed ? (doc.endTimestamp ?? null) : null,
+          ingestedAt: ingestedDate,
+          closedIngestedAt: state.closed ? ingestedDate : null,
+          closedAt: state.closed ? now : null,
+          revisionSeq: state.revisionSeq,
+          foldPublishedSeq: 0,
+          contentPersistedAt: now,
+          contentFingerprint: state.contentFingerprint,
+          source: event.source,
+        };
+        try {
+          await this.closureRepo.create(createPayload);
+          return { accepted: true, ledger: createPayload as GlobalEventClosureDoc };
+        } catch (err) {
+          const errCode = (err as { code?: unknown } | null)?.code;
+          const isDuplicate = errCode === 11000 || /E11000|duplicate key/i.test(String(err));
+          if (!isDuplicate) {
+            throw err;
+          }
+          continue;
+        }
+      }
+
+      const existingClosed = this.isLedgerClosed(existing);
       if (existingClosed && !state.closed) {
-        return;
+        return { accepted: false, ledger: existing };
       }
-      const incomingIsOlder = ingestedMs !== null && prevMs !== null && ingestedMs < prevMs;
-      if (existingClosed && incomingIsOlder) {
-        return;
+      if (existingClosed && state.closed) {
+        const closedPrevMs = this.readClosedWatermarkMs(existing);
+        if (ingestedMs !== null && closedPrevMs !== null && ingestedMs < closedPrevMs) {
+          return { accepted: false, ledger: existing };
+        }
+      } else if (!existingClosed && !state.closed) {
+        const openPrevMs = this.toComparableMs(existing.ingestedAt);
+        if (ingestedMs !== null && openPrevMs !== null && ingestedMs < openPrevMs) {
+          return { accepted: false, ledger: existing };
+        }
       }
+
       const prevSeq = existing.revisionSeq ?? 1;
       const nextSeq = Math.max(prevSeq, state.revisionSeq);
-      const canAdvancePayload =
-        (!existingClosed && state.closed) ||
-        (!incomingIsOlder &&
-          (state.revisionSeq > prevSeq ||
-            (state.revisionSeq === prevSeq &&
-              (prevMs === null || ingestedMs === null || ingestedMs >= prevMs))));
       const isClosed = existingClosed || state.closed;
-      const nextIngested =
-        ingestedMs !== null && (prevMs === null || ingestedMs >= prevMs)
-          ? ingestedDate
-          : (existing.ingestedAt ?? null);
-      const nextEnd =
-        canAdvancePayload && state.closed && doc.endTimestamp != null
-          ? doc.endTimestamp
-          : (existing.endTimestamp ?? null);
-      const nextClosedAt = isClosed ? (existing.closedAt ?? new Date()) : null;
-      const nextFingerprint =
-        canAdvancePayload || !existing.contentFingerprint
-          ? state.contentFingerprint
-          : existing.contentFingerprint;
+      let nextIngested: Date | null;
+      let nextClosedIngested: Date | null;
+      let nextEnd: Date | null;
+      let nextClosedAt: Date | null;
+      const nextFp = state.contentFingerprint;
+
+      if (!existingClosed && state.closed) {
+        // Delayed or normal closure stores its own watermark separately from older open refreshes.
+        nextClosedIngested = ingestedDate;
+        nextIngested = existing.ingestedAt ?? ingestedDate;
+        nextEnd = doc.endTimestamp ?? existing.endTimestamp ?? null;
+        nextClosedAt = existing.closedAt ?? new Date();
+      } else if (existingClosed && state.closed) {
+        nextClosedIngested = ingestedDate ?? existing.closedIngestedAt ?? null;
+        nextIngested = ingestedDate ?? existing.ingestedAt ?? null;
+        nextEnd = doc.endTimestamp ?? existing.endTimestamp ?? null;
+        nextClosedAt = existing.closedAt ?? new Date();
+      } else {
+        nextClosedIngested = null;
+        nextIngested = ingestedDate ?? existing.ingestedAt ?? null;
+        nextEnd = null;
+        nextClosedAt = null;
+      }
+
+      const fpChanged =
+        existing.contentFingerprint !== nextFp ||
+        nextSeq > prevSeq ||
+        (!existingClosed && isClosed);
+      const nextContentPersistedAt =
+        state.contentChanged || fpChanged || !existing.contentPersistedAt
+          ? new Date()
+          : existing.contentPersistedAt;
+      const nextFoldPublishedSeq = existing.foldPublishedSeq ?? 0;
+
+      const unchanged =
+        existingClosed === isClosed &&
+        existing.closed === isClosed &&
+        prevSeq === nextSeq &&
+        this.toComparableMs(existing.endTimestamp) === this.toComparableMs(nextEnd) &&
+        this.toComparableMs(existing.ingestedAt) === this.toComparableMs(nextIngested) &&
+        this.toComparableMs(existing.closedIngestedAt) === this.toComparableMs(nextClosedIngested) &&
+        existing.contentFingerprint === nextFp &&
+        Boolean(existing.contentPersistedAt);
+      if (unchanged) {
+        return { accepted: true, ledger: existing };
+      }
+
       const payload: Partial<GlobalEventClosureDoc> = {
         eventId: event.id,
         closed: isClosed,
         endTimestamp: nextEnd,
         ingestedAt: nextIngested,
+        closedIngestedAt: nextClosedIngested,
         closedAt: nextClosedAt,
         revisionSeq: nextSeq,
-        contentFingerprint: nextFingerprint,
+        foldPublishedSeq: nextFoldPublishedSeq,
+        contentPersistedAt: nextContentPersistedAt,
+        contentFingerprint: nextFp,
         source: event.source,
       };
+
+      if (typeof this.closureRepo.updateMany === 'function') {
+        const condFilter: Record<string, unknown> = {
+          ...(existing._id !== undefined ? { _id: existing._id } : { eventId: event.id }),
+          closed: existing.closed === true ? true : { $ne: true },
+          revisionSeq: prevSeq === 1 ? { $in: [1, null] } : prevSeq,
+          ingestedAt:
+            existing.ingestedAt !== undefined && existing.ingestedAt !== null
+              ? existing.ingestedAt
+              : null,
+          closedIngestedAt:
+            existing.closedIngestedAt !== undefined && existing.closedIngestedAt !== null
+              ? existing.closedIngestedAt
+              : null,
+          contentFingerprint: existing.contentFingerprint ?? null,
+        };
+        const modified = await this.closureRepo.updateMany(
+          condFilter as Partial<GlobalEventClosureDoc> & Record<string, unknown>,
+          payload,
+        );
+        if (modified > 0) {
+          return { accepted: true, ledger: { ...existing, ...payload } };
+        }
+        continue;
+      }
+
       const tombId =
         existing._id?.toString() ??
         ((existing as unknown as Record<string, unknown>)['id'] as string | undefined);
-      if (tombId && typeof this.closureRepo!.updateById === 'function') {
-        await this.closureRepo!.updateById(tombId, payload);
-      } else if (typeof this.closureRepo!.updateMany === 'function') {
-        await this.closureRepo!.updateMany(
-          { eventId: event.id } as Partial<GlobalEventClosureDoc> & Record<string, unknown>,
-          payload,
-        );
+      if (tombId && typeof this.closureRepo.updateById === 'function') {
+        await this.closureRepo.updateById(tombId, payload);
       }
-    };
+      return { accepted: true, ledger: { ...existing, ...payload } };
+    }
+    throw new Error(`Failed to CAS-update lifecycle ledger for ${event.id}`);
+  }
 
-    const existing =
-      typeof this.closureRepo.findOne === 'function'
-        ? await this.closureRepo.findOne({ eventId: event.id } as Partial<GlobalEventClosureDoc> &
-            Record<string, unknown>)
-        : null;
-    if (existing) {
-      await writeExisting(existing);
+  async markFoldPublished(eventId: string, revisionSeq: number): Promise<void> {
+    this.ensureInitialized();
+    if (
+      !this.closureRepo ||
+      typeof this.closureRepo.findOne !== 'function' ||
+      revisionSeq <= 0
+    ) {
       return;
     }
-
-    const createPayload: Partial<GlobalEventClosureDoc> = {
-      eventId: event.id,
-      closed: state.closed,
-      endTimestamp: state.closed ? (doc.endTimestamp ?? null) : null,
-      ingestedAt: ingestedDate,
-      closedAt: state.closed ? new Date() : null,
-      revisionSeq: state.revisionSeq,
-      contentFingerprint: state.contentFingerprint,
-      source: event.source,
-    };
-    try {
-      await this.closureRepo.create(createPayload);
-    } catch (err) {
-      const errCode = (err as { code?: unknown } | null)?.code;
-      const isDuplicate = errCode === 11000 || /E11000|duplicate key/i.test(String(err));
-      if (!isDuplicate) {
-        throw err;
+    for (let attempt = 0; attempt < 4; attempt++) {
+      const existing = await this.closureRepo.findOne({
+        eventId,
+      } as Partial<GlobalEventClosureDoc> & Record<string, unknown>);
+      if (!existing) return;
+      const prevPublished = existing.foldPublishedSeq ?? 0;
+      if (prevPublished >= revisionSeq) return;
+      const nextPublished = Math.max(prevPublished, revisionSeq);
+      if (typeof this.closureRepo.updateMany === 'function') {
+        const condFilter: Record<string, unknown> = {
+          ...(existing._id !== undefined ? { _id: existing._id } : { eventId }),
+          foldPublishedSeq: prevPublished === 0 ? { $in: [0, null] } : prevPublished,
+        };
+        const modified = await this.closureRepo.updateMany(
+          condFilter as Partial<GlobalEventClosureDoc> & Record<string, unknown>,
+          { foldPublishedSeq: nextPublished },
+        );
+        if (modified > 0) return;
+        continue;
       }
-      if (typeof this.closureRepo.findOne === 'function') {
-        const raced = await this.closureRepo.findOne({
-          eventId: event.id,
-        } as Partial<GlobalEventClosureDoc> & Record<string, unknown>);
-        if (raced) {
-          await writeExisting(raced);
-        }
+      const tombId =
+        existing._id?.toString() ??
+        ((existing as unknown as Record<string, unknown>)['id'] as string | undefined);
+      if (tombId && typeof this.closureRepo.updateById === 'function') {
+        await this.closureRepo.updateById(tombId, { foldPublishedSeq: nextPublished });
+      }
+      return;
+    }
+  }
+
+  async getLifecycleState(eventId: string): Promise<{
+    revisionSeq: number;
+    foldPublishedSeq: number;
+    closed: boolean;
+    contentPersistedAtMs?: number;
+    contentPersistedHrNs?: bigint;
+  } | null> {
+    this.ensureInitialized();
+    if (this.closureRepo && typeof this.closureRepo.findOne === 'function') {
+      const ledger = await this.closureRepo.findOne({
+        eventId,
+      } as Partial<GlobalEventClosureDoc> & Record<string, unknown>);
+      if (ledger) {
+        return {
+          revisionSeq: ledger.revisionSeq ?? 1,
+          foldPublishedSeq: ledger.foldPublishedSeq ?? 0,
+          closed: this.isLedgerClosed(ledger),
+          contentPersistedAtMs:
+            this.toComparableMs(ledger.contentPersistedAt ?? ledger.createdAt) ?? undefined,
+          contentPersistedHrNs: this.localContentPersistedHrNs.get(eventId),
+        };
       }
     }
+    const live = await this.repo.findOne({ eventId } as Partial<GlobalEventDoc> &
+      Record<string, unknown>);
+    if (!live) return null;
+    // Without a durable ledger row, do not fabricate `foldPublishedSeq: 0` (which would cause
+    // spurious Fold replays on rejected stale revisions when no ledger exists).
+    return null;
   }
 
   private isDocEquivalent(existing: GlobalEventDoc, next: Partial<GlobalEventDoc>): boolean {
@@ -1058,13 +1261,17 @@ export class GlobalEventRepository implements OnModuleInit {
         ongoing: true,
         ongoingUntil: { $gt: activeOngoingCutoff },
       };
-      const ongoingDocs = await this.repo.find(
-        ongoingFilter as Partial<GlobalEventDoc> & Record<string, unknown>,
-        {
-          limit: Math.min(requestedLimit, 50),
-          sort: { timestamp: -1 },
-        },
-      );
+      const ongoingReserve = Math.min(50, Math.floor(requestedLimit / 4));
+      const ongoingDocs =
+        ongoingReserve > 0
+          ? await this.repo.find(
+              ongoingFilter as Partial<GlobalEventDoc> & Record<string, unknown>,
+              {
+                limit: ongoingReserve,
+                sort: { timestamp: -1 },
+              },
+            )
+          : [];
       const mergedDocs = ongoingDocs.length > 0 ? [...docs, ...ongoingDocs] : docs;
 
       const dedupedDocs = this.dedupeDocs(mergedDocs);

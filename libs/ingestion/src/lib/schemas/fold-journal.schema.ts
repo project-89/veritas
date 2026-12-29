@@ -76,8 +76,14 @@ export class FoldJournalCursorSchema {
   @Prop({ required: true, unique: true, index: true })
   key!: string;
 
-  @Prop({ type: Number, required: true })
-  lastT!: number;
+  @Prop({ type: Number, default: null })
+  lastT?: number | null;
+
+  @Prop({ type: String, default: null })
+  lockOwner?: string | null;
+
+  @Prop({ type: Number, default: 0 })
+  lockExpiresAt?: number;
 }
 
 export const FoldJournalCursorModel = SchemaFactory.createForClass(FoldJournalCursorSchema);
@@ -85,5 +91,7 @@ export const FoldJournalCursorModel = SchemaFactory.createForClass(FoldJournalCu
 export interface FoldJournalCursorDoc {
   _id?: string;
   key: string;
-  lastT: number;
+  lastT?: number | null;
+  lockOwner?: string | null;
+  lockExpiresAt?: number;
 }

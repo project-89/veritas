@@ -10530,5 +10530,86 @@ describe('ClaimVerificationService', () => {
         expect({ snip, ex, status: res.status }).toEqual({ snip, ex, status: 'verified' });
       }
     });
+
+    it('Case 67 (R54): guards multiplier glyph/trailing-plus ranges, unit dotranges, quoted JSON colons, year-in-prose ratios, European decimals, and version suffixes', async () => {
+      const fetchSpy = jest.spyOn(globalThis, 'fetch');
+      mockEvidenceFetch(fetchSpy, [], []);
+
+      const makeSingleAdapter = (source: string, excerpt: string): EvidenceAdapter => ({
+        name: source,
+        sourceType: 'network',
+        claimDomains: ['network'],
+        canVerify: () => true,
+        fetchEvidence: async () => [
+          {
+            source,
+            sourceType: 'network',
+            excerpt,
+            stance: 'neutral',
+            credibilityScore: 0.9,
+            relevance: 0.9,
+            freshness: 1,
+            retrievedAt: '2026-01-01T00:00:00.000Z',
+            data: {},
+          },
+        ],
+      });
+
+      let pairIdx = 0;
+      const runGroundingPair = async (snippet: string, excerpt: string) => {
+        const svc = new ClaimVerificationService(makeConfigService('test-key'), undefined, undefined, [
+          makeSingleAdapter('Observer', snippet),
+        ]);
+        installMockLlm(svc, {
+          status: 'verified',
+          confidence: 0.9,
+          supporting: [{ source: 'Observer', excerpt, credibility: 'high' }],
+          contradicting: [],
+          reasoning: `Case 67 check ${pairIdx}`,
+          caveats: [],
+        });
+        return svc.verifySingleClaim(makeClaim({ claim: `Case 67 check ${++pairIdx}` }));
+      };
+
+      const rejectPairs: ReadonlyArray<[string, string]> = [
+        // Codex P2-10: × multiplier glyph & trailing + in scalar parser
+        ['Latency rose 3 to 5\u00d7.', 'Latency rose 3'],
+        ['Packet loss was 5+ ppm.', 'Packet loss was 5+'],
+        // Codex P2-11: unit-bearing double-dot ranges
+        ['Latency was 3ms..5ms.', 'Latency was 3ms'],
+        ['Packet loss was 3%..5%.', 'Packet loss was 3%'],
+        // Codex P2-12: quoted structured JSON keys/values
+        ['{"rpki_valid": false}', 'rpki_valid'],
+        ['{"rpki_valid": "false"}', 'rpki_valid'],
+        // Codex P2-13: genuine ratio with count noun still rejects
+        ['Packet loss was 1 in 2000 packets.', 'Packet loss was 1'],
+        // Codex P2-14: European decimal fractions
+        ['Withdrawn: 1.234.567,89 routes', 'Withdrawn: 1.234.567'],
+        // Claude P2-7: shortened version numbers
+        ['OpenSSL 3.0.7 is vulnerable', 'OpenSSL 3.0'],
+        ['version 1.2.3 shipped', 'version 1.2'],
+        ['version 1.2.3-rc1 shipped', 'version 1.2.3'],
+      ];
+      for (const [snip, ex] of rejectPairs) {
+        const res = await runGroundingPair(snip, ex);
+        expect({ snip, ex, status: res.status }).toEqual({ snip, ex, status: 'unverified' });
+      }
+
+      const acceptPairs: ReadonlyArray<[string, string]> = [
+        ['Latency rose 3 to 5\u00d7.', 'Latency rose 3 to 5\u00d7'],
+        ['Packet loss was 5+ ppm.', 'Packet loss was 5+ ppm'],
+        ['Latency was 3ms..5ms.', 'Latency was 3ms..5ms'],
+        ['Packet loss was 3%..5%.', 'Packet loss was 3%..5%'],
+        ['{"rpki_valid": false}', '{"rpki_valid": false}'],
+        ['Traffic decreased 10% in 2026 across Europe.', 'Traffic decreased 10%'],
+        ['Withdrawn: 1.234.567,89 routes', 'Withdrawn: 1.234.567,89 routes'],
+        ['OpenSSL 3.0.7 is vulnerable', 'OpenSSL 3.0.7 is vulnerable'],
+        ['version 1.2.3-rc1 shipped', 'version 1.2.3-rc1 shipped'],
+      ];
+      for (const [snip, ex] of acceptPairs) {
+        const res = await runGroundingPair(snip, ex);
+        expect({ snip, ex, status: res.status }).toEqual({ snip, ex, status: 'verified' });
+      }
+    });
   });
 });
