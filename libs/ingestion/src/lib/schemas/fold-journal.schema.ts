@@ -69,3 +69,21 @@ export interface FoldJournalEntry {
   event: Record<string, unknown>;
   createdAt: Date;
 }
+
+/** Shared durable publication cursor coordinating monotonic ordering across Fold writers. */
+@Schema({ collection: 'fold_journal_cursor' })
+export class FoldJournalCursorSchema {
+  @Prop({ required: true, unique: true, index: true })
+  key!: string;
+
+  @Prop({ type: Number, required: true })
+  lastT!: number;
+}
+
+export const FoldJournalCursorModel = SchemaFactory.createForClass(FoldJournalCursorSchema);
+
+export interface FoldJournalCursorDoc {
+  _id?: string;
+  key: string;
+  lastT: number;
+}

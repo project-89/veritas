@@ -99,6 +99,11 @@ export {
   GlobalEventClosureSchema,
   type GlobalEventClosureDoc,
 } from './lib/schemas/global-event-history.schema';
+export {
+  FoldJournalCursorModel,
+  FoldJournalCursorSchema,
+  type FoldJournalCursorDoc,
+} from './lib/schemas/fold-journal.schema';
 
 export { BaseRateRepository } from './lib/repositories/base-rate.repository';
 export {

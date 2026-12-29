@@ -88,7 +88,7 @@ function isWorldMapEvent(event: GlobalEvent): boolean {
 }
 
 export default function WorldMapPage() {
-  const { events, knownRevisions, connected, error } = useEventStream();
+  const { events, knownRevisions, recordOverlayRevisions, connected, error } = useEventStream();
   const [selectedEvent, setSelectedEvent] = useState<GlobalEvent | null>(null);
   const [selectedVesselSnapshot, setSelectedVesselSnapshot] = useState<VesselRecord | null>(null);
   const [selectedObject, setSelectedObject] = useState<GlobeObjectSelection | null>(null);
@@ -118,6 +118,21 @@ export default function WorldMapPage() {
   const [search, setSearch] = useState('');
   const [focus, setFocus] = useState<{ lat: number; lng: number } | null>(null);
   const [clockMs, setClockMs] = useState(() => Date.now());
+
+  useEffect(() => {
+    const overlayEvents: GlobalEvent[] = [];
+    for (const layer of Object.values(pluginLayers)) {
+      if (!Array.isArray(layer.points)) continue;
+      for (const pt of layer.points) {
+        if (pt?.data && typeof pt.data === 'object' && 'id' in pt.data && 'timestamp' in pt.data) {
+          overlayEvents.push(pt.data as GlobalEvent);
+        }
+      }
+    }
+    if (overlayEvents.length > 0) {
+      recordOverlayRevisions(overlayEvents);
+    }
+  }, [pluginLayers, recordOverlayRevisions]);
 
   useEffect(() => {
     const id = setInterval(() => setClockMs(Date.now()), 30_000);

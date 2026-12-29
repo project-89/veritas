@@ -456,10 +456,25 @@ export class GlobalEventRepository implements OnModuleInit {
                 contentChanged: false,
               };
             }
+            const existingLifecycle =
+              this.closureRepo && typeof this.closureRepo.findOne === 'function'
+                ? await this.closureRepo.findOne({ eventId: event.id } as Partial<GlobalEventClosureDoc> &
+                    Record<string, unknown>)
+                : null;
+            const baseSeq = Math.max(existing.revisionSeq ?? 1, existingLifecycle?.revisionSeq ?? 1);
             const contentChanged = !this.hasSameSubstantiveContent(existing, doc);
-            const nextSeq = contentChanged
-              ? (existing.revisionSeq ?? 1) + 1
-              : (existing.revisionSeq ?? 1);
+            const docFp = this.computeSubstantiveFingerprint(doc);
+            const ledgerAheadOfLive =
+              (existingLifecycle?.revisionSeq ?? 0) > (existing.revisionSeq ?? 1) &&
+              Boolean(existingLifecycle?.contentFingerprint) &&
+              existingLifecycle!.contentFingerprint === docFp;
+            const nextSeq = contentChanged && !ledgerAheadOfLive ? baseSeq + 1 : baseSeq;
+            const isLifecycleRelevant =
+              candClosed ||
+              doc.ongoing === true ||
+              event.category === 'network' ||
+              nextSeq > 1 ||
+              Boolean(existingLifecycle);
             const docToWrite: Partial<GlobalEventDoc> = {
               ...doc,
               revisionSeq: nextSeq,
@@ -468,14 +483,24 @@ export class GlobalEventRepository implements OnModuleInit {
               existing._id?.toString() ??
               ((existing as unknown as Record<string, unknown>)['id'] as string);
 
+            // Persist durable closure tombstone BEFORE closing the live document so failures stay retryable.
+            if (candClosed) {
+              await this.upsertLifecycleLedger(event, docToWrite, {
+                closed: true,
+                revisionSeq: nextSeq,
+                contentFingerprint: docFp,
+              });
+            }
+
             if (typeof this.repo.updateMany === 'function') {
               const existingIngested = existing.provenance?.ingestedAt;
+              const expectedSeq = existing.revisionSeq ?? 1;
               const condFilter: Record<string, unknown> = {
                 ...(existing._id !== undefined ? { _id: existing._id } : { eventId: event.id }),
                 ongoing: existing.ongoing === true ? true : { $ne: true },
                 endTimestamp: existing.endTimestamp instanceof Date ? existing.endTimestamp : null,
                 'provenance.ingestedAt': existingIngested !== undefined ? existingIngested : null,
-                ...(existing.revisionSeq !== undefined ? { revisionSeq: existing.revisionSeq } : {}),
+                revisionSeq: expectedSeq === 1 ? { $in: [1, null] } : expectedSeq,
               };
               const modified = await this.repo.updateMany(
                 condFilter as Partial<GlobalEventDoc> & Record<string, unknown>,
@@ -491,7 +516,7 @@ export class GlobalEventRepository implements OnModuleInit {
                 if (!shouldAcceptEventRevision(latest, event, true)) {
                   return {
                     accepted: false,
-                    current: this.toGlobalEvent(latest),
+                    current: this.toGlobalEvent(latest, Date.now(), true),
                     revisionSeq: latest.revisionSeq ?? 1,
                     contentChanged: false,
                   };
@@ -502,7 +527,7 @@ export class GlobalEventRepository implements OnModuleInit {
                 ) {
                   return {
                     accepted: true,
-                    current: this.toGlobalEvent(latest),
+                    current: this.toGlobalEvent(latest, Date.now(), true),
                     revisionSeq: latest.revisionSeq ?? 1,
                     contentChanged: false,
                   };
@@ -513,8 +538,12 @@ export class GlobalEventRepository implements OnModuleInit {
               await this.repo.updateById(id, docToWrite);
             }
 
-            if (candClosed) {
-              await this.recordClosureTombstone(event, docToWrite);
+            if (!candClosed && isLifecycleRelevant) {
+              await this.upsertLifecycleLedger(event, docToWrite, {
+                closed: Boolean(existingLifecycle?.closed),
+                revisionSeq: nextSeq,
+                contentFingerprint: docFp,
+              });
             }
 
             // Append-only edit history: record substantive editorial changes.
@@ -548,35 +577,53 @@ export class GlobalEventRepository implements OnModuleInit {
             };
           }
 
-          // Check durable no-TTL closure tombstone before inserting a fresh document (post-TTL expiry guard).
+          // Check durable no-TTL lifecycle ledger before inserting (post-TTL closure & revisionSeq continuity).
+          let lifecycle: GlobalEventClosureDoc | null = null;
           if (this.closureRepo && typeof this.closureRepo.findOne === 'function') {
-            let tombstone: GlobalEventClosureDoc | null = null;
-            try {
-              tombstone = await this.closureRepo.findOne({ eventId: event.id } as Partial<GlobalEventClosureDoc> &
-                Record<string, unknown>);
-            } catch (err) {
-              this.logger.warn(`Closure tombstone lookup failed for ${event.id}: ${err}`);
-              throw err;
+            lifecycle = await this.closureRepo.findOne({ eventId: event.id } as Partial<GlobalEventClosureDoc> &
+              Record<string, unknown>);
+          }
+          const docFp = this.computeSubstantiveFingerprint(doc);
+          let createSeq = 1;
+          let createContentChanged = true;
+          let ledgerClosed = candClosed;
+          if (lifecycle) {
+            const isDurablyClosed =
+              lifecycle.closed === true ||
+              lifecycle.closedAt instanceof Date ||
+              lifecycle.endTimestamp instanceof Date;
+            if (isDurablyClosed && !candClosed) {
+              return { accepted: false, contentChanged: false };
             }
-            if (tombstone) {
-              if (!candClosed) {
-                return { accepted: false, contentChanged: false };
-              }
-              const tombIngestedMs = this.toComparableMs(tombstone.ingestedAt);
-              if (
-                tombIngestedMs !== null &&
-                candIngestedMs !== null &&
-                candIngestedMs < tombIngestedMs
-              ) {
-                return { accepted: false, contentChanged: false };
-              }
+            const tombIngestedMs = this.toComparableMs(lifecycle.ingestedAt);
+            if (
+              isDurablyClosed &&
+              candClosed &&
+              tombIngestedMs !== null &&
+              candIngestedMs !== null &&
+              candIngestedMs < tombIngestedMs
+            ) {
+              return { accepted: false, contentChanged: false };
             }
+            ledgerClosed = isDurablyClosed || candClosed;
+            createContentChanged = lifecycle.contentFingerprint
+              ? lifecycle.contentFingerprint !== docFp
+              : true;
+            const prevSeq = lifecycle.revisionSeq ?? 1;
+            createSeq = createContentChanged ? prevSeq + 1 : prevSeq;
           }
 
           const docToCreate: Partial<GlobalEventDoc> = {
             ...doc,
-            revisionSeq: 1,
+            revisionSeq: createSeq,
           };
+          if (candClosed || lifecycle) {
+            await this.upsertLifecycleLedger(event, docToCreate, {
+              closed: ledgerClosed,
+              revisionSeq: createSeq,
+              contentFingerprint: docFp,
+            });
+          }
           try {
             await this.repo.create(docToCreate);
           } catch (createErr) {
@@ -589,8 +636,12 @@ export class GlobalEventRepository implements OnModuleInit {
             throw createErr;
           }
 
-          if (candClosed) {
-            await this.recordClosureTombstone(event, docToCreate);
+          if (!candClosed && !lifecycle && (doc.ongoing === true || event.category === 'network')) {
+            await this.upsertLifecycleLedger(event, docToCreate, {
+              closed: false,
+              revisionSeq: createSeq,
+              contentFingerprint: docFp,
+            });
           }
 
           // Slim no-TTL archive row on first sight — the long-term memory the
@@ -621,7 +672,12 @@ export class GlobalEventRepository implements OnModuleInit {
               this.logger.warn(`Event archive append failed for ${event.id}: ${err}`);
             }
           }
-          return { accepted: true, current: event, revisionSeq: 1, contentChanged: true };
+          return {
+            accepted: true,
+            current: event,
+            revisionSeq: createSeq,
+            contentChanged: createContentChanged,
+          };
         }
 
         const latest = await this.repo.findOne({ eventId: event.id } as Partial<GlobalEventDoc> &
@@ -659,7 +715,7 @@ export class GlobalEventRepository implements OnModuleInit {
   }
 
   private canonicalizeMetadata(value: unknown, depth = 0): unknown {
-    if (value === null || value === undefined) return value;
+    if (value === null || value === undefined) return undefined;
     if (depth > 6) return String(value);
     if (value instanceof Date) return value.toISOString();
     if (Array.isArray(value)) {
@@ -677,11 +733,44 @@ export class GlobalEventRepository implements OnModuleInit {
         ) {
           continue;
         }
-        out[key] = this.canonicalizeMetadata(rec[key], depth + 1);
+        const rawVal = rec[key];
+        if (rawVal === undefined || rawVal === null) continue;
+        const canonVal = this.canonicalizeMetadata(rawVal, depth + 1);
+        if (canonVal === undefined) continue;
+        if (
+          typeof canonVal === 'object' &&
+          !Array.isArray(canonVal) &&
+          Object.keys(canonVal as Record<string, unknown>).length === 0
+        ) {
+          continue;
+        }
+        out[key] = canonVal;
       }
       return out;
     }
     return value;
+  }
+
+  private computeSubstantiveFingerprint(doc: Partial<GlobalEventDoc>): string {
+    const loc = doc.location;
+    const lat = Number.isFinite(loc?.lat) ? loc!.lat.toFixed(4) : '0';
+    const lng = Number.isFinite(loc?.lng) ? loc!.lng.toFixed(4) : '0';
+    const mag = Number.isFinite(doc.magnitude) ? doc.magnitude!.toFixed(4) : '0';
+    return JSON.stringify({
+      severity: doc.severity ?? '',
+      timestamp: this.toComparableMs(doc.timestamp),
+      endTimestamp: this.toComparableMs(doc.endTimestamp),
+      ongoing: Boolean(doc.ongoing),
+      title: doc.title ?? '',
+      description: doc.description ?? '',
+      lat,
+      lng,
+      label: loc?.label ?? '',
+      countryCode: loc?.countryCode ?? '',
+      region: loc?.region ?? '',
+      mag,
+      metadata: this.canonicalizeMetadata(doc.metadata ?? {}) ?? {},
+    });
   }
 
   private hasSameSubstantiveContent(
@@ -718,51 +807,108 @@ export class GlobalEventRepository implements OnModuleInit {
     }
   }
 
-  private async recordClosureTombstone(
+  private async upsertLifecycleLedger(
     event: GlobalEvent,
     doc: Partial<GlobalEventDoc>,
+    state: { closed: boolean; revisionSeq: number; contentFingerprint: string },
   ): Promise<void> {
     if (!this.closureRepo || typeof this.closureRepo.create !== 'function') return;
     const ingestedMs = this.toComparableMs(doc.provenance?.ingestedAt);
     const ingestedDate = ingestedMs !== null ? new Date(ingestedMs) : null;
-    const payload: Partial<GlobalEventClosureDoc> = {
+    const writeExisting = async (existing: GlobalEventClosureDoc) => {
+      const prevMs = this.toComparableMs(existing.ingestedAt);
+      const existingClosed = Boolean(
+        existing.closed ||
+          existing.closedAt instanceof Date ||
+          existing.endTimestamp instanceof Date,
+      );
+      if (existingClosed && !state.closed) {
+        return;
+      }
+      const incomingIsOlder = ingestedMs !== null && prevMs !== null && ingestedMs < prevMs;
+      if (existingClosed && incomingIsOlder) {
+        return;
+      }
+      const prevSeq = existing.revisionSeq ?? 1;
+      const nextSeq = Math.max(prevSeq, state.revisionSeq);
+      const canAdvancePayload =
+        (!existingClosed && state.closed) ||
+        (!incomingIsOlder &&
+          (state.revisionSeq > prevSeq ||
+            (state.revisionSeq === prevSeq &&
+              (prevMs === null || ingestedMs === null || ingestedMs >= prevMs))));
+      const isClosed = existingClosed || state.closed;
+      const nextIngested =
+        ingestedMs !== null && (prevMs === null || ingestedMs >= prevMs)
+          ? ingestedDate
+          : (existing.ingestedAt ?? null);
+      const nextEnd =
+        canAdvancePayload && state.closed && doc.endTimestamp != null
+          ? doc.endTimestamp
+          : (existing.endTimestamp ?? null);
+      const nextClosedAt = isClosed ? (existing.closedAt ?? new Date()) : null;
+      const nextFingerprint =
+        canAdvancePayload || !existing.contentFingerprint
+          ? state.contentFingerprint
+          : existing.contentFingerprint;
+      const payload: Partial<GlobalEventClosureDoc> = {
+        eventId: event.id,
+        closed: isClosed,
+        endTimestamp: nextEnd,
+        ingestedAt: nextIngested,
+        closedAt: nextClosedAt,
+        revisionSeq: nextSeq,
+        contentFingerprint: nextFingerprint,
+        source: event.source,
+      };
+      const tombId =
+        existing._id?.toString() ??
+        ((existing as unknown as Record<string, unknown>)['id'] as string | undefined);
+      if (tombId && typeof this.closureRepo!.updateById === 'function') {
+        await this.closureRepo!.updateById(tombId, payload);
+      } else if (typeof this.closureRepo!.updateMany === 'function') {
+        await this.closureRepo!.updateMany(
+          { eventId: event.id } as Partial<GlobalEventClosureDoc> & Record<string, unknown>,
+          payload,
+        );
+      }
+    };
+
+    const existing =
+      typeof this.closureRepo.findOne === 'function'
+        ? await this.closureRepo.findOne({ eventId: event.id } as Partial<GlobalEventClosureDoc> &
+            Record<string, unknown>)
+        : null;
+    if (existing) {
+      await writeExisting(existing);
+      return;
+    }
+
+    const createPayload: Partial<GlobalEventClosureDoc> = {
       eventId: event.id,
-      endTimestamp: doc.endTimestamp ?? null,
+      closed: state.closed,
+      endTimestamp: state.closed ? (doc.endTimestamp ?? null) : null,
       ingestedAt: ingestedDate,
-      closedAt: new Date(),
+      closedAt: state.closed ? new Date() : null,
+      revisionSeq: state.revisionSeq,
+      contentFingerprint: state.contentFingerprint,
       source: event.source,
     };
     try {
-      const existing =
-        typeof this.closureRepo.findOne === 'function'
-          ? await this.closureRepo.findOne({ eventId: event.id } as Partial<GlobalEventClosureDoc> &
-              Record<string, unknown>)
-          : null;
-      if (existing) {
-        const prevMs = this.toComparableMs(existing.ingestedAt);
-        const shouldUpdate =
-          (ingestedMs !== null && (prevMs === null || ingestedMs >= prevMs)) ||
-          (existing.endTimestamp == null && payload.endTimestamp != null);
-        if (!shouldUpdate) return;
-        const tombId =
-          existing._id?.toString() ??
-          ((existing as unknown as Record<string, unknown>)['id'] as string | undefined);
-        if (tombId && typeof this.closureRepo.updateById === 'function') {
-          await this.closureRepo.updateById(tombId, payload);
-        } else if (typeof this.closureRepo.updateMany === 'function') {
-          await this.closureRepo.updateMany(
-            { eventId: event.id } as Partial<GlobalEventClosureDoc> & Record<string, unknown>,
-            payload,
-          );
-        }
-        return;
-      }
-      await this.closureRepo.create(payload);
+      await this.closureRepo.create(createPayload);
     } catch (err) {
       const errCode = (err as { code?: unknown } | null)?.code;
       const isDuplicate = errCode === 11000 || /E11000|duplicate key/i.test(String(err));
       if (!isDuplicate) {
-        this.logger.warn(`Closure tombstone write failed for ${event.id}: ${err}`);
+        throw err;
+      }
+      if (typeof this.closureRepo.findOne === 'function') {
+        const raced = await this.closureRepo.findOne({
+          eventId: event.id,
+        } as Partial<GlobalEventClosureDoc> & Record<string, unknown>);
+        if (raced) {
+          await writeExisting(raced);
+        }
       }
     }
   }
@@ -787,7 +933,10 @@ export class GlobalEventRepository implements OnModuleInit {
       return false;
     }
     try {
-      return JSON.stringify(existing.metadata ?? {}) === JSON.stringify(next.metadata ?? {});
+      return (
+        JSON.stringify(this.canonicalizeMetadata(existing.metadata ?? {}) ?? {}) ===
+        JSON.stringify(this.canonicalizeMetadata(next.metadata ?? {}) ?? {})
+      );
     } catch {
       return false;
     }
@@ -939,12 +1088,15 @@ export class GlobalEventRepository implements OnModuleInit {
   /**
    * Get a single event by its eventId field.
    */
-  async getEventById(eventId: string): Promise<GlobalEvent | null> {
+  async getEventById(
+    eventId: string,
+    options?: { rawLifecycle?: boolean },
+  ): Promise<GlobalEvent | null> {
     this.ensureInitialized();
     try {
       const doc = await this.repo.findOne({ eventId } as Partial<GlobalEventDoc> &
         Record<string, unknown>);
-      return doc ? this.toGlobalEvent(doc) : null;
+      return doc ? this.toGlobalEvent(doc, Date.now(), options?.rawLifecycle === true) : null;
     } catch (error: unknown) {
       const err = error as Error;
       this.logger.error(`Error in getEventById: ${err.message}`, err.stack);
@@ -956,7 +1108,11 @@ export class GlobalEventRepository implements OnModuleInit {
   // Mapper
   // ---------------------------------------------------------------------------
 
-  private toGlobalEvent(doc: GlobalEventDoc, nowMs = Date.now()): GlobalEvent {
+  private toGlobalEvent(
+    doc: GlobalEventDoc,
+    nowMs = Date.now(),
+    rawLifecycle = false,
+  ): GlobalEvent {
     const rawProv = doc.provenance;
     const provenance: TelemetryProvenance | undefined =
       rawProv && typeof rawProv === 'object'
@@ -977,6 +1133,7 @@ export class GlobalEventRepository implements OnModuleInit {
 
     let metadata = doc.metadata;
     if (
+      !rawLifecycle &&
       doc.ongoing === true &&
       doc.ongoingUntil instanceof Date &&
       Number.isFinite(doc.ongoingUntil.getTime())

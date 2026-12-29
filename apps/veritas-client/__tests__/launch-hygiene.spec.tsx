@@ -1308,5 +1308,15 @@ describe('VF-01 launch hygiene', () => {
     expect((reconciled.points?.[0]?.data as typeof closedOld).metadata.endDate).toBe(
       closedOld.metadata.endDate,
     );
+
+    // Codex P2-2 (R53): Replaying stale ongoing outage through mergeEvents with knownRevisions must NOT re-enter the base feed.
+    const staleReplay = {
+      ...oldOngoing,
+      provenance: makeProv(nowMs + 10_000, nowMs - 48 * 60 * 60 * 1000),
+    };
+    const afterReplay = mergeEvents(afterEvict, [staleReplay], Array.from(ledger.values()));
+    expect(afterReplay).toHaveLength(500);
+    expect(afterReplay.some((e) => e.id === oldOngoing.id && e.metadata.ongoing === true)).toBe(false);
+    expect(afterReplay.find((e) => e.id === oldOngoing.id)?.metadata.ongoing ?? false).toBe(false);
   });
 });

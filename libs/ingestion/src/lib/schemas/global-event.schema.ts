@@ -84,7 +84,7 @@ export class GlobalEventSchema {
   ongoingUntil?: Date | null;
 
   /** Monotonically increasing revision counter for accepted substantive updates to this event. */
-  @Prop({ type: Number, required: false, default: 1 })
+  @Prop({ type: Number, required: false })
   revisionSeq?: number;
 
   @Prop({ type: GeoLocationEmbed, required: true })

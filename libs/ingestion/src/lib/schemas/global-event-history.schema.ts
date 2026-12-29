@@ -116,8 +116,8 @@ export interface GlobalEventArchiveDoc {
 }
 
 /**
- * Durable closure tombstones WITHOUT a TTL index so closed outages/events
- * cannot silently reopen if the live `global_events` document expires after 7 days.
+ * Durable lifecycle ledger WITHOUT a TTL index so closed outages/events cannot
+ * silently reopen AND revision sequences/fingerprints survive the 7-day live TTL.
  */
 @Schema({
   collection: 'global_event_closures',
@@ -127,14 +127,23 @@ export class GlobalEventClosureSchema {
   @Prop({ required: true, unique: true, index: true })
   eventId!: string;
 
+  @Prop({ type: Boolean, default: false })
+  closed!: boolean;
+
   @Prop({ type: Date, default: null })
   endTimestamp?: Date | null;
 
   @Prop({ type: Date, default: null })
   ingestedAt?: Date | null;
 
-  @Prop({ type: Date, required: true })
-  closedAt!: Date;
+  @Prop({ type: Date, default: null })
+  closedAt?: Date | null;
+
+  @Prop({ type: Number, default: 1 })
+  revisionSeq!: number;
+
+  @Prop({ type: String, default: null })
+  contentFingerprint?: string | null;
 
   @Prop({ required: true })
   source!: string;
@@ -145,9 +154,12 @@ export const GlobalEventClosureModel = SchemaFactory.createForClass(GlobalEventC
 export interface GlobalEventClosureDoc {
   _id?: string;
   eventId: string;
+  closed?: boolean;
   endTimestamp?: Date | null;
   ingestedAt?: Date | null;
-  closedAt: Date;
+  closedAt?: Date | null;
+  revisionSeq?: number;
+  contentFingerprint?: string | null;
   source: string;
   createdAt?: Date;
 }

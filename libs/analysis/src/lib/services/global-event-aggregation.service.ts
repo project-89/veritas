@@ -118,7 +118,7 @@ interface PolledFeedItem {
 
 interface EventRepository {
   upsertEvent(event: GlobalEvent): Promise<unknown>;
-  getEventById?(eventId: string): Promise<GlobalEvent | null>;
+  getEventById?(eventId: string, options?: { rawLifecycle?: boolean }): Promise<GlobalEvent | null>;
 }
 
 const ONGOING_REFRESH_EMIT_INTERVAL_MS = 6 * 60 * 60 * 1000;
@@ -1691,9 +1691,9 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
               Number.isFinite(candIngestedMs) &&
               (!Number.isFinite(prevIngestedMs) || candIngestedMs > prevIngestedMs)
             ) {
-              prevSeen.event = normalizedEvent;
-              prevSeen.ts = nowWall;
-              // Persist newer ingestion watermarks for ALL revision-aware events (including closed ones).
+              // Persist newer ingestion watermarks for ALL revision-aware events BEFORE advancing
+              // in-memory state or emitting 6h heartbeats so failures remain retryable.
+              let nextSeq = prevSeen.revisionSeq;
               if (this.eventRepo && !this.destroyed) {
                 try {
                   const res = this.parseUpsertResult(
@@ -1715,12 +1715,16 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
                     return;
                   }
                   if (typeof res.revisionSeq === 'number') {
-                    prevSeen.revisionSeq = res.revisionSeq;
+                    nextSeq = res.revisionSeq;
                   }
                 } catch (err) {
                   this.logger.warn(`Failed to refresh event watermark ${normalizedEvent.id}: ${err}`);
+                  return;
                 }
               }
+              prevSeen.event = normalizedEvent;
+              prevSeen.ts = nowWall;
+              prevSeen.revisionSeq = nextSeq;
               if (
                 !this.destroyed &&
                 isOngoingEventActive(normalizedEvent, candIngestedMs) &&
@@ -1818,7 +1822,9 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
         ) {
           let existingInDb: GlobalEvent | null = null;
           try {
-            existingInDb = await this.eventRepo.getEventById(normalizedEvent.id);
+            existingInDb = await this.eventRepo.getEventById(normalizedEvent.id, {
+              rawLifecycle: true,
+            });
           } catch (err) {
             lookupFailed = true;
             this.logger.warn(`getEventById failed for ${normalizedEvent.id}: ${err}`);
@@ -1873,6 +1879,7 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
                   }
                 } catch (err) {
                   this.logger.warn(`Failed to refresh event watermark ${normalizedEvent.id}: ${err}`);
+                  return;
                 }
               }
               const prevEmitMs = Number.isFinite(existingIngested) ? existingIngested : nowWall;
@@ -2018,7 +2025,18 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
         ) {
           continue;
         }
-        out[key] = this.canonicalizeForFingerprint(rec[key], depth + 1);
+        const rawVal = rec[key];
+        if (rawVal === undefined || rawVal === null) continue;
+        const canonVal = this.canonicalizeForFingerprint(rawVal, depth + 1);
+        if (
+          canonVal &&
+          typeof canonVal === 'object' &&
+          !Array.isArray(canonVal) &&
+          Object.keys(canonVal as Record<string, unknown>).length === 0
+        ) {
+          continue;
+        }
+        out[key] = canonVal;
       }
       return out;
     }

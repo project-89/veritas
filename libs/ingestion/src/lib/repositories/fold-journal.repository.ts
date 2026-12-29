@@ -1,7 +1,12 @@
 import { Injectable, Logger, OnModuleInit, Optional } from '@nestjs/common';
 import { DatabaseService, Repository } from '@veritas/database';
 import type { FoldEvent } from '@veritas/shared/utils';
-import { type FoldJournalEntry, FoldJournalModel } from '../schemas/fold-journal.schema';
+import {
+  type FoldJournalCursorDoc,
+  FoldJournalCursorModel,
+  type FoldJournalEntry,
+  FoldJournalModel,
+} from '../schemas/fold-journal.schema';
 
 /** Inclusive cursor, matching fold-sdk's `(t, eventId)` semantics. */
 export interface FoldCursor {
@@ -34,8 +39,8 @@ export interface FoldReadOptions {
 export class FoldJournalRepository implements OnModuleInit {
   private readonly logger = new Logger(FoldJournalRepository.name);
   private repo!: Repository<FoldJournalEntry>;
+  private cursorRepo?: Repository<FoldJournalCursorDoc>;
   private initialized = false;
-  private lastJournalT: number | null = null;
   private appendChain: Promise<void> = Promise.resolve();
 
   constructor(@Optional() private readonly databaseService?: DatabaseService) {}
@@ -67,6 +72,17 @@ export class FoldJournalRepository implements OnModuleInit {
         this.logger.debug('FoldJournal model already registered');
       }
       this.repo = this.databaseService.getRepository<FoldJournalEntry>('FoldJournal');
+      try {
+        this.databaseService.registerModel('FoldJournalCursor', FoldJournalCursorModel);
+      } catch {
+        this.logger.debug('FoldJournalCursor model already registered');
+      }
+      try {
+        this.cursorRepo =
+          this.databaseService.getRepository<FoldJournalCursorDoc>('FoldJournalCursor');
+      } catch {
+        this.cursorRepo = undefined;
+      }
       this.initialized = true;
       this.logger.log('Fold journal initialized');
     } catch (error: unknown) {
@@ -79,6 +95,56 @@ export class FoldJournalRepository implements OnModuleInit {
     return this.initialized;
   }
 
+  /** Throws on storage failure so callers never confuse a read error with an empty journal. */
+  private async readDurableTailT(): Promise<number | null> {
+    const rows = await this.repo.find({}, { limit: 1, sort: { t: -1, eventId: -1 } });
+    const last = rows[0];
+    return last ? last.t : null;
+  }
+
+  /** Allocate a strictly monotonic publication timestamp coordinated through shared storage. */
+  private async allocateMonotonicT(requestedT: number): Promise<number> {
+    const cursorRepo = this.cursorRepo;
+    if (
+      cursorRepo &&
+      typeof cursorRepo.findOne === 'function' &&
+      typeof cursorRepo.create === 'function' &&
+      typeof cursorRepo.updateMany === 'function'
+    ) {
+      for (let attempt = 0; attempt < 16; attempt++) {
+        const cursorDoc = await cursorRepo.findOne({ key: 'tail' } as Partial<FoldJournalCursorDoc> &
+          Record<string, unknown>);
+        const observedTail = await this.readDurableTailT();
+        const baseT = cursorDoc
+          ? Math.max(cursorDoc.lastT, observedTail ?? cursorDoc.lastT)
+          : observedTail;
+        const nextT = baseT !== null && requestedT <= baseT ? baseT + 1 : requestedT;
+        if (!cursorDoc) {
+          try {
+            await cursorRepo.create({ key: 'tail', lastT: nextT });
+            return nextT;
+          } catch (err) {
+            const errCode = (err as { code?: unknown } | null)?.code;
+            const isDuplicate = errCode === 11000 || /E11000|duplicate key/i.test(String(err));
+            if (isDuplicate) continue;
+            throw err;
+          }
+        }
+        const modified = await cursorRepo.updateMany(
+          { key: 'tail', lastT: cursorDoc.lastT } as Partial<FoldJournalCursorDoc> &
+            Record<string, unknown>,
+          { lastT: nextT },
+        );
+        if (modified === 1) {
+          return nextT;
+        }
+      }
+      throw new Error('Failed to allocate monotonic Fold journal cursor after retries');
+    }
+    const observedTail = await this.readDurableTailT();
+    return observedTail !== null && requestedT <= observedTail ? observedTail + 1 : requestedT;
+  }
+
   /**
    * Append events. Returns how many were newly written.
    *
@@ -88,10 +154,6 @@ export class FoldJournalRepository implements OnModuleInit {
   async append(events: FoldEvent[]): Promise<number> {
     if (!this.initialized || events.length === 0) return 0;
     return this.withAppendLock(async () => {
-      if (this.lastJournalT === null) {
-        const tail = await this.latestCursor();
-        if (tail) this.lastJournalT = tail.t;
-      }
       let written = 0;
       for (const event of events) {
         try {
@@ -100,12 +162,9 @@ export class FoldJournalRepository implements OnModuleInit {
           });
           if (existing.length > 0) continue;
 
-          // Monotonic journal publication key: keeps delayed closures visible to forward cursors
-          // while preserving the original observation timestamp inside `event.at`.
-          const journalT =
-            this.lastJournalT !== null && event.at.t <= this.lastJournalT
-              ? this.lastJournalT + 1
-              : event.at.t;
+          // Shared monotonic publication key: keeps delayed closures visible to forward cursors
+          // across multiple writers while preserving original observation time inside `event.at`.
+          const journalT = await this.allocateMonotonicT(event.at.t);
           await this.repo.create({
             eventId: event.id,
             t: journalT,
@@ -114,7 +173,6 @@ export class FoldJournalRepository implements OnModuleInit {
             kind: event.kind,
             event: event as unknown as Record<string, unknown>,
           });
-          this.lastJournalT = journalT;
           written++;
         } catch (error: unknown) {
           const err = error as Error;

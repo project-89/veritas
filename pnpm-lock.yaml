@@ -483,6 +483,9 @@ importers:
       tldts:
         specifier: ^7.0.28
         version: 7.0.28
+      undici:
+        specifier: ^7.29.0
+        version: 7.29.0
 
 packages:
 

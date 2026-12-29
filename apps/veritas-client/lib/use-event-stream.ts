@@ -5,7 +5,7 @@ import {
   shouldAcceptEventRevision,
   validateTelemetryProvenance,
 } from '@veritas/shared/types';
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { buildEventStreamUrl, fetchRecentEventsApi } from './api';
 import type { GlobalEvent } from './global-event.types';
 
@@ -251,7 +251,31 @@ function compareEventQuality(a: GlobalEvent, b: GlobalEvent): number {
   return new Date(a.timestamp).getTime() - new Date(b.timestamp).getTime();
 }
 
-export function mergeEvents(existing: GlobalEvent[], incoming: GlobalEvent[]): GlobalEvent[] {
+export function mergeEvents(
+  existing: GlobalEvent[],
+  incoming: GlobalEvent[],
+  knownRevisions?: ReadonlyArray<GlobalEvent> | ReadonlyMap<string, GlobalEvent>,
+): GlobalEvent[] {
+  let knownById: Map<string, GlobalEvent> | null = null;
+  if (knownRevisions instanceof Map) {
+    knownById = knownRevisions;
+  } else if (Array.isArray(knownRevisions) && knownRevisions.length > 0) {
+    knownById = new Map<string, GlobalEvent>();
+    for (const ev of knownRevisions) {
+      if (!ev || typeof ev.id !== 'string') continue;
+      const prev = knownById.get(ev.id);
+      if (!prev || shouldAcceptEventRevision(prev, ev, true)) {
+        knownById.set(ev.id, ev);
+      }
+    }
+  }
+  const reconcileWithLedger = (ev: GlobalEvent): GlobalEvent => {
+    if (!knownById) return ev;
+    const known = knownById.get(ev.id);
+    if (!known) return ev;
+    return shouldAcceptEventRevision(known, ev, true) ? ev : known;
+  };
+
   const byId = new Map<string, GlobalEvent>();
   const signatureToId = new Map<string, string>();
 
@@ -267,7 +291,8 @@ export function mergeEvents(existing: GlobalEvent[], incoming: GlobalEvent[]): G
     signatureToId.set(sig, event.id);
   };
 
-  for (const event of [...existing, ...incoming]) {
+  for (const rawEvent of [...existing, ...incoming]) {
+    const event = reconcileWithLedger(rawEvent);
     const signature = eventSignature(event);
     const existingBySignatureId = signatureToId.get(signature);
 
@@ -519,6 +544,7 @@ export function recordKnownEventRevisions(
 export function useEventStream(options?: { categories?: string[]; regions?: string[] }): {
   events: GlobalEvent[];
   knownRevisions: GlobalEvent[];
+  recordOverlayRevisions: (overlayEvents: ReadonlyArray<GlobalEvent>) => void;
   connected: boolean;
   error: string | null;
 } {
@@ -530,16 +556,44 @@ export function useEventStream(options?: { categories?: string[]; regions?: stri
     const cached = readRecentEventsCache(scopeKey);
     return isCacheFresh(cached) ? cached!.events : [];
   });
-  const [knownRevisionsMap, setKnownRevisionsMap] = useState<Map<string, GlobalEvent>>(() => {
+  const initialLedger = () => {
     const cached = readRecentEventsCache(scopeKey);
     return isCacheFresh(cached)
       ? recordKnownEventRevisions(new Map(), cached!.events)
-      : new Map();
-  });
+      : new Map<string, GlobalEvent>();
+  };
+  const [knownRevisionsMap, setKnownRevisionsMap] = useState<Map<string, GlobalEvent>>(initialLedger);
+  const knownRevisionsRef = useRef<Map<string, GlobalEvent>>(knownRevisionsMap);
   const [connected, setConnected] = useState(false);
   const [recentError, setRecentError] = useState<string | null>(null);
   const [streamError, setStreamError] = useState<string | null>(null);
   const eventSourceRef = useRef<EventSource | null>(null);
+
+  const recordRevisions = useCallback((batch: ReadonlyArray<GlobalEvent>) => {
+    if (batch.length === 0) return;
+    const next = recordKnownEventRevisions(knownRevisionsRef.current, batch);
+    if (next !== knownRevisionsRef.current) {
+      knownRevisionsRef.current = next;
+      setKnownRevisionsMap(next);
+    }
+  }, []);
+
+  const recordOverlayRevisions = useCallback((overlayEvents: ReadonlyArray<GlobalEvent>) => {
+    if (overlayEvents.length === 0) return;
+    const next = recordKnownEventRevisions(knownRevisionsRef.current, overlayEvents);
+    if (next !== knownRevisionsRef.current) {
+      knownRevisionsRef.current = next;
+      setKnownRevisionsMap(next);
+      setEvents((prev) =>
+        prev.some((ev) => {
+          const k = next.get(ev.id);
+          return Boolean(k && k !== ev && !shouldAcceptEventRevision(k, ev, true));
+        })
+          ? mergeEvents(prev, [], next)
+          : prev,
+      );
+    }
+  }, []);
 
   useEffect(() => {
     let cancelled = false;
@@ -547,8 +601,8 @@ export function useEventStream(options?: { categories?: string[]; regions?: stri
     // 1. Hydrate from fresh scoped cache only; stale cache must not masquerade as live data.
     const cached = readRecentEventsCache(scopeKey);
     if (isCacheFresh(cached)) {
-      setEvents(cached!.events);
-      setKnownRevisionsMap((prev) => recordKnownEventRevisions(prev, cached!.events));
+      recordRevisions(cached!.events);
+      setEvents(mergeEvents([], cached!.events, knownRevisionsRef.current));
     } else {
       setEvents([]);
     }
@@ -557,8 +611,8 @@ export function useEventStream(options?: { categories?: string[]; regions?: stri
       .then((freshEvents) => {
         if (cancelled) return;
         setRecentError(null);
-        setKnownRevisionsMap((prev) => recordKnownEventRevisions(prev, freshEvents));
-        setEvents((prev) => mergeEvents(prev, freshEvents));
+        recordRevisions(freshEvents);
+        setEvents((prev) => mergeEvents(prev, freshEvents, knownRevisionsRef.current));
       })
       .catch((err) => {
         if (cancelled) return;
@@ -582,9 +636,9 @@ export function useEventStream(options?: { categories?: string[]; regions?: stri
           buf.push(parsed);
         }
         if (!matchesScope(parsed, categoriesKey, regionsKey)) return;
-        setKnownRevisionsMap((prev) => recordKnownEventRevisions(prev, [parsed]));
+        recordRevisions([parsed]);
         setEvents((prev) => {
-          const merged = mergeEvents(prev, [parsed]);
+          const merged = mergeEvents(prev, [parsed], knownRevisionsRef.current);
           // Preserve existing fetchedAt — a single streamed event does NOT prove
           // the full recent-events cache is fresh.
           const existingFetchedAt = readRecentEventsCache(scopeKey)?.fetchedAt ?? 0;
@@ -615,8 +669,8 @@ export function useEventStream(options?: { categories?: string[]; regions?: stri
         .then((freshEvents) => {
           if (cancelled) return;
           setRecentError(null);
-          setKnownRevisionsMap((prev) => recordKnownEventRevisions(prev, freshEvents));
-          setEvents((prev) => mergeEvents(prev, freshEvents));
+          recordRevisions(freshEvents);
+          setEvents((prev) => mergeEvents(prev, freshEvents, knownRevisionsRef.current));
         })
         .catch(() => {
           // Keep existing state during transient background refresh errors.
@@ -628,8 +682,14 @@ export function useEventStream(options?: { categories?: string[]; regions?: stri
       clearInterval(refreshInterval);
       es.close();
     };
-  }, [scopeKey, categoriesKey, regionsKey]);
+  }, [scopeKey, categoriesKey, regionsKey, recordRevisions]);
 
   const knownRevisions = Array.from(knownRevisionsMap.values());
-  return { events, knownRevisions, connected, error: streamError ?? recentError };
+  return {
+    events,
+    knownRevisions,
+    recordOverlayRevisions,
+    connected,
+    error: streamError ?? recentError,
+  };
 }

@@ -329,11 +329,12 @@ function readRevisionIngestedAtMs(event: EventRevisionLike): number {
 function readRevisionLifecycle(event: EventRevisionLike): { isClosed: boolean; isOngoing: boolean } {
   const meta = readRevisionMeta(event);
   const ongoingFlag = typeof event.ongoing === 'boolean' ? event.ongoing : meta['ongoing'] === true;
+  const isStaleProjection = meta['ongoingStale'] === true;
   const hasValidEnd =
     Number.isFinite(parseRevisionMs(event.endTimestamp)) ||
     Number.isFinite(parseRevisionMs(meta['endDate']));
   return {
-    isClosed: !ongoingFlag && hasValidEnd,
+    isClosed: !ongoingFlag && !isStaleProjection && hasValidEnd,
     isOngoing: ongoingFlag && !hasValidEnd,
   };
 }

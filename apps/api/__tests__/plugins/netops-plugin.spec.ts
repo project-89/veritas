@@ -9599,6 +9599,7 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         const docs: Array<Record<string, unknown>> = [];
         const closures: Array<Record<string, unknown>> = [];
         const foldRows: Array<Record<string, unknown>> = [];
+        const foldCursors: Array<Record<string, unknown>> = [];
         let nextId = 1;
         const matchFilter = (row: Record<string, unknown>, filter: Record<string, unknown>): boolean => {
           for (const [k, cond] of Object.entries(filter)) {
@@ -9611,6 +9612,12 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
               : row[k];
             if (cond && typeof cond === 'object' && !(cond instanceof Date)) {
               const c = cond as Record<string, unknown>;
+              if ('$in' in c && Array.isArray(c['$in'])) {
+                const ok = c['$in'].some((item) =>
+                  item === null ? val === null || val === undefined : val === item,
+                );
+                if (!ok) return false;
+              }
               if ('$ne' in c && val === c['$ne']) return false;
               if ('$gt' in c) {
                 const cmp = c['$gt'];
@@ -9684,6 +9691,7 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         const eventCol = makeCol(docs);
         const closureCol = makeCol(closures);
         const foldCol = makeCol(foldRows);
+        const foldCursorCol = makeCol(foldCursors);
         const noopCol = makeCol([]);
         const dbService = {
           registerModel: jest.fn(),
@@ -9691,10 +9699,11 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
             if (name === 'GlobalEvent') return eventCol;
             if (name === 'GlobalEventClosure') return closureCol;
             if (name === 'FoldJournal') return foldCol;
+            if (name === 'FoldJournalCursor') return foldCursorCol;
             return noopCol;
           }),
         };
-        return { docs, closures, foldRows, eventCol, closureCol, foldCol, dbService };
+        return { docs, closures, foldRows, foldCursors, eventCol, closureCol, foldCol, foldCursorCol, dbService };
       };
 
       const baseMs = Date.now();
@@ -9974,6 +9983,377 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
 
         const pinned = createPinnedDispatcher([{ address: '128.61.10.20', family: 4 }]);
         await pinned.close();
+      }
+    });
+
+    it('handles R53 legacy hydration CAS, strict tombstone persistence & repair, post-TTL revision continuity, watermark failure gating, multi-writer Fold cursors, rawLifecycle reads, and metadata normalization', async () => {
+      const makeFullDb = () => {
+        const docs: Array<Record<string, unknown>> = [];
+        const closures: Array<Record<string, unknown>> = [];
+        const foldRows: Array<Record<string, unknown>> = [];
+        const foldCursors: Array<Record<string, unknown>> = [];
+        let nextId = 1;
+        const matchFilter = (row: Record<string, unknown>, filter: Record<string, unknown>): boolean => {
+          for (const [k, cond] of Object.entries(filter)) {
+            if (k === '$or' && Array.isArray(cond)) {
+              if (!cond.some((sub) => matchFilter(row, sub as Record<string, unknown>))) return false;
+              continue;
+            }
+            const val = k.includes('.')
+              ? k.split('.').reduce<unknown>((acc, p) => (acc && typeof acc === 'object' ? (acc as Record<string, unknown>)[p] : undefined), row)
+              : row[k];
+            if (cond && typeof cond === 'object' && !(cond instanceof Date)) {
+              const c = cond as Record<string, unknown>;
+              if ('$in' in c && Array.isArray(c['$in'])) {
+                const ok = c['$in'].some((item) =>
+                  item === null ? val === null || val === undefined : val === item,
+                );
+                if (!ok) return false;
+              }
+              if ('$ne' in c && val === c['$ne']) return false;
+              if ('$gt' in c) {
+                const cmp = c['$gt'];
+                const a = val instanceof Date ? val.getTime() : val;
+                const b = cmp instanceof Date ? cmp.getTime() : cmp;
+                if (!(typeof a === 'number' && typeof b === 'number' ? a > b : String(a ?? '') > String(b ?? ''))) return false;
+              }
+              if ('$gte' in c) {
+                const cmp = c['$gte'];
+                const a = val instanceof Date ? val.getTime() : val;
+                const b = cmp instanceof Date ? cmp.getTime() : cmp;
+                if (!(typeof a === 'number' && typeof b === 'number' ? a >= b : String(a ?? '') >= String(b ?? ''))) return false;
+              }
+              continue;
+            }
+            if (cond === null) {
+              if (val !== null && val !== undefined) return false;
+            } else if (cond instanceof Date) {
+              if (!(val instanceof Date) || val.getTime() !== cond.getTime()) return false;
+            } else if (val !== cond) {
+              return false;
+            }
+          }
+          return true;
+        };
+        const makeCol = (rows: Array<Record<string, unknown>>) => ({
+          findOne: jest.fn(async (filter: Record<string, unknown>) => {
+            const hit = rows.find((r) => matchFilter(r, filter));
+            return hit ? { ...hit } : null;
+          }),
+          create: jest.fn(async (doc: Record<string, unknown>) => {
+            const created = { _id: `r53-${nextId++}`, ...doc };
+            rows.push(created);
+            return { ...created };
+          }),
+          createMany: jest.fn(async (items: Array<Record<string, unknown>>) => items),
+          updateById: jest.fn(async (id: string, doc: Record<string, unknown>) => {
+            const idx = rows.findIndex((r) => r['_id'] === id);
+            if (idx === -1) return null;
+            rows[idx] = { ...rows[idx], ...doc };
+            return { ...rows[idx]! };
+          }),
+          updateMany: jest.fn(async (filter: Record<string, unknown>, doc: Record<string, unknown>) => {
+            let modified = 0;
+            for (let i = 0; i < rows.length; i += 1) {
+              if (!matchFilter(rows[i]!, filter)) continue;
+              rows[i] = { ...rows[i], ...doc };
+              modified += 1;
+            }
+            return modified;
+          }),
+          find: jest.fn(async (filter: Record<string, unknown>, opts?: { limit?: number; sort?: Record<string, number> }) => {
+            let res = rows.filter((r) => matchFilter(r, filter));
+            if (opts?.sort) {
+              const keys = Object.entries(opts.sort);
+              res = [...res].sort((a, b) => {
+                for (const [k, dir] of keys) {
+                  const av = a[k] instanceof Date ? (a[k] as Date).getTime() : a[k];
+                  const bv = b[k] instanceof Date ? (b[k] as Date).getTime() : b[k];
+                  if (av === bv) continue;
+                  const lt = typeof av === 'number' && typeof bv === 'number' ? av < bv : String(av ?? '') < String(bv ?? '');
+                  return (lt ? -1 : 1) * dir;
+                }
+                return 0;
+              });
+            }
+            if (typeof opts?.limit === 'number') res = res.slice(0, opts.limit);
+            return res.map((r) => ({ ...r }));
+          }),
+        });
+        const eventCol = makeCol(docs);
+        const closureCol = makeCol(closures);
+        const foldCol = makeCol(foldRows);
+        const foldCursorCol = makeCol(foldCursors);
+        const noopCol = makeCol([]);
+        const dbService = {
+          registerModel: jest.fn(),
+          getRepository: jest.fn((name: string) => {
+            if (name === 'GlobalEvent') return eventCol;
+            if (name === 'GlobalEventClosure') return closureCol;
+            if (name === 'FoldJournal') return foldCol;
+            if (name === 'FoldJournalCursor') return foldCursorCol;
+            return noopCol;
+          }),
+        };
+        return { docs, closures, foldRows, foldCursors, eventCol, closureCol, foldCol, foldCursorCol, dbService };
+      };
+
+      const baseMs = Date.now();
+      const ttlIso = new Date(baseMs + 7 * 24 * 60 * 60 * 1000).toISOString();
+      const tStartIso = new Date(baseMs - 2 * 60 * 60 * 1000).toISOString();
+      const tEndIso = new Date(baseMs - 60 * 60 * 1000).toISOString();
+      const mkEvent = (id: string, ingMs: number, overrides: Record<string, unknown> = {}) => ({
+        id,
+        source: 'Cloudflare Radar',
+        category: 'network' as const,
+        severity: 'high' as const,
+        title: 'Outage IR',
+        description: 'Network outage in Iran',
+        timestamp: tStartIso,
+        location: { lat: 32, lng: 53, label: 'Iran', countryCode: 'IR' },
+        magnitude: 0.8,
+        expiresAt: ttlIso,
+        metadata: { ongoing: true },
+        provenance: {
+          sourceTier: 'tier-1' as const,
+          observationType: 'sensor' as const,
+          observedAt: tStartIso,
+          ingestedAt: new Date(ingMs).toISOString(),
+          degradedMode: false,
+        },
+        ...overrides,
+      });
+
+      // 1. Codex P1-4 & Claude P1-1: Real Mongoose hydration of legacy doc missing revisionSeq accepts update via { $in: [1, null] }.
+      {
+        const { docs, closures, dbService, eventCol } = makeFullDb();
+        const LegacyModel =
+          mongoose.models['GlobalEventR53Hydration'] ??
+          mongoose.model('GlobalEventR53Hydration', GlobalEventModel);
+        const legacyOid = new mongoose.Types.ObjectId();
+        const rawLegacy = {
+          eventId: 'legacy-r53-1',
+          source: 'Cloudflare Radar',
+          category: 'network',
+          severity: 'high',
+          title: 'Old headline',
+          description: 'Old desc',
+          timestamp: new Date(tStartIso),
+          ongoing: true,
+          endTimestamp: null,
+          ongoingUntil: new Date(baseMs + 6 * 60 * 60 * 1000),
+          location: { lat: 32, lng: 53, label: 'Iran', countryCode: 'IR' },
+          magnitude: 0.8,
+          metadata: { ongoing: true },
+          expiresAt: new Date(ttlIso),
+          provenance: {
+            sourceTier: 'tier-1',
+            observationType: 'sensor',
+            observedAt: tStartIso,
+            ingestedAt: new Date(baseMs).toISOString(),
+            degradedMode: false,
+          },
+        };
+        docs.push({ _id: legacyOid, ...rawLegacy });
+        const hydrated = LegacyModel.hydrate({ _id: legacyOid, ...rawLegacy });
+        expect(hydrated.get('revisionSeq')).toBeUndefined();
+        eventCol.findOne.mockResolvedValueOnce(hydrated as unknown as Record<string, unknown>);
+
+        const repo = new GlobalEventRepository(dbService as never);
+        await repo.onModuleInit();
+        const res = await repo.upsertEvent(
+          mkEvent('legacy-r53-1', baseMs + 60_000, {
+            title: 'Closed headline',
+            metadata: { ongoing: false, endDate: tEndIso },
+          }),
+        );
+        expect(res.accepted).toBe(true);
+        expect(res.revisionSeq).toBe(2);
+        expect(eventCol.updateMany).toHaveBeenCalledTimes(1);
+        expect(docs[0]!['title']).toBe('Closed headline');
+        expect(closures).toHaveLength(1);
+        expect(closures[0]!['closed']).toBe(true);
+      }
+
+      // 2. Codex P1-1 & Claude P2-3: Failed tombstone write aborts closure; retry & missing-tombstone repair succeed.
+      {
+        const { docs, closures, closureCol, dbService } = makeFullDb();
+        const repo = new GlobalEventRepository(dbService as never);
+        await repo.onModuleInit();
+        const agg = new GlobalEventAggregationService({ get: jest.fn() } as unknown as ModuleRef, repo as never, undefined, [], undefined, []);
+        const emitted: Array<{ metadata: Record<string, unknown> }> = [];
+        const sub = agg.events$.subscribe((e) => emitted.push(e));
+        const closed = mkEvent('cf-r53-tomb-fail', baseMs, { metadata: { ongoing: false, endDate: tEndIso } });
+        closureCol.create.mockRejectedValueOnce(new Error('tombstone write failed'));
+        expect(await agg.ingestExternalEvents([closed])).toEqual({ accepted: 0, deduplicated: 0 });
+        expect(docs).toHaveLength(0);
+        expect(emitted).toHaveLength(0);
+
+        // Retry succeeds and writes both tombstone and live doc.
+        expect(await agg.ingestExternalEvents([closed])).toEqual({ accepted: 1, deduplicated: 0 });
+        expect(closures).toHaveLength(1);
+        expect(docs).toHaveLength(1);
+
+        // Simulate missing tombstone repaired by equivalent closed retry.
+        closures.length = 0;
+        await repo.upsertEvent(closed);
+        expect(closures).toHaveLength(1);
+
+        // Simulate 7-day TTL deletion of live row -> ongoing replay rejected.
+        docs.length = 0;
+        expect(await repo.upsertEvent(mkEvent('cf-r53-tomb-fail', baseMs + 9 * 24 * 60 * 60 * 1000, { metadata: { ongoing: true } }))).toEqual({
+          accepted: false,
+          contentChanged: false,
+        });
+        sub.unsubscribe();
+        await agg.onModuleDestroy();
+      }
+
+      // 3. Codex P1-5 & Claude P2-2: Post-TTL expiry preserves revisionSeq & writes Fold revisions.
+      {
+        const { docs, dbService } = makeFullDb();
+        const repo = new GlobalEventRepository(dbService as never);
+        await repo.onModuleInit();
+        const foldRepo = new FoldJournalRepository(dbService as never);
+        await foldRepo.onModuleInit();
+        const agg1 = new GlobalEventAggregationService({ get: jest.fn() } as unknown as ModuleRef, repo as never, foldRepo, [], undefined, []);
+        expect((await agg1.ingestExternalEvents([mkEvent('cf-r53-ttl-a', baseMs, { title: 'Open A', metadata: { ongoing: true } })])).accepted).toBe(1);
+        expect((await agg1.ingestExternalEvents([mkEvent('cf-r53-ttl-a', baseMs + 60_000, { title: 'Closed A', metadata: { ongoing: false, endDate: tEndIso } })])).accepted).toBe(1);
+        await agg1.onModuleDestroy();
+
+        // Expire live row and restart; submit newer closed correction -> revisionSeq 3, Fold gets 3 rows.
+        docs.length = 0;
+        const agg2 = new GlobalEventAggregationService({ get: jest.fn() } as unknown as ModuleRef, repo as never, foldRepo, [], undefined, []);
+        expect((await agg2.ingestExternalEvents([mkEvent('cf-r53-ttl-a', baseMs + 8 * 24 * 60 * 60 * 1000, { title: 'Corrected Closed A', metadata: { ongoing: false, endDate: tEndIso } })])).accepted).toBe(1);
+        const rowsA = await foldRepo.read({ limit: 20 });
+        expect(rowsA.map((r) => (r.event as { title: string }).title)).toEqual(['Open A', 'Closed A', 'Corrected Closed A']);
+        expect(rowsA[2]!.eventId).toContain(':rev:3:');
+        await agg2.onModuleDestroy();
+
+        // Case (b): ongoing -> TTL expiry -> restart -> closure writes rev:2 Fold record.
+        const agg3 = new GlobalEventAggregationService({ get: jest.fn() } as unknown as ModuleRef, repo as never, foldRepo, [], undefined, []);
+        expect((await agg3.ingestExternalEvents([mkEvent('cf-r53-ttl-b', baseMs, { title: 'Open B', metadata: { ongoing: true } })])).accepted).toBe(1);
+        await agg3.onModuleDestroy();
+        docs.length = 0;
+        const agg4 = new GlobalEventAggregationService({ get: jest.fn() } as unknown as ModuleRef, repo as never, foldRepo, [], undefined, []);
+        expect((await agg4.ingestExternalEvents([mkEvent('cf-r53-ttl-b', baseMs + 8 * 24 * 60 * 60 * 1000, { title: 'Open B', metadata: { ongoing: false, endDate: tEndIso } })])).accepted).toBe(1);
+        const rowsB = (await foldRepo.read({ limit: 20 })).filter((r) => r.eventId.includes('cf-r53-ttl-b'));
+        expect(rowsB).toHaveLength(2);
+        expect(rowsB[1]!.eventId).toContain(':rev:2:');
+        await agg4.onModuleDestroy();
+      }
+
+      // 4. Codex P1-2: Failed watermark refresh emits 0 SSE and remains retryable.
+      {
+        const { dbService } = makeFullDb();
+        const repo = new GlobalEventRepository(dbService as never);
+        await repo.onModuleInit();
+        const agg = new GlobalEventAggregationService({ get: jest.fn() } as unknown as ModuleRef, repo as never, undefined, [], undefined, []);
+        const emitted: number[] = [];
+        const sub = agg.events$.subscribe((e) => emitted.push(Date.parse(e.provenance?.ingestedAt ?? '')));
+        await agg.ingestExternalEvents([mkEvent('cf-r53-wmfail', baseMs, { metadata: { ongoing: true } })]);
+        expect(emitted).toHaveLength(1);
+
+        jest.spyOn(repo, 'upsertEvent').mockRejectedValueOnce(new Error('mongo write down'));
+        const confirm7h = mkEvent('cf-r53-wmfail', baseMs + 7 * 60 * 60 * 1000, { metadata: { ongoing: true } });
+        expect(await agg.ingestExternalEvents([confirm7h])).toEqual({ accepted: 0, deduplicated: 0 });
+        expect(emitted).toHaveLength(1);
+
+        // Retry after DB recovers -> persists watermark and emits 6h SSE heartbeat.
+        expect(await agg.ingestExternalEvents([confirm7h])).toEqual({ accepted: 0, deduplicated: 1 });
+        expect(emitted).toHaveLength(2);
+        sub.unsubscribe();
+        await agg.onModuleDestroy();
+      }
+
+      // 5. Codex P1-3: Multi-writer FoldJournalRepository keeps cursor strictly monotonic; failed tail lookup aborts append.
+      {
+        const { foldCol, dbService } = makeFullDb();
+        const writerA = new FoldJournalRepository(dbService as never);
+        const writerB = new FoldJournalRepository(dbService as never);
+        await writerA.onModuleInit();
+        await writerB.onModuleInit();
+        const mkFold = (id: string, t: number) => ({
+          specVersion: '0.7' as const,
+          id,
+          kind: 'x.veritas.global-event',
+          title: id,
+          at: { t, worldDate: '2026-12-28T00:00' },
+          author: { kind: 'ingest' as const, id: 'urn:veritas:connector:test' },
+          capture: { scope: { workspace: 'veritas', space: 'global-events' }, mode: 'live' as const },
+          changes: [],
+        });
+        expect(await writerA.append([mkFold('urn:e:100', 100)])).toBe(1);
+        expect(await writerB.append([mkFold('urn:e:200', 200)])).toBe(1);
+        const cursor200 = await writerB.latestCursor();
+        expect(cursor200).toEqual({ t: 200, eventId: 'urn:e:200' });
+
+        // Writer A appends delayed event with observation time 90 -> must get journal t = 201!
+        expect(await writerA.append([mkFold('urn:e:90', 90)])).toBe(1);
+        const after200 = await writerB.read({ after: cursor200!, limit: 10 });
+        expect(after200).toHaveLength(1);
+        expect(after200[0]!.eventId).toBe('urn:e:90');
+        expect(after200[0]!.t).toBe(201);
+
+        // Failed tail lookup aborts append without writing at t = 80.
+        foldCol.find
+          .mockResolvedValueOnce([]) // existing check
+          .mockRejectedValueOnce(new Error('tail read failed')); // readDurableTailT
+        expect(await writerA.append([mkFold('urn:e:fail', 80)])).toBe(0);
+        const all = await writerB.read({ limit: 20 });
+        expect(all.some((r) => r.eventId === 'urn:e:fail')).toBe(false);
+      }
+
+      // 6. Codex P2-1: Canonical rawLifecycle read prevents 28h stale projection from blocking delayed closure or inventing spurious Fold revisions.
+      {
+        const { dbService } = makeFullDb();
+        const repo = new GlobalEventRepository(dbService as never);
+        await repo.onModuleInit();
+        const foldRepo = new FoldJournalRepository(dbService as never);
+        await foldRepo.onModuleInit();
+        const staleStart = new Date(baseMs - 30 * 60 * 60 * 1000).toISOString();
+        const staleIng = baseMs - 28 * 60 * 60 * 1000;
+        const agg1 = new GlobalEventAggregationService({ get: jest.fn() } as unknown as ModuleRef, repo as never, foldRepo, [], undefined, []);
+        expect(
+          (await agg1.ingestExternalEvents([mkEvent('cf-r53-stale', staleIng, { timestamp: staleStart, metadata: { ongoing: true } })])).accepted,
+        ).toBe(1);
+        await agg1.onModuleDestroy();
+
+        // Confirm identical ongoing content after restart: rawLifecycle keeps ongoing=true so NO spurious Fold revision is added.
+        const foldBefore = (await foldRepo.read({ limit: 20 })).length;
+        const agg2 = new GlobalEventAggregationService({ get: jest.fn() } as unknown as ModuleRef, repo as never, foldRepo, [], undefined, []);
+        expect(
+          await agg2.ingestExternalEvents([mkEvent('cf-r53-stale', staleIng + 60_000, { timestamp: staleStart, metadata: { ongoing: true } })]),
+        ).toEqual({ accepted: 0, deduplicated: 1 });
+        expect((await foldRepo.read({ limit: 20 })).length).toBe(foldBefore);
+
+        // Delayed closure ingested 29h ago (older than fresh confirmation) is still accepted via canonical ongoing state!
+        const delayedClose = mkEvent('cf-r53-stale', baseMs - 29 * 60 * 60 * 1000, {
+          timestamp: staleStart,
+          metadata: { ongoing: false, endDate: new Date(baseMs - 29 * 60 * 60 * 1000).toISOString() },
+        });
+        expect((await agg2.ingestExternalEvents([delayedClose])).accepted).toBe(1);
+        await agg2.onModuleDestroy();
+      }
+
+      // 7. Claude P2-4: Metadata undefined / null / empty object {} do NOT trigger spurious revisions across restarts.
+      {
+        const { docs, dbService } = makeFullDb();
+        const repo = new GlobalEventRepository(dbService as never);
+        await repo.onModuleInit();
+        const foldRepo = new FoldJournalRepository(dbService as never);
+        await foldRepo.onModuleInit();
+        for (let i = 0; i < 4; i += 1) {
+          const agg = new GlobalEventAggregationService({ get: jest.fn() } as unknown as ModuleRef, repo as never, foldRepo, [], undefined, []);
+          await agg.ingestExternalEvents([
+            mkEvent('gfw-r53-meta', baseMs + i * 60_000, {
+              metadata: { ongoing: false, endDate: tEndIso, vesselFlag: undefined, extra: {} },
+            }),
+          ]);
+          await agg.onModuleDestroy();
+        }
+        expect(docs[0]!['revisionSeq']).toBe(1);
+        expect((await foldRepo.read({ limit: 20 })).filter((r) => r.eventId.includes('gfw-r53-meta'))).toHaveLength(1);
       }
     });
   });

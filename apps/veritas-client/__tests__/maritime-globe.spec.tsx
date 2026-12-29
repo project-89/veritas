@@ -271,6 +271,7 @@ jest.mock('../lib/use-event-stream', () => ({
     events: [mockEvent],
     connected: true,
     error: null,
+    recordOverlayRevisions: jest.fn(),
   }),
 }));
 

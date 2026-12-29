@@ -10443,5 +10443,92 @@ describe('ClaimVerificationService', () => {
         expect(Date.now() - t0).toBeLessThan(100);
       }
     });
+
+    it('Case 66 (R53): guards double-dot ranges, numeric ratios, ppm, x-multiplier ranges, colon key-values, trailing +, and European dotted thousands', async () => {
+      const fetchSpy = jest.spyOn(globalThis, 'fetch');
+      mockEvidenceFetch(fetchSpy, [], []);
+
+      const makeSingleAdapter = (source: string, excerpt: string): EvidenceAdapter => ({
+        name: source,
+        sourceType: 'network',
+        claimDomains: ['network'],
+        canVerify: () => true,
+        fetchEvidence: async () => [
+          {
+            source,
+            sourceType: 'network',
+            excerpt,
+            stance: 'neutral',
+            credibilityScore: 0.9,
+            relevance: 0.9,
+            freshness: 1,
+            retrievedAt: '2026-01-01T00:00:00.000Z',
+            data: {},
+          },
+        ],
+      });
+
+      let pairIdx = 0;
+      const runGroundingPair = async (snippet: string, excerpt: string) => {
+        const svc = new ClaimVerificationService(makeConfigService('test-key'), undefined, undefined, [
+          makeSingleAdapter('Observer', snippet),
+        ]);
+        installMockLlm(svc, {
+          status: 'verified',
+          confidence: 0.9,
+          supporting: [{ source: 'Observer', excerpt, credibility: 'high' }],
+          contradicting: [],
+          reasoning: `Case 66 check ${pairIdx}`,
+          caveats: [],
+        });
+        return svc.verifySingleClaim(makeClaim({ claim: `Case 66 check ${++pairIdx}` }));
+      };
+
+      const rejectPairs: ReadonlyArray<[string, string]> = [
+        // Codex P2-3: double-dot ranges, numeric ratios, detached ppm.
+        ['Allowed port range 8000..8100.', 'Allowed port range 8000'],
+        ['Allowed port range 8000..8100.', '8100'],
+        ['Packet loss was 1 in 1000 packets.', 'Packet loss was 1'],
+        ['Packet loss was 1 in 1000 packets.', 'Packet loss was 1 in'],
+        ['Packet loss was 1 in 1000 packets.', '1000 packets'],
+        ['Error rate was 2 out of 1000.', 'Error rate was 2'],
+        ['Error rate was 2 out of 1000.', 'Error rate was 2 out'],
+        ['Error rate was 2 out of 1000.', 'Error rate was 2 out of'],
+        ['Error rate was 2 out of 1000.', '1000'],
+        ['Packet loss was 5 ppm.', 'Packet loss was 5'],
+        // Claude P2-5: x-multiplier ranges, colon key-values, trailing +, dotted thousands.
+        ['Latency rose 3\u20135x.', 'Latency rose 3'],
+        ['Latency rose 3-5x.', 'Latency rose 3'],
+        ['Latency rose 3 to 5x.', 'Latency rose 3'],
+        ['Latency rose 3 to 5x.', '5x'],
+        ['rpki_valid: false', 'rpki_valid'],
+        ['AS13335 announced: false', 'AS13335 announced'],
+        ['loss 40%+ today', 'loss 40%'],
+        ['withdrew 1.234.567 routes', 'withdrew 1.234'],
+      ];
+      for (const [snip, ex] of rejectPairs) {
+        const res = await runGroundingPair(snip, ex);
+        expect({ snip, ex, status: res.status }).toEqual({ snip, ex, status: 'unverified' });
+      }
+
+      const acceptPairs: ReadonlyArray<[string, string]> = [
+        ['Allowed port range 8000..8100.', 'Allowed port range 8000..8100'],
+        ['Packet loss was 1 in 1000 packets.', 'Packet loss was 1 in 1000 packets'],
+        ['Traffic dropped 5 in 2026.', 'Traffic dropped 5'],
+        ['Error rate was 2 out of 1000.', 'Error rate was 2 out of 1000'],
+        ['Packet loss was 5 ppm.', 'Packet loss was 5 ppm'],
+        ['Latency rose 3\u20135x.', 'Latency rose 3\u20135x'],
+        ['Latency rose 3 to 5x.', 'Latency rose 3 to 5x'],
+        ['rpki_valid: false', 'rpki_valid: false'],
+        ['AS13335 announced: false', 'AS13335 announced: false'],
+        ['loss 40%+ today', 'loss 40%+ today'],
+        ['withdrew 1.234.567 routes', 'withdrew 1.234.567 routes'],
+        ['Gateway 192.168.100.200 responded.', 'Gateway 192.168.100.200 responded.'],
+      ];
+      for (const [snip, ex] of acceptPairs) {
+        const res = await runGroundingPair(snip, ex);
+        expect({ snip, ex, status: res.status }).toEqual({ snip, ex, status: 'verified' });
+      }
+    });
   });
 });
