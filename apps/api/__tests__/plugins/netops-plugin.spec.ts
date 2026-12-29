@@ -22605,4 +22605,774 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
       );
     });
   });
+
+  describe('Round 72 lifecycle, hydrated ledger, abandonment tracking, and provenance staleness regressions', () => {
+    const ClosureHydratedModel =
+      (mongoose.models['GlobalEventClosureHydratedTest'] as mongoose.Model<Record<string, unknown>>) ??
+      mongoose.model(
+        'GlobalEventClosureHydratedTest',
+        GlobalEventClosureModel as unknown as mongoose.Schema,
+      );
+
+    const makeR72HydratedDb = () => {
+      const docs: Array<Record<string, unknown>> = [];
+      const closures: Array<Record<string, unknown>> = [];
+      const outboxRows: Array<Record<string, unknown>> = [];
+      const foldRows: Array<Record<string, unknown>> = [];
+      const foldCursors: Array<Record<string, unknown>> = [];
+      let nextId = 1;
+
+      const unwrapDoc = (val: unknown): Record<string, unknown> => {
+        if (val && typeof val === 'object' && '_doc' in (val as Record<string, unknown>)) {
+          return ((val as { _doc?: Record<string, unknown> })._doc ?? val) as Record<string, unknown>;
+        }
+        return val as Record<string, unknown>;
+      };
+
+      const readDotPath = (obj: Record<string, unknown>, path: string): unknown => {
+        const parts = path.split('.');
+        let cur: unknown = unwrapDoc(obj);
+        for (const p of parts) {
+          if (cur && typeof cur === 'object') {
+            cur = unwrapDoc(cur)[p];
+          } else {
+            return undefined;
+          }
+        }
+        return cur;
+      };
+
+      const setDotPath = (target: Record<string, unknown>, path: string, value: unknown): void => {
+        const parts = path.split('.');
+        let cur: Record<string, unknown> = target;
+        for (let i = 0; i < parts.length - 1; i += 1) {
+          const p = parts[i]!;
+          if (!cur[p] || typeof cur[p] !== 'object' || Array.isArray(cur[p])) {
+            cur[p] = {};
+          }
+          cur = cur[p] as Record<string, unknown>;
+        }
+        cur[parts[parts.length - 1]!] = value;
+      };
+
+      const deleteDotPath = (target: Record<string, unknown>, path: string): void => {
+        const parts = path.split('.');
+        let cur: Record<string, unknown> = target;
+        for (let i = 0; i < parts.length - 1; i += 1) {
+          const p = parts[i]!;
+          const next = cur[p];
+          if (!next || typeof next !== 'object' || Array.isArray(next)) return;
+          cur = next as Record<string, unknown>;
+        }
+        delete cur[parts[parts.length - 1]!];
+      };
+
+      const matchFilter = (rawRow: Record<string, unknown>, filter: Record<string, unknown>): boolean => {
+        const row = unwrapDoc(rawRow);
+        for (const [k, cond] of Object.entries(filter)) {
+          if (k === '$or' && Array.isArray(cond)) {
+            if (!cond.some((sub) => matchFilter(row, sub as Record<string, unknown>))) return false;
+            continue;
+          }
+          if (k === '$expr') continue;
+          const val = k.includes('.') ? readDotPath(row, k) : row[k];
+          if (cond && typeof cond === 'object' && !(cond instanceof Date) && !(cond instanceof mongoose.Types.ObjectId)) {
+            const c = cond as Record<string, unknown>;
+            if ('$in' in c && Array.isArray(c['$in'])) {
+              if (!c['$in'].some((item) => (item === null ? val === null || val === undefined : val === item))) {
+                return false;
+              }
+            }
+            if ('$nin' in c && Array.isArray(c['$nin'])) {
+              if (c['$nin'].some((item) => (item === null ? val === null || val === undefined : val === item))) {
+                return false;
+              }
+            }
+            if ('$ne' in c && val === c['$ne']) return false;
+            if ('$gt' in c) {
+              const a = val instanceof Date ? val.getTime() : val;
+              const b = c['$gt'] instanceof Date ? (c['$gt'] as Date).getTime() : c['$gt'];
+              if (!(typeof a === 'number' && typeof b === 'number' && a > b)) return false;
+            }
+            if ('$gte' in c) {
+              const a = val instanceof Date ? val.getTime() : val;
+              const b = c['$gte'] instanceof Date ? (c['$gte'] as Date).getTime() : c['$gte'];
+              if (!(typeof a === 'number' && typeof b === 'number' && a >= b)) return false;
+            }
+            if ('$lt' in c) {
+              const a = val instanceof Date ? val.getTime() : val;
+              const b = c['$lt'] instanceof Date ? (c['$lt'] as Date).getTime() : c['$lt'];
+              if (!(typeof a === 'number' && typeof b === 'number' && a < b)) return false;
+            }
+            if ('$lte' in c) {
+              const a = val instanceof Date ? val.getTime() : val;
+              const b = c['$lte'] instanceof Date ? (c['$lte'] as Date).getTime() : c['$lte'];
+              if (!(typeof a === 'number' && typeof b === 'number' && a <= b)) return false;
+            }
+            continue;
+          }
+          if (cond === null) {
+            if (val !== null && val !== undefined) return false;
+          } else if (cond instanceof Date) {
+            if (!(val instanceof Date) || val.getTime() !== cond.getTime()) return false;
+          } else if (cond instanceof mongoose.Types.ObjectId && val instanceof mongoose.Types.ObjectId) {
+            if (!val.equals(cond)) return false;
+          } else if (val !== cond) {
+            return false;
+          }
+        }
+        return true;
+      };
+
+      const applyUpdate = (row: Record<string, unknown>, update: Record<string, unknown>): boolean => {
+        let changed = false;
+        const hasOp = '$set' in update || '$unset' in update || '$inc' in update;
+        if (hasOp) {
+          if (update['$set'] && typeof update['$set'] === 'object') {
+            for (const [k, v] of Object.entries(update['$set'] as Record<string, unknown>)) {
+              if (k.includes('.')) {
+                if (readDotPath(row, k) !== v) changed = true;
+                setDotPath(row, k, v);
+              } else {
+                if (row[k] !== v) changed = true;
+                row[k] = v;
+              }
+            }
+          }
+          if (update['$unset'] && typeof update['$unset'] === 'object') {
+            for (const k of Object.keys(update['$unset'] as Record<string, unknown>)) {
+              if (k.includes('.')) {
+                if (readDotPath(row, k) !== undefined) changed = true;
+                deleteDotPath(row, k);
+              } else if (k in row) {
+                changed = true;
+                delete row[k];
+              }
+            }
+          }
+          if (update['$inc'] && typeof update['$inc'] === 'object') {
+            for (const [k, delta] of Object.entries(update['$inc'] as Record<string, number>)) {
+              const prev = typeof row[k] === 'number' ? (row[k] as number) : 0;
+              row[k] = prev + delta;
+              changed = true;
+            }
+          }
+          return changed;
+        }
+        for (const [k, v] of Object.entries(update)) {
+          if (v === undefined) continue;
+          if (row[k] !== v) changed = true;
+          row[k] = v;
+        }
+        return changed;
+      };
+
+      const sortRows = (rows: Array<Record<string, unknown>>, sort?: Record<string, 1 | -1>) => {
+        if (!sort) return rows;
+        const entries = Object.entries(sort);
+        return [...rows].sort((a, b) => {
+          for (const [f, dir] of entries) {
+            const av = a[f] instanceof Date ? (a[f] as Date).getTime() : a[f];
+            const bv = b[f] instanceof Date ? (b[f] as Date).getTime() : b[f];
+            if (av !== bv) {
+              if (av == null) return -1 * dir;
+              if (bv == null) return 1 * dir;
+              return (av < bv ? -1 : 1) * dir;
+            }
+          }
+          return 0;
+        });
+      };
+
+      const hydrateClosure = (row: Record<string, unknown>): Record<string, unknown> => {
+        const plain: Record<string, unknown> = { ...unwrapDoc(row) };
+        if (Array.isArray(plain['abandonedSeqs'])) {
+          plain['abandonedSeqs'] = [...(plain['abandonedSeqs'] as number[])];
+        }
+        return ClosureHydratedModel.hydrate(plain) as unknown as Record<string, unknown>;
+      };
+
+      const makeCol = (
+        rows: Array<Record<string, unknown>>,
+        uniqueField?: string,
+        useHydratedClosure = false,
+      ) => ({
+        findOne: jest.fn(async (filter: Record<string, unknown>) => {
+          const hit = rows.find((r) => matchFilter(r, filter));
+          if (!hit) return null;
+          return useHydratedClosure ? hydrateClosure(hit) : { ...unwrapDoc(hit) };
+        }),
+        create: jest.fn(async (doc: Record<string, unknown>) => {
+          if (uniqueField && rows.some((r) => unwrapDoc(r)[uniqueField] === doc[uniqueField])) {
+            throw Object.assign(new Error(`E11000 duplicate key on ${uniqueField}`), { code: 11000 });
+          }
+          const created: Record<string, unknown> = {
+            _id: useHydratedClosure ? new mongoose.Types.ObjectId() : `r72-${nextId++}`,
+            createdAt: new Date(),
+            ...doc,
+            ...(Array.isArray(doc['abandonedSeqs']) ? { abandonedSeqs: [...(doc['abandonedSeqs'] as number[])] } : {}),
+          };
+          rows.push(created);
+          return useHydratedClosure ? hydrateClosure(created) : { ...created };
+        }),
+        updateMany: jest.fn(async (filter: Record<string, unknown>, update: Record<string, unknown>) => {
+          let modified = 0;
+          for (const row of rows) {
+            if (!matchFilter(row, filter)) continue;
+            if (applyUpdate(unwrapDoc(row), update)) modified += 1;
+          }
+          return modified;
+        }),
+        updateById: jest.fn(async (id: string, update: Record<string, unknown>) => {
+          const row = rows.find((r) => String(unwrapDoc(r)['_id'] ?? '') === String(id));
+          if (!row) return null;
+          applyUpdate(unwrapDoc(row), update);
+          return useHydratedClosure ? hydrateClosure(row) : row;
+        }),
+        deleteMany: jest.fn(async (filter: Record<string, unknown>) => {
+          let deleted = 0;
+          for (let i = rows.length - 1; i >= 0; i -= 1) {
+            if (matchFilter(rows[i]!, filter)) {
+              rows.splice(i, 1);
+              deleted += 1;
+            }
+          }
+          return deleted;
+        }),
+        deleteById: jest.fn(async (id: string) => {
+          const idx = rows.findIndex((r) => String(unwrapDoc(r)['_id'] ?? '') === String(id));
+          if (idx === -1) return null;
+          return rows.splice(idx, 1)[0] ?? null;
+        }),
+        find: jest.fn(
+          async (
+            filter: Record<string, unknown> = {},
+            findOpts?: { sort?: Record<string, 1 | -1>; limit?: number; skip?: number },
+          ) => {
+            let res = sortRows(
+              rows.filter((r) => matchFilter(r, filter)),
+              findOpts?.sort,
+            );
+            if (typeof findOpts?.skip === 'number' && findOpts.skip > 0) {
+              res = res.slice(findOpts.skip);
+            }
+            if (typeof findOpts?.limit === 'number' && findOpts.limit > 0) {
+              res = res.slice(0, findOpts.limit);
+            }
+            return res.map((r) => (useHydratedClosure ? hydrateClosure(r) : { ...unwrapDoc(r) }));
+          },
+        ),
+        ensureIndexes: jest.fn(async () => undefined),
+      });
+
+      const eventCol = makeCol(docs, 'eventId');
+      const closureCol = makeCol(closures, 'eventId', true);
+      const outboxCol = makeCol(outboxRows, 'outboxKey');
+      const foldCol = makeCol(foldRows, 'eventId');
+      const foldCursorCol = makeCol(foldCursors, 'key');
+      const noopCol = makeCol([]);
+
+      const dbService = {
+        registerModel: jest.fn(),
+        getRepository: jest.fn((name: string) => {
+          if (name === 'GlobalEvent') return eventCol;
+          if (name === 'GlobalEventClosure') return closureCol;
+          if (name === 'GlobalEventFoldOutbox') return outboxCol;
+          if (name === 'FoldJournal') return foldCol;
+          if (name === 'FoldJournalCursor') return foldCursorCol;
+          return noopCol;
+        }),
+      };
+
+      return { docs, closures, outboxRows, foldRows, eventCol, closureCol, outboxCol, foldCol, dbService, hydrateClosure };
+    };
+
+    const mkR72Event = (id: string, ingestedMs: number, overrides: Record<string, unknown> = {}) => ({
+      id,
+      source: 'Cloudflare Radar',
+      category: 'network' as const,
+      severity: 'high' as const,
+      title: `Event ${id}`,
+      description: `Desc ${id}`,
+      timestamp: new Date(ingestedMs - 60_000).toISOString(),
+      location: { lat: 32, lng: 53, label: 'Iran', countryCode: 'IR', region: 'me' },
+      magnitude: 0.8,
+      metadata: { ongoing: true, endDate: null },
+      expiresAt: new Date(ingestedMs + 7 * 24 * 60 * 60 * 1000).toISOString(),
+      provenance: {
+        sourceTier: 'tier-1' as const,
+        observationType: 'sensor' as const,
+        observedAt: new Date(ingestedMs - 60_000).toISOString(),
+        ingestedAt: new Date(ingestedMs).toISOString(),
+        degradedMode: false,
+      },
+      ...overrides,
+    });
+
+    it('fences post-TTL replays when closure repository returns real hydrated Mongoose documents', async () => {
+      const baseMs = Date.now() - 120_000;
+      const startIso = new Date(baseMs - 60_000).toISOString();
+      const endIso = new Date(baseMs + 30_000).toISOString();
+      const { docs, closures, eventCol, closureCol, dbService } = makeR72HydratedDb();
+      const repoA = new GlobalEventRepository(dbService as never);
+      await repoA.onModuleInit();
+
+      const eventId = 'cf-r72-hyd-fence';
+      expect(
+        (
+          await repoA.upsertEvent(
+            mkR72Event(eventId, baseMs, {
+              title: 'Ongoing Rev 1',
+              timestamp: startIso,
+              metadata: { ongoing: true, endDate: null },
+            }),
+          )
+        ).accepted,
+      ).toBe(true);
+      expect(closures[0]!['liveCommittedSeq']).toBe(1);
+      expect(closures[0]!['foldPublishedSeq']).toBe(0);
+
+      docs.splice(0, docs.length);
+
+      const origCreate = eventCol.create.getMockImplementation()!;
+      const origClosureFindOne = closureCol.findOne.getMockImplementation()!;
+      let aCreated = false;
+      let bClosed = false;
+      eventCol.create.mockImplementation(async (doc: Record<string, unknown>) => {
+        const created = await origCreate(doc);
+        if (doc['eventId'] === eventId && doc['revisionSeq'] === 1) {
+          aCreated = true;
+        }
+        return created;
+      });
+      closureCol.findOne.mockImplementation(async (q: Record<string, unknown>) => {
+        if (aCreated && !bClosed) {
+          bClosed = true;
+          closures[0]!['closed'] = true;
+          closures[0]!['endTimestamp'] = new Date(endIso);
+          closures[0]!['revisionSeq'] = 2;
+        }
+        return origClosureFindOne(q);
+      });
+
+      const res = await repoA.upsertEvent(
+        mkR72Event(eventId, baseMs + 3600_000, {
+          title: 'Ongoing Rev 1',
+          timestamp: startIso,
+          metadata: { ongoing: true, endDate: null },
+        }),
+      );
+      expect(res.accepted).toBe(false);
+      expect(docs).toHaveLength(0);
+      expect(closures[0]!['closed']).toBe(true);
+      expect(closures[0]!['revisionSeq']).toBe(2);
+    });
+
+    it('promotes a committed staging outbox row during post-TTL rev 3 upsert with real hydrated Mongoose closure docs', async () => {
+      const baseMs = Date.now() - 180_000;
+      const startIso = new Date(baseMs - 60_000).toISOString();
+      const { docs, closures, outboxRows, closureCol, outboxCol, dbService } = makeR72HydratedDb();
+      const repoA = new GlobalEventRepository(dbService as never);
+      const repoB = new GlobalEventRepository(dbService as never);
+      await repoA.onModuleInit();
+      await repoB.onModuleInit();
+      const foldRepo = new FoldJournalRepository(dbService as never);
+      await foldRepo.onModuleInit();
+      const agg = new GlobalEventAggregationService(
+        { get: jest.fn() } as unknown as ModuleRef,
+        repoA as never,
+        foldRepo,
+        [],
+        undefined,
+        [],
+      );
+
+      const eventId = 'cf-r72-hyd-promote';
+      expect(
+        (
+          await repoA.upsertEvent(
+            mkR72Event(eventId, baseMs, {
+              title: 'Rev 1 Committed',
+              timestamp: startIso,
+              metadata: { ongoing: true, endDate: null },
+            }),
+          )
+        ).accepted,
+      ).toBe(true);
+      expect(closures[0]!['liveCommittedSeq']).toBe(1);
+      docs.splice(0, docs.length);
+
+      const origClosureFindOne = closureCol.findOne.getMockImplementation()!;
+      const origOutboxUpdateMany = outboxCol.updateMany.getMockImplementation()!;
+      let inRev3 = false;
+      let bRan = false;
+      closureCol.findOne.mockImplementation(async (q: Record<string, unknown>) => {
+        const snapshot = await origClosureFindOne(q);
+        if (inRev3 && !bRan && q['eventId'] === eventId) {
+          bRan = true;
+          outboxCol.updateMany.mockImplementation(
+            async (filter: Record<string, unknown>, update: Record<string, unknown>) => {
+              if (filter['outboxKey'] === `${eventId}#2`) {
+                throw new Error('crash before rev 2 outbox commit');
+              }
+              return origOutboxUpdateMany(filter, update);
+            },
+          );
+          await expect(
+            repoB.upsertEvent(
+              mkR72Event(eventId, baseMs + 20_000, {
+                title: 'Rev 2 Unpromoted Staging',
+                timestamp: startIso,
+                metadata: { ongoing: true, endDate: null },
+              }),
+            ),
+          ).rejects.toThrow(/crash before rev 2 outbox commit/);
+          outboxCol.updateMany.mockImplementation(origOutboxUpdateMany);
+          expect(closures[0]!['revisionSeq']).toBe(2);
+          expect(closures[0]!['liveCommittedSeq']).toBe(2);
+          expect(outboxRows.find((r) => r['outboxKey'] === `${eventId}#2`)?.['status']).toBe('staging');
+          docs.splice(0, docs.length);
+        }
+        return snapshot;
+      });
+
+      inRev3 = true;
+      const rev3 = await repoA.upsertEvent(
+        mkR72Event(eventId, baseMs + 40_000, {
+          title: 'Rev 3 Post-TTL',
+          timestamp: startIso,
+          metadata: { ongoing: true, endDate: null },
+        }),
+      );
+      expect(bRan).toBe(true);
+      expect(rev3.accepted).toBe(true);
+      expect(rev3.revisionSeq).toBe(3);
+      expect(outboxRows.find((r) => r['outboxKey'] === `${eventId}#1`)?.['status']).toBe('committed');
+      expect(outboxRows.find((r) => r['outboxKey'] === `${eventId}#2`)?.['status']).toBe('committed');
+      expect(outboxRows.find((r) => r['outboxKey'] === `${eventId}#3`)?.['status']).toBe('committed');
+
+      await agg.drainPendingFoldOutbox();
+      const foldTitles = (await foldRepo.read({ limit: 10 }))
+        .filter((r) => r.eventId.includes(eventId))
+        .map((r) => (r.event as { title: string }).title);
+      expect(foldTitles).toEqual(['Rev 1 Committed', 'Rev 2 Unpromoted Staging', 'Rev 3 Post-TTL']);
+      await agg.onModuleDestroy();
+    });
+
+    it('tracks exact abandoned revisions so abandoning a later revision never rolls back a published one', async () => {
+      const baseMs = Date.now() - 120_000;
+      const startIso = new Date(baseMs - 60_000).toISOString();
+      const endIso = new Date(baseMs + 30_000).toISOString();
+
+      // Subcase A: Writer A pauses after updating live rev 1->2; rev 2 is published and rev 3 is abandoned.
+      {
+        const { docs, closures, outboxRows, eventCol, outboxCol, dbService } = makeR72HydratedDb();
+        const repoA = new GlobalEventRepository(dbService as never);
+        const repoB = new GlobalEventRepository(dbService as never);
+        await repoA.onModuleInit();
+        await repoB.onModuleInit();
+        const eventId = 'cf-r72-abn-sub-a';
+
+        expect(
+          (
+            await repoA.upsertEvent(
+              mkR72Event(eventId, baseMs, {
+                title: 'Initial Open',
+                timestamp: startIso,
+                metadata: { ongoing: true, endDate: null },
+              }),
+            )
+          ).accepted,
+        ).toBe(true);
+        closures[0]!['foldPublishedSeq'] = 1;
+        outboxRows.splice(0, outboxRows.length);
+
+        const origUpdateMany = eventCol.updateMany.getMockImplementation()!;
+        const origOutboxFindOne = outboxCol.findOne.getMockImplementation()!;
+        let aWroteRev2 = false;
+        let injected = false;
+        eventCol.updateMany.mockImplementation(
+          async (filter: Record<string, unknown>, update: Record<string, unknown>) => {
+            if (update['revisionSeq'] === 3) {
+              throw new Error('Writer B closed rev 3 live write failed');
+            }
+            const res = await origUpdateMany(filter, update);
+            if (update['revisionSeq'] === 2 && res > 0) aWroteRev2 = true;
+            return res;
+          },
+        );
+        outboxCol.findOne.mockImplementation(async (q: Record<string, unknown>) => {
+          if (aWroteRev2 && !injected && q['outboxKey'] === `${eventId}#2`) {
+            injected = true;
+            closures[0]!['liveCommittedSeq'] = 2;
+            closures[0]!['foldPublishedSeq'] = 2;
+            outboxRows.splice(
+              0,
+              outboxRows.length,
+              ...outboxRows.filter((r) => r['outboxKey'] !== `${eventId}#2`),
+            );
+            await expect(
+              repoB.upsertEvent(
+                mkR72Event(eventId, baseMs + 20_000, {
+                  title: 'Closed Rev 3',
+                  timestamp: startIso,
+                  metadata: { ongoing: false, endDate: endIso },
+                }),
+              ),
+            ).rejects.toThrow(/Writer B closed rev 3 live write failed/);
+            await repoB.markFoldPublished(eventId, 3, { abandoned: true });
+          }
+          return origOutboxFindOne(q);
+        });
+
+        const res = await repoA.upsertEvent(
+          mkR72Event(eventId, baseMs + 10_000, {
+            title: 'Updated Rev 2',
+            timestamp: startIso,
+            metadata: { ongoing: true, endDate: null },
+          }),
+        );
+        expect(injected).toBe(true);
+        expect(closures[0]!['lastAbandonedSeq']).toBe(3);
+        expect(closures[0]!['foldPublishedSeq']).toBe(3);
+        expect(closures[0]!['abandonedSeqs']).toEqual([3]);
+        expect(closures[0]!['liveCommittedSeq']).toBe(2);
+        expect(res.accepted).toBe(true);
+        expect(res.revisionSeq).toBe(2);
+        expect(docs).toHaveLength(1);
+        expect(docs[0]!['revisionSeq']).toBe(2);
+        expect(docs[0]!['title']).toBe('Updated Rev 2');
+      }
+
+      // Subcase B: Writer A claims liveCommittedSeq=2 and pauses before outbox update; rev 2 publishes and rev 3 abandons.
+      {
+        const { docs, closures, outboxRows, closureCol, dbService } = makeR72HydratedDb();
+        const repoA = new GlobalEventRepository(dbService as never);
+        const repoB = new GlobalEventRepository(dbService as never);
+        await repoA.onModuleInit();
+        await repoB.onModuleInit();
+        const eventId = 'cf-r72-abn-sub-b';
+
+        expect(
+          (
+            await repoA.upsertEvent(
+              mkR72Event(eventId, baseMs, {
+                title: 'Initial Open',
+                timestamp: startIso,
+                metadata: { ongoing: true, endDate: null },
+              }),
+            )
+          ).accepted,
+        ).toBe(true);
+        closures[0]!['foldPublishedSeq'] = 1;
+        outboxRows.splice(0, outboxRows.length);
+
+        const origClosureUpdateMany = closureCol.updateMany.getMockImplementation()!;
+        let injected = false;
+        closureCol.updateMany.mockImplementation(
+          async (filter: Record<string, unknown>, update: Record<string, unknown>) => {
+            const modified = await origClosureUpdateMany(filter, update);
+            if (!injected && modified > 0 && update['liveCommittedSeq'] === 2) {
+              injected = true;
+              closures[0]!['foldPublishedSeq'] = 2;
+              closures[0]!['revisionSeq'] = 3;
+              closures[0]!['closed'] = true;
+              outboxRows.splice(
+                0,
+                outboxRows.length,
+                ...outboxRows.filter((r) => r['outboxKey'] !== `${eventId}#2`),
+              );
+              await repoB.markFoldPublished(eventId, 3, { abandoned: true });
+            }
+            return modified;
+          },
+        );
+
+        const res = await repoA.upsertEvent(
+          mkR72Event(eventId, baseMs + 10_000, {
+            title: 'Claimed Rev 2',
+            timestamp: startIso,
+            metadata: { ongoing: true, endDate: null },
+          }),
+        );
+        expect(injected).toBe(true);
+        expect(res.accepted).toBe(true);
+        expect(res.revisionSeq).toBe(2);
+        expect(docs).toHaveLength(1);
+        expect(docs[0]!['revisionSeq']).toBe(2);
+        expect(docs[0]!['title']).toBe('Claimed Rev 2');
+      }
+
+      // Subcase C: Rev 2 genuinely abandoned, rev 3 committed & published, rev 4 abandoned -> stale rev 2 create is deleted.
+      {
+        const { docs, closures, outboxRows, eventCol, outboxCol, dbService } = makeR72HydratedDb();
+        const repoA = new GlobalEventRepository(dbService as never);
+        await repoA.onModuleInit();
+        const eventId = 'cf-r72-abn-sub-c';
+
+        expect(
+          (
+            await repoA.upsertEvent(
+              mkR72Event(eventId, baseMs, {
+                title: 'Initial Rev 1',
+                timestamp: startIso,
+                metadata: { ongoing: true, endDate: null },
+              }),
+            )
+          ).accepted,
+        ).toBe(true);
+        closures[0]!['foldPublishedSeq'] = 1;
+        outboxRows.splice(0, outboxRows.length);
+        docs.splice(0, docs.length);
+
+        const origCreate = eventCol.create.getMockImplementation()!;
+        const origOutboxFindOne = outboxCol.findOne.getMockImplementation()!;
+        let createdRev2 = false;
+        let advanced = false;
+        eventCol.create.mockImplementation(async (doc: Record<string, unknown>) => {
+          const created = await origCreate(doc);
+          if (doc['eventId'] === eventId && doc['revisionSeq'] === 2) createdRev2 = true;
+          return created;
+        });
+        outboxCol.findOne.mockImplementation(async (q: Record<string, unknown>) => {
+          if (createdRev2 && !advanced && q['outboxKey'] === `${eventId}#2`) {
+            advanced = true;
+            closures[0]!['revisionSeq'] = 2;
+            await repoA.markFoldPublished(eventId, 2, { abandoned: true });
+            closures[0]!['revisionSeq'] = 3;
+            closures[0]!['liveCommittedSeq'] = 3;
+            closures[0]!['foldPublishedSeq'] = 3;
+            closures[0]!['revisionSeq'] = 4;
+            closures[0]!['closed'] = true;
+            closures[0]!['endTimestamp'] = new Date(endIso);
+            await repoA.markFoldPublished(eventId, 4, { abandoned: true });
+            outboxRows.splice(
+              0,
+              outboxRows.length,
+              ...outboxRows.filter((r) => r['outboxKey'] !== `${eventId}#2`),
+            );
+          }
+          return origOutboxFindOne(q);
+        });
+
+        const res = await repoA.upsertEvent(
+          mkR72Event(eventId, baseMs + 10_000, {
+            title: 'Stale Abandoned Rev 2',
+            timestamp: startIso,
+            metadata: { ongoing: true, endDate: null },
+          }),
+        );
+        expect(advanced).toBe(true);
+        expect(closures[0]!['abandonedSeqs']).toEqual([2, 4]);
+        expect(res.accepted).toBe(false);
+        expect(docs).toHaveLength(0);
+      }
+
+      // Subcase D: Legacy hydrated closure doc with lastAbandonedSeq=2 and no abandonedSeqs field.
+      {
+        const { closures, dbService, hydrateClosure } = makeR72HydratedDb();
+        const repo = new GlobalEventRepository(dbService as never);
+        await repo.onModuleInit();
+        const eventId = 'cf-r72-abn-sub-d';
+
+        closures.push({
+          _id: new mongoose.Types.ObjectId(),
+          eventId,
+          closed: false,
+          ingestedAt: new Date(baseMs),
+          revisionSeq: 2,
+          foldPublishedSeq: 2,
+          lastAbandonedSeq: 2,
+          liveCommittedSeq: 1,
+          outboxCompactedThroughSeq: 0,
+          contentFingerprint: 'd'.repeat(64),
+          source: 'Cloudflare Radar',
+        });
+        const hydrated = hydrateClosure(closures[0]!) as unknown as { toObject: () => Record<string, unknown> };
+        expect(hydrated.toObject()['abandonedSeqs']).toBeUndefined();
+
+        const isAbandoned = (
+          repo as unknown as {
+            isSeqAbandonedInLedger: (ledger: Record<string, unknown>, seq: number) => boolean;
+          }
+        ).isSeqAbandonedInLedger(hydrated as unknown as Record<string, unknown>, 2);
+        expect(isAbandoned).toBe(true);
+
+        const markOutcome = await (
+          repo as unknown as {
+            markRevisionLiveCommitted: (
+              eventId: string,
+              revisionSeq: number,
+              options?: Record<string, unknown>,
+            ) => Promise<string>;
+          }
+        ).markRevisionLiveCommitted(eventId, 2, {
+          requireOutbox: true,
+          verifyLiveOwnership: true,
+          requireTipOwnership: false,
+          expectUnclosed: true,
+        });
+        expect(markOutcome).toBe('abandoned_lost');
+
+        closures[0]!['revisionSeq'] = 3;
+        await repo.markFoldPublished(eventId, 3, { abandoned: true });
+        expect(closures[0]!['lastAbandonedSeq']).toBe(3);
+        expect(closures[0]!['abandonedSeqsOverflowThroughSeq']).toBe(2);
+        expect(closures[0]!['abandonedSeqs']).toEqual([3]);
+      }
+    });
+
+    it('keeps ongoingUntil capped to preserved omitted provenance so stale outages are not reactivated', async () => {
+      const { docs, dbService } = makeR72HydratedDb();
+      const repo = new GlobalEventRepository(dbService as never);
+      await repo.onModuleInit();
+
+      const nowMs = Date.now();
+      const ingested26hAgoMs = nowMs - 26 * 60 * 60 * 1000;
+      const expectedOngoingUntilMs = ingested26hAgoMs + 24 * 60 * 60 * 1000;
+      const expires6dAheadIso = new Date(nowMs + 6 * 24 * 60 * 60 * 1000).toISOString();
+      const startIso = new Date(ingested26hAgoMs - 60_000).toISOString();
+      const eventId = 'cf-r72-stale-prov-cap';
+
+      const initial = await repo.upsertEvent(
+        mkR72Event(eventId, ingested26hAgoMs, {
+          title: 'Initial Stale Ongoing Outage',
+          timestamp: startIso,
+          metadata: { ongoing: true, endDate: null },
+          expiresAt: expires6dAheadIso,
+        }),
+      );
+      expect(initial.accepted).toBe(true);
+      expect((docs[0]!['ongoingUntil'] as Date).getTime()).toBe(expectedOngoingUntilMs);
+
+      const updated = await repo.upsertEvent({
+        id: eventId,
+        source: 'Cloudflare Radar',
+        category: 'network' as const,
+        severity: 'critical' as const,
+        title: 'Title Correction Omitting All Provenance',
+        description: 'Updated description without provenance envelopes',
+        timestamp: startIso,
+        location: { lat: 32, lng: 53, label: 'Iran', countryCode: 'IR', region: 'me' },
+        magnitude: 0.9,
+        metadata: { ongoing: true, endDate: null },
+        expiresAt: expires6dAheadIso,
+      });
+      expect(updated.accepted).toBe(true);
+      expect((docs[0]!['provenance'] as Record<string, unknown>)['ingestedAt']).toBe(
+        new Date(ingested26hAgoMs).toISOString(),
+      );
+      expect((docs[0]!['ongoingUntil'] as Date).getTime()).toBe(expectedOngoingUntilMs);
+
+      const fetched = await repo.getEventById(eventId);
+      expect(fetched?.metadata?.['ongoing']).toBe(false);
+      expect(fetched?.metadata?.['ongoingStale']).toBe(true);
+
+      const recent = await repo.getRecentEvents({
+        since: new Date(nowMs - 3600_000).toISOString(),
+        now: new Date(nowMs).toISOString(),
+      });
+      expect(recent.some((e) => e.id === eventId)).toBe(false);
+    });
+  });
 });

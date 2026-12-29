@@ -181,6 +181,14 @@ export class GlobalEventClosureSchema {
   @Prop({ type: Number, default: 0 })
   lastAbandonedSeq?: number;
 
+  /** Bounded list of recently abandoned revisionSeq values (distinct from committed/published revisions). */
+  @Prop({ type: [Number], default: undefined })
+  abandonedSeqs?: number[];
+
+  /** Highest revisionSeq evicted from `abandonedSeqs` when abandonment history exceeds the bounded window. */
+  @Prop({ type: Number, required: false })
+  abandonedSeqsOverflowThroughSeq?: number;
+
   /** Highest revisionSeq durably committed to the live `globalevents` collection. */
   @Prop({ type: Number, default: 0 })
   liveCommittedSeq?: number;
@@ -238,6 +246,8 @@ export interface GlobalEventClosureDoc {
   revisionSeq?: number;
   foldPublishedSeq?: number;
   lastAbandonedSeq?: number;
+  abandonedSeqs?: number[];
+  abandonedSeqsOverflowThroughSeq?: number;
   liveCommittedSeq?: number;
   hasPendingFoldSnapshots?: boolean;
   outboxCompactedThroughSeq?: number;

@@ -886,6 +886,7 @@ export interface GlobalEventUpsertResult {
 // ---------------------------------------------------------------------------
 
 const MAX_UNPUBLISHED_SNAPSHOTS = 1000;
+const MAX_TRACKED_ABANDONED_SEQS = 64;
 
 @Injectable()
 export class GlobalEventRepository implements OnModuleInit {
@@ -1221,6 +1222,46 @@ export class GlobalEventRepository implements OnModuleInit {
     }
   }
 
+  private toPlainLedger(doc: GlobalEventClosureDoc): GlobalEventClosureDoc {
+    if (!doc || typeof doc !== 'object') return doc;
+    if (typeof (doc as unknown as { toObject?: unknown }).toObject === 'function') {
+      return (doc as unknown as { toObject: () => GlobalEventClosureDoc }).toObject();
+    }
+    if ('_doc' in (doc as unknown as Record<string, unknown>)) {
+      return ((doc as unknown as { _doc?: GlobalEventClosureDoc })._doc) ?? doc;
+    }
+    return doc;
+  }
+
+  private isSeqAbandonedInLedger(ledger: GlobalEventClosureDoc, seq: number): boolean {
+    if (seq <= 0) return false;
+    const lastAbandoned = ledger.lastAbandonedSeq ?? 0;
+    if (lastAbandoned < seq) return false;
+    if ((ledger.liveCommittedSeq ?? 0) === seq) return false;
+    const list = Array.isArray(ledger.abandonedSeqs) ? ledger.abandonedSeqs : null;
+    const overflowThrough = ledger.abandonedSeqsOverflowThroughSeq ?? 0;
+    if (list && (list.length > 0 || overflowThrough > 0)) {
+      if (list.includes(seq)) return true;
+      return overflowThrough >= seq;
+    }
+    return lastAbandoned >= seq;
+  }
+
+  private computeOngoingUntil(expiresAt: Date, rawIngested: unknown, nowMs: number): Date {
+    const expiresAtMs = expiresAt.getTime();
+    const rawIngestedMs =
+      typeof rawIngested === 'string'
+        ? Date.parse(rawIngested)
+        : rawIngested instanceof Date
+          ? rawIngested.getTime()
+          : Number.NaN;
+    const clampedIngestedMs = clampIngestedAtMs(rawIngestedMs, nowMs);
+    const staleCapMs = Number.isFinite(clampedIngestedMs)
+      ? Math.min(expiresAtMs, clampedIngestedMs + ONGOING_EVENT_STALE_WINDOW_MS)
+      : expiresAtMs;
+    return Number.isFinite(staleCapMs) ? new Date(staleCapMs) : expiresAt;
+  }
+
   private isSupersededByCurrentLedger(
     ledger: GlobalEventClosureDoc | null,
     seq: number,
@@ -1380,7 +1421,7 @@ export class GlobalEventRepository implements OnModuleInit {
       return 'superseded';
     }
     if (
-      (ledger.lastAbandonedSeq ?? 0) >= seq ||
+      this.isSeqAbandonedInLedger(ledger, seq) ||
       (ledger.outboxCompactedThroughSeq ?? 0) >= seq
     ) {
       return 'abandoned';
@@ -1748,7 +1789,15 @@ export class GlobalEventRepository implements OnModuleInit {
                   ? { privacyScope: prevProvRaw.privacyScope as TelemetryProvenance['privacyScope'] }
                   : {}),
               };
-              effectiveDoc = { ...doc, provenance: preservedProv };
+              const effectiveOngoingUntil =
+                doc.ongoing === true && doc.expiresAt instanceof Date
+                  ? this.computeOngoingUntil(doc.expiresAt, preservedProv.ingestedAt, Date.now())
+                  : doc.ongoingUntil;
+              effectiveDoc = {
+                ...doc,
+                provenance: preservedProv,
+                ...(doc.ongoing === true ? { ongoingUntil: effectiveOngoingUntil } : {}),
+              };
               effectiveCanonicalEvent = { ...canonicalEvent, provenance: preservedProv };
               const effectiveSizing = this.computeEventSizeMetrics(
                 effectiveCanonicalEvent,
@@ -2112,6 +2161,9 @@ export class GlobalEventRepository implements OnModuleInit {
               lifecycle,
             );
           }
+          let postUpsertCommittedSeq = lifecycle?.liveCommittedSeq ?? 0;
+          let postUpsertPublishedSeq = lifecycle?.foldPublishedSeq ?? 0;
+          let postUpsertCompactedSeq = lifecycle?.outboxCompactedThroughSeq ?? 0;
           if (hasDurableLedgerCreate) {
             const ledgerRes = await this.upsertLifecycleLedger(canonicalEvent, doc, {
               closed: ledgerClosed,
@@ -2126,6 +2178,15 @@ export class GlobalEventRepository implements OnModuleInit {
             createContentChanged = ledgerRes.contentChanged;
             const prevCommittedSeq = lifecycle?.liveCommittedSeq ?? 0;
             const updatedCommittedSeq = ledgerRes.ledger.liveCommittedSeq ?? 0;
+            postUpsertCommittedSeq = Math.max(postUpsertCommittedSeq, updatedCommittedSeq);
+            postUpsertPublishedSeq = Math.max(
+              postUpsertPublishedSeq,
+              ledgerRes.ledger.foldPublishedSeq ?? 0,
+            );
+            postUpsertCompactedSeq = Math.max(
+              postUpsertCompactedSeq,
+              ledgerRes.ledger.outboxCompactedThroughSeq ?? 0,
+            );
             if (updatedCommittedSeq > prevCommittedSeq && updatedCommittedSeq < createSeq) {
               await this.ensureCommittedStagingOutboxPromoted(
                 canonicalEvent.id,
@@ -2246,15 +2307,12 @@ export class GlobalEventRepository implements OnModuleInit {
                 await this.abandonStagingRevisionsBetween(
                   canonicalEvent.id,
                   Math.max(
-                    lifecycle?.liveCommittedSeq ?? 0,
-                    lifecycle?.foldPublishedSeq ?? 0,
-                    lifecycle?.outboxCompactedThroughSeq ?? 0,
+                    postUpsertCommittedSeq,
+                    postUpsertPublishedSeq,
+                    postUpsertCompactedSeq,
                   ),
                   createSeq,
-                  Math.max(
-                    lifecycle?.foldPublishedSeq ?? 0,
-                    lifecycle?.outboxCompactedThroughSeq ?? 0,
-                  ),
+                  Math.max(postUpsertPublishedSeq, postUpsertCompactedSeq),
                 );
               } catch (err) {
                 this.logger.warn(
@@ -2508,12 +2566,9 @@ export class GlobalEventRepository implements OnModuleInit {
     if (committedSeq <= 0) return;
     if (
       ledger &&
-      committedSeq <=
-        Math.max(
-          ledger.foldPublishedSeq ?? 0,
-          ledger.outboxCompactedThroughSeq ?? 0,
-          ledger.lastAbandonedSeq ?? 0,
-        )
+      (committedSeq <=
+        Math.max(ledger.foldPublishedSeq ?? 0, ledger.outboxCompactedThroughSeq ?? 0) ||
+        this.isSeqAbandonedInLedger(ledger, committedSeq))
     ) {
       return;
     }
@@ -2563,7 +2618,7 @@ export class GlobalEventRepository implements OnModuleInit {
       const prevCompacted = ledger.outboxCompactedThroughSeq ?? 0;
       const prevCommitted = ledger.liveCommittedSeq ?? 0;
       const ledgerSeq = ledger.revisionSeq ?? 1;
-      if (prevAbandoned >= seq || prevCompacted >= seq) {
+      if (this.isSeqAbandonedInLedger(ledger, seq) || prevCompacted >= seq) {
         return 'abandoned_lost';
       }
       if (prevCommitted > seq) {
@@ -2664,13 +2719,13 @@ export class GlobalEventRepository implements OnModuleInit {
         if (!preLedger) {
           throw new Error(`Cannot verify durable outbox commitment for ${outboxKey}`);
         }
-        if (
-          (preLedger.lastAbandonedSeq ?? 0) >= revisionSeq ||
-          (preLedger.outboxCompactedThroughSeq ?? 0) >= revisionSeq
-        ) {
-          return 'abandoned_lost';
-        }
-        if ((preLedger.foldPublishedSeq ?? 0) >= revisionSeq) {
+        const isAbandoned = this.isSeqAbandonedInLedger(preLedger, revisionSeq);
+        const isPublishedAndNotAbandoned =
+          !isAbandoned &&
+          (preLedger.foldPublishedSeq ?? 0) >= revisionSeq &&
+          ((preLedger.outboxCompactedThroughSeq ?? 0) < revisionSeq ||
+            (preLedger.liveCommittedSeq ?? 0) === revisionSeq);
+        if (isPublishedAndNotAbandoned) {
           outboxConfirmed = true;
         } else {
           return 'abandoned_lost';
@@ -2687,7 +2742,7 @@ export class GlobalEventRepository implements OnModuleInit {
         return 'abandoned_lost';
       }
       if (claimOutcome === 'superseded_lost') {
-        if (preRow && preRow.status === 'staging') {
+        if (preRow && preRow.status === 'staging' && !options?.requireTipOwnership) {
           await this.abandonStagingOutboxRowIfUncommitted(eventId, revisionSeq);
         }
         return 'superseded_lost';
@@ -2737,7 +2792,7 @@ export class GlobalEventRepository implements OnModuleInit {
               }
             }
           } else if (!row) {
-            if (ledger && (ledger.lastAbandonedSeq ?? 0) >= revisionSeq) {
+            if (ledger && this.isSeqAbandonedInLedger(ledger, revisionSeq)) {
               return 'abandoned_lost';
             }
             if (
@@ -3103,6 +3158,8 @@ export class GlobalEventRepository implements OnModuleInit {
           revisionSeq: allocSeq,
           foldPublishedSeq: initialFoldPublishedSeq,
           lastAbandonedSeq: 0,
+          abandonedSeqs: [],
+          abandonedSeqsOverflowThroughSeq: 0,
           liveCommittedSeq: initialLiveCommittedSeq,
           hasPendingFoldSnapshots: false,
           outboxCompactedThroughSeq: 0,
@@ -3163,7 +3220,12 @@ export class GlobalEventRepository implements OnModuleInit {
           state.contentFingerprint,
         )
       ) {
-        return { accepted: false, ledger: existing, allocatedSeq: prevSeq, contentChanged: false };
+        return {
+          accepted: false,
+          ledger: this.toPlainLedger(existing),
+          allocatedSeq: prevSeq,
+          contentChanged: false,
+        };
       }
 
       const prevFoldPublished = existing.foldPublishedSeq ?? 0;
@@ -3270,7 +3332,7 @@ export class GlobalEventRepository implements OnModuleInit {
         : false;
       const lifecycleClosedTransition = !existingClosed && isClosed;
       let tipWasAbandoned =
-        state.forceReallocate === true || (existing.lastAbandonedSeq ?? 0) >= prevSeq;
+        state.forceReallocate === true || this.isSeqAbandonedInLedger(existing, prevSeq);
       if (
         !tipWasAbandoned &&
         fpMatchesTip &&
@@ -3320,7 +3382,7 @@ export class GlobalEventRepository implements OnModuleInit {
         }
         return {
           accepted: true,
-          ledger: existing,
+          ledger: this.toPlainLedger(existing),
           allocatedSeq: prevSeq,
           contentChanged: false,
           reusedUnpublished,
@@ -3395,7 +3457,7 @@ export class GlobalEventRepository implements OnModuleInit {
           }
           return {
             accepted: true,
-            ledger: { ...existing, ...payload },
+            ledger: { ...this.toPlainLedger(existing), ...payload },
             allocatedSeq: nextSeq,
             contentChanged: substantiveChange,
             reusedUnpublished,
@@ -3420,7 +3482,7 @@ export class GlobalEventRepository implements OnModuleInit {
       }
       return {
         accepted: true,
-        ledger: { ...existing, ...payload },
+        ledger: { ...this.toPlainLedger(existing), ...payload },
         allocatedSeq: nextSeq,
         contentChanged: substantiveChange,
         reusedUnpublished,
@@ -3704,6 +3766,8 @@ export class GlobalEventRepository implements OnModuleInit {
           revisionSeq: liveSeq,
           foldPublishedSeq: initialFoldPublishedSeq,
           lastAbandonedSeq: 0,
+          abandonedSeqs: [],
+          abandonedSeqsOverflowThroughSeq: 0,
           liveCommittedSeq: liveSeq,
           hasPendingFoldSnapshots: Boolean(oldest),
           outboxCompactedThroughSeq: 0,
@@ -3932,7 +3996,7 @@ export class GlobalEventRepository implements OnModuleInit {
     };
     if (
       ledger &&
-      ((ledger.lastAbandonedSeq ?? 0) >= row.seq ||
+      (this.isSeqAbandonedInLedger(ledger, row.seq) ||
         (ledger.outboxCompactedThroughSeq ?? 0) >= row.seq)
     ) {
       return (await markStatus('abandoned')) ? 'abandoned' : resolveLostCas();
@@ -4125,9 +4189,35 @@ export class GlobalEventRepository implements OnModuleInit {
       const nextAbandoned = options?.abandoned
         ? Math.max(existing.lastAbandonedSeq ?? 0, revisionSeq)
         : (existing.lastAbandonedSeq ?? 0);
+      let abandonedTrackingPatch: Partial<GlobalEventClosureDoc> = {};
+      if (options?.abandoned) {
+        const rawList = Array.isArray(existing.abandonedSeqs) ? existing.abandonedSeqs : [];
+        const nextList = rawList.filter(
+          (s): s is number => typeof s === 'number' && Number.isFinite(s),
+        );
+        let nextOverflow = existing.abandonedSeqsOverflowThroughSeq ?? 0;
+        if (nextList.length === 0 && nextOverflow === 0 && (existing.lastAbandonedSeq ?? 0) > 0) {
+          nextOverflow = existing.lastAbandonedSeq ?? 0;
+        }
+        if (revisionSeq > nextOverflow && !nextList.includes(revisionSeq)) {
+          nextList.push(revisionSeq);
+          nextList.sort((a, b) => a - b);
+        }
+        while (nextList.length > MAX_TRACKED_ABANDONED_SEQS) {
+          const evicted = nextList.shift();
+          if (typeof evicted === 'number') {
+            nextOverflow = Math.max(nextOverflow, evicted);
+          }
+        }
+        abandonedTrackingPatch = {
+          lastAbandonedSeq: nextAbandoned,
+          abandonedSeqs: nextList,
+          abandonedSeqsOverflowThroughSeq: nextOverflow,
+        };
+      }
       const casPayload: Partial<GlobalEventClosureDoc> = {
         foldPublishedSeq: nextPublished,
-        ...(options?.abandoned ? { lastAbandonedSeq: nextAbandoned } : {}),
+        ...abandonedTrackingPatch,
       };
       let advanced = prevPublished >= revisionSeq;
       if (!advanced) {
@@ -4334,7 +4424,6 @@ export class GlobalEventRepository implements OnModuleInit {
     const nowMs = Date.now();
     const startMs = new Date(event.timestamp).getTime();
     const expiresAtDate = new Date(event.expiresAt);
-    const expiresAtMs = expiresAtDate.getTime();
     const maxFutureMs = nowMs + MAX_INGESTED_AT_FUTURE_SKEW_MS;
     let metadata = normalizeEventLifecycleMetadata(event.timestamp, event.metadata, maxFutureMs);
     const metaProvObj =
@@ -4391,10 +4480,11 @@ export class GlobalEventRepository implements OnModuleInit {
 
     if (lifecycleState.isOngoing) {
       ongoing = true;
-      const staleCapMs = Number.isFinite(clampedIngestedMs)
-        ? Math.min(expiresAtMs, clampedIngestedMs + ONGOING_EVENT_STALE_WINDOW_MS)
-        : expiresAtMs;
-      ongoingUntil = Number.isFinite(staleCapMs) ? new Date(staleCapMs) : expiresAtDate;
+      ongoingUntil = this.computeOngoingUntil(
+        expiresAtDate,
+        storedProvenance?.ingestedAt ?? metaProvObj?.['ingestedAt'],
+        nowMs,
+      );
     } else if (lifecycleState.isClosed && typeof rawEnd === 'string') {
       const normalizedEnd = normalizeIsoTimestamp(rawEnd);
       const endMs = normalizedEnd ? Date.parse(normalizedEnd) : Number.NaN;
