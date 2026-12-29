@@ -4139,6 +4139,141 @@ Rules:
     return true;
   }
 
+  private isTruncatedQuotedJsonPropertyKey(
+    snippetNormalized: string,
+    endTok: { start: number; end: number },
+  ): boolean {
+    const len = snippetNormalized.length;
+    let lineStart = endTok.start;
+    while (lineStart > 0) {
+      const ch = snippetNormalized[lineStart - 1];
+      if (ch === '\n' || ch === '\r') break;
+      lineStart -= 1;
+    }
+    let lineEnd = endTok.end;
+    while (lineEnd < len) {
+      const ch = snippetNormalized[lineEnd];
+      if (ch === '\n' || ch === '\r') break;
+      lineEnd += 1;
+    }
+    let i = lineStart;
+    while (i < lineEnd) {
+      const quote = snippetNormalized[i];
+      if (quote !== '"' && quote !== "'") {
+        i += 1;
+        continue;
+      }
+      const openIdx = i;
+      let j = openIdx + 1;
+      let closeIdx = -1;
+      while (j < lineEnd) {
+        const c = snippetNormalized[j];
+        if (c === '\\') {
+          j += 2;
+          continue;
+        }
+        if (c === quote) {
+          closeIdx = j;
+          break;
+        }
+        j += 1;
+      }
+      if (closeIdx === -1) {
+        break;
+      }
+      i = closeIdx + 1;
+      if (endTok.start < openIdx || endTok.end > closeIdx + 1) {
+        continue;
+      }
+      let p = openIdx - 1;
+      while (p >= lineStart && /[\t\p{Zs}]/u.test(snippetNormalized[p] ?? '')) {
+        p -= 1;
+      }
+      const prevCh = p >= 0 ? snippetNormalized[p] : '';
+      const validKeyLead =
+        p < 0 ||
+        prevCh === '{' ||
+        prevCh === ',' ||
+        prevCh === '[' ||
+        prevCh === '(' ||
+        prevCh === ';' ||
+        prevCh === '\n' ||
+        prevCh === '\r';
+      if (!validKeyLead) {
+        continue;
+      }
+      let cIdx = closeIdx + 1;
+      while (cIdx < len && /[\t\r\n\p{Zs}]/u.test(snippetNormalized[cIdx] ?? '')) {
+        cIdx += 1;
+      }
+      if (snippetNormalized[cIdx] !== ':') {
+        continue;
+      }
+      let valStart = cIdx + 1;
+      while (valStart < len && /[\t\r\n\p{Zs}]/u.test(snippetNormalized[valStart] ?? '')) {
+        valStart += 1;
+      }
+      if (valStart >= len) {
+        continue;
+      }
+      const valCh = snippetNormalized[valStart];
+      let valEnd = -1;
+      if (valCh === '"' || valCh === "'") {
+        let v = valStart + 1;
+        while (v < len) {
+          const vc = snippetNormalized[v];
+          if (vc === '\n' || vc === '\r') break;
+          if (vc === '\\') {
+            v += 2;
+            continue;
+          }
+          if (vc === valCh) {
+            valEnd = v + 1;
+            break;
+          }
+          v += 1;
+        }
+      } else if (valCh === '{' || valCh === '[') {
+        if (prevCh === '{' || prevCh === ',') {
+          return true;
+        }
+        continue;
+      } else {
+        const rest = snippetNormalized.slice(valStart);
+        const kw = /^(?:true|false|null|none|unknown|invalid|valid|yes|no)(?![\p{L}\p{N}_])/iu.exec(
+          rest,
+        );
+        const num = kw
+          ? null
+          : /^-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?(?![\p{L}\p{N}_.])/u.exec(rest);
+        const m = kw ?? num;
+        if (m) {
+          valEnd = valStart + m[0].length;
+        }
+      }
+      if (valEnd === -1) {
+        continue;
+      }
+      let afterVal = valEnd;
+      while (afterVal < len && /[\t\p{Zs}]/u.test(snippetNormalized[afterVal] ?? '')) {
+        afterVal += 1;
+      }
+      const tailCh = afterVal < len ? snippetNormalized[afterVal] : '';
+      if (
+        afterVal >= len ||
+        tailCh === ',' ||
+        tailCh === '}' ||
+        tailCh === ']' ||
+        tailCh === ';' ||
+        tailCh === '\r' ||
+        tailCh === '\n'
+      ) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   private hasTrailingOperatorTruncation(
     snippetTokens: ReadonlyArray<{
       value: string;
@@ -4343,7 +4478,12 @@ Rules:
     ) {
       return true;
     }
-    // Reject colon key-value truncation (`rpki_valid: false` -> `rpki_valid`, `{"rpki_valid":\nfalse}` -> `rpki_valid`, `{"rpki_valid_2": false}` -> `rpki_valid_2`).
+    // Reject quoted JSON/structured property keys that omit their value
+    // (including keys with spaces, colons, brackets, escapes, newlines, and string values).
+    if (this.isTruncatedQuotedJsonPropertyKey(snippetNormalized, endTok)) {
+      return true;
+    }
+    // Reject colon key-value truncation (`rpki_valid: false` -> `rpki_valid`, `{"rpki_valid_2": false}` -> `rpki_valid_2`).
     if (
       afterEnd &&
       (/^(?:true|false|null|none|unknown|invalid|valid|yes|no)$/i.test(afterEnd.value) ||

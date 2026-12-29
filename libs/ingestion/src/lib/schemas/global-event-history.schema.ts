@@ -164,7 +164,7 @@ export class GlobalEventClosureSchema {
   @Prop({ type: String, default: null })
   contentFingerprint?: string | null;
 
-  /** Ordered durable outbox snapshots (capped at 50) so Fold recovery emits every intermediate revision in sequence order. */
+  /** Ordered durable outbox snapshots awaiting Fold publication; published snapshots (`seq <= foldPublishedSeq`) are pruned on acknowledgment and unpublished snapshots are retained without silent truncation. */
   @Prop({ type: [Object], default: [] })
   revisionSnapshots?: GlobalEventRevisionSnapshot[];
 

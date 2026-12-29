@@ -1519,4 +1519,116 @@ describe('VF-01 launch hygiene', () => {
     expect(parsed[0].metadata.endDate).toBe(endIso);
     remount.unmount();
   });
+
+  it('records snapshot closures evicted past 500 events by an in-flight SSE event (R56)', async () => {
+    const nowMs = Date.now();
+    const ttlIso = new Date(nowMs + 7 * 24 * 60 * 60 * 1000).toISOString();
+    const olderStartIso = new Date(nowMs - 48 * 60 * 60 * 1000).toISOString();
+    const olderEndIso = new Date(nowMs - 47 * 60 * 60 * 1000).toISOString();
+    const closedEvicted = {
+      id: 'cf-r56-evicted-closed',
+      source: 'Cloudflare Radar',
+      category: 'network' as const,
+      severity: 'high' as const,
+      title: 'Evicted closed outage R56',
+      description: 'Resolved before cutoff',
+      timestamp: olderStartIso,
+      location: { lat: 32, lng: 53, label: 'Iran', countryCode: 'IR', region: 'r56' },
+      magnitude: 0.8,
+      metadata: { ongoing: false, endDate: olderEndIso },
+      expiresAt: ttlIso,
+      provenance: {
+        sourceTier: 'tier-1' as const,
+        observationType: 'sensor' as const,
+        observedAt: olderStartIso,
+        ingestedAt: new Date(nowMs - 10 * 60 * 1000).toISOString(),
+        degradedMode: false,
+      },
+    };
+    const staleOpen = {
+      ...closedEvicted,
+      metadata: { ongoing: true, endDate: null },
+      provenance: {
+        ...closedEvicted.provenance,
+        ingestedAt: new Date(nowMs - 60 * 60 * 1000).toISOString(),
+      },
+    };
+    const newer499 = Array.from({ length: 499 }, (_, i) => {
+      const ts = new Date(nowMs - (i + 2) * 60_000).toISOString();
+      return {
+        id: `ev-r56-new-${i}`,
+        source: 'Test',
+        category: 'network' as const,
+        severity: 'low' as const,
+        title: `Newer ${i}`,
+        description: `Event ${i}`,
+        timestamp: ts,
+        location: { lat: 10, lng: 10, label: 'Region', region: 'r56' },
+        magnitude: 0.2,
+        metadata: {},
+        expiresAt: ttlIso,
+      };
+    });
+    const sseNewer = {
+      id: 'ev-r56-sse-newest',
+      source: 'Test',
+      category: 'network' as const,
+      severity: 'medium' as const,
+      title: 'In-flight SSE newest',
+      description: 'Arrived during fetch',
+      timestamp: new Date(nowMs - 30_000).toISOString(),
+      location: { lat: 10, lng: 10, label: 'Region', region: 'r56' },
+      magnitude: 0.3,
+      metadata: {},
+      expiresAt: ttlIso,
+    };
+
+    let resolveFetch!: (value: Response) => void;
+    const deferredFetch = new Promise<Response>((resolve) => {
+      resolveFetch = resolve;
+    });
+    global.fetch = jest.fn().mockReturnValueOnce(deferredFetch) as unknown as typeof fetch;
+
+    let latestKnown: typeof closedEvicted[] = [];
+    let latestEvents: typeof closedEvicted[] = [];
+    const R56Probe = () => {
+      const { events, knownRevisions } = useEventStream({
+        categories: ['network'],
+        regions: ['r56'],
+      });
+      latestEvents = events as typeof closedEvicted[];
+      latestKnown = knownRevisions as typeof closedEvicted[];
+      return (
+        <div data-testid="r56-count" data-known={String(knownRevisions.length)}>
+          {String(events.length)}
+        </div>
+      );
+    };
+
+    const view = render(<R56Probe />);
+    const es = FakeEventSource.instances[FakeEventSource.instances.length - 1]!;
+    act(() => {
+      es.emit('event', sseNewer);
+    });
+    act(() => {
+      resolveFetch({
+        ok: true,
+        status: 200,
+        statusText: 'OK',
+        text: async () => JSON.stringify([...newer499, closedEvicted]),
+      } as unknown as Response);
+    });
+
+    await waitFor(() => {
+      expect(screen.getByTestId('r56-count').textContent).toBe('500');
+      expect(latestKnown.some((e) => e.id === closedEvicted.id)).toBe(true);
+    });
+    expect(latestEvents.some((e) => e.id === closedEvicted.id)).toBe(false);
+    const recorded = latestKnown.find((e) => e.id === closedEvicted.id)!;
+    expect(recorded.metadata.ongoing).toBe(false);
+    expect(recorded.metadata.endDate).toBe(olderEndIso);
+    const reconciled = mergeEvents([staleOpen], [], latestKnown);
+    expect(reconciled[0]!.metadata.ongoing).toBe(false);
+    view.unmount();
+  });
 });

@@ -11,6 +11,8 @@ import { ModuleRef } from '@nestjs/core';
 import { TranslationService } from '@veritas/content-classification/llm';
 import {
   isOngoingEventActive,
+  isRevisionAwareEvent,
+  normalizeEventLifecycleMetadata,
   PLUGIN_SIGNAL_ADAPTERS,
   shouldAcceptEventRevision,
   validateTelemetryProvenance,
@@ -128,6 +130,7 @@ interface EventRepository {
     contentPersistedAtMs?: number;
     contentPersistedHrNs?: bigint;
     liveMatchesLedger: boolean;
+    liveEvent?: GlobalEvent | null;
     revisionSnapshots: Array<{
       seq: number;
       fingerprint: string;
@@ -1575,12 +1578,7 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
   // ---------------------------------------------------------------------------
 
   private supportsRevisionUpdates(event: GlobalEvent): boolean {
-    return (
-      event.category === 'network' ||
-      event.provenance !== undefined ||
-      event.metadata?.['ongoing'] !== undefined ||
-      event.metadata?.['endDate'] !== undefined
-    );
+    return isRevisionAwareEvent(event);
   }
 
   private reconcileEventBatch(events: GlobalEvent[]): {
@@ -1729,8 +1727,12 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
         this.logger.warn(`Failed to read lifecycle state on rejected write (${eventId}): ${err}`);
       }
     }
-    const cf = this.eventUpdateFingerprint(current);
-    const currIngested = this.readEventIngestedAtMs(current);
+    const authoritativeCurrent =
+      rejLifecycle?.liveMatchesLedger && rejLifecycle.liveEvent
+        ? rejLifecycle.liveEvent
+        : current;
+    const cf = this.eventUpdateFingerprint(authoritativeCurrent);
+    const currIngested = this.readEventIngestedAtMs(authoritativeCurrent);
     const rejSeq = Math.max(resRevisionSeq ?? 1, rejLifecycle?.revisionSeq ?? 1);
     let foldPublished = rejLifecycle?.foldPublishedSeq ?? 0;
     if (
@@ -1741,7 +1743,7 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
       rejLifecycle.foldPublishedSeq < rejSeq
     ) {
       const drained = await this.drainPendingFoldRevisions(eventId, rejSeq, {
-        event: current,
+        event: authoritativeCurrent,
         seq: rejSeq,
         fingerprint: cf,
         emitTs: Number.isFinite(currIngested) ? currIngested : fallbackEmitTs,
@@ -1758,7 +1760,7 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
           cf !== prevReadFp &&
           (this.locallyBroadcastSeq.get(eventId) ?? 0) < rejSeq));
     if (shouldBroadcast) {
-      this.subject.next(current);
+      this.subject.next(authoritativeCurrent);
       this.markLocallyBroadcast(eventId, rejSeq);
     }
     if (!rejLookupFailed) {
@@ -1769,7 +1771,7 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
         lastEmittedAtMs: Number.isFinite(currIngested) ? currIngested : fallbackEmitTs,
         revisionSeq: rejSeq,
         foldPublishedSeq: foldPublished,
-        event: current,
+        event: authoritativeCurrent,
       });
     }
   }
@@ -1854,7 +1856,7 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
    */
   async ingestExternalEvents(
     events: GlobalEvent[],
-  ): Promise<{ accepted: number; deduplicated: number }> {
+  ): Promise<{ accepted: number; deduplicated: number; failedEventIds?: string[] }> {
     if (this.destroyed) {
       return { accepted: 0, deduplicated: 0 };
     }
@@ -1863,6 +1865,12 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
     let accepted = 0;
     const { reconciled, droppedDuplicates } = this.reconcileEventBatch(events);
     let deduplicated = droppedDuplicates;
+    const failedEventIds: string[] = [];
+    const markFailed = (id: string) => {
+      if (!failedEventIds.includes(id)) {
+        failedEventIds.push(id);
+      }
+    };
 
     for (const normalizedEvent of reconciled) {
       if (this.destroyed) break;
@@ -1987,6 +1995,7 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
                   }
                 } catch (err) {
                   this.logger.warn(`Failed to refresh event watermark ${normalizedEvent.id}: ${err}`);
+                  markFailed(normalizedEvent.id);
                   return;
                 }
               }
@@ -2043,6 +2052,7 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
               }
             } catch (err) {
               this.logger.warn(`Failed to persist event ${normalizedEvent.id}: ${err}`);
+              markFailed(normalizedEvent.id);
               return;
             }
           }
@@ -2109,8 +2119,8 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
             this.logger.warn(`getEventById failed for ${normalizedEvent.id}: ${err}`);
           }
           if (existingInDb) {
-            const existingIngested = this.readEventIngestedAtMs(existingInDb);
-            const existingFp = this.eventUpdateFingerprint(existingInDb);
+            let existingIngested = this.readEventIngestedAtMs(existingInDb);
+            let existingFp = this.eventUpdateFingerprint(existingInDb);
             existingDbFp = existingFp;
             let lifecycle: Awaited<ReturnType<NonNullable<EventRepository['getLifecycleState']>>> = null;
             let lifecycleLookupFailed = false;
@@ -2121,6 +2131,12 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
                 lifecycleLookupFailed = true;
                 this.logger.warn(`getLifecycleState failed for ${normalizedEvent.id}: ${err}`);
               }
+            }
+            if (lifecycle?.liveEvent) {
+              existingInDb = lifecycle.liveEvent;
+              existingIngested = this.readEventIngestedAtMs(existingInDb);
+              existingFp = this.eventUpdateFingerprint(existingInDb);
+              existingDbFp = existingFp;
             }
             const durableSeq = lifecycle?.revisionSeq ?? 1;
             const durableFoldSeq = lifecycle?.foldPublishedSeq ?? 0;
@@ -2146,6 +2162,7 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
               branchBRevisionSeq = durableSeq;
             } else if (!shouldAcceptEventRevision(existingInDb, normalizedEvent, true)) {
               if (lifecycleLookupFailed) {
+                markFailed(normalizedEvent.id);
                 return;
               }
               const existingEmitTs = Number.isFinite(existingIngested) ? existingIngested : nowWall;
@@ -2189,6 +2206,7 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
               return;
             } else if (existingFp === fingerprint) {
               if (lifecycleLookupFailed) {
+                markFailed(normalizedEvent.id);
                 return;
               }
               let refreshedSeq = durableSeq;
@@ -2221,6 +2239,7 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
                   }
                 } catch (err) {
                   this.logger.warn(`Failed to refresh event watermark ${normalizedEvent.id}: ${err}`);
+                  markFailed(normalizedEvent.id);
                   return;
                 }
               }
@@ -2305,6 +2324,7 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
           } catch (err) {
             this.logger.warn(`Failed to persist event ${normalizedEvent.id}: ${err}`);
             if (this.supportsRevisionUpdates(normalizedEvent)) {
+              markFailed(normalizedEvent.id);
               return;
             }
           }
@@ -2351,7 +2371,9 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
       });
     }
 
-    return { accepted, deduplicated };
+    return failedEventIds.length > 0
+      ? { accepted, deduplicated, failedEventIds }
+      : { accepted, deduplicated };
   }
 
   private async processEvents(events: GlobalEvent[]): Promise<void> {
@@ -2489,6 +2511,7 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
       title: event.title?.trim() || `${event.source} event`,
       description: this.getEventDescription(event.description, event.title, event.source),
       location: this.sanitizeLocation(event.location),
+      metadata: normalizeEventLifecycleMetadata(event.timestamp, event.metadata),
     };
   }
 

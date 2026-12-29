@@ -404,8 +404,9 @@ function writeRecentEventsCache(
   fetchedAt: number,
 ): GlobalEvent[] {
   const validEvents = events.filter(isValidEvent);
+  // Record ALL validated revisions BEFORE 500-event display bounding so evicted closures survive.
+  sharedKnownRevisions = recordKnownEventRevisions(sharedKnownRevisions, validEvents);
   const normalized = mergeEvents([], validEvents, sharedKnownRevisions);
-  sharedKnownRevisions = recordKnownEventRevisions(sharedKnownRevisions, normalized);
   const nextCache: RecentEventsCache = {
     events: normalized,
     fetchedAt,
@@ -434,23 +435,35 @@ function isCacheFresh(cache: RecentEventsCache | null): boolean {
   );
 }
 
-async function fetchRecentEvents(
+async function fetchRecentEventsWithRevisions(
   force = false,
   scopeKey = cacheKeyFor('', ''),
   categoriesKey = '',
   regionsKey = '',
-): Promise<GlobalEvent[]> {
+): Promise<{ events: GlobalEvent[]; observedRevisions: GlobalEvent[] }> {
   const existingCache = readRecentEventsCache(scopeKey);
   if (!force && isCacheFresh(existingCache)) {
-    return existingCache!.events;
+    const scopedKnown = Array.from(sharedKnownRevisions.values()).filter((ev) =>
+      matchesScope(ev, categoriesKey, regionsKey),
+    );
+    return {
+      events: existingCache!.events,
+      observedRevisions: [...existingCache!.events, ...scopedKnown],
+    };
   }
 
-  const mergeIntoScopedCache = (result: InFlightRecentResult): GlobalEvent[] => {
+  const defaultScopeKey = cacheKeyFor('', '');
+  const mergeIntoScopedCache = (
+    result: InFlightRecentResult,
+  ): { events: GlobalEvent[]; observedRevisions: GlobalEvent[] } => {
     if (scopeKey === defaultScopeKey) {
-      return (
-        readRecentEventsCache(defaultScopeKey)?.events ??
-        mergeEvents(result.snapshot, result.liveEvents)
-      );
+      const allObserved = [...result.snapshot, ...result.liveEvents];
+      return {
+        events:
+          readRecentEventsCache(defaultScopeKey)?.events ??
+          mergeEvents([], allObserved, sharedKnownRevisions),
+        observedRevisions: allObserved,
+      };
     }
     const scopedSnapshot = result.snapshot.filter((ev) =>
       matchesScope(ev, categoriesKey, regionsKey),
@@ -458,11 +471,14 @@ async function fetchRecentEvents(
     const scopedLive = result.liveEvents.filter((ev) =>
       matchesScope(ev, categoriesKey, regionsKey),
     );
+    const scopedObserved = [...scopedSnapshot, ...scopedLive];
     const fetchedAt = readRecentEventsCache(defaultScopeKey)?.fetchedAt ?? Date.now();
-    return writeRecentEventsCache(scopeKey, mergeEvents(scopedSnapshot, scopedLive), fetchedAt);
+    return {
+      events: writeRecentEventsCache(scopeKey, scopedObserved, fetchedAt),
+      observedRevisions: scopedObserved,
+    };
   };
 
-  const defaultScopeKey = cacheKeyFor('', '');
   if (!force && recentEventsInFlight) {
     const result = await recentEventsInFlight;
     return mergeIntoScopedCache(result);
@@ -477,7 +493,9 @@ async function fetchRecentEvents(
     .then((data) => {
       const valid = data.filter(isValidEvent);
       const liveEvents = [...liveBuffer];
-      writeRecentEventsCache(defaultScopeKey, mergeEvents(valid, liveEvents), Date.now());
+      const allObserved = [...valid, ...liveEvents];
+      sharedKnownRevisions = recordKnownEventRevisions(sharedKnownRevisions, allObserved);
+      writeRecentEventsCache(defaultScopeKey, allObserved, Date.now());
       return { snapshot: valid, liveEvents };
     })
     .finally(() => {
@@ -491,10 +509,12 @@ async function fetchRecentEvents(
 
 export function prefetchRecentEvents(force = false): Promise<GlobalEvent[]> {
   const defaultKey = cacheKeyFor('', '');
-  return fetchRecentEvents(force, defaultKey).catch(() => {
-    const cached = readRecentEventsCache(defaultKey);
-    return isCacheFresh(cached) ? cached!.events : [];
-  });
+  return fetchRecentEventsWithRevisions(force, defaultKey)
+    .then((res) => res.events)
+    .catch(() => {
+      const cached = readRecentEventsCache(defaultKey);
+      return isCacheFresh(cached) ? cached!.events : [];
+    });
 }
 
 /**
@@ -618,11 +638,11 @@ export function useEventStream(options?: { categories?: string[]; regions?: stri
       setEvents([]);
     }
 
-    void fetchRecentEvents(false, scopeKey, categoriesKey, regionsKey)
-      .then((freshEvents) => {
+    void fetchRecentEventsWithRevisions(false, scopeKey, categoriesKey, regionsKey)
+      .then(({ events: freshEvents, observedRevisions }) => {
         if (cancelled) return;
         setRecentError(null);
-        recordRevisions(freshEvents);
+        recordRevisions(observedRevisions);
         const ledger = knownRevisionsRef.current;
         const superseded = freshEvents.some((ev) => {
           const k = ledger.get(ev.id);
@@ -686,11 +706,11 @@ export function useEventStream(options?: { categories?: string[]; regions?: stri
 
     const refreshInterval = setInterval(() => {
       if (cancelled) return;
-      void fetchRecentEvents(true, scopeKey, categoriesKey, regionsKey)
-        .then((freshEvents) => {
+      void fetchRecentEventsWithRevisions(true, scopeKey, categoriesKey, regionsKey)
+        .then(({ events: freshEvents, observedRevisions }) => {
           if (cancelled) return;
           setRecentError(null);
-          recordRevisions(freshEvents);
+          recordRevisions(observedRevisions);
           const ledger = knownRevisionsRef.current;
           const superseded = freshEvents.some((ev) => {
             const k = ledger.get(ev.id);

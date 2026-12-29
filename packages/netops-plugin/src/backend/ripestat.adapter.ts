@@ -763,7 +763,7 @@ export function analyzeCountryRoutingHealth(
             const otherG1Count = (gapCounts.get(g1) ?? 0) - (g1 === g2 ? 2 : 1);
             const otherG2Count = (gapCounts.get(g2) ?? 0) - (g1 === g2 ? 2 : 1);
             if (otherG1Count === 0 && otherG2Count === 0) {
-              // Case A: single-step split (step === mergedGap), supporting exact gap or span-corroborated multiples (Claude P2-6).
+              // Case A: single-step split (step === mergedGap), supporting exact gap or span-corroborated multiples.
               const exactMergedInOther = gapCounts.get(mergedGap) ?? 0;
               const mayBeSpanCorroborated =
                 exactMergedInOther === 0 && (rawDurSet.has(mergedGap) || rawDurGcd === mergedGap);
@@ -789,8 +789,8 @@ export function analyzeCountryRoutingHealth(
               if (singleStepValid) {
                 isOffGridSingletonSplit = true;
               } else if (otherCount >= 2 && g1 !== g2) {
-                // Case B: off-grid sample splitting a missing multi-step interval (Codex P1-1),
-                // excluding half-step splits (g1 % step === step / 2) to preserve genuine half-cadence series (Claude R41 P2-2).
+                // Case B: off-grid sample splitting a missing multi-step interval,
+                // excluding half-step splits (g1 % step === step / 2) to preserve genuine half-cadence series.
                 for (const step of multiStepCandidates) {
                   if (
                     step < mergedGap &&

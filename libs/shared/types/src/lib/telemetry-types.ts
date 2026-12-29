@@ -339,6 +339,44 @@ function readRevisionLifecycle(event: EventRevisionLike): { isClosed: boolean; i
   };
 }
 
+export function normalizeEventLifecycleMetadata(
+  timestamp: unknown,
+  metadata?: Record<string, unknown> | null,
+): Record<string, unknown> {
+  if (!metadata || typeof metadata !== 'object' || Array.isArray(metadata)) {
+    return {};
+  }
+  if (metadata['ongoing'] === true && typeof metadata['endDate'] === 'string') {
+    const startMs = parseRevisionMs(timestamp);
+    const endMs = Date.parse(metadata['endDate']);
+    if (Number.isFinite(endMs) && Number.isFinite(startMs) && endMs >= startMs) {
+      return { ...metadata, ongoing: false };
+    }
+  }
+  return metadata;
+}
+
+export function isRevisionAwareEvent(event: {
+  category?: unknown;
+  provenance?: unknown;
+  metadata?: unknown;
+  ongoing?: unknown;
+  endTimestamp?: unknown;
+}): boolean {
+  const meta =
+    event.metadata && typeof event.metadata === 'object' && !Array.isArray(event.metadata)
+      ? (event.metadata as Record<string, unknown>)
+      : undefined;
+  return (
+    event.category === 'network' ||
+    (event.provenance !== undefined && event.provenance !== null) ||
+    event.ongoing === true ||
+    event.endTimestamp instanceof Date ||
+    meta?.['ongoing'] !== undefined ||
+    meta?.['endDate'] !== undefined
+  );
+}
+
 /**
  * Shared revision comparator used identically across DB upsert, aggregator,
  * SSE stream merge, and worldmap overlay reconciliation.

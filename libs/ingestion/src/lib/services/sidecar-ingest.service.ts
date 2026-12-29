@@ -400,7 +400,9 @@ export class SidecarIngestService {
   async ingestEvents(
     nodeId: string,
     rawBody: unknown,
-    emitFn: (events: GlobalEvent[]) => Promise<{ accepted: number; deduplicated: number }>,
+    emitFn: (
+      events: GlobalEvent[],
+    ) => Promise<{ accepted: number; deduplicated: number; failedEventIds?: string[] }>,
   ): Promise<{ accepted: number; deduplicated: number; eventIds: string[] }> {
     const node = this.getNodeOrThrow(nodeId);
     const parsedResult = sidecarEventsBatchSchema.safeParse(rawBody);
@@ -421,12 +423,13 @@ export class SidecarIngestService {
     }
 
     const eventsToEmit: GlobalEvent[] = [];
-    const pendingItemKeys: string[] = [];
+    const pendingItems: Array<{ eventId: string; itemKey: string }> = [];
+    const pendingItemKeySet = new Set<string>();
     let replayDeduped = 0;
 
     for (const item of batch.events) {
       const itemKey = `${node.nodeId}:event:${item.idempotencyKey ?? item.id}`;
-      if (this.replayKeys.has(itemKey) || pendingItemKeys.includes(itemKey)) {
+      if (this.replayKeys.has(itemKey) || pendingItemKeySet.has(itemKey)) {
         replayDeduped += 1;
         continue;
       }
@@ -478,14 +481,34 @@ export class SidecarIngestService {
         expiresAt: canonicalExpiresAt,
         provenance,
       });
-      pendingItemKeys.push(itemKey);
+      pendingItems.push({ eventId: namespacedId, itemKey });
+      pendingItemKeySet.add(itemKey);
     }
 
     const emitResult =
       eventsToEmit.length > 0 ? await emitFn(eventsToEmit) : { accepted: 0, deduplicated: 0 };
 
-    for (const key of pendingItemKeys) {
-      this.replayKeys.set(key, nowMs);
+    const failedIdSet = new Set(emitResult.failedEventIds ?? []);
+    const unaccountedFailure =
+      failedIdSet.size === 0 && emitResult.accepted + emitResult.deduplicated < eventsToEmit.length;
+    if (failedIdSet.size > 0 || unaccountedFailure) {
+      if (!unaccountedFailure) {
+        for (const pending of pendingItems) {
+          if (!failedIdSet.has(pending.eventId)) {
+            this.replayKeys.set(pending.itemKey, nowMs);
+          }
+        }
+        node.eventsIngested += emitResult.accepted;
+        node.duplicatesSkipped += replayDeduped + emitResult.deduplicated;
+        node.lastSeenAt = nowMs;
+      }
+      throw new ServiceUnavailableException(
+        `Failed to persist ${failedIdSet.size || eventsToEmit.length} sidecar event(s); retry required`,
+      );
+    }
+
+    for (const pending of pendingItems) {
+      this.replayKeys.set(pending.itemKey, nowMs);
     }
     if (batchKey) {
       this.replayKeys.set(batchKey, nowMs);

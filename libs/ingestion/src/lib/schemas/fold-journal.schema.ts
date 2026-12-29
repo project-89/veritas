@@ -102,6 +102,9 @@ export class FoldJournalCursorSchema {
   stagedEventId?: string | null;
 
   @Prop({ type: Number, default: null })
+  stagedEpoch?: number | null;
+
+  @Prop({ type: Number, default: null })
   stagedT?: number | null;
 }
 
@@ -115,5 +118,6 @@ export interface FoldJournalCursorDoc {
   lockExpiresAt?: number;
   lockEpoch?: number;
   stagedEventId?: string | null;
+  stagedEpoch?: number | null;
   stagedT?: number | null;
 }

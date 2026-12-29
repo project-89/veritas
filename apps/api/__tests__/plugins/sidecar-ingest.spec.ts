@@ -61,7 +61,10 @@ const DEFAULT_NODES: SidecarNodeConfig[] = [
   },
 ];
 
-async function createSidecarTestApp(nodes: SidecarNodeConfig[]) {
+async function createSidecarTestApp(
+  nodes: SidecarNodeConfig[],
+  opts?: { foldJournal?: { enabled: boolean; append: jest.Mock } },
+) {
   const persistedEvents: GlobalEvent[] = [];
   const emittedEvents: GlobalEvent[] = [];
   const investigations = new Map<string, { id: string; evidenceSeeds: Array<Record<string, unknown>> }>([
@@ -78,7 +81,7 @@ async function createSidecarTestApp(nodes: SidecarNodeConfig[]) {
   const globalEvents = new GlobalEventAggregationService(
     fakeModuleRef,
     eventRepo,
-    undefined,
+    opts?.foldJournal,
     [],
     undefined,
     [],
@@ -537,6 +540,117 @@ describe('VF-06 Sidecar Push/Webhook Ingestion Bridge', () => {
       expect(ground.status).toBe('online');
       expect(ground.detail).toBe('tracking NOAA-19');
       expect(ground.rateLimitedCount).toBe(1);
+    } finally {
+      await ctx.close();
+    }
+  });
+
+  it('returns 503 on DB persistence failure without poisoning replay keys and succeeds on retry (R56)', async () => {
+    const foldJournal = { enabled: true, append: jest.fn(async () => 1) };
+    const ctx = await createSidecarTestApp(DEFAULT_NODES, { foldJournal });
+    const headers = {
+      'content-type': 'application/json',
+      authorization: `Bearer ${NODE_ALPHA_TOKEN}`,
+    };
+    try {
+      const singlePayload = {
+        batchId: 'r56-fail-once-batch',
+        events: [
+          {
+            id: 'rf-r56-1',
+            idempotencyKey: 'rf-r56-key-1',
+            category: 'rf-comms',
+            severity: 'high',
+            title: 'Transient DB failure event',
+            timestamp: '2026-12-27T12:00:00.000Z',
+            location: { lat: 37.77, lng: -122.42, label: 'SF Bay' },
+          },
+        ],
+      };
+
+      ctx.eventRepo.upsertEvent.mockRejectedValueOnce(new Error('mongo write timeout'));
+      const failRes = await fetch(`${ctx.baseUrl}/plugins/ingest/events`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify(singlePayload),
+      });
+      expect(failRes.status).toBe(503);
+      expect(ctx.persistedEvents).toHaveLength(0);
+      expect(ctx.emittedEvents).toHaveLength(0);
+      expect(foldJournal.append).not.toHaveBeenCalled();
+
+      const retryRes = await fetch(`${ctx.baseUrl}/plugins/ingest/events`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify(singlePayload),
+      });
+      expect(retryRes.status).toBe(201);
+      expect(await retryRes.json()).toEqual({
+        accepted: 1,
+        deduplicated: 0,
+        eventIds: ['sidecar:rf-edge-01:rf-r56-1'],
+      });
+      expect(ctx.persistedEvents).toHaveLength(1);
+      expect(ctx.emittedEvents).toHaveLength(1);
+      expect(foldJournal.append).toHaveBeenCalledTimes(1);
+
+      // Partial-batch failure: item 1 succeeds, item 2 fails -> 503; retry deduplicates item 1 and accepts item 2.
+      const partialPayload = {
+        batchId: 'r56-partial-batch',
+        events: [
+          {
+            id: 'rf-r56-p1',
+            idempotencyKey: 'rf-r56-pkey-1',
+            category: 'rf-comms',
+            severity: 'medium',
+            title: 'Partial batch item 1',
+            timestamp: '2026-12-27T12:05:00.000Z',
+            location: { lat: 37.77, lng: -122.42, label: 'SF Bay' },
+          },
+          {
+            id: 'rf-r56-p2',
+            idempotencyKey: 'rf-r56-pkey-2',
+            category: 'rf-comms',
+            severity: 'medium',
+            title: 'Partial batch item 2',
+            timestamp: '2026-12-27T12:06:00.000Z',
+            location: { lat: 37.78, lng: -122.41, label: 'SF Bay' },
+          },
+        ],
+      };
+
+      const origUpsert = ctx.eventRepo.upsertEvent.getMockImplementation()!;
+      ctx.eventRepo.upsertEvent.mockImplementationOnce(origUpsert);
+      ctx.eventRepo.upsertEvent.mockRejectedValueOnce(new Error('item 2 write error'));
+      const partialFailRes = await fetch(`${ctx.baseUrl}/plugins/ingest/events`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify(partialPayload),
+      });
+      expect(partialFailRes.status).toBe(503);
+      expect(ctx.persistedEvents.map((e) => e.id)).toEqual([
+        'sidecar:rf-edge-01:rf-r56-1',
+        'sidecar:rf-edge-01:rf-r56-p1',
+      ]);
+
+      const partialRetryRes = await fetch(`${ctx.baseUrl}/plugins/ingest/events`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify(partialPayload),
+      });
+      expect(partialRetryRes.status).toBe(201);
+      expect(await partialRetryRes.json()).toEqual({
+        accepted: 1,
+        deduplicated: 1,
+        eventIds: ['sidecar:rf-edge-01:rf-r56-p2'],
+      });
+      expect(ctx.persistedEvents.map((e) => e.id)).toEqual([
+        'sidecar:rf-edge-01:rf-r56-1',
+        'sidecar:rf-edge-01:rf-r56-p1',
+        'sidecar:rf-edge-01:rf-r56-p2',
+      ]);
+      expect(ctx.emittedEvents).toHaveLength(3);
+      expect(foldJournal.append).toHaveBeenCalledTimes(3);
     } finally {
       await ctx.close();
     }
