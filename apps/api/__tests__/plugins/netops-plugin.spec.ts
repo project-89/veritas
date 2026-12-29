@@ -11891,5 +11891,433 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         await agg2.onModuleDestroy();
       }
     });
+
+    it('handles R57 contiguous non-revision Fold drain, outbox sweep/retry/compaction, exhausted CAS retry throw, A-B-A watermark refresh, interrupted-write revert, source/category fingerprints, canonical Cloudflare ASNs, and ongoing:false without endDate', async () => {
+      const makeFullDb = () => {
+        const docs: Array<Record<string, unknown>> = [];
+        const closures: Array<Record<string, unknown>> = [];
+        const foldRows: Array<Record<string, unknown>> = [];
+        const foldCursors: Array<Record<string, unknown>> = [];
+        let nextId = 1;
+        const matchFilter = (row: Record<string, unknown>, filter: Record<string, unknown>): boolean => {
+          for (const [k, cond] of Object.entries(filter)) {
+            if (k === '$or' && Array.isArray(cond)) {
+              if (!cond.some((sub) => matchFilter(row, sub as Record<string, unknown>))) return false;
+              continue;
+            }
+            const val = k.includes('.')
+              ? k.split('.').reduce<unknown>((acc, p) => (acc && typeof acc === 'object' ? (acc as Record<string, unknown>)[p] : undefined), row)
+              : row[k];
+            if (cond && typeof cond === 'object' && !(cond instanceof Date)) {
+              const c = cond as Record<string, unknown>;
+              if ('$in' in c && Array.isArray(c['$in'])) {
+                const ok = c['$in'].some((item) =>
+                  item === null ? val === null || val === undefined : val === item,
+                );
+                if (!ok) return false;
+              }
+              if ('$ne' in c && val === c['$ne']) return false;
+              if ('$gt' in c) {
+                const cmp = c['$gt'];
+                const a = val instanceof Date ? val.getTime() : val;
+                const b = cmp instanceof Date ? cmp.getTime() : cmp;
+                if (!(typeof a === 'number' && typeof b === 'number' ? a > b : String(a ?? '') > String(b ?? ''))) return false;
+              }
+              if ('$gte' in c) {
+                const cmp = c['$gte'];
+                const a = val instanceof Date ? val.getTime() : val;
+                const b = cmp instanceof Date ? cmp.getTime() : cmp;
+                if (!(typeof a === 'number' && typeof b === 'number' ? a >= b : String(a ?? '') >= String(b ?? ''))) return false;
+              }
+              continue;
+            }
+            if (cond === null) {
+              if (val !== null && val !== undefined) return false;
+            } else if (cond instanceof Date) {
+              if (!(val instanceof Date) || val.getTime() !== cond.getTime()) return false;
+            } else if (val !== cond) {
+              return false;
+            }
+          }
+          return true;
+        };
+        const makeCol = (rows: Array<Record<string, unknown>>, uniqueField?: string) => ({
+          findOne: jest.fn(async (filter: Record<string, unknown>) => {
+            const hit = rows.find((r) => matchFilter(r, filter));
+            return hit ? { ...hit } : null;
+          }),
+          create: jest.fn(async (doc: Record<string, unknown>) => {
+            if (uniqueField && rows.some((r) => r[uniqueField] === doc[uniqueField])) {
+              const err = new Error(`E11000 duplicate key on ${uniqueField}`) as Error & { code: number };
+              err.code = 11000;
+              throw err;
+            }
+            const created = { _id: `r57-${nextId++}`, createdAt: new Date(), ...doc };
+            rows.push(created);
+            return { ...created };
+          }),
+          createMany: jest.fn(async (items: Array<Record<string, unknown>>) => items),
+          updateById: jest.fn(async (id: string, doc: Record<string, unknown>) => {
+            const idx = rows.findIndex((r) => r['_id'] === id);
+            if (idx === -1) return null;
+            rows[idx] = { ...rows[idx], ...doc };
+            return { ...rows[idx]! };
+          }),
+          updateMany: jest.fn(async (filter: Record<string, unknown>, doc: Record<string, unknown>) => {
+            let modified = 0;
+            for (let i = 0; i < rows.length; i += 1) {
+              if (!matchFilter(rows[i]!, filter)) continue;
+              rows[i] = { ...rows[i], ...doc };
+              modified += 1;
+            }
+            return modified;
+          }),
+          deleteMany: jest.fn(async (filter: Record<string, unknown>) => {
+            let deleted = 0;
+            for (let i = rows.length - 1; i >= 0; i -= 1) {
+              if (!matchFilter(rows[i]!, filter)) continue;
+              rows.splice(i, 1);
+              deleted += 1;
+            }
+            return deleted;
+          }),
+          find: jest.fn(async (filter: Record<string, unknown>, opts?: { limit?: number; sort?: Record<string, number> }) => {
+            let res = rows.filter((r) => matchFilter(r, filter));
+            if (opts?.sort) {
+              const keys = Object.entries(opts.sort);
+              res = [...res].sort((a, b) => {
+                for (const [k, dir] of keys) {
+                  const av = a[k] instanceof Date ? (a[k] as Date).getTime() : a[k];
+                  const bv = b[k] instanceof Date ? (b[k] as Date).getTime() : b[k];
+                  if (av === bv) continue;
+                  const lt = typeof av === 'number' && typeof bv === 'number' ? av < bv : String(av ?? '') < String(bv ?? '');
+                  return (lt ? -1 : 1) * dir;
+                }
+                return 0;
+              });
+            }
+            if (typeof opts?.limit === 'number') res = res.slice(0, opts.limit);
+            return res.map((r) => ({ ...r }));
+          }),
+        });
+        const eventCol = makeCol(docs, 'eventId');
+        const closureCol = makeCol(closures, 'eventId');
+        const foldCol = makeCol(foldRows, 'eventId');
+        const foldCursorCol = makeCol(foldCursors, 'key');
+        const noopCol = makeCol([]);
+        const dbService = {
+          registerModel: jest.fn(),
+          getRepository: jest.fn((name: string) => {
+            if (name === 'GlobalEvent') return eventCol;
+            if (name === 'GlobalEventClosure') return closureCol;
+            if (name === 'FoldJournal') return foldCol;
+            if (name === 'FoldJournalCursor') return foldCursorCol;
+            return noopCol;
+          }),
+        };
+        return { docs, closures, foldRows, foldCursors, eventCol, closureCol, foldCol, foldCursorCol, dbService };
+      };
+
+      const baseMs = Date.now();
+      const ttlIso = new Date(baseMs + 7 * 24 * 60 * 60 * 1000).toISOString();
+      const tStartIso = new Date(baseMs - 2 * 60 * 60 * 1000).toISOString();
+      const tEndIso = new Date(baseMs - 60 * 60 * 1000).toISOString();
+      const mkEvent = (id: string, ingMs: number, overrides: Record<string, unknown> = {}) => ({
+        id,
+        source: 'Cloudflare Radar',
+        category: 'network' as const,
+        severity: 'high' as const,
+        title: 'Outage IR',
+        description: 'Network outage in Iran',
+        timestamp: tStartIso,
+        location: { lat: 32, lng: 53, label: 'Iran', countryCode: 'IR' },
+        magnitude: 0.8,
+        expiresAt: ttlIso,
+        metadata: { ongoing: true },
+        provenance: {
+          sourceTier: 'tier-1' as const,
+          observationType: 'sensor' as const,
+          observedAt: tStartIso,
+          ingestedAt: new Date(ingMs).toISOString(),
+          degradedMode: false,
+        },
+        ...overrides,
+      });
+
+      // 1. Non-revision Branch A retry drains contiguously + non-contiguous markFoldPublished is ignored.
+      {
+        const { closures, foldCol, dbService } = makeFullDb();
+        const repo = new GlobalEventRepository(dbService as never);
+        await repo.onModuleInit();
+        const foldRepo = new FoldJournalRepository(dbService as never);
+        await foldRepo.onModuleInit();
+        const agg = new GlobalEventAggregationService({ get: jest.fn() } as unknown as ModuleRef, repo as never, foldRepo, [], undefined, []);
+
+        const origFoldCreate = foldCol.create.getMockImplementation()!;
+        foldCol.create.mockRejectedValue(new Error('fold down'));
+        const usgsBase = {
+          id: 'usgs-r57-contig',
+          source: 'USGS',
+          category: 'environmental' as const,
+          severity: 'medium' as const,
+          title: 'Quake v1',
+          description: 'USGS event',
+          timestamp: tStartIso,
+          location: { lat: 35, lng: 139, label: 'Tokyo' },
+          magnitude: 0.5,
+          metadata: {},
+          expiresAt: ttlIso,
+        };
+        // Persist v1 (fails Fold), then v2 and v3 via repo to simulate multi-rev backlog on non-revision event.
+        await agg.ingestExternalEvents([usgsBase]);
+        await repo.upsertEvent({ ...usgsBase, title: 'Quake v2', severity: 'high' });
+        await repo.upsertEvent({ ...usgsBase, title: 'Quake v3', severity: 'critical' });
+        const ledger = closures.find((c) => c['eventId'] === 'usgs-r57-contig')!;
+        expect(ledger['revisionSeq']).toBe(3);
+        expect(ledger['foldPublishedSeq']).toBe(0);
+        expect((ledger['revisionSnapshots'] as unknown[]).length).toBe(3);
+
+        // Non-contiguous markFoldPublished(id, 2) must be rejected without advancing or pruning.
+        await repo.markFoldPublished('usgs-r57-contig', 2);
+        expect(ledger['foldPublishedSeq']).toBe(0);
+        expect((ledger['revisionSnapshots'] as unknown[]).length).toBe(3);
+
+        // Branch A retry on non-revision event must drain v1, v2, v3 contiguously (never skip to tip).
+        const seenEntry = (agg as unknown as { seen: Map<string, { revisionSeq: number; foldPublishedSeq: number }> }).seen.get('usgs-r57-contig')!;
+        seenEntry.revisionSeq = 3;
+        foldCol.create.mockImplementation(origFoldCreate);
+        await agg.ingestExternalEvents([usgsBase]);
+        const usgsFold = (await foldRepo.read({ limit: 20 })).filter((r) => r.eventId.includes('usgs-r57-contig'));
+        expect(usgsFold.map((r) => (r.event as { title: string }).title)).toEqual([
+          'Quake v1',
+          'Quake v2',
+          'Quake v3',
+        ]);
+        const ledgerAfter = closures.find((c) => c['eventId'] === 'usgs-r57-contig')!;
+        expect(ledgerAfter['foldPublishedSeq']).toBe(3);
+        expect(ledgerAfter['revisionSnapshots']).toEqual([]);
+        expect(ledgerAfter['hasPendingFoldSnapshots']).toBe(false);
+        await agg.onModuleDestroy();
+      }
+
+      // 2. Post-TTL drainPendingFoldOutbox, head-of-line uncommitted-create isolation, FoldJournalRepository.tryInitialize() recovery, and >1,000 compaction without freezing live updates.
+      {
+        const { docs, closures, eventCol, dbService } = makeFullDb();
+        const repo = new GlobalEventRepository(dbService as never);
+        await repo.onModuleInit();
+
+        // Fail FoldJournalRepository.onModuleInit once, then allow tryInitialize() to succeed.
+        let failFoldInit = true;
+        const flakyDb = {
+          ...dbService,
+          getRepository: jest.fn((name: string) => {
+            if (name === 'FoldJournal' && failFoldInit) {
+              throw new Error('fold storage unavailable at boot');
+            }
+            return dbService.getRepository(name);
+          }),
+        };
+        const foldRepo = new FoldJournalRepository(flakyDb as never);
+        await foldRepo.onModuleInit();
+        expect(foldRepo.enabled).toBe(false);
+
+        const agg = new GlobalEventAggregationService({ get: jest.fn() } as unknown as ModuleRef, repo as never, foldRepo, [], undefined, []);
+        // Crash live-create BEFORE a committed event to verify uncommitted ledgers never cause head-of-line starvation.
+        eventCol.create.mockRejectedValueOnce(new Error('live create crash'));
+        await expect(
+          repo.upsertEvent(mkEvent('cf-r57-uncommitted', baseMs - 10_000, { title: 'Uncommitted Rev 1' })),
+        ).rejects.toThrow('live create crash');
+        const uncommittedLedger = closures.find((c) => c['eventId'] === 'cf-r57-uncommitted')!;
+        expect(uncommittedLedger['liveCommittedSeq']).toBe(0);
+        expect(uncommittedLedger['hasPendingFoldSnapshots']).toBe(false);
+
+        const closedEv = mkEvent('cf-r57-postttl', baseMs, {
+          title: 'Closed Post TTL',
+          metadata: { ongoing: false, endDate: tEndIso },
+        });
+        await agg.ingestExternalEvents([closedEv]);
+        // Even with limit=1, the uncommitted older ledger must not starve the committed event.
+        expect(await repo.listPendingFoldOutboxEventIds(1)).toEqual(['cf-r57-postttl']);
+        // Simulate 7-day TTL expiry deleting the live document while ledger persists.
+        docs.length = 0;
+        const lsAfterTtl = await repo.getLifecycleState('cf-r57-postttl');
+        expect(lsAfterTtl?.liveMatchesLedger).toBe(false);
+        expect(lsAfterTtl?.liveCommittedSeq).toBe(1);
+
+        failFoldInit = false;
+        const sweepRes = await agg.drainPendingFoldOutbox();
+        expect(foldRepo.enabled).toBe(true);
+        expect(sweepRes).toEqual({ drainedEvents: 1, publishedRevisions: 1 });
+        expect(closures.find((c) => c['eventId'] === 'cf-r57-postttl')?.['foldPublishedSeq']).toBe(1);
+        await agg.onModuleDestroy();
+
+        // Compaction past 1,000 unpublished snapshots keeps live updates flowing and resumes cleanly.
+        for (let i = 1; i <= 1005; i += 1) {
+          const res = await repo.upsertEvent(
+            mkEvent('cf-r57-compact', baseMs + i * 1000, { title: `Rev ${i}`, metadata: { ongoing: true } }),
+          );
+          expect(res.accepted).toBe(true);
+        }
+        const compactLedger = closures.find((c) => c['eventId'] === 'cf-r57-compact')!;
+        expect(compactLedger['revisionSeq']).toBe(1005);
+        expect(compactLedger['outboxCompactedThroughSeq']).toBe(5);
+        expect((compactLedger['revisionSnapshots'] as unknown[]).length).toBe(1000);
+        const liveTip = await repo.getEventById('cf-r57-compact');
+        expect(liveTip?.title).toBe('Rev 1005');
+
+        const emittedTitles: string[] = [];
+        const fastFoldSink = {
+          enabled: true,
+          append: jest.fn(async (evs: Array<{ title?: string }>) => {
+            for (const e of evs) emittedTitles.push(String(e.title ?? ''));
+            return evs.length;
+          }),
+        };
+        const aggCompact = new GlobalEventAggregationService({ get: jest.fn() } as unknown as ModuleRef, repo as never, fastFoldSink, [], undefined, []);
+        const compactSweep = await aggCompact.drainPendingFoldOutbox();
+        expect(compactSweep).toEqual({ drainedEvents: 1, publishedRevisions: 1000 });
+        expect(emittedTitles[0]).toBe('Rev 6');
+        expect(emittedTitles[emittedTitles.length - 1]).toBe('Rev 1005');
+        const compactLedgerAfter = closures.find((c) => c['eventId'] === 'cf-r57-compact')!;
+        expect(compactLedgerAfter['foldPublishedSeq']).toBe(1005);
+        expect(compactLedgerAfter['revisionSnapshots']).toEqual([]);
+        expect(compactLedgerAfter['hasPendingFoldSnapshots']).toBe(false);
+        await aggCompact.onModuleDestroy();
+      }
+
+      // 3. Exhausted 6 live-document CAS retries throws and reports failedEventIds (never deduplicated).
+      {
+        const { eventCol, dbService } = makeFullDb();
+        const repo = new GlobalEventRepository(dbService as never);
+        await repo.onModuleInit();
+        const agg = new GlobalEventAggregationService({ get: jest.fn() } as unknown as ModuleRef, repo as never, undefined, [], undefined, []);
+        await repo.upsertEvent(mkEvent('cf-r57-cas', baseMs, { title: 'Initial' }));
+        eventCol.updateMany.mockResolvedValue(0);
+        const res = await agg.ingestExternalEvents([
+          mkEvent('cf-r57-cas', baseMs + 60_000, { title: 'Contended Update' }),
+        ]);
+        expect(res).toEqual({ accepted: 0, deduplicated: 0, failedEventIds: ['cf-r57-cas'] });
+        await agg.onModuleDestroy();
+      }
+
+      // 4. Two-replica A -> B -> A hits Branch A watermark refresh on Replica A and emits rev 3 SSE + Fold.
+      {
+        const { dbService } = makeFullDb();
+        const repo = new GlobalEventRepository(dbService as never);
+        await repo.onModuleInit();
+        const foldRepo = new FoldJournalRepository(dbService as never);
+        await foldRepo.onModuleInit();
+        const aggA = new GlobalEventAggregationService({ get: jest.fn() } as unknown as ModuleRef, repo as never, foldRepo, [], undefined, []);
+        const aggB = new GlobalEventAggregationService({ get: jest.fn() } as unknown as ModuleRef, repo as never, foldRepo, [], undefined, []);
+        const emittedA: Array<{ title: string }> = [];
+        const subA = aggA.events$.subscribe((e) => emittedA.push(e));
+
+        await aggA.ingestExternalEvents([mkEvent('cf-r57-aba', baseMs, { title: 'State A' })]);
+        await aggB.ingestExternalEvents([mkEvent('cf-r57-aba', baseMs + 60_000, { title: 'State B' })]);
+        const resA3 = await aggA.ingestExternalEvents([mkEvent('cf-r57-aba', baseMs + 120_000, { title: 'State A' })]);
+
+        expect(resA3).toEqual({ accepted: 1, deduplicated: 0 });
+        expect(emittedA.map((e) => e.title)).toEqual(['State A', 'State A']);
+        const abaFold = (await foldRepo.read({ limit: 20 })).filter((r) => r.eventId.includes('cf-r57-aba'));
+        expect(abaFold.map((r) => (r.event as { title: string }).title)).toEqual([
+          'State A',
+          'State B',
+          'State A',
+        ]);
+        subA.unsubscribe();
+        await aggA.onModuleDestroy();
+        await aggB.onModuleDestroy();
+      }
+
+      // 5. Interrupted live write A -> B (live stuck at A) followed by source revert to A repairs live + ingestedAt.
+      {
+        const { eventCol, dbService } = makeFullDb();
+        const repo = new GlobalEventRepository(dbService as never);
+        await repo.onModuleInit();
+        await repo.upsertEvent(mkEvent('cf-r57-revert', baseMs, { title: 'State A' }));
+        const origUpdateMany = eventCol.updateMany.getMockImplementation()!;
+        eventCol.updateMany.mockRejectedValueOnce(new Error('live write crash'));
+        await expect(
+          repo.upsertEvent(mkEvent('cf-r57-revert', baseMs + 60_000, { title: 'State B' })),
+        ).rejects.toThrow('live write crash');
+        eventCol.updateMany.mockImplementation(origUpdateMany);
+
+        const aggFresh = new GlobalEventAggregationService({ get: jest.fn() } as unknown as ModuleRef, repo as never, undefined, [], undefined, []);
+        const revertMs = baseMs + 120_000;
+        const revertRes = await aggFresh.ingestExternalEvents([
+          mkEvent('cf-r57-revert', revertMs, { title: 'State A' }),
+        ]);
+        expect(revertRes.accepted).toBe(1);
+        const liveAfter = await repo.getEventById('cf-r57-revert');
+        expect(liveAfter?.provenance?.ingestedAt).toBe(new Date(revertMs).toISOString());
+        const lsAfter = await repo.getLifecycleState('cf-r57-revert');
+        expect(lsAfter?.liveMatchesLedger).toBe(true);
+        await aggFresh.onModuleDestroy();
+      }
+
+      // 6. source and category changes produce new revisions in ledger, live, and Fold.
+      {
+        const { closures, dbService } = makeFullDb();
+        const repo = new GlobalEventRepository(dbService as never);
+        await repo.onModuleInit();
+        const foldRepo = new FoldJournalRepository(dbService as never);
+        await foldRepo.onModuleInit();
+        const agg = new GlobalEventAggregationService({ get: jest.fn() } as unknown as ModuleRef, repo as never, foldRepo, [], undefined, []);
+        await agg.ingestExternalEvents([mkEvent('cf-r57-cat', baseMs, { source: 'SrcA', category: 'network' as const })]);
+        await agg.ingestExternalEvents([mkEvent('cf-r57-cat', baseMs + 60_000, { source: 'SrcA', category: 'rf-comms' as const })]);
+        await agg.ingestExternalEvents([mkEvent('cf-r57-cat', baseMs + 120_000, { source: 'SrcB', category: 'rf-comms' as const })]);
+        expect(closures.find((c) => c['eventId'] === 'cf-r57-cat')?.['revisionSeq']).toBe(3);
+        const catFold = (await foldRepo.read({ limit: 20 })).filter((r) => r.eventId.includes('cf-r57-cat'));
+        expect(catFold).toHaveLength(3);
+        await agg.onModuleDestroy();
+      }
+
+      // 7. Cloudflare Radar ID-less regional outage ID is independent of asns array ordering.
+      {
+        const out1 = mapCloudflareOutages(
+          [
+            {
+              startDate: '2026-12-27T12:00:00.000Z',
+              eventType: 'REGIONAL',
+              locations: ['US'],
+              asns: [13335, 15169],
+            },
+          ],
+          '2026-12-27T12:05:00.000Z',
+        );
+        const out2 = mapCloudflareOutages(
+          [
+            {
+              startDate: '2026-12-27T12:00:00.000Z',
+              eventType: 'REGIONAL',
+              locations: ['US'],
+              asns: [15169, 13335],
+            },
+          ],
+          '2026-12-27T12:05:00.000Z',
+        );
+        expect(out1).toHaveLength(1);
+        expect(out2).toHaveLength(1);
+        expect(out1[0]!.id).toBe(out2[0]!.id);
+        expect(out1[0]!.id).toContain('-as13335-');
+      }
+
+      // 8. ongoing:false without endDate does NOT permanently close the ledger.
+      {
+        const { closures, dbService } = makeFullDb();
+        const repo = new GlobalEventRepository(dbService as never);
+        await repo.onModuleInit();
+        const r1 = await repo.upsertEvent(
+          mkEvent('cf-r57-noend', baseMs, { title: 'Unknown State', metadata: { ongoing: false } }),
+        );
+        expect(r1.accepted).toBe(true);
+        expect(closures.find((c) => c['eventId'] === 'cf-r57-noend')?.['closed']).toBe(false);
+        const r2 = await repo.upsertEvent(
+          mkEvent('cf-r57-noend', baseMs + 60_000, { title: 'Confirmed Ongoing', metadata: { ongoing: true } }),
+        );
+        expect(r2.accepted).toBe(true);
+        expect((await repo.getEventById('cf-r57-noend'))?.metadata['ongoing']).toBe(true);
+      }
+    });
   });
 });

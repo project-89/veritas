@@ -69,6 +69,16 @@ export class FoldJournalRepository implements OnModuleInit {
       this.logger.warn('No DatabaseService — Fold journal disabled, events will not be emitted');
       return;
     }
+    this.tryInitialize();
+  }
+
+  tryInitialize(): boolean {
+    if (this.initialized) {
+      return true;
+    }
+    if (!this.databaseService) {
+      return false;
+    }
     try {
       try {
         this.databaseService.registerModel('FoldJournal', FoldJournalModel);
@@ -83,20 +93,26 @@ export class FoldJournalRepository implements OnModuleInit {
       }
       this.cursorRepo =
         this.databaseService.getRepository<FoldJournalCursorDoc>('FoldJournalCursor');
-      if (!this.supportsCursorLease() || typeof this.repo.updateMany !== 'function' || typeof this.repo.deleteMany !== 'function') {
+      if (
+        !this.supportsCursorLease() ||
+        typeof this.repo.updateMany !== 'function' ||
+        typeof this.repo.deleteMany !== 'function'
+      ) {
         this.initialized = false;
         this.logger.error(
           'Fold journal disabled: cursor lease or atomic updateMany/deleteMany storage is unavailable',
         );
-        return;
+        return false;
       }
       this.initialized = true;
       this.logger.log('Fold journal initialized');
+      return true;
     } catch (error: unknown) {
       this.cursorRepo = undefined;
       this.initialized = false;
       const err = error as Error;
       this.logger.error(`Failed to initialize Fold journal: ${err.message}`, err.stack);
+      return false;
     }
   }
 

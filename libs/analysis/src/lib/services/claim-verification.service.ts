@@ -173,6 +173,16 @@ const GROUNDING_PASS2_GLOBAL_OPS = 250_000;
 const IPV4_EXACT_RE = /^(?:\d{1,3}\.){3}\d{1,3}$/;
 const SLASH_RATE_DENOM_RE =
   /^(?:s|sec|secs|second|seconds|min|mins|minute|minutes|hr|hrs|hour|hours|day|days)$/i;
+const UNIT_EXP_BASE_SRC =
+  '(?:ns|us|\\u00b5s|\\u03bcs|ms|sec|secs|min|mins|hr|hrs|mm|cm|dm|km|nm|\\u00b5m|\\u03bcm|m|in|ft|yd|mi|mg|kg|g|lb|oz|hz|khz|mhz|ghz|thz|pa|kpa|mpa|gpa|n|kn|j|kj|mj|gj|w|kw|mw|gw|tw|v|mv|kv|a|ma|ka|k|c|f|mol|cd|rad|sr|bit|bits|byte|bytes|kb|mb|gb|tb|pb|kib|mib|gib|tib|s|h|d)';
+const UNIT_EXP_BASE_RE = new RegExp(`^${UNIT_EXP_BASE_SRC}$`, 'iu');
+const UNIT_EXP_NORMALIZE_RE = new RegExp(
+  `(?<!\\p{L})((?:[\\p{L}\\u00b5\\u03bc]+\\/)?${UNIT_EXP_BASE_SRC})([\\u2070\\u00b9\\u00b2\\u00b3\\u2074-\\u2079]+)(?![\\p{L}\\p{N}])`,
+  'giu',
+);
+const UNIT_WITH_EXP_TOKEN_RE = /^(?:[\p{L}\u00b5\u03bc]+\/)?([\p{L}\u00b5\u03bc]+)\^([+-]?\p{Nd}+)$/iu;
+const RECIPROCAL_UNIT_TOKEN_RE = /^[\p{L}\u00b5\u03bc]+\^-\p{Nd}+$/iu;
+const UNIT_PRODUCT_SEP_RE = /^[\t\p{Zs}]*[\u00b7\u22c5*]?[\t\p{Zs}]*$/u;
 const PER_RATE_TIME_UNIT_RE =
   /^(?:ns|us|\u00b5s|\u03bcs|ms|s|sec|secs|second|seconds|min|mins|minute|minutes|hr|hrs|hour|hours|h|d|day|days|wk|wks|week|weeks|mo|mos|month|months|yr|yrs|year|years)$/i;
 const RATIO_DENOM_COUNT_NOUN_RE =
@@ -1148,7 +1158,7 @@ const APPROX_OPERAND_RE = new RegExp(
 const SIGN_LEFT_BOUNDARY_SRC = `(?:^|[\\s([,:";=<>!/'{^*\`_~\\u2013\\u2014\\u201c\\u201d\\u2190-\\u2194\\u21d0-\\u21d4\\u27f5-\\u27fa\\uff08\\uff0c\\uff1a\\uff1b\\uff01\\uff0f\\uff3b\\u3001\\u300c\\u300e\\u3010]|${UNICODE_RELATIONAL_OP_TOKEN_SRC})`;
 
 const GROUNDING_TOKEN_RE = new RegExp(
-  `<->|-+>|=>|<-(?!(?:(?:[a-z]{1,3})?\\p{Sc}|${ISO_CURRENCY_CODE_SRC}(?![\\p{L}])${ISO_NUM_GUARD_SRC})?(?:\\p{Nd}|\\.\\p{Nd}))|(?:[\\u00b1\\u2213](?!(?:(?:[a-z]{1,3})?\\p{Sc}|${ISO_CURRENCY_CODE_SRC}(?![\\p{L}])${ISO_NUM_GUARD_SRC})?(?:\\p{Nd}|\\.\\p{Nd})))|[\\u2190-\\u2194\\u21d0-\\u21d4\\u27f5-\\u27fa]|(?:(?::=|=:(?!:))\\u0338?)|!=|<=|>=|<>|${UNICODE_RELATIONAL_OP_TOKEN_SRC}|<|>|=|~|\\d{4}-\\d{2}-\\d{2}(?:t\\d{2}:\\d{2}(?::\\d{2}(?:\\.\\d+)?)?(?:z|[+-]\\d{2}:?\\d{2})?)?|0x[0-9a-f]+|(?:(?:[0-9a-f]{1,4}:){2,}(?:[0-9a-f:.]*[0-9a-f]|:)?|[0-9a-f]{1,4}::(?:[0-9a-f:.]*[0-9a-f])?|::(?:[0-9a-f:.]*[0-9a-f])?)(?:\\/\\d{1,3})?|(?:\\d{1,3}\\.){3}\\d{1,3}(?:\\/\\d{1,2})?|(?:[\\u00b1\\u2213]|(?<=${SIGN_LEFT_BOUNDARY_SRC})[-+])${ISO_CURRENCY_CODE_SRC}(?![\\p{L}])${ISO_NUM_GUARD_SRC}(?:\\p{Nd}+(?:,\\p{Nd}{3})*(?:\\.\\p{Nd}+)?|(?<!\\.)\\.\\p{Nd}+)(?:(?:e|\\^)[+-]?\\p{Nd}+|x10\\^[+-]?\\p{Nd}+)?(?:%|[\\p{L}]+)?(?:[/-](?:[\\p{L}\\p{N}\\p{M}]+(?:,\\p{Nd}{3})*(?:\\.\\p{Nd}+)?|\\.\\p{Nd}+))*|(?<![\\p{L}\\p{N}])${ISO_CURRENCY_CODE_SRC}(?![\\p{L}])${ISO_NUM_GUARD_SRC}\\p{Nd}+(?:,\\p{Nd}{3})+(?:\\.\\p{Nd}+)?(?:%|[\\p{L}]+)?(?:[/-](?:[\\p{L}\\p{N}\\p{M}]+(?:,\\p{Nd}{3})*(?:\\.\\p{Nd}+)?|\\.\\p{Nd}+))*|(?:[\\u00b1\\u2213]|(?<=${SIGN_LEFT_BOUNDARY_SRC})[-+])?[\\u221a-\\u221c]?(?:(?:[a-z]{1,3})?\\p{Sc})?(?:\\p{Nd}+(?:,\\p{Nd}{3})*(?:\\.\\p{Nd}+)?|(?<!\\.)\\.\\p{Nd}+)[\\u00bc-\\u00be\\u2150-\\u215e]?(?:(?:e|\\^)[+-]?\\p{Nd}+|x10\\^[+-]?\\p{Nd}+)?(?:%|\\u2030|\\u2031|\\u00b0|\\u2032|\\u2033|\\u00d7(?!\\p{Nd})|[\\p{L}]+)?(?:\\+(?!\\p{Nd}))?|[%\\p{Sc}\\u2030\\u2031\\u00b0\\u2032\\u2033\\u221a-\\u221c\\u00bc-\\u00be\\u2150-\\u215e]|[\\p{L}][\\p{L}\\p{N}\\p{M}]*(?:['./-][\\p{L}\\p{N}\\p{M}]+)*`,
+  `<->|-+>|=>|<-(?!(?:(?:[a-z]{1,3})?\\p{Sc}|${ISO_CURRENCY_CODE_SRC}(?![\\p{L}])${ISO_NUM_GUARD_SRC})?(?:\\p{Nd}|\\.\\p{Nd}))|(?:[\\u00b1\\u2213](?!(?:(?:[a-z]{1,3})?\\p{Sc}|${ISO_CURRENCY_CODE_SRC}(?![\\p{L}])${ISO_NUM_GUARD_SRC})?(?:\\p{Nd}|\\.\\p{Nd})))|[\\u2190-\\u2194\\u21d0-\\u21d4\\u27f5-\\u27fa]|(?:(?::=|=:(?!:))\\u0338?)|!=|<=|>=|<>|${UNICODE_RELATIONAL_OP_TOKEN_SRC}|<|>|=|~|\\d{4}-\\d{2}-\\d{2}(?:t\\d{2}:\\d{2}(?::\\d{2}(?:\\.\\d+)?)?(?:z|[+-]\\d{2}:?\\d{2})?)?|0x[0-9a-f]+|(?:(?:[0-9a-f]{1,4}:){2,}(?:[0-9a-f:.]*[0-9a-f]|:)?|[0-9a-f]{1,4}::(?:[0-9a-f:.]*[0-9a-f])?|::(?:[0-9a-f:.]*[0-9a-f])?)(?:\\/\\d{1,3})?|(?:\\d{1,3}\\.){3}\\d{1,3}(?:\\/\\d{1,2})?|(?:[\\u00b1\\u2213]|(?<=${SIGN_LEFT_BOUNDARY_SRC})[-+])${ISO_CURRENCY_CODE_SRC}(?![\\p{L}])${ISO_NUM_GUARD_SRC}(?:\\p{Nd}+(?:,\\p{Nd}{3})*(?:\\.\\p{Nd}+)?|(?<!\\.)\\.\\p{Nd}+)(?:(?:e|\\^)[+-]?\\p{Nd}+|x10\\^[+-]?\\p{Nd}+)?(?:%|[\\p{L}]+)?(?:[/-](?:[\\p{L}\\p{N}\\p{M}]+(?:,\\p{Nd}{3})*(?:\\.\\p{Nd}+)?|\\.\\p{Nd}+))*|(?<![\\p{L}\\p{N}])${ISO_CURRENCY_CODE_SRC}(?![\\p{L}])${ISO_NUM_GUARD_SRC}\\p{Nd}+(?:,\\p{Nd}{3})+(?:\\.\\p{Nd}+)?(?:%|[\\p{L}]+)?(?:[/-](?:[\\p{L}\\p{N}\\p{M}]+(?:,\\p{Nd}{3})*(?:\\.\\p{Nd}+)?|\\.\\p{Nd}+))*|(?:[\\u00b1\\u2213]|(?<=${SIGN_LEFT_BOUNDARY_SRC})[-+])?[\\u221a-\\u221c]?(?:(?:[a-z]{1,3})?\\p{Sc})?(?:\\p{Nd}+(?:,\\p{Nd}{3})*(?:\\.\\p{Nd}+)?|(?<!\\.)\\.\\p{Nd}+)[\\u00bc-\\u00be\\u2150-\\u215e]?(?:(?:e|\\^)[+-]?\\p{Nd}+|x10\\^[+-]?\\p{Nd}+)?(?:%|\\u2030|\\u2031|\\u00b0|\\u2032|\\u2033|\\u00d7(?!\\p{Nd})|[\\p{L}]+(?:\\^[+-]?\\p{Nd}+)?)?(?:\\+(?!\\p{Nd}))?|[%\\p{Sc}\\u2030\\u2031\\u00b0\\u2032\\u2033\\u221a-\\u221c\\u00bc-\\u00be\\u2150-\\u215e]|[\\p{L}][\\p{L}\\p{Nd}\\p{M}]*(?:\\^[+-]?\\p{Nd}+)?(?:['./-][\\p{L}\\p{Nd}\\p{M}]+(?:\\^[+-]?\\p{Nd}+)?)*`,
   'giu',
 );
 
@@ -2900,6 +2910,27 @@ Rules:
         (_m, paren?: string, brace?: string, plain?: string) =>
           `^${(paren ?? brace ?? plain ?? '').replace(/[\t\p{Zs}]+/gu, '')}`,
       )
+      .replace(
+        /(?<=\p{L})[\t\p{Zs}]*\^[\t\p{Zs}]*(?:\([\t\p{Zs}]*([+-]?[\u207a\u207b]?[\t\p{Zs}]*(?:\p{Nd}|[\u2070\u00b9\u00b2\u00b3\u2074-\u2079])+)[\t\p{Zs}]*\)|\{[\t\p{Zs}]*([+-]?[\u207a\u207b]?[\t\p{Zs}]*(?:\p{Nd}|[\u2070\u00b9\u00b2\u00b3\u2074-\u2079])+)[\t\p{Zs}]*\}|([+-]?[\u207a\u207b]?[\t\p{Zs}]*(?:\p{Nd}|[\u2070\u00b9\u00b2\u00b3\u2074-\u2079])+))/gu,
+        (_m, paren?: string, brace?: string, plain?: string) =>
+          `^${mapSuperscriptExp(paren ?? brace ?? plain ?? '')}`,
+      )
+      .replace(
+        /(?<=\p{L})[\t\p{Zs}]*([\u207a\u207b][\t\p{Zs}]*[\u2070\u00b9\u00b2\u00b3\u2074-\u2079]+)/gu,
+        (_m, signed: string) => `^${mapSuperscriptExp(signed)}`,
+      )
+      .replace(
+        UNIT_EXP_NORMALIZE_RE,
+        (fullMatch, unit: string, sup: string, offset: number, str: string) => {
+          const prevSlice = str.slice(Math.max(0, offset - 12), offset);
+          const precededByNum = /\p{Nd}[\t\p{Zs}\u00b7\u22c5*]*$/u.test(prevSlice);
+          const hasSlash = unit.includes('/');
+          if (sup === '\u00b9' && !precededByNum && !hasSlash) {
+            return fullMatch;
+          }
+          return `${unit}^${mapSuperscriptExp(sup)}`;
+        },
+      )
       .replace(/(?<=\p{Nd})[\t\p{Zs}]*[\u00d7\u00b7\u22c5x][\t\p{Zs}]*(?=10\^[+-]?\p{Nd}+)/giu, 'x')
       .replace(CURRENCY_BEFORE_SIGN_RE, '$2$1')
       .replace(ISO_CURRENCY_BEFORE_SIGN_RE, '$2$1')
@@ -4417,13 +4448,38 @@ Rules:
       }
     }
 
+    const afterEndExpMatch = afterEnd ? UNIT_WITH_EXP_TOKEN_RE.exec(afterEnd.rawValue) : null;
+    const afterEndIsExpUnit = Boolean(
+      afterEndExpMatch &&
+        (UNIT_EXP_BASE_RE.test(afterEndExpMatch[1]!) || afterEndExpMatch[2]!.startsWith('-')),
+    );
+
     // Reject dropping slash-rate denominators (e.g. `2GB/s` -> `2GB`, `2 GB/s` -> `2 GB`,
-    // `100 packets/s` -> `100 packets`).
+    // `100 packets/s` -> `100 packets`, `100 MB / s²` -> `100 MB`, `10 m / s²` -> `10 m`).
     if (
       afterEnd &&
       afterEnd.sentenceIdx === endSent &&
       SPACED_SLASH_BETWEEN_RE.test(snippetNormalized.slice(endTok.end, afterEnd.start)) &&
-      SLASH_RATE_DENOM_RE.test(afterEnd.value)
+      (SLASH_RATE_DENOM_RE.test(afterEnd.value) || afterEndIsExpUnit)
+    ) {
+      const prevTok = endIdx > 0 ? snippetTokens[endIdx - 1] : undefined;
+      if (
+        parseScalarRangeToken(endTok.rawValue) !== null ||
+        (prevTok &&
+          prevTok.sentenceIdx === endSent &&
+          parseScalarRangeToken(prevTok.rawValue) !== null)
+      ) {
+        return true;
+      }
+    }
+
+    // Reject dropping trailing reciprocal/exponent unit factors (`100 MB s⁻¹` -> `100 MB`,
+    // `100 MB·s⁻¹` -> `100 MB`, `100 packets s⁻¹` -> `100 packets`, `10 kg·m²` -> `10 kg`, `10 s⁻¹` -> `10`).
+    if (
+      afterEnd &&
+      afterEnd.sentenceIdx === endSent &&
+      UNIT_PRODUCT_SEP_RE.test(snippetNormalized.slice(endTok.end, afterEnd.start)) &&
+      (RECIPROCAL_UNIT_TOKEN_RE.test(afterEnd.value) || afterEndIsExpUnit)
     ) {
       const prevTok = endIdx > 0 ? snippetTokens[endIdx - 1] : undefined;
       if (
@@ -4658,6 +4714,13 @@ Rules:
           if (
             unitInfo &&
             this.isUnambiguousTrailingUnit(next1.rawValue, unitInfo.dim, prevIsFourDigitYear)
+          ) {
+            return true;
+          }
+          const expUnitMatch = UNIT_WITH_EXP_TOKEN_RE.exec(next1.rawValue);
+          if (
+            expUnitMatch &&
+            (UNIT_EXP_BASE_RE.test(expUnitMatch[1]!) || expUnitMatch[2]!.startsWith('-'))
           ) {
             return true;
           }

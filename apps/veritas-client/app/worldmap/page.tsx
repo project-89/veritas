@@ -40,6 +40,7 @@ import {
   excludeOverlayOwnedEvents,
   reconcileEventBackedLayerWithEvents,
   reconcileEventsWithPluginLayers,
+  resolveLiveEventSelection,
   resolveLiveObjectSelection,
 } from '../../lib/worldmap-layer-sync';
 
@@ -89,7 +90,7 @@ function isWorldMapEvent(event: GlobalEvent): boolean {
 
 export default function WorldMapPage() {
   const { events, knownRevisions, recordOverlayRevisions, connected, error } = useEventStream();
-  const [selectedEvent, setSelectedEvent] = useState<GlobalEvent | null>(null);
+  const [selectedEventSnapshot, setSelectedEventSnapshot] = useState<GlobalEvent | null>(null);
   const [selectedVesselSnapshot, setSelectedVesselSnapshot] = useState<VesselRecord | null>(null);
   const [selectedObject, setSelectedObject] = useState<GlobeObjectSelection | null>(null);
   const [capabilitiesSnapshot, setCapabilitiesSnapshot] = useState<SystemCapabilities | null>(null);
@@ -284,6 +285,11 @@ export default function WorldMapPage() {
     [events, pluginLayers],
   );
 
+  const selectedEvent = useMemo(
+    () => resolveLiveEventSelection(selectedEventSnapshot, reconciledEvents, knownRevisions),
+    [selectedEventSnapshot, reconciledEvents, knownRevisions],
+  );
+
   // Apply filters client-side using one shared cutoff across base events and overlays.
   const filteredEvents = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -364,11 +370,11 @@ export default function WorldMapPage() {
   const handleEventClick = useCallback((event: GlobalEvent) => {
     setSelectedVesselSnapshot(null);
     setSelectedObject(null);
-    setSelectedEvent(event);
+    setSelectedEventSnapshot(event);
   }, []);
 
   const handleVesselClick = useCallback((vessel: VesselRecord) => {
-    setSelectedEvent(null);
+    setSelectedEventSnapshot(null);
     setSelectedObject(null);
     setSelectedVesselSnapshot(vessel);
   }, []);
@@ -379,7 +385,7 @@ export default function WorldMapPage() {
         handleVesselClick(selection.data as VesselRecord);
         return;
       }
-      setSelectedEvent(null);
+      setSelectedEventSnapshot(null);
       setSelectedVesselSnapshot(null);
       setSelectedObject(selection);
     },
@@ -392,7 +398,7 @@ export default function WorldMapPage() {
       if (ev) {
         setSelectedVesselSnapshot(null);
         setSelectedObject(null);
-        setSelectedEvent(ev);
+        setSelectedEventSnapshot(ev);
       }
     },
     [reconciledEvents],
@@ -763,7 +769,7 @@ export default function WorldMapPage() {
 
         {/* Right: Detail flyout (mutually exclusive) */}
         {selectedEvent ? (
-          <EventDetailFlyout event={selectedEvent} onClose={() => setSelectedEvent(null)} />
+          <EventDetailFlyout event={selectedEvent} onClose={() => setSelectedEventSnapshot(null)} />
         ) : selectedVessel ? (
           <VesselDetailFlyout
             vessel={selectedVessel}

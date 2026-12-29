@@ -15,8 +15,10 @@ import {
   excludeOverlayOwnedEvents,
   reconcileEventBackedLayerWithEvents,
   reconcileEventsWithPluginLayers,
+  resolveLiveEventSelection,
 } from '../lib/worldmap-layer-sync';
 import type { GlobeLayerDefinition } from '@veritas/shared/types';
+import type { GlobalEvent } from '../lib/global-event.types';
 
 jest.mock('next/navigation', () => ({
   usePathname: () => '/',
@@ -1630,5 +1632,60 @@ describe('VF-01 launch hygiene', () => {
     const reconciled = mergeEvents([staleOpen], [], latestKnown);
     expect(reconciled[0]!.metadata.ongoing).toBe(false);
     view.unmount();
+  });
+
+  it('rebinds selected worldmap base/ticker events live and preserves evicted closures (R57)', () => {
+    const baseMs = Date.parse('2026-12-27T12:00:00.000Z');
+    const selectedOpen: GlobalEvent = {
+      id: 'net-r57-sel-1',
+      source: 'Cloudflare Radar',
+      category: 'network' as const,
+      severity: 'high' as const,
+      title: 'Regional outage ongoing',
+      description: 'Ongoing',
+      timestamp: new Date(baseMs).toISOString(),
+      location: { lat: 37.77, lng: -122.42, label: 'US' },
+      magnitude: 0.7,
+      metadata: { ongoing: true },
+      expiresAt: new Date(baseMs + 86_400_000).toISOString(),
+      provenance: {
+        sourceTier: 'tier-1' as const,
+        observationType: 'sensor' as const,
+        observedAt: new Date(baseMs).toISOString(),
+        ingestedAt: new Date(baseMs).toISOString(),
+        degradedMode: false,
+      },
+    };
+    const updatedHigh: GlobalEvent = {
+      ...selectedOpen,
+      title: 'Regional outage escalated',
+      severity: 'critical',
+      provenance: {
+        ...selectedOpen.provenance!,
+        ingestedAt: new Date(baseMs + 60_000).toISOString(),
+      },
+    };
+    const evictedClosed: GlobalEvent = {
+      ...updatedHigh,
+      title: 'Regional outage resolved',
+      severity: 'medium',
+      metadata: { ongoing: false, endDate: new Date(baseMs + 120_000).toISOString() },
+      provenance: {
+        ...selectedOpen.provenance!,
+        ingestedAt: new Date(baseMs + 120_000).toISOString(),
+      },
+    };
+
+    // Live rebind from reconciledEvents upgrades an open selection.
+    expect(resolveLiveEventSelection(selectedOpen, [updatedHigh], [])).toEqual(updatedHigh);
+
+    // After eviction from reconciledEvents, knownRevisions keeps the terminal closure bound.
+    expect(resolveLiveEventSelection(selectedOpen, [], [evictedClosed])).toEqual(evictedClosed);
+
+    // A stale open event in reconciledEvents never regresses an already-closed selection.
+    expect(resolveLiveEventSelection(evictedClosed, [selectedOpen], [])).toEqual(evictedClosed);
+
+    // Null selection stays null.
+    expect(resolveLiveEventSelection(null, [updatedHigh], [evictedClosed])).toBeNull();
   });
 });

@@ -293,6 +293,7 @@ export function mapCloudflareOutages(
         parsedAsns.push({ asn: normalized, centroid: locCentroid, hasExplicitLocation: false });
       }
     }
+    parsedAsns.sort((a, b) => Number(a.asn) - Number(b.asn) || a.asn.localeCompare(b.asn));
 
     const targets = new Map<string, { code: string; name: string; lat: number; lng: number }>();
 

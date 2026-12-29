@@ -655,4 +655,164 @@ describe('VF-06 Sidecar Push/Webhook Ingestion Bridge', () => {
       await ctx.close();
     }
   });
+
+  it('recovers Fold closure via drainPendingFoldOutbox despite recorded sidecar idempotency key and returns 503 on exhausted CAS contention (R57)', async () => {
+    const closures = new Map<
+      string,
+      {
+        revisionSeq: number;
+        foldPublishedSeq: number;
+        liveCommittedSeq: number;
+        outboxCompactedThroughSeq: number;
+        closed: boolean;
+        liveMatchesLedger: boolean;
+        revisionSnapshots: Array<{
+          seq: number;
+          fingerprint: string;
+          emitTs: number;
+          event: Record<string, unknown>;
+        }>;
+      }
+    >();
+    const foldAppends: unknown[] = [];
+    let foldReady = false;
+    const foldJournal = {
+      get enabled() {
+        return foldReady;
+      },
+      tryInitialize: jest.fn(() => {
+        foldReady = true;
+        return true;
+      }),
+      append: jest.fn(async (events: unknown[]) => {
+        foldAppends.push(...events);
+        return events.length;
+      }),
+    };
+    const ctx = await createSidecarTestApp(DEFAULT_NODES, { foldJournal });
+    const headers = {
+      'content-type': 'application/json',
+      authorization: `Bearer ${NODE_ALPHA_TOKEN}`,
+    };
+    const eventRepoExt = ctx.eventRepo as unknown as {
+      getLifecycleState?: jest.Mock;
+      markFoldPublished?: jest.Mock;
+      listPendingFoldOutboxEventIds?: jest.Mock;
+      upsertEvent: jest.Mock;
+    };
+    const origUpsert = eventRepoExt.upsertEvent.getMockImplementation()!;
+    eventRepoExt.upsertEvent.mockImplementation(async (ev: Record<string, unknown>) => {
+      const res = await origUpsert(ev);
+      const id = ev['id'] as string;
+      const meta = (ev['metadata'] ?? {}) as Record<string, unknown>;
+      closures.set(id, {
+        revisionSeq: 1,
+        foldPublishedSeq: 0,
+        liveCommittedSeq: 1,
+        outboxCompactedThroughSeq: 0,
+        closed: meta['ongoing'] === false && typeof meta['endDate'] === 'string',
+        liveMatchesLedger: false,
+        revisionSnapshots: [
+          {
+            seq: 1,
+            fingerprint: 'fp-1',
+            emitTs: Date.parse(String(ev['timestamp'])),
+            event: ev,
+          },
+        ],
+      });
+      return res;
+    });
+    eventRepoExt.getLifecycleState = jest.fn(async (id: string) => closures.get(id) ?? null);
+    eventRepoExt.markFoldPublished = jest.fn(async (id: string, seq: number) => {
+      const row = closures.get(id);
+      if (row) {
+        row.foldPublishedSeq = Math.max(row.foldPublishedSeq, seq);
+        row.revisionSnapshots = row.revisionSnapshots.filter((s) => s.seq > row.foldPublishedSeq);
+      }
+    });
+    eventRepoExt.listPendingFoldOutboxEventIds = jest.fn(async () =>
+      Array.from(closures.entries())
+        .filter(([, r]) => r.foldPublishedSeq < r.revisionSeq)
+        .map(([id]) => id),
+    );
+    try {
+      const closedPayload = {
+        batchId: 'r57-outbox-batch',
+        events: [
+          {
+            id: 'rf-r57-outbox-1',
+            idempotencyKey: 'rf-r57-outbox-key-1',
+            category: 'rf-comms',
+            severity: 'high',
+            title: 'Closed RF outage',
+            timestamp: '2026-12-27T12:00:00.000Z',
+            location: { lat: 37.77, lng: -122.42, label: 'SF Bay' },
+            metadata: { ongoing: false, endDate: '2026-12-27T12:30:00.000Z' },
+          },
+        ],
+      };
+      const firstRes = await fetch(`${ctx.baseUrl}/plugins/ingest/events`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify(closedPayload),
+      });
+      expect(firstRes.status).toBe(201);
+      // Fold was unavailable at ingest time; replaying with same idempotency key is deduped.
+      expect(foldAppends).toHaveLength(0);
+      const replayRes = await fetch(`${ctx.baseUrl}/plugins/ingest/events`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify(closedPayload),
+      });
+      expect(replayRes.status).toBe(201);
+      expect(await replayRes.json()).toEqual({ accepted: 0, deduplicated: 1, eventIds: [] });
+
+      // Independent outbox sweep retries Fold init and publishes post-TTL closure (liveMatchesLedger: false).
+      const sweep = await ctx.app.get(GlobalEventAggregationService).drainPendingFoldOutbox();
+      expect(sweep).toEqual({ drainedEvents: 1, publishedRevisions: 1 });
+      expect(foldJournal.tryInitialize).toHaveBeenCalledTimes(1);
+      expect(foldAppends).toHaveLength(1);
+      expect(closures.get('sidecar:rf-edge-01:rf-r57-outbox-1')?.foldPublishedSeq).toBe(1);
+
+      // Exhausted CAS contention thrown by repository returns 503 without poisoning replay key.
+      const casPayload = {
+        batchId: 'r57-cas-batch',
+        events: [
+          {
+            id: 'rf-r57-cas-1',
+            idempotencyKey: 'rf-r57-cas-key-1',
+            category: 'rf-comms',
+            severity: 'high',
+            title: 'CAS retry event',
+            timestamp: '2026-12-27T12:10:00.000Z',
+            location: { lat: 37.77, lng: -122.42, label: 'SF Bay' },
+          },
+        ],
+      };
+      eventRepoExt.upsertEvent.mockRejectedValueOnce(
+        new Error('Exhausted CAS retries updating live event sidecar:rf-edge-01:rf-r57-cas-1; retry required'),
+      );
+      const casFailRes = await fetch(`${ctx.baseUrl}/plugins/ingest/events`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify(casPayload),
+      });
+      expect(casFailRes.status).toBe(503);
+
+      const casRetryRes = await fetch(`${ctx.baseUrl}/plugins/ingest/events`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify(casPayload),
+      });
+      expect(casRetryRes.status).toBe(201);
+      expect(await casRetryRes.json()).toEqual({
+        accepted: 1,
+        deduplicated: 0,
+        eventIds: ['sidecar:rf-edge-01:rf-r57-cas-1'],
+      });
+    } finally {
+      await ctx.close();
+    }
+  });
 });

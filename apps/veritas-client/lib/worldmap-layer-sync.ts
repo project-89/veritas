@@ -397,6 +397,33 @@ export function resolveLiveObjectSelection(
 }
 
 /**
+ * Rebind a selected base/ticker event snapshot to the latest matching revision
+ * across `knownRevisions` and `reconciledEvents` (preserving terminal closures
+ * even after the event is evicted from the bounded display list).
+ */
+export function resolveLiveEventSelection<T extends EventRevisionLike & { id: string }>(
+  selected: T | null,
+  reconciledEvents: ReadonlyArray<T>,
+  knownRevisions: ReadonlyArray<T> = [],
+): T | null {
+  if (!selected) return null;
+  let best: T = selected;
+  for (const rev of knownRevisions) {
+    if (!rev || rev.id !== selected.id) continue;
+    if (shouldAcceptEventRevision(best, rev, true)) {
+      best = rev;
+    }
+  }
+  for (const ev of reconciledEvents) {
+    if (!ev || ev.id !== selected.id) continue;
+    if (shouldAcceptEventRevision(best, ev, true)) {
+      best = ev;
+    }
+  }
+  return best;
+}
+
+/**
  * Exclude base globe events whose IDs will actually be drawn by an active, available
  * overlay layer under the current FPS/global object budgets, so no marker renders twice
  * and budget-truncated overlay points fall back to the base globe layer instead of disappearing.

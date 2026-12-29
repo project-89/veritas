@@ -10741,5 +10741,80 @@ describe('ClaimVerificationService', () => {
         expect({ snip, ex, status: res.status }).toEqual({ snip, ex, status: 'verified' });
       }
     });
+
+    it('Case 70 (R57): preserves unit exponents and rejects truncated or altered exponents without corrupting prose footnotes', async () => {
+      const fetchSpy = jest.spyOn(globalThis, 'fetch');
+      mockEvidenceFetch(fetchSpy, [], []);
+
+      const makeSingleAdapter = (source: string, excerpt: string): EvidenceAdapter => ({
+        name: source,
+        sourceType: 'network',
+        claimDomains: ['network'],
+        canVerify: () => true,
+        fetchEvidence: async () => [
+          {
+            source,
+            sourceType: 'network',
+            excerpt,
+            stance: 'neutral',
+            credibilityScore: 0.9,
+            relevance: 0.9,
+            freshness: 1,
+            retrievedAt: '2026-01-01T00:00:00.000Z',
+            data: {},
+          },
+        ],
+      });
+
+      let pairIdx = 0;
+      const runGroundingPair = async (snippet: string, excerpt: string) => {
+        const svc = new ClaimVerificationService(makeConfigService('test-key'), undefined, undefined, [
+          makeSingleAdapter('Observer', snippet),
+        ]);
+        installMockLlm(svc, {
+          status: 'verified',
+          confidence: 0.9,
+          supporting: [{ source: 'Observer', excerpt, credibility: 'high' }],
+          contradicting: [],
+          reasoning: `Case 70 check ${pairIdx}`,
+          caveats: [],
+        });
+        return svc.verifySingleClaim(makeClaim({ claim: `Case 70 check ${++pairIdx}` }));
+      };
+
+      const rejectPairs: ReadonlyArray<[string, string]> = [
+        ['Rate was 10 s\u207b\u00b9 during peak.', '10 s'],
+        ['Rate was 10 s\u207b\u00b9 during peak.', '10'],
+        ['Rate was 10 s\u207b\u00b9 during peak.', '10 s\u207a\u00b9'],
+        ['Acceleration was 10 s\u207b\u00b2 during peak.', '10 s\u207b\u00b9'],
+        ['Throughput 100 MB s\u207b\u00b9 observed.', '100 MB'],
+        ['Throughput 100 MB\u00b7s\u207b\u00b9 observed.', '100 MB'],
+        ['Load 100 packets s\u207b\u00b9 observed.', '100 packets'],
+        ['Acceleration 10 m/s\u00b2 recorded.', '10 m/s'],
+        ['Throughput 100 MB / s\u00b2 observed.', '100 MB'],
+        ['Acceleration 10 m / s\u00b2 recorded.', '10 m'],
+        ['Inertia 10 kg\u00b7m\u00b2 measured.', '10 kg'],
+        ['Rate was 10 s \u207b\u00b9 during peak.', '10 s'],
+        ['Rate was 10 s \u207b\u00b9 during peak.', '10'],
+      ];
+      for (const [snip, ex] of rejectPairs) {
+        const res = await runGroundingPair(snip, ex);
+        expect({ snip, ex, status: res.status }).toEqual({ snip, ex, status: 'unverified' });
+      }
+
+      const acceptPairs: ReadonlyArray<[string, string]> = [
+        ['Rate was 10 s\u207b\u00b9 during peak.', '10 s^-1'],
+        ['Rate was 10 s^-1 during peak.', '10 s\u207b\u00b9'],
+        ['Throughput 100 MB s\u207b\u00b9 observed.', '100 MB s^-1'],
+        ['Throughput 100 MB\u00b7s\u207b\u00b9 observed.', '100 MB\u00b7s^-1'],
+        ['Acceleration 10 m/s\u00b2 recorded.', '10 m/s^2'],
+        ['Rate was 10 s \u207b\u00b9 during peak.', '10 s^-1'],
+        ['The report\u00b9 noted 10 drops.', 'The report noted 10 drops'],
+      ];
+      for (const [snip, ex] of acceptPairs) {
+        const res = await runGroundingPair(snip, ex);
+        expect({ snip, ex, status: res.status }).toEqual({ snip, ex, status: 'verified' });
+      }
+    });
   });
 });

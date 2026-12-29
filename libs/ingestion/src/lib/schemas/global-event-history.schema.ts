@@ -157,6 +157,18 @@ export class GlobalEventClosureSchema {
   @Prop({ type: Number, default: 0 })
   foldPublishedSeq?: number;
 
+  /** Highest revisionSeq durably committed to the live `globalevents` collection. */
+  @Prop({ type: Number, default: 0 })
+  liveCommittedSeq?: number;
+
+  /** Indexed marker for durable unpublished Fold outbox snapshots awaiting drain. */
+  @Prop({ type: Boolean, default: false, index: true })
+  hasPendingFoldSnapshots?: boolean;
+
+  /** Highest revisionSeq evicted from the bounded outbox snapshot queue under sustained outage. */
+  @Prop({ type: Number, default: 0 })
+  outboxCompactedThroughSeq?: number;
+
   /** Wall-clock timestamp when substantive content was created or changed (not bumped on watermark-only refresh). */
   @Prop({ type: Date, default: null })
   contentPersistedAt?: Date | null;
@@ -164,7 +176,7 @@ export class GlobalEventClosureSchema {
   @Prop({ type: String, default: null })
   contentFingerprint?: string | null;
 
-  /** Ordered durable outbox snapshots awaiting Fold publication; published snapshots (`seq <= foldPublishedSeq`) are pruned on acknowledgment and unpublished snapshots are retained without silent truncation. */
+  /** Ordered durable outbox snapshots awaiting Fold publication; published snapshots (`seq <= foldPublishedSeq`) are pruned on acknowledgment. */
   @Prop({ type: [Object], default: [] })
   revisionSnapshots?: GlobalEventRevisionSnapshot[];
 
@@ -184,6 +196,9 @@ export interface GlobalEventClosureDoc {
   closedAt?: Date | null;
   revisionSeq?: number;
   foldPublishedSeq?: number;
+  liveCommittedSeq?: number;
+  hasPendingFoldSnapshots?: boolean;
+  outboxCompactedThroughSeq?: number;
   contentPersistedAt?: Date | null;
   contentFingerprint?: string | null;
   revisionSnapshots?: GlobalEventRevisionSnapshot[];

@@ -326,7 +326,7 @@ function readRevisionIngestedAtMs(event: EventRevisionLike): number {
   return parseRevisionMs(event.provenance?.ingestedAt ?? metaProv?.['ingestedAt']);
 }
 
-function readRevisionLifecycle(event: EventRevisionLike): { isClosed: boolean; isOngoing: boolean } {
+export function readEventLifecycleState(event: EventRevisionLike): { isClosed: boolean; isOngoing: boolean } {
   const meta = readRevisionMeta(event);
   const ongoingFlag = typeof event.ongoing === 'boolean' ? event.ongoing : meta['ongoing'] === true;
   const isStaleProjection = meta['ongoingStale'] === true;
@@ -392,8 +392,8 @@ export function shouldAcceptEventRevision(
   candidate: EventRevisionLike,
   preferCandidateOnTie = true,
 ): boolean {
-  const currState = readRevisionLifecycle(current);
-  const candState = readRevisionLifecycle(candidate);
+  const currState = readEventLifecycleState(current);
+  const candState = readEventLifecycleState(candidate);
   if (currState.isClosed && !candState.isClosed) {
     return false;
   }
