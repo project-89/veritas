@@ -83,6 +83,10 @@ export class MongoDBRepository<T> implements Repository<T> {
         query = query.select(options.projection);
       }
 
+      if (options?.lean) {
+        return (await query.lean().exec()) as T[];
+      }
+
       return await query.exec();
     } catch (error: unknown) {
       const err = error as Error;

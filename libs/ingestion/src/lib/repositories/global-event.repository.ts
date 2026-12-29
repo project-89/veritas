@@ -1249,18 +1249,20 @@ export class GlobalEventRepository implements OnModuleInit {
         this.closureRepo !== (this.repo as unknown) &&
         typeof this.closureRepo.find === 'function',
     );
-    const isActiveAbandonedTip = (ledger: GlobalEventClosureDoc): boolean => {
-      const committed = ledger.liveCommittedSeq ?? 0;
-      const lastAbandoned = ledger.lastAbandonedSeq ?? 0;
-      const overflowThrough = ledger.abandonedSeqsOverflowThroughSeq ?? 0;
-      const list = Array.isArray(ledger.abandonedSeqs) ? ledger.abandonedSeqs : [];
-      return (
-        lastAbandoned >= committed ||
-        overflowThrough >= committed ||
-        list.includes(committed)
-      );
+    const hasAbandonmentMarker = (ledger: GlobalEventClosureDoc): boolean =>
+      (ledger.lastAbandonedSeq ?? 0) > 0 ||
+      (ledger.abandonedSeqsOverflowThroughSeq ?? 0) > 0 ||
+      (Array.isArray(ledger.abandonedSeqs) && ledger.abandonedSeqs.some((s) => typeof s === 'number' && s > 0));
+    const isCandidateLedger = (ledger: GlobalEventClosureDoc): boolean =>
+      hasAbandonmentMarker(ledger) ||
+      ledger.liveCommittedSeq == null ||
+      (ledger.liveCommittedSeq ?? 0) < (ledger.revisionSeq ?? 1);
+    type HiddenLiveItem = {
+      ledger: GlobalEventClosureDoc;
+      liveSeq: number;
+      reason: 'abandoned' | 'uncommitted';
     };
-    const liveAbandonedLedgers: GlobalEventClosureDoc[] = [];
+    const hiddenLiveItems: HiddenLiveItem[] = [];
     let overflowedPrefilter = false;
     if (canPrefilterClosures) {
       let cursorEventId: string | null = null;
@@ -1271,85 +1273,139 @@ export class GlobalEventRepository implements OnModuleInit {
               { lastAbandonedSeq: { $gt: 0 } },
               { abandonedSeqsOverflowThroughSeq: { $gt: 0 } },
               { abandonedSeqs: { $gt: 0 } },
+              { liveCommittedSeq: null },
+              {
+                $expr: {
+                  $lt: [
+                    { $ifNull: ['$liveCommittedSeq', 0] },
+                    { $ifNull: ['$revisionSeq', 1] },
+                  ],
+                },
+              },
             ],
             ...(cursorEventId !== null ? { eventId: { $gt: cursorEventId } } : {}),
-            $expr: {
-              $or: [
-                {
-                  $gte: [
-                    { $ifNull: ['$lastAbandonedSeq', 0] },
-                    { $ifNull: ['$liveCommittedSeq', 0] },
-                  ],
-                },
-                {
-                  $gte: [
-                    { $ifNull: ['$abandonedSeqsOverflowThroughSeq', 0] },
-                    { $ifNull: ['$liveCommittedSeq', 0] },
-                  ],
-                },
-                {
-                  $in: [
-                    { $ifNull: ['$liveCommittedSeq', 0] },
-                    { $cond: [{ $isArray: '$abandonedSeqs' }, '$abandonedSeqs', []] },
-                  ],
-                },
-              ],
-            },
           } as unknown as Partial<GlobalEventClosureDoc> & Record<string, unknown>,
           {
             sort: { eventId: 1 },
             limit: PREFILTER_PAGE_SIZE,
             projection: {
               eventId: 1,
+              revisionSeq: 1,
               lastAbandonedSeq: 1,
               abandonedSeqs: 1,
               abandonedSeqsOverflowThroughSeq: 1,
               liveCommittedSeq: 1,
+              foldPublishedSeq: 1,
+              outboxCompactedThroughSeq: 1,
+              'revisionSnapshots.seq': 1,
             },
           },
         );
         if (!Array.isArray(pageLedgers) || pageLedgers.length === 0) break;
-        const activeOnPage = pageLedgers.filter(
+        const candidatesOnPage = pageLedgers.filter(
           (l): l is GlobalEventClosureDoc =>
-            Boolean(l) && typeof l.eventId === 'string' && isActiveAbandonedTip(l),
+            Boolean(l) && typeof l.eventId === 'string' && isCandidateLedger(l),
         );
-        if (activeOnPage.length > 0) {
-          if (typeof this.repo.find === 'function') {
-            const pageEventIds = activeOnPage.map((l) => l.eventId);
-            const liveMatches = await this.repo.find(
-              { eventId: { $in: pageEventIds }, timestamp: { $gte: since } } as unknown as Partial<
-                GlobalEventDoc
-              > &
-                Record<string, unknown>,
-              {
-                limit: pageEventIds.length,
-                projection: { eventId: 1, revisionSeq: 1 },
-              },
+        if (candidatesOnPage.length > 0) {
+          if (typeof this.repo.find !== 'function') {
+            overflowedPrefilter = true;
+            break;
+          }
+          const pageEventIds = candidatesOnPage.map((l) => l.eventId);
+          const liveMatches = await this.repo.find(
+            { eventId: { $in: pageEventIds }, timestamp: { $gte: since } } as unknown as Partial<
+              GlobalEventDoc
+            > &
+              Record<string, unknown>,
+            {
+              limit: pageEventIds.length,
+              projection: { eventId: 1, revisionSeq: 1 },
+            },
+          );
+          const liveSeqById = new Map<string, number>();
+          if (Array.isArray(liveMatches)) {
+            for (const lm of liveMatches) {
+              if (lm && typeof lm.eventId === 'string') {
+                liveSeqById.set(lm.eventId, lm.revisionSeq ?? 1);
+              }
+            }
+          }
+          const needOutboxCheck: Array<{
+            ledger: GlobalEventClosureDoc;
+            liveSeq: number;
+            outboxKey: string;
+          }> = [];
+          for (const ledger of candidatesOnPage) {
+            const liveSeq = liveSeqById.get(ledger.eventId);
+            if (liveSeq === undefined) continue;
+            if (this.isSeqAbandonedInLedger(ledger, liveSeq)) {
+              hiddenLiveItems.push({ ledger, liveSeq, reason: 'abandoned' });
+              if (hiddenLiveItems.length > MAX_ABANDONED_LEDGER_PREFILTER) {
+                overflowedPrefilter = true;
+                break;
+              }
+            } else if (!this.isLiveSeqCommittedFromLedger(ledger, liveSeq)) {
+              needOutboxCheck.push({
+                ledger,
+                liveSeq,
+                outboxKey: `${ledger.eventId}#${liveSeq}`,
+              });
+            }
+          }
+          if (!overflowedPrefilter && needOutboxCheck.length > 0) {
+            const statusByKey = new Map<string, GlobalEventFoldOutboxDoc['status']>();
+            const hasOutboxFind = Boolean(
+              this.outboxRepo && typeof this.outboxRepo.find === 'function',
             );
-            const liveSeqById = new Map<string, number>();
-            if (Array.isArray(liveMatches)) {
-              for (const lm of liveMatches) {
-                if (lm && typeof lm.eventId === 'string') {
-                  liveSeqById.set(lm.eventId, lm.revisionSeq ?? 1);
+            if (hasOutboxFind) {
+              for (let i = 0; i < needOutboxCheck.length; i += 200) {
+                const slice = needOutboxCheck.slice(i, i + 200);
+                const rows = await this.outboxRepo!.find(
+                  {
+                    outboxKey: { $in: slice.map((item) => item.outboxKey) },
+                  } as unknown as Partial<GlobalEventFoldOutboxDoc> & Record<string, unknown>,
+                  {
+                    limit: slice.length,
+                    projection: { outboxKey: 1, status: 1 },
+                    lean: true,
+                  },
+                );
+                if (Array.isArray(rows)) {
+                  for (const row of rows) {
+                    if (row && typeof row.outboxKey === 'string') {
+                      statusByKey.set(row.outboxKey, row.status);
+                    }
+                  }
+                }
+              }
+            } else if (this.outboxRepo && typeof this.outboxRepo.findOne === 'function') {
+              for (const item of needOutboxCheck) {
+                const row = await this.outboxRepo.findOne({
+                  outboxKey: item.outboxKey,
+                } as Partial<GlobalEventFoldOutboxDoc> & Record<string, unknown>);
+                if (row) {
+                  statusByKey.set(item.outboxKey, row.status);
                 }
               }
             }
-            for (const ledger of activeOnPage) {
-              const liveSeq = liveSeqById.get(ledger.eventId);
-              if (liveSeq !== undefined && this.isSeqAbandonedInLedger(ledger, liveSeq)) {
-                liveAbandonedLedgers.push(ledger);
-                if (liveAbandonedLedgers.length > MAX_ABANDONED_LEDGER_PREFILTER) {
+            for (const item of needOutboxCheck) {
+              const st = statusByKey.get(item.outboxKey);
+              if (st === 'committed') continue;
+              const shouldHide =
+                st !== undefined ||
+                Boolean(this.outboxRepo) ||
+                (typeof item.ledger.liveCommittedSeq === 'number' &&
+                  Number.isFinite(item.ledger.liveCommittedSeq));
+              if (shouldHide) {
+                hiddenLiveItems.push({
+                  ledger: item.ledger,
+                  liveSeq: item.liveSeq,
+                  reason: 'uncommitted',
+                });
+                if (hiddenLiveItems.length > MAX_ABANDONED_LEDGER_PREFILTER) {
                   overflowedPrefilter = true;
                   break;
                 }
-              }
-            }
-          } else {
-            for (const ledger of activeOnPage) {
-              liveAbandonedLedgers.push(ledger);
-              if (liveAbandonedLedgers.length > MAX_ABANDONED_LEDGER_PREFILTER) {
-                overflowedPrefilter = true;
-                break;
               }
             }
           }
@@ -1379,86 +1435,156 @@ export class GlobalEventRepository implements OnModuleInit {
     ];
 
     if (overflowedPrefilter) {
-      pipeline.push(
-        {
-          $lookup: {
-            from: 'global_event_closures',
-            let: { eid: '$eventId', liveSeq: { $ifNull: ['$revisionSeq', 1] } },
-            pipeline: [
+      const isAbandonedExpr: Record<string, unknown> = {
+        $and: [
+          {
+            $or: [
+              { $gt: [{ $ifNull: ['$lastAbandonedSeq', 0] }, 0] },
+              { $gt: [{ $ifNull: ['$abandonedSeqsOverflowThroughSeq', 0] }, 0] },
               {
-                $match: {
-                  $expr: {
-                    $and: [
-                      { $eq: ['$eventId', '$$eid'] },
-                      { $gt: ['$$liveSeq', 0] },
+                $gt: [
+                  {
+                    $size: {
+                      $cond: [{ $isArray: '$abandonedSeqs' }, '$abandonedSeqs', []],
+                    },
+                  },
+                  0,
+                ],
+              },
+            ],
+          },
+          {
+            $cond: [
+              {
+                $and: [
+                  { $isArray: '$abandonedSeqs' },
+                  {
+                    $or: [
+                      { $gt: [{ $size: '$abandonedSeqs' }, 0] },
                       {
-                        $or: [
-                          { $gt: [{ $ifNull: ['$lastAbandonedSeq', 0] }, 0] },
-                          { $gt: [{ $ifNull: ['$abandonedSeqsOverflowThroughSeq', 0] }, 0] },
-                          {
-                            $gt: [
-                              {
-                                $size: {
-                                  $cond: [{ $isArray: '$abandonedSeqs' }, '$abandonedSeqs', []],
-                                },
-                              },
-                              0,
-                            ],
-                          },
-                        ],
+                        $gt: [{ $ifNull: ['$abandonedSeqsOverflowThroughSeq', 0] }, 0],
                       },
+                    ],
+                  },
+                ],
+              },
+              {
+                $or: [
+                  { $in: ['$$liveSeq', '$abandonedSeqs'] },
+                  {
+                    $and: [
+                      { $ne: [{ $ifNull: ['$liveCommittedSeq', 0] }, '$$liveSeq'] },
                       {
-                        $cond: [
-                          {
-                            $and: [
-                              { $isArray: '$abandonedSeqs' },
-                              {
-                                $or: [
-                                  { $gt: [{ $size: '$abandonedSeqs' }, 0] },
-                                  {
-                                    $gt: [{ $ifNull: ['$abandonedSeqsOverflowThroughSeq', 0] }, 0],
-                                  },
-                                ],
-                              },
-                            ],
-                          },
-                          {
-                            $or: [
-                              { $in: ['$$liveSeq', '$abandonedSeqs'] },
-                              {
-                                $and: [
-                                  { $ne: [{ $ifNull: ['$liveCommittedSeq', 0] }, '$$liveSeq'] },
-                                  {
-                                    $gte: [
-                                      { $ifNull: ['$abandonedSeqsOverflowThroughSeq', 0] },
-                                      '$$liveSeq',
-                                    ],
-                                  },
-                                ],
-                              },
-                            ],
-                          },
-                          {
-                            $and: [
-                              { $gte: [{ $ifNull: ['$lastAbandonedSeq', 0] }, '$$liveSeq'] },
-                              { $ne: [{ $ifNull: ['$liveCommittedSeq', 0] }, '$$liveSeq'] },
-                            ],
-                          },
+                        $gte: [
+                          { $ifNull: ['$abandonedSeqsOverflowThroughSeq', 0] },
+                          '$$liveSeq',
                         ],
                       },
                     ],
                   },
+                ],
+              },
+              {
+                $and: [
+                  { $gte: [{ $ifNull: ['$lastAbandonedSeq', 0] }, '$$liveSeq'] },
+                  { $ne: [{ $ifNull: ['$liveCommittedSeq', 0] }, '$$liveSeq'] },
+                ],
+              },
+            ],
+          },
+        ],
+      };
+      const isCommittedFromLedgerExpr: Record<string, unknown> = {
+        $or: [
+          { $gte: [{ $ifNull: ['$liveCommittedSeq', 0] }, '$$liveSeq'] },
+          {
+            $and: [
+              { $gte: [{ $ifNull: ['$foldPublishedSeq', 0] }, '$$liveSeq'] },
+              { $lt: [{ $ifNull: ['$outboxCompactedThroughSeq', 0] }, '$$liveSeq'] },
+            ],
+          },
+          {
+            $in: [
+              '$$liveSeq',
+              {
+                $map: {
+                  input: { $cond: [{ $isArray: '$revisionSnapshots' }, '$revisionSnapshots', []] },
+                  as: 'snap',
+                  in: '$$snap.seq',
                 },
               },
-              { $project: { _id: 1 } },
-              { $limit: 1 },
             ],
+          },
+        ],
+      };
+      const lookupSubPipeline: Array<Record<string, unknown>> = [
+        {
+          $match: {
+            $expr: {
+              $and: [
+                { $eq: ['$eventId', '$$eid'] },
+                { $gt: ['$$liveSeq', 0] },
+                { $or: [isAbandonedExpr, { $not: [isCommittedFromLedgerExpr] }] },
+              ],
+            },
+          },
+        },
+        { $addFields: { _isAbandoned: isAbandonedExpr } },
+      ];
+      if (this.outboxRepo) {
+        lookupSubPipeline.push(
+          {
+            $lookup: {
+              from: 'global_event_fold_outbox',
+              let: { ok: '$$outboxKey' },
+              pipeline: [
+                {
+                  $match: {
+                    $expr: {
+                      $and: [{ $eq: ['$outboxKey', '$$ok'] }, { $eq: ['$status', 'committed'] }],
+                    },
+                  },
+                },
+                { $project: { _id: 1 } },
+                { $limit: 1 },
+              ],
+              as: '_committedOutbox',
+            },
+          },
+          {
+            $match: {
+              $or: [{ _isAbandoned: true }, { '_committedOutbox.0': { $exists: false } }],
+            },
+          },
+        );
+      } else {
+        lookupSubPipeline.push({
+          $match: {
+            $expr: {
+              $or: ['$_isAbandoned', { $isNumber: '$liveCommittedSeq' }],
+            },
+          },
+        });
+      }
+      lookupSubPipeline.push({ $project: { _id: 1 } }, { $limit: 1 });
+      pipeline.push(
+        {
+          $lookup: {
+            from: 'global_event_closures',
+            let: {
+              eid: '$eventId',
+              liveSeq: { $ifNull: ['$revisionSeq', 1] },
+              outboxKey: {
+                $concat: ['$eventId', '#', { $toString: { $ifNull: ['$revisionSeq', 1] } }],
+              },
+            },
+            pipeline: lookupSubPipeline,
             as: '_abandonedLedger',
           },
         },
         { $match: { '_abandonedLedger.0': { $exists: false } } },
       );
-    } else if (liveAbandonedLedgers.length > 0) {
+    } else if (hiddenLiveItems.length > 0) {
       const buildLteSeqClauses = (
         lteMax: number,
         excludeSeq: number,
@@ -1478,44 +1604,51 @@ export class GlobalEventRepository implements OnModuleInit {
         }
         return clauses;
       };
-      const abandonedEventIds: string[] = [];
+      const hiddenEventIds: string[] = [];
       const exclusionClauses: Array<Record<string, unknown>> = [];
-      for (const ledger of liveAbandonedLedgers) {
+      for (const item of hiddenLiveItems) {
+        const { ledger, liveSeq, reason } = item;
         if (!ledger || typeof ledger.eventId !== 'string') continue;
-        const committed = ledger.liveCommittedSeq ?? 0;
-        const hasTrackedList = Array.isArray(ledger.abandonedSeqs);
-        const list = hasTrackedList
-          ? ledger.abandonedSeqs!.filter(
-              (s): s is number => typeof s === 'number' && Number.isFinite(s) && s > 0,
-            )
-          : [];
-        const overflowThrough = ledger.abandonedSeqsOverflowThroughSeq ?? 0;
-        const lastAbandoned = ledger.lastAbandonedSeq ?? 0;
         const seqClauses: Array<Record<string, unknown>> = [];
-        if (hasTrackedList && (list.length > 0 || overflowThrough > 0)) {
-          if (list.length > 0) {
-            seqClauses.push({
-              revisionSeq: { $in: list.includes(1) ? [...list, null] : list },
-            });
+        if (reason === 'abandoned') {
+          const committed = ledger.liveCommittedSeq ?? 0;
+          const hasTrackedList = Array.isArray(ledger.abandonedSeqs);
+          const list = hasTrackedList
+            ? ledger.abandonedSeqs!.filter(
+                (s): s is number => typeof s === 'number' && Number.isFinite(s) && s > 0,
+              )
+            : [];
+          const overflowThrough = ledger.abandonedSeqsOverflowThroughSeq ?? 0;
+          const lastAbandoned = ledger.lastAbandonedSeq ?? 0;
+          if (hasTrackedList && (list.length > 0 || overflowThrough > 0)) {
+            if (list.length > 0) {
+              seqClauses.push({
+                revisionSeq: { $in: list.includes(1) ? [...list, null] : list },
+              });
+            }
+            if (overflowThrough > 0) {
+              seqClauses.push(...buildLteSeqClauses(overflowThrough, committed));
+            }
+          } else if (lastAbandoned > 0) {
+            seqClauses.push(...buildLteSeqClauses(lastAbandoned, committed));
           }
-          if (overflowThrough > 0) {
-            seqClauses.push(...buildLteSeqClauses(overflowThrough, committed));
-          }
-        } else if (lastAbandoned > 0) {
-          seqClauses.push(...buildLteSeqClauses(lastAbandoned, committed));
+        } else {
+          seqClauses.push({
+            revisionSeq: liveSeq === 1 ? { $in: [1, null] } : liveSeq,
+          });
         }
         if (seqClauses.length === 1) {
-          abandonedEventIds.push(ledger.eventId);
+          hiddenEventIds.push(ledger.eventId);
           exclusionClauses.push({ eventId: ledger.eventId, ...seqClauses[0] });
         } else if (seqClauses.length > 1) {
-          abandonedEventIds.push(ledger.eventId);
+          hiddenEventIds.push(ledger.eventId);
           exclusionClauses.push({ eventId: ledger.eventId, $or: seqClauses });
         }
       }
       if (exclusionClauses.length > 0) {
         pipeline.push({
           $match: {
-            $or: [{ eventId: { $nin: abandonedEventIds } }, { $nor: exclusionClauses }],
+            $or: [{ eventId: { $nin: hiddenEventIds } }, { $nor: exclusionClauses }],
           },
         });
       }
@@ -4392,6 +4525,34 @@ export class GlobalEventRepository implements OnModuleInit {
     return [];
   }
 
+  async getFoldOutboxIndexByKeys(outboxKeys: string[]): Promise<
+    Array<{
+      outboxKey: string;
+      eventId: string;
+      seq: number;
+      status: GlobalEventFoldOutboxDoc['status'];
+      payloadBytes?: number;
+    }>
+  > {
+    await this.ensureInitialized();
+    if (
+      outboxKeys.length === 0 ||
+      !this.outboxRepo ||
+      typeof this.outboxRepo.find !== 'function'
+    ) {
+      return [];
+    }
+    return this.outboxRepo.find(
+      { outboxKey: { $in: outboxKeys } } as unknown as Partial<GlobalEventFoldOutboxDoc> &
+        Record<string, unknown>,
+      {
+        limit: outboxKeys.length,
+        projection: { outboxKey: 1, eventId: 1, seq: 1, status: 1, payloadBytes: 1 },
+        lean: true,
+      },
+    );
+  }
+
   async getFoldOutboxRowsByKeys(outboxKeys: string[]): Promise<GlobalEventFoldOutboxDoc[]> {
     await this.ensureInitialized();
     if (
@@ -4662,7 +4823,7 @@ export class GlobalEventRepository implements OnModuleInit {
         (ledger.revisionSeq ?? 1) > missingSeq &&
         ((ledger.liveCommittedSeq ?? 0) > missingSeq ||
           claimSuperseded ||
-          (!live && nowMs - ledgerRefMs > 60_000)),
+          ((!live || (live.revisionSeq ?? 1) < missingSeq) && nowMs - ledgerRefMs > 60_000)),
     );
     if ((livePassed || ledgerPassedAndSafe) && typeof this.outboxRepo.create === 'function') {
       const abandonClaim = await this.claimDurableAbandonment(eventId, missingSeq);
@@ -4998,14 +5159,14 @@ export class GlobalEventRepository implements OnModuleInit {
       releaseLease?: { owner: string; epoch: number };
       skipOutboxCleanup?: boolean;
     },
-  ): Promise<void> {
+  ): Promise<boolean> {
     await this.ensureInitialized();
     if (
       !this.closureRepo ||
       typeof this.closureRepo.findOne !== 'function' ||
       revisionSeq <= 0
     ) {
-      return;
+      return false;
     }
     if (
       !options?.abandoned &&
@@ -5044,7 +5205,7 @@ export class GlobalEventRepository implements OnModuleInit {
         ) {
           await this.cleanupCoveredFoldOutboxRows(eventId, revisionSeq);
         }
-        return;
+        return true;
       }
     }
     let releasedLease = false;
@@ -5053,7 +5214,7 @@ export class GlobalEventRepository implements OnModuleInit {
         const existing = await this.closureRepo.findOne({
           eventId,
         } as Partial<GlobalEventClosureDoc> & Record<string, unknown>);
-        if (!existing) return;
+        if (!existing) return false;
         const prevPublished = existing.foldPublishedSeq ?? 0;
         const compactedThrough = existing.outboxCompactedThroughSeq ?? 0;
         const expectedNext = Math.max(prevPublished, compactedThrough) + 1;
@@ -5061,7 +5222,7 @@ export class GlobalEventRepository implements OnModuleInit {
           this.logger.warn(
             `Ignoring non-contiguous markFoldPublished(${eventId}, seq=${revisionSeq}); expected <= ${expectedNext} (foldPublishedSeq=${prevPublished}, outboxCompactedThroughSeq=${compactedThrough})`,
           );
-          return;
+          return false;
         }
         const nextPublished = Math.max(prevPublished, revisionSeq);
         let abandonedTrackingPatch: Partial<GlobalEventClosureDoc> = {};
@@ -5080,7 +5241,7 @@ export class GlobalEventRepository implements OnModuleInit {
               this.logger.warn(
                 `Refusing to mark committed revision ${eventId}#${revisionSeq} as abandoned in markFoldPublished`,
               );
-              return;
+              return false;
             }
           }
           abandonedTrackingPatch = this.buildAbandonedLedgerPatch(existing, revisionSeq).patch;
@@ -5157,8 +5318,9 @@ export class GlobalEventRepository implements OnModuleInit {
         ) {
           await this.cleanupCoveredFoldOutboxRows(eventId, nextPublished);
         }
-        return;
+        return advanced;
       }
+      throw new Error(`Exhausted CAS retries in markFoldPublished(${eventId}, seq=${revisionSeq})`);
     } finally {
       if (options?.releaseLease && !releasedLease) {
         releasedLease = true;
@@ -5230,6 +5392,7 @@ export class GlobalEventRepository implements OnModuleInit {
           limit: batchSize,
           sort: { nextAttemptAt: 1, seq: 1, eventId: 1 },
           projection: { eventId: 1, seq: 1, nextAttemptAt: 1 },
+          lean: true,
         },
       );
       if (!Array.isArray(rows) || rows.length === 0) {
@@ -5272,7 +5435,44 @@ export class GlobalEventRepository implements OnModuleInit {
       const blockedEvents = new Set<string>();
       const CHUNK_SIZE = 50;
       for (let i = 0; i < pendingCheckIds.length; i += CHUNK_SIZE) {
-        const remaining = new Set(pendingCheckIds.slice(i, i + CHUNK_SIZE));
+        const chunkIds = pendingCheckIds.slice(i, i + CHUNK_SIZE);
+        if (typeof this.outboxRepo.aggregate === 'function') {
+          const grouped = await this.outboxRepo.aggregate<{
+            _id?: unknown;
+            minSeq?: unknown;
+            nextAttemptAt?: unknown;
+          }>([
+            {
+              $match: {
+                $or: chunkIds.map((eid) => ({
+                  eventId: eid,
+                  seq: { $lt: minDueSeqByEvent.get(eid)! },
+                })),
+                status: { $in: ['committed', 'staging', 'abandoned'] },
+              },
+            },
+            { $sort: { eventId: 1, seq: 1 } },
+            {
+              $group: {
+                _id: '$eventId',
+                minSeq: { $first: '$seq' },
+                nextAttemptAt: { $first: '$nextAttemptAt' },
+              },
+            },
+          ]);
+          if (Array.isArray(grouped)) {
+            for (const g of grouped) {
+              if (!g || typeof g._id !== 'string') continue;
+              const earliestAttemptMs = this.toComparableMs(g.nextAttemptAt);
+              if (earliestAttemptMs !== null && earliestAttemptMs > nowMs) {
+                blockedEvents.add(g._id);
+              }
+            }
+          }
+          continue;
+        }
+        const remaining = new Set(chunkIds);
+        let lastBatchSaturated = false;
         for (let round = 0; round < 10 && remaining.size > 0; round++) {
           const remList = Array.from(remaining);
           // Query ALL earlier pending rows (not only deferred ones) sorted by seq asc so the
@@ -5289,6 +5489,7 @@ export class GlobalEventRepository implements OnModuleInit {
               sort: { seq: 1 },
               limit: 200,
               projection: { eventId: 1, seq: 1, nextAttemptAt: 1 },
+              lean: true,
             },
           );
           let resolvedThisRound = 0;
@@ -5310,8 +5511,36 @@ export class GlobalEventRepository implements OnModuleInit {
               }
             }
           }
-          if (!Array.isArray(earlierRows) || earlierRows.length < 200 || resolvedThisRound === 0) {
+          lastBatchSaturated = Array.isArray(earlierRows) && earlierRows.length >= 200;
+          if (!lastBatchSaturated || resolvedThisRound === 0) {
             break;
+          }
+        }
+        if (lastBatchSaturated && remaining.size > 0) {
+          for (const eid of Array.from(remaining)) {
+            const earliest = await this.outboxRepo.find(
+              {
+                eventId: eid,
+                seq: { $lt: minDueSeqByEvent.get(eid)! },
+                status: { $in: ['committed', 'staging', 'abandoned'] },
+              } as unknown as Partial<GlobalEventFoldOutboxDoc> & Record<string, unknown>,
+              {
+                sort: { seq: 1 },
+                limit: 1,
+                projection: { eventId: 1, seq: 1, nextAttemptAt: 1 },
+                lean: true,
+              },
+            );
+            if (Array.isArray(earliest) && earliest.length > 0) {
+              const earliestAttemptMs = this.toComparableMs(earliest[0]?.nextAttemptAt);
+              if (earliestAttemptMs !== null && earliestAttemptMs > nowMs) {
+                blockedEvents.add(eid);
+              }
+              remaining.delete(eid);
+            }
+          }
+          for (const eid of remaining) {
+            blockedEvents.add(eid);
           }
         }
       }
@@ -5430,6 +5659,7 @@ export class GlobalEventRepository implements OnModuleInit {
               {
                 limit: pageCandidates.length,
                 projection: { outboxKey: 1, nextAttemptAt: 1, status: 1 },
+                lean: true,
               },
             );
             if (Array.isArray(existingRows)) {

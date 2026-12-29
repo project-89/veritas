@@ -191,7 +191,16 @@ interface EventRepository {
       releaseLease?: { owner: string; epoch: number };
       skipOutboxCleanup?: boolean;
     },
-  ): Promise<void>;
+  ): Promise<boolean | void>;
+  getFoldOutboxIndexByKeys?(outboxKeys: string[]): Promise<
+    Array<{
+      outboxKey: string;
+      eventId: string;
+      seq: number;
+      status: 'staging' | 'committed' | 'abandoned';
+      payloadBytes?: number;
+    }>
+  >;
   deleteFoldOutboxRowsByKeys?(outboxKeys: string[]): Promise<void>;
   listPendingFoldOutboxEventIds?(limit?: number, nowMs?: number): Promise<string[]>;
   acquireFoldDrainLease?(
@@ -2771,130 +2780,207 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
     for (let i = 0; i < fastCandidates.length; i += CHUNK_SIZE) {
       if (this.destroyed || !this.foldJournal?.enabled) break;
       const chunk = fastCandidates.slice(i, i + CHUNK_SIZE);
-      const leased: Array<{
-        item: (typeof items)[number];
-        lease: { owner: string; epoch: number; expiresAt?: number };
-        released: boolean;
-      }> = [];
-      try {
+      const subBatches: Array<typeof chunk> = [];
+      const sizedItems: Array<{ item: (typeof items)[number]; estBytes: number }> = [];
+      if (typeof this.eventRepo?.getFoldOutboxIndexByKeys === 'function') {
+        let indexRows: Awaited<
+          ReturnType<NonNullable<EventRepository['getFoldOutboxIndexByKeys']>>
+        >;
+        try {
+          indexRows = await this.eventRepo.getFoldOutboxIndexByKeys(
+            chunk.map((item) => `${item.eventId}#1`),
+          );
+        } catch {
+          fallbackSingle.push(...chunk);
+          continue;
+        }
+        const indexByKey = new Map<string, (typeof indexRows)[number]>();
+        for (const r of indexRows) {
+          if (r && typeof r.outboxKey === 'string') {
+            indexByKey.set(r.outboxKey, r);
+          }
+        }
         for (const item of chunk) {
-          if (this.destroyed) {
+          const idxRow = indexByKey.get(`${item.eventId}#1`);
+          if (!idxRow || idxRow.status !== 'committed') {
             fallbackSingle.push(item);
             continue;
           }
+          const estBytes =
+            typeof idxRow.payloadBytes === 'number' && idxRow.payloadBytes > 0
+              ? idxRow.payloadBytes
+              : 0;
+          sizedItems.push({ item, estBytes });
+        }
+      } else {
+        for (const item of chunk) {
+          let estBytes = 0;
           try {
-            const acq = await this.eventRepo!.acquireFoldDrainLease!(item.eventId, undefined, {
-              fastUncontestedForSeq: 1,
-            });
-            if (acq && acq !== 'missing') {
-              leased.push({ item, lease: acq, released: false });
-            } else {
-              fallbackSingle.push(item);
-            }
+            estBytes = Buffer.byteLength(JSON.stringify(item.fallback.event), 'utf8');
           } catch {
-            fallbackSingle.push(item);
+            estBytes = 0;
           }
+          sizedItems.push({ item, estBytes });
         }
-        if (leased.length === 0) continue;
-        const keys = leased.map((l) => `${l.item.eventId}#1`);
-        let outboxRows: Awaited<
-          ReturnType<NonNullable<EventRepository['getFoldOutboxRowsByKeys']>>
-        > = [];
-        try {
-          outboxRows = await this.eventRepo!.getFoldOutboxRowsByKeys!(keys);
-        } catch {
-          outboxRows = [];
-        }
-        const rowByKey = new Map<string, (typeof outboxRows)[number]>();
-        for (const r of outboxRows) {
-          if (r && typeof r.outboxKey === 'string') {
-            rowByKey.set(r.outboxKey, r);
+      }
+      let curBatch: typeof chunk = [];
+      let curBytes = 0;
+      for (const { item, estBytes } of sizedItems) {
+        if (estBytes === 0) {
+          if (curBatch.length > 0) {
+            subBatches.push(curBatch);
+            curBatch = [];
+            curBytes = 0;
           }
-        }
-        const readyToAppend: typeof leased = [];
-        for (const entry of leased) {
-          const row = rowByKey.get(`${entry.item.eventId}#1`);
-          if (row && row.status === 'committed') {
-            readyToAppend.push(entry);
-          } else {
-            if (typeof this.eventRepo?.releaseFoldDrainLease === 'function') {
-              await this.eventRepo
-                .releaseFoldDrainLease(entry.item.eventId, entry.lease)
-                .catch(() => undefined);
-            }
-            entry.released = true;
-            fallbackSingle.push(entry.item);
-          }
-        }
-        if (readyToAppend.length === 0) continue;
-
-        let batchRes: Awaited<
-          ReturnType<NonNullable<FoldJournalSink['appendBatchChecked']>>
-        >;
-        try {
-          batchRes = await this.foldJournal.appendBatchChecked(
-            readyToAppend.map((entry) => {
-              const row = rowByKey.get(`${entry.item.eventId}#1`)!;
-              const snapEv = row.event as unknown as GlobalEvent;
-              const foldEv = globalEventToFold(snapEv);
-              return {
-                event: foldEv,
-                assertFence: () =>
-                  this.eventRepo!.verifyFoldDrainLease!(entry.item.eventId, entry.lease, 1),
-                skipPreStageFence: true,
-                drainEventId: entry.item.eventId,
-                drainSeq: 1,
-              };
-            }),
-          );
-        } catch (err) {
-          this.logger.warn(`Fold journal batch append failed: ${err}`);
-          for (const entry of readyToAppend) {
-            await this.eventRepo
-              ?.deferFoldOutboxRetry?.(entry.item.eventId, 1)
-              .catch(() => undefined);
-          }
+          subBatches.push([item]);
           continue;
         }
-        const publishedKeys: string[] = [];
-        const canBatchDelete = typeof this.eventRepo?.deleteFoldOutboxRowsByKeys === 'function';
-        for (let k = 0; k < readyToAppend.length; k += 1) {
-          const entry = readyToAppend[k]!;
-          const outcome = batchRes.results[k];
-          if (outcome?.ok) {
-            try {
-              await this.eventRepo!.markFoldPublished!(entry.item.eventId, 1, {
-                expectedPrevPublished: 0,
-                releaseLease: entry.lease,
-                skipOutboxCleanup: canBatchDelete,
-              });
-              entry.released = true;
-              if (1 > entry.item.entry.foldPublishedSeq) {
-                entry.item.entry.foldPublishedSeq = 1;
-              }
-              publishedKeys.push(`${entry.item.eventId}#1`);
-            } catch (err) {
-              this.logger.warn(
-                `Failed to mark Fold publication for ${entry.item.eventId}: ${err}`,
-              );
+        if (curBatch.length > 0 && curBytes + estBytes > OUTBOX_DRAIN_BYTE_BUDGET) {
+          subBatches.push(curBatch);
+          curBatch = [];
+          curBytes = 0;
+        }
+        curBatch.push(item);
+        curBytes += estBytes;
+        if (curBytes >= OUTBOX_DRAIN_BYTE_BUDGET) {
+          subBatches.push(curBatch);
+          curBatch = [];
+          curBytes = 0;
+        }
+      }
+      if (curBatch.length > 0) {
+        subBatches.push(curBatch);
+      }
+
+      for (const subBatch of subBatches) {
+        if (this.destroyed || !this.foldJournal?.enabled) break;
+        const leased: Array<{
+          item: (typeof items)[number];
+          lease: { owner: string; epoch: number; expiresAt?: number };
+          released: boolean;
+        }> = [];
+        try {
+          for (const item of subBatch) {
+            if (this.destroyed) {
+              fallbackSingle.push(item);
+              continue;
             }
-          } else {
-            await this.eventRepo
-              ?.deferFoldOutboxRetry?.(entry.item.eventId, 1)
-              .catch(() => undefined);
+            try {
+              const acq = await this.eventRepo!.acquireFoldDrainLease!(item.eventId, undefined, {
+                fastUncontestedForSeq: 1,
+              });
+              if (acq && acq !== 'missing') {
+                leased.push({ item, lease: acq, released: false });
+              } else {
+                fallbackSingle.push(item);
+              }
+            } catch {
+              fallbackSingle.push(item);
+            }
           }
-        }
-        if (canBatchDelete && publishedKeys.length > 0) {
-          await this.eventRepo!.deleteFoldOutboxRowsByKeys!(publishedKeys).catch(() => undefined);
-        }
-      } finally {
-        if (typeof this.eventRepo?.releaseFoldDrainLease === 'function') {
+          if (leased.length === 0) continue;
+          const keys = leased.map((l) => `${l.item.eventId}#1`);
+          let outboxRows: Awaited<
+            ReturnType<NonNullable<EventRepository['getFoldOutboxRowsByKeys']>>
+          > = [];
+          try {
+            outboxRows = await this.eventRepo!.getFoldOutboxRowsByKeys!(keys);
+          } catch {
+            outboxRows = [];
+          }
+          const rowByKey = new Map<string, (typeof outboxRows)[number]>();
+          for (const r of outboxRows) {
+            if (r && typeof r.outboxKey === 'string') {
+              rowByKey.set(r.outboxKey, r);
+            }
+          }
+          const readyToAppend: typeof leased = [];
           for (const entry of leased) {
-            if (!entry.released) {
-              await this.eventRepo
-                .releaseFoldDrainLease(entry.item.eventId, entry.lease)
-                .catch(() => undefined);
+            const row = rowByKey.get(`${entry.item.eventId}#1`);
+            if (row && row.status === 'committed') {
+              readyToAppend.push(entry);
+            } else {
+              if (typeof this.eventRepo?.releaseFoldDrainLease === 'function') {
+                await this.eventRepo
+                  .releaseFoldDrainLease(entry.item.eventId, entry.lease)
+                  .catch(() => undefined);
+              }
               entry.released = true;
+              fallbackSingle.push(entry.item);
+            }
+          }
+          if (readyToAppend.length === 0) continue;
+
+          let batchRes: Awaited<
+            ReturnType<NonNullable<FoldJournalSink['appendBatchChecked']>>
+          >;
+          try {
+            batchRes = await this.foldJournal.appendBatchChecked(
+              readyToAppend.map((entry) => {
+                const row = rowByKey.get(`${entry.item.eventId}#1`)!;
+                const snapEv = row.event as unknown as GlobalEvent;
+                const foldEv = globalEventToFold(snapEv);
+                return {
+                  event: foldEv,
+                  assertFence: () =>
+                    this.eventRepo!.verifyFoldDrainLease!(entry.item.eventId, entry.lease, 1),
+                  skipPreStageFence: true,
+                  drainEventId: entry.item.eventId,
+                  drainSeq: 1,
+                };
+              }),
+            );
+          } catch (err) {
+            this.logger.warn(`Fold journal batch append failed: ${err}`);
+            for (const entry of readyToAppend) {
+              await this.eventRepo
+                ?.deferFoldOutboxRetry?.(entry.item.eventId, 1)
+                .catch(() => undefined);
+            }
+            continue;
+          }
+          const publishedKeys: string[] = [];
+          const canBatchDelete = typeof this.eventRepo?.deleteFoldOutboxRowsByKeys === 'function';
+          for (let k = 0; k < readyToAppend.length; k += 1) {
+            const entry = readyToAppend[k]!;
+            const outcome = batchRes.results[k];
+            if (outcome?.ok) {
+              try {
+                const marked = await this.eventRepo!.markFoldPublished!(entry.item.eventId, 1, {
+                  expectedPrevPublished: 0,
+                  releaseLease: entry.lease,
+                  skipOutboxCleanup: canBatchDelete,
+                });
+                entry.released = true;
+                if (marked !== false) {
+                  if (1 > entry.item.entry.foldPublishedSeq) {
+                    entry.item.entry.foldPublishedSeq = 1;
+                  }
+                  publishedKeys.push(`${entry.item.eventId}#1`);
+                }
+              } catch (err) {
+                this.logger.warn(
+                  `Failed to mark Fold publication for ${entry.item.eventId}: ${err}`,
+                );
+              }
+            } else {
+              await this.eventRepo
+                ?.deferFoldOutboxRetry?.(entry.item.eventId, 1)
+                .catch(() => undefined);
+            }
+          }
+          if (canBatchDelete && publishedKeys.length > 0) {
+            await this.eventRepo!.deleteFoldOutboxRowsByKeys!(publishedKeys).catch(() => undefined);
+          }
+        } finally {
+          if (typeof this.eventRepo?.releaseFoldDrainLease === 'function') {
+            for (const entry of leased) {
+              if (!entry.released) {
+                await this.eventRepo
+                  .releaseFoldDrainLease(entry.item.eventId, entry.lease)
+                  .catch(() => undefined);
+                entry.released = true;
+              }
             }
           }
         }

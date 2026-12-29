@@ -341,7 +341,7 @@ export class GlobalEventFoldOutboxSchema {
   @Prop({ type: Number, default: 0 })
   attemptCount?: number;
 
-  @Prop({ type: Date, default: () => new Date(), index: true })
+  @Prop({ type: Date, index: true })
   nextAttemptAt?: Date;
 }
 

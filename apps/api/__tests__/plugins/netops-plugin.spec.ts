@@ -25379,7 +25379,7 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
       const nowMs = Date.now();
       const hourMs = 60 * 60 * 1000;
       const dayMs = 24 * hourMs;
-      const { docs, closures, eventCol, dbService } = makeR72HydratedDb();
+      const { docs, closures, outboxRows, eventCol, dbService } = makeR72HydratedDb();
 
       const evalExpr = (expr: unknown, doc: Record<string, unknown>, vars: Record<string, unknown>): unknown => {
         if (typeof expr === 'string') {
@@ -25418,6 +25418,18 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
           const bn = bv instanceof Date ? bv.getTime() : (bv as number);
           return an >= bn;
         }
+        if ('$lt' in opObj) {
+          const [a, b] = opObj['$lt'] as [unknown, unknown];
+          const av = evalExpr(a, doc, vars);
+          const bv = evalExpr(b, doc, vars);
+          const an = av instanceof Date ? av.getTime() : (av as number);
+          const bn = bv instanceof Date ? bv.getTime() : (bv as number);
+          return an < bn;
+        }
+        if ('$not' in opObj) {
+          const arg = opObj['$not'];
+          return !evalExpr(Array.isArray(arg) ? arg[0] : arg, doc, vars);
+        }
         if ('$and' in opObj) {
           return (opObj['$and'] as unknown[]).every((sub) => Boolean(evalExpr(sub, doc, vars)));
         }
@@ -25426,6 +25438,25 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         }
         if ('$isArray' in opObj) {
           return Array.isArray(evalExpr(opObj['$isArray'], doc, vars));
+        }
+        if ('$isNumber' in opObj) {
+          const v = evalExpr(opObj['$isNumber'], doc, vars);
+          return typeof v === 'number' && Number.isFinite(v);
+        }
+        if ('$toString' in opObj) {
+          const v = evalExpr(opObj['$toString'], doc, vars);
+          return v === null || v === undefined ? '' : String(v);
+        }
+        if ('$concat' in opObj) {
+          return (opObj['$concat'] as unknown[])
+            .map((part) => String(evalExpr(part, doc, vars) ?? ''))
+            .join('');
+        }
+        if ('$map' in opObj) {
+          const spec = opObj['$map'] as { input: unknown; as: string; in: unknown };
+          const arr = evalExpr(spec.input, doc, vars);
+          if (!Array.isArray(arr)) return [];
+          return arr.map((item) => evalExpr(spec.in, doc, { ...vars, [spec.as]: item }));
         }
         if ('$size' in opObj) {
           const v = evalExpr(opObj['$size'], doc, vars);
@@ -25524,6 +25555,95 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
               const cond = stage['$match'] as Record<string, unknown>;
               current = current.filter((d) => matchStageDoc(d, cond));
             } else if ('$lookup' in stage) {
+              const runSubPipeline = (
+                fromName: string,
+                subPipeline: Array<Record<string, unknown>>,
+                initialVars: Record<string, unknown>,
+              ): Array<Record<string, unknown>> => {
+                const sourceRows =
+                  fromName === 'global_event_closures'
+                    ? closures
+                    : fromName === 'global_event_fold_outbox'
+                      ? outboxRows
+                      : [];
+                let subCur: Array<Record<string, unknown>> = sourceRows.map((r) => ({ ...r }));
+                for (const subStage of subPipeline) {
+                  if ('$match' in subStage) {
+                    const m = subStage['$match'] as Record<string, unknown>;
+                    subCur = subCur.filter((row) => {
+                      for (const [mk, mv] of Object.entries(m)) {
+                        if (mk === '$expr') {
+                          if (!evalExpr(mv, row, initialVars)) return false;
+                        } else if (mk === '$or' && Array.isArray(mv)) {
+                          if (
+                            !mv.some((branch) => {
+                              const br = branch as Record<string, unknown>;
+                              return Object.entries(br).every(([bk, bv]) => {
+                                if (bk === '$expr') return Boolean(evalExpr(bv, row, initialVars));
+                                if (bk.includes('.0') && bv && typeof bv === 'object' && '$exists' in bv) {
+                                  const arrKey = bk.split('.')[0]!;
+                                  const arr = row[arrKey];
+                                  const exists = Array.isArray(arr) && arr.length > 0;
+                                  return exists === Boolean((bv as { $exists: boolean }).$exists);
+                                }
+                                return row[bk] === bv;
+                              });
+                            })
+                          ) {
+                            return false;
+                          }
+                        } else if (mk.includes('.0') && mv && typeof mv === 'object' && '$exists' in mv) {
+                          const arrKey = mk.split('.')[0]!;
+                          const arr = row[arrKey];
+                          const exists = Array.isArray(arr) && arr.length > 0;
+                          if (exists !== Boolean((mv as { $exists: boolean }).$exists)) return false;
+                        } else if (row[mk] !== mv) {
+                          return false;
+                        }
+                      }
+                      return true;
+                    });
+                  } else if ('$addFields' in subStage) {
+                    const af = subStage['$addFields'] as Record<string, unknown>;
+                    subCur = subCur.map((row) => {
+                      const next = { ...row };
+                      for (const [ak, av] of Object.entries(af)) {
+                        next[ak] = evalExpr(av, row, initialVars);
+                      }
+                      return next;
+                    });
+                  } else if ('$lookup' in subStage) {
+                    const nested = subStage['$lookup'] as {
+                      from: string;
+                      let: Record<string, unknown>;
+                      pipeline: Array<Record<string, unknown>>;
+                      as: string;
+                    };
+                    subCur = subCur.map((row) => {
+                      const nestedVars: Record<string, unknown> = { ...initialVars };
+                      for (const [vk, vexpr] of Object.entries(nested.let)) {
+                        nestedVars[vk] = evalExpr(vexpr, row, initialVars);
+                      }
+                      return {
+                        ...row,
+                        [nested.as]: runSubPipeline(nested.from, nested.pipeline, nestedVars),
+                      };
+                    });
+                  } else if ('$project' in subStage) {
+                    const proj = subStage['$project'] as Record<string, number>;
+                    subCur = subCur.map((row) => {
+                      const out: Record<string, unknown> = {};
+                      for (const [pk, pv] of Object.entries(proj)) {
+                        if (pv === 1 && pk in row) out[pk] = row[pk];
+                      }
+                      return out;
+                    });
+                  } else if ('$limit' in subStage) {
+                    subCur = subCur.slice(0, subStage['$limit'] as number);
+                  }
+                }
+                return subCur;
+              };
               const spec = stage['$lookup'] as {
                 from: string;
                 let: Record<string, unknown>;
@@ -25536,9 +25656,7 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
                 for (const [k, expr] of Object.entries(spec.let)) {
                   vars[k] = evalExpr(expr, d, {});
                 }
-                const matchStage = spec.pipeline[0]?.['$match'] as { $expr: unknown };
-                const hits = closures.filter((c) => Boolean(evalExpr(matchStage.$expr, c, vars)));
-                return { ...d, [spec.as]: hits.slice(0, 1) };
+                return { ...d, [spec.as]: runSubPipeline(spec.from, spec.pipeline, vars) };
               });
             } else if ('$addFields' in stage) {
               const spec = stage['$addFields'] as Record<string, unknown>;
@@ -25636,12 +25754,79 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         source: 'SourceE',
       });
 
+      // Stale live rev 2 with liveCommittedSeq=3 and abandonedSeqs=[2] must be excluded on BOTH bounded and $lookup paths.
+      docs.push(mkZoneDoc('abandoned-stale-live-rev2', 'SourceF', nowMs - 1 * hourMs, 2));
+      closures.push({
+        _id: new mongoose.Types.ObjectId(),
+        eventId: 'abandoned-stale-live-rev2',
+        revisionSeq: 3,
+        liveCommittedSeq: 3,
+        lastAbandonedSeq: 2,
+        abandonedSeqs: [2],
+        abandonedSeqsOverflowThroughSeq: 0,
+        source: 'SourceF',
+      });
+
+      // Uncommitted live rev 2 (liveCommittedSeq=1, outbox #2 staging) must NOT contribute to zone counts or surges.
+      docs.push(mkZoneDoc('uncommitted-staging-rev2', 'SourceG', nowMs - 1 * hourMs, 2));
+      closures.push({
+        _id: new mongoose.Types.ObjectId(),
+        eventId: 'uncommitted-staging-rev2',
+        revisionSeq: 2,
+        liveCommittedSeq: 1,
+        foldPublishedSeq: 0,
+        lastAbandonedSeq: 0,
+        abandonedSeqs: [],
+        abandonedSeqsOverflowThroughSeq: 0,
+        source: 'SourceG',
+      });
+      outboxRows.push({
+        _id: new mongoose.Types.ObjectId(),
+        outboxKey: 'uncommitted-staging-rev2#2',
+        eventId: 'uncommitted-staging-rev2',
+        seq: 2,
+        fingerprint: 'f'.repeat(64),
+        emitTs: nowMs - hourMs,
+        event: { id: 'uncommitted-staging-rev2' },
+        payloadBytes: 64,
+        status: 'staging',
+        attemptCount: 0,
+        nextAttemptAt: new Date(nowMs),
+      });
+
+      // Committed outbox fallback (liveCommittedSeq=1, outbox #2 committed) MUST remain visible.
+      docs.push(mkZoneDoc('committed-outbox-rev2', 'SourceA', nowMs - 30 * 60 * 1000, 2));
+      closures.push({
+        _id: new mongoose.Types.ObjectId(),
+        eventId: 'committed-outbox-rev2',
+        revisionSeq: 2,
+        liveCommittedSeq: 1,
+        foldPublishedSeq: 0,
+        lastAbandonedSeq: 0,
+        abandonedSeqs: [],
+        abandonedSeqsOverflowThroughSeq: 0,
+        source: 'SourceA',
+      });
+      outboxRows.push({
+        _id: new mongoose.Types.ObjectId(),
+        outboxKey: 'committed-outbox-rev2#2',
+        eventId: 'committed-outbox-rev2',
+        seq: 2,
+        fingerprint: 'e'.repeat(64),
+        emitTs: nowMs - 30 * 60 * 1000,
+        event: { id: 'committed-outbox-rev2' },
+        payloadBytes: 64,
+        status: 'committed',
+        attemptCount: 0,
+        nextAttemptAt: new Date(nowMs),
+      });
+
       capturedPipelines.length = 0;
       const zones = await repo.aggregateZoneActivity({ cellDeg: 6, sinceMs: 7 * dayMs, recentMs: dayMs });
       expect(capturedPipelines[0]!.some((s) => '$lookup' in s)).toBe(false);
       expect(JSON.stringify(capturedPipelines[0])).toContain('$nor');
       expect(zones).toHaveLength(1);
-      expect(zones[0]?.recent).toBe(3);
+      expect(zones[0]?.recent).toBe(4);
       expect(zones[0]?.prior).toBe(1);
       expect(zones[0]?.recentSources).toEqual(['SourceA']);
       expect(zones[0]?.oldest.getTime()).toBeGreaterThan(nowMs - 4 * dayMs);
@@ -25649,12 +25834,12 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
       const controller = new EventsController({} as GlobalEventAggregationService, repo);
       expect(await controller.getSurgeZones()).toEqual([]);
 
-      // Adding a 4th committed event from SourceB now triggers the surge alert.
+      // Adding a committed event from SourceB now triggers the surge alert.
       docs.push(mkZoneDoc('valid-recent-srcb', 'SourceB', nowMs - 30 * 60 * 1000, 1));
       const controller2 = new EventsController({} as GlobalEventAggregationService, repo);
       const surges = await controller2.getSurgeZones();
       expect(surges).toHaveLength(1);
-      expect(surges[0]?.recent24h).toBe(4);
+      expect(surges[0]?.recent24h).toBe(5);
 
       // 501 historical (non-live) and resolved abandoned ledgers must stay on the zero-$lookup fast path.
       for (let i = 0; i < 501; i += 1) {
@@ -25673,7 +25858,7 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
       const histZones = await repo.aggregateZoneActivity({ cellDeg: 6, sinceMs: 7 * dayMs, recentMs: dayMs });
       expect(capturedPipelines[0]!.some((s) => '$lookup' in s)).toBe(false);
       expect(histZones).toHaveLength(1);
-      expect(histZones[0]?.recent).toBe(4);
+      expect(histZones[0]?.recent).toBe(5);
       expect(histZones[0]?.prior).toBe(1);
 
       // Overflow fallback: >500 simultaneously LIVE abandoned docs fall back to $lookup with exact exclusion parity.
@@ -25695,7 +25880,7 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
       const overflowZones = await repo.aggregateZoneActivity({ cellDeg: 6, sinceMs: 7 * dayMs, recentMs: dayMs });
       expect(capturedPipelines[0]!.some((s) => '$lookup' in s)).toBe(true);
       expect(overflowZones).toHaveLength(1);
-      expect(overflowZones[0]?.recent).toBe(4);
+      expect(overflowZones[0]?.recent).toBe(5);
       expect(overflowZones[0]?.prior).toBe(1);
     });
 
@@ -26774,6 +26959,332 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
       expect(firstSweep).toEqual(['cf-r78-cur-0', 'cf-r78-cur-1']);
       expect(secondSweep).toEqual(['cf-r78-cur-2', 'cf-r78-cur-3']);
       expect(thirdSweep).toEqual(['cf-r78-cur-4', 'cf-r78-cur-0']);
+    });
+
+    it('throws on markFoldPublished CAS exhaustion and preserves outbox row during batch drain', async () => {
+      const { closures, outboxRows, closureCol, dbService } = makeR72HydratedDb();
+      const repo = new GlobalEventRepository(dbService as never);
+      await repo.onModuleInit();
+      const foldRepo = new FoldJournalRepository(dbService as never);
+      await foldRepo.onModuleInit();
+      const agg = new GlobalEventAggregationService(
+        { get: jest.fn() } as unknown as ModuleRef,
+        repo as never,
+        foldRepo,
+        [],
+        undefined,
+        [],
+      );
+
+      // Direct exhaustion check: fast CAS + all 8 fallback writes returning 0 must throw.
+      closures.push({
+        _id: new mongoose.Types.ObjectId(),
+        eventId: 'cf-exhaust-direct',
+        closed: false,
+        revisionSeq: 1,
+        liveCommittedSeq: 1,
+        foldPublishedSeq: 0,
+        lastAbandonedSeq: 0,
+        abandonedSeqs: [],
+        abandonedSeqsOverflowThroughSeq: 0,
+        abandonedCount: 0,
+        outboxCompactedThroughSeq: 0,
+        drainLeaseOwner: 'owner-1',
+        drainLeaseExpiresAt: Date.now() + 30_000,
+        drainLeaseEpoch: 1,
+        source: 'Cloudflare Radar',
+      });
+      const origUpdateMany = closureCol.updateMany.getMockImplementation()!;
+      closureCol.updateMany.mockImplementation(
+        async (filter: Record<string, unknown>, update: Record<string, unknown>) => {
+          if (update['foldPublishedSeq'] === 1) return 0;
+          return origUpdateMany(filter, update);
+        },
+      );
+      await expect(
+        repo.markFoldPublished('cf-exhaust-direct', 1, {
+          expectedPrevPublished: 0,
+          releaseLease: { owner: 'owner-1', epoch: 1 },
+          skipOutboxCleanup: true,
+        }),
+      ).rejects.toThrow(/Exhausted CAS retries in markFoldPublished/);
+      expect(closures[0]?.['drainLeaseOwner']).toBeNull();
+      expect(closures[0]?.['foldPublishedSeq']).toBe(0);
+
+      // Batch drain must preserve the outbox row, keep local foldPublishedSeq at 0, and release lease.
+      const ev = mkR72Event('cf-exhaust-batch', Date.now() - 60_000, {
+        title: 'Exhaust Batch',
+        metadata: { ongoing: true, endDate: null },
+      });
+      const res = await agg.ingestExternalEventsDetailed([ev]);
+      expect(res.accepted).toBe(1);
+      const batchLedger = closures.find((c) => c['eventId'] === 'cf-exhaust-batch');
+      expect(batchLedger?.['foldPublishedSeq']).toBe(0);
+      expect(batchLedger?.['drainLeaseOwner']).toBeNull();
+      expect(outboxRows.some((r) => r['outboxKey'] === 'cf-exhaust-batch#1')).toBe(true);
+      await agg.onModuleDestroy();
+    });
+
+    it('normalizes missing outbox nextAttemptAt via schema and lean reads so limit=1 sweeps do not skip rows', async () => {
+      const OutboxModel =
+        mongoose.models['GlobalEventFoldOutboxLeanProbe'] ??
+        mongoose.model('GlobalEventFoldOutboxLeanProbe', GlobalEventFoldOutboxModel);
+      const nowMs = Date.now();
+      const rawDocs: Array<Record<string, unknown>> = [
+        { _id: new mongoose.Types.ObjectId(), eventId: 'a', seq: 1, status: 'committed' },
+        { _id: new mongoose.Types.ObjectId(), eventId: 'b', seq: 1, status: 'committed' },
+        {
+          _id: new mongoose.Types.ObjectId(),
+          eventId: 'c',
+          seq: 1,
+          status: 'committed',
+          nextAttemptAt: new Date(nowMs - 5_000),
+        },
+      ];
+      // Verify schema itself no longer injects current Date default when field is absent.
+      const hydratedMissing = OutboxModel.hydrate({
+        _id: rawDocs[0]!['_id'],
+        outboxKey: 'a#1',
+        eventId: 'a',
+        seq: 1,
+        fingerprint: 'a'.repeat(64),
+        emitTs: nowMs - 10_000,
+        event: { id: 'a' },
+        status: 'committed',
+      });
+      expect(hydratedMissing.get('nextAttemptAt')).toBeUndefined();
+
+      const { dbService } = makeR72HydratedDb();
+      const outboxCol = dbService.getRepository('GlobalEventFoldOutbox') as unknown as {
+        find: jest.Mock;
+      };
+      outboxCol.find = jest.fn(
+        async (filter: Record<string, unknown>, opts?: { limit?: number; lean?: boolean }) => {
+          expect(opts?.lean).toBe(true);
+          const matchCond = (doc: Record<string, unknown>, cond: Record<string, unknown>): boolean => {
+            for (const [k, v] of Object.entries(cond)) {
+              if (k === '$or' && Array.isArray(v)) {
+                if (!v.some((sub) => matchCond(doc, sub as Record<string, unknown>))) return false;
+                continue;
+              }
+              if (k === '$nin' || k === '$in') continue;
+              const dv = doc[k];
+              if (v === null) {
+                if (dv !== null && dv !== undefined) return false;
+              } else if (v && typeof v === 'object' && !(v instanceof Date)) {
+                const ops = v as Record<string, unknown>;
+                if ('$in' in ops && Array.isArray(ops['$in']) && !ops['$in'].includes(dv)) return false;
+                if ('$nin' in ops && Array.isArray(ops['$nin']) && ops['$nin'].includes(dv)) return false;
+                if ('$gt' in ops) {
+                  const gtVal = ops['$gt'];
+                  if (typeof dv === 'string' && typeof gtVal === 'string') {
+                    if (!(dv > gtVal)) return false;
+                  } else if (dv instanceof Date && gtVal instanceof Date) {
+                    if (!(dv.getTime() > gtVal.getTime())) return false;
+                  } else {
+                    return false;
+                  }
+                }
+                if ('$lte' in ops) {
+                  const lteVal = ops['$lte'];
+                  if (dv instanceof Date && lteVal instanceof Date) {
+                    if (!(dv.getTime() <= lteVal.getTime())) return false;
+                  } else {
+                    return false;
+                  }
+                }
+              } else if (v instanceof Date) {
+                if (!(dv instanceof Date) || dv.getTime() !== v.getTime()) return false;
+              } else if (dv !== v) {
+                return false;
+              }
+            }
+            return true;
+          };
+          const matched = rawDocs.filter((d) => matchCond(d, filter));
+          matched.sort((x, y) => {
+            const tx = x['nextAttemptAt'] instanceof Date ? (x['nextAttemptAt'] as Date).getTime() : -1;
+            const ty = y['nextAttemptAt'] instanceof Date ? (y['nextAttemptAt'] as Date).getTime() : -1;
+            if (tx !== ty) return tx - ty;
+            if ((x['seq'] as number) !== (y['seq'] as number)) {
+              return (x['seq'] as number) - (y['seq'] as number);
+            }
+            return String(x['eventId']).localeCompare(String(y['eventId']));
+          });
+          return matched.slice(0, opts?.limit ?? matched.length).map((d) => ({ ...d }));
+        },
+      );
+      const repo = new GlobalEventRepository(dbService as never);
+      await repo.onModuleInit();
+      expect(await repo.listPendingFoldOutboxEventIds(1, nowMs)).toEqual(['a']);
+      expect(await repo.listPendingFoldOutboxEventIds(1, nowMs)).toEqual(['b']);
+      expect(await repo.listPendingFoldOutboxEventIds(1, nowMs)).toEqual(['c']);
+      expect(await repo.listPendingFoldOutboxEventIds(1, nowMs)).toEqual(['a']);
+    });
+
+    it('never fails open in listPendingFoldOutboxEventIds with 11 events having 200+ earlier pending rows each', async () => {
+      const nowMs = Date.now();
+      const makeRows = () => {
+        const rows: Array<Record<string, unknown>> = [];
+        for (let e = 0; e < 11; e += 1) {
+          const eid = `heavy-${String(e).padStart(2, '0')}`;
+          // Earliest row (seq 1) is deferred; seq 2..201 are earlier pending rows; seq 202 is due.
+          rows.push({
+            _id: new mongoose.Types.ObjectId(),
+            outboxKey: `${eid}#1`,
+            eventId: eid,
+            seq: 1,
+            status: 'committed',
+            nextAttemptAt: new Date(nowMs + 300_000),
+          });
+          for (let s = 2; s <= 201; s += 1) {
+            rows.push({
+              _id: new mongoose.Types.ObjectId(),
+              outboxKey: `${eid}#${s}`,
+              eventId: eid,
+              seq: s,
+              status: 'committed',
+              nextAttemptAt: new Date(nowMs + 200_000),
+            });
+          }
+          rows.push({
+            _id: new mongoose.Types.ObjectId(),
+            outboxKey: `${eid}#202`,
+            eventId: eid,
+            seq: 202,
+            status: 'committed',
+            nextAttemptAt: new Date(nowMs - 5_000 + e),
+          });
+        }
+        return rows;
+      };
+
+      // 1. Grouped aggregate path.
+      {
+        const { outboxRows, outboxCol, dbService } = makeR72HydratedDb();
+        outboxRows.push(...makeRows());
+        (outboxCol as unknown as { aggregate: jest.Mock }).aggregate = jest.fn(
+          async (pipeline: Array<Record<string, unknown>>) => {
+            const match = (pipeline[0]?.['$match'] as { $or: Array<{ eventId: string; seq: { $lt: number } }> }) ?? { $or: [] };
+            const allowed = new Map(match.$or.map((c) => [c.eventId, c.seq.$lt]));
+            const filtered = outboxRows.filter((r) => {
+              const lim = allowed.get(String(r['eventId']));
+              return lim !== undefined && (r['seq'] as number) < lim;
+            });
+            filtered.sort((a, b) =>
+              String(a['eventId']).localeCompare(String(b['eventId'])) ||
+              (a['seq'] as number) - (b['seq'] as number),
+            );
+            const grouped = new Map<string, { _id: string; minSeq: number; nextAttemptAt: unknown }>();
+            for (const r of filtered) {
+              const eid = String(r['eventId']);
+              if (!grouped.has(eid)) {
+                grouped.set(eid, {
+                  _id: eid,
+                  minSeq: r['seq'] as number,
+                  nextAttemptAt: r['nextAttemptAt'],
+                });
+              }
+            }
+            return Array.from(grouped.values());
+          },
+        );
+        const repo = new GlobalEventRepository(dbService as never);
+        await repo.onModuleInit();
+        expect(await repo.listPendingFoldOutboxEventIds(20, nowMs)).toEqual([]);
+      }
+
+      // 2. Non-aggregate fallback path (forces saturation past 10 rounds).
+      {
+        const { outboxRows, dbService } = makeR72HydratedDb();
+        outboxRows.push(...makeRows());
+        const repo = new GlobalEventRepository(dbService as never);
+        await repo.onModuleInit();
+        expect(await repo.listPendingFoldOutboxEventIds(20, nowMs)).toEqual([]);
+      }
+    });
+
+    it('partitions fresh-event batch draining within the 4 MiB payload byte budget and drains oversized singletons', async () => {
+      const { dbService } = makeR72HydratedDb();
+      const repo = new GlobalEventRepository(dbService as never);
+      await repo.onModuleInit();
+      const foldRepo = new FoldJournalRepository(dbService as never);
+      await foldRepo.onModuleInit();
+      const agg = new GlobalEventAggregationService(
+        { get: jest.fn() } as unknown as ModuleRef,
+        repo as never,
+        foldRepo,
+        [],
+        undefined,
+        [],
+      );
+
+      const batchSizes: number[] = [];
+      const origGetRows = repo.getFoldOutboxRowsByKeys.bind(repo);
+      jest.spyOn(repo, 'getFoldOutboxRowsByKeys').mockImplementation(async (keys) => {
+        batchSizes.push(keys.length);
+        return origGetRows(keys);
+      });
+
+      const now = Date.now() - 60_000;
+      const twoPointFiveMb = 'x'.repeat(Math.floor(2.5 * 1024 * 1024));
+      const fiveMb = 'y'.repeat(5 * 1024 * 1024);
+      const batch = [
+        mkR72Event('cf-sz-0', now, { description: twoPointFiveMb }),
+        mkR72Event('cf-sz-1', now + 1000, { description: twoPointFiveMb }),
+        mkR72Event('cf-sz-2', now + 2000, { description: twoPointFiveMb }),
+        mkR72Event('cf-sz-3', now + 3000, { description: twoPointFiveMb }),
+        mkR72Event('cf-sz-big', now + 4000, { description: fiveMb }),
+      ];
+      const res = await agg.ingestExternalEventsDetailed(batch);
+      expect(res.accepted).toBe(5);
+      // Every sub-batch must be size 1 because 2x2.5 MiB > 4 MiB and 5 MiB is an oversized singleton.
+      expect(batchSizes).toEqual([1, 1, 1, 1, 1]);
+      expect((await foldRepo.read({ limit: 10 })).length).toBe(5);
+      await agg.onModuleDestroy();
+    });
+
+    it('abandons stale missing gap seq in reconcileOutboxGap when live doc is older than missingSeq', async () => {
+      const { docs, closures, outboxRows, dbService } = makeR72HydratedDb();
+      const repo = new GlobalEventRepository(dbService as never);
+      await repo.onModuleInit();
+
+      const nowMs = Date.now();
+      const eid = 'cf-stale-older-live-gap';
+      docs.push({
+        _id: 'live-seq-1',
+        eventId: eid,
+        revisionSeq: 1,
+        source: 'Cloudflare Radar',
+        category: 'network',
+        severity: 'high',
+        title: 'Rev 1 Live',
+        description: 'Live at seq 1',
+        timestamp: new Date(nowMs - 180_000),
+        location: { lat: 32, lng: 53, label: 'Iran', countryCode: 'IR', region: 'me' },
+        magnitude: 0.8,
+        metadata: { ongoing: true, endDate: null },
+        expiresAt: new Date(nowMs + 86_400_000),
+      });
+      closures.push({
+        _id: new mongoose.Types.ObjectId(),
+        eventId: eid,
+        closed: false,
+        revisionSeq: 3,
+        liveCommittedSeq: 1,
+        foldPublishedSeq: 1,
+        lastAbandonedSeq: 0,
+        abandonedSeqs: [],
+        abandonedSeqsOverflowThroughSeq: 0,
+        abandonedCount: 0,
+        outboxCompactedThroughSeq: 0,
+        contentPersistedAt: new Date(nowMs - 120_000),
+        source: 'Cloudflare Radar',
+      });
+
+      const gapRes = await repo.reconcileOutboxGap(eid, 2, new Date(nowMs - 120_000), nowMs);
+      expect(gapRes).toBe('repaired_abandoned');
+      expect(outboxRows.find((r) => r['outboxKey'] === `${eid}#2`)?.['status']).toBe('abandoned');
     });
   });
 });

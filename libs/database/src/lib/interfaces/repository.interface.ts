@@ -10,6 +10,8 @@ export interface FindOptions {
   sort?: Record<string, 1 | -1>;
   /** Optional field projection (1 to include, 0 to exclude). */
   projection?: Record<string, 0 | 1>;
+  /** Optional lean read returning plain objects without schema hydration defaults. */
+  lean?: boolean;
 }
 
 /**
