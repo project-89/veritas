@@ -933,6 +933,7 @@ export class GlobalEventRepository implements OnModuleInit {
     candIngestedMs: number | null,
     candCollectorNodeId: string | null,
     candCollectorOrderMs: number | null,
+    candFingerprint?: string,
   ): boolean {
     const ledgerClosed = this.isLedgerClosed(ledger);
     if (ledgerClosed && !candClosed) {
@@ -941,6 +942,11 @@ export class GlobalEventRepository implements OnModuleInit {
     if (!ledgerClosed && candClosed) {
       return false;
     }
+    const isIncompleteMatchingRevision =
+      candFingerprint !== undefined &&
+      ledger.contentFingerprint === candFingerprint &&
+      ledgerClosed === candClosed &&
+      (ledger.liveCommittedSeq ?? 0) < (ledger.revisionSeq ?? 1);
     if (
       ledger.collectorNodeId &&
       candCollectorNodeId &&
@@ -953,7 +959,23 @@ export class GlobalEventRepository implements OnModuleInit {
       if (collectorWm !== null) {
         if (candCollectorOrderMs < collectorWm) return true;
         if (candCollectorOrderMs > collectorWm) return false;
+        if (isIncompleteMatchingRevision) return false;
+        const pairedIngestedWm = ledgerClosed
+          ? this.toComparableMs(
+              ledger.closedCollectorOrderIngestedAt !== undefined
+                ? ledger.closedCollectorOrderIngestedAt
+                : (ledger.closedIngestedAt ?? ledger.ingestedAt),
+            )
+          : this.toComparableMs(
+              ledger.collectorOrderIngestedAt !== undefined
+                ? ledger.collectorOrderIngestedAt
+                : ledger.ingestedAt,
+            );
+        return pairedIngestedWm !== null && candIngestedMs !== null && candIngestedMs < pairedIngestedWm;
       }
+    }
+    if (isIncompleteMatchingRevision) {
+      return false;
     }
     if (ledgerClosed && candClosed) {
       const closedWm = this.readClosedWatermarkMs(ledger);
@@ -1189,6 +1211,60 @@ export class GlobalEventRepository implements OnModuleInit {
     }
   }
 
+  private isSupersededByCurrentLedger(
+    ledger: GlobalEventClosureDoc | null,
+    seq: number,
+    check?: { closed?: boolean; contentFingerprint?: string },
+  ): boolean {
+    if (!ledger) return false;
+    return (
+      (ledger.revisionSeq ?? 0) > seq ||
+      (ledger.liveCommittedSeq ?? 0) > seq ||
+      (check?.closed === false && this.isLedgerClosed(ledger)) ||
+      Boolean(
+        check?.contentFingerprint &&
+          ledger.contentFingerprint &&
+          ledger.contentFingerprint !== check.contentFingerprint &&
+          (ledger.revisionSeq ?? 0) >= seq,
+      )
+    );
+  }
+
+  private buildPlainRollbackDoc(
+    existing: GlobalEventDoc,
+    fallbackLocation: GlobalEventDoc['location'],
+  ): Partial<GlobalEventDoc> {
+    const raw = ((existing as unknown as { _doc?: GlobalEventDoc })._doc ?? existing);
+    const rawLoc = raw.location ?? fallbackLocation;
+    const plainLocation: GlobalEventDoc['location'] = {
+      lat: rawLoc.lat,
+      lng: rawLoc.lng,
+      label: rawLoc.label,
+      ...(rawLoc.countryCode !== undefined ? { countryCode: rawLoc.countryCode } : {}),
+      ...(rawLoc.region !== undefined ? { region: rawLoc.region } : {}),
+    };
+    return {
+      eventId: raw.eventId,
+      source: raw.source,
+      category: raw.category,
+      severity: raw.severity,
+      title: raw.title,
+      description: raw.description,
+      timestamp: raw.timestamp,
+      ongoing: raw.ongoing,
+      endTimestamp: raw.endTimestamp ?? null,
+      ongoingUntil: raw.ongoingUntil ?? null,
+      revisionSeq: raw.revisionSeq,
+      ...(raw.payloadBytes !== undefined ? { payloadBytes: raw.payloadBytes } : {}),
+      ...(raw.candidateMeta !== undefined ? { candidateMeta: raw.candidateMeta } : {}),
+      location: plainLocation,
+      magnitude: raw.magnitude,
+      metadata: raw.metadata,
+      expiresAt: raw.expiresAt,
+      ...(raw.provenance !== undefined ? { provenance: raw.provenance } : {}),
+    };
+  }
+
   private async isAllocationStillLive(
     eventId: string,
     seq: number,
@@ -1203,17 +1279,7 @@ export class GlobalEventRepository implements OnModuleInit {
     if (!ledger) {
       return 'live';
     }
-    if (
-      (ledger.revisionSeq ?? 0) > seq ||
-      (ledger.liveCommittedSeq ?? 0) > seq ||
-      (check?.closed === false && this.isLedgerClosed(ledger)) ||
-      Boolean(
-        check?.contentFingerprint &&
-          ledger.contentFingerprint &&
-          ledger.contentFingerprint !== check.contentFingerprint &&
-          (ledger.revisionSeq ?? 0) >= seq,
-      )
-    ) {
+    if (this.isSupersededByCurrentLedger(ledger, seq, check)) {
       return 'superseded';
     }
     if (
@@ -1295,6 +1361,34 @@ export class GlobalEventRepository implements OnModuleInit {
           revisionSeq: 1,
           payloadBytes: 0,
         } as Record<string, unknown>);
+        const previewLiveDoc: GlobalEventDoc = {
+          ...(doc as GlobalEventDoc),
+          _id: '',
+          eventId: canonicalEvent.id,
+          source: doc.source ?? canonicalEvent.source,
+          category: doc.category ?? canonicalEvent.category,
+          severity: doc.severity ?? canonicalEvent.severity,
+          title: doc.title ?? canonicalEvent.title,
+          description: doc.description ?? canonicalEvent.description ?? '',
+          timestamp: doc.timestamp ?? new Date(canonicalEvent.timestamp),
+          location: doc.location ?? canonicalEvent.location,
+          magnitude: doc.magnitude ?? canonicalEvent.magnitude ?? 0,
+          metadata: doc.metadata ?? canonicalEvent.metadata ?? {},
+          expiresAt: doc.expiresAt ?? new Date(canonicalEvent.expiresAt),
+          createdAt: new Date(),
+          revisionSeq: 1,
+          payloadBytes: 0,
+        };
+        let liveJsonBytes = liveBsonBytes;
+        try {
+          liveJsonBytes = Buffer.byteLength(
+            JSON.stringify(this.toGlobalEvent(previewLiveDoc, Date.now(), true)),
+            'utf8',
+          );
+        } catch {
+          liveJsonBytes = liveBsonBytes;
+        }
+        const persistedPayloadBytes = Math.max(liveBsonBytes, liveJsonBytes);
         const previewSnap = this.buildRevisionSnapshot(
           canonicalEvent,
           doc,
@@ -1316,7 +1410,7 @@ export class GlobalEventRepository implements OnModuleInit {
         });
         // Conservative Fold journal BSON preflight mirroring globalEventToFold (which duplicates
         // title into x.veritas.headline and description into x.veritas.summary) + journal wrapper.
-        const foldId = `urn:veritas:event:${canonicalEvent.id}:rev:999999:${'0'.repeat(12)}`;
+        const foldId = `urn:veritas:event-rev:${encodeURIComponent(canonicalEvent.id)}:rev:999999:${'0'.repeat(12)}`;
         const foldObservedProv = {
           basis: 'observed',
           method: { kind: 'sensor', id: canonicalEvent.source },
@@ -1371,6 +1465,7 @@ export class GlobalEventRepository implements OnModuleInit {
             MAX_PERSISTED_EVENT_BSON_BYTES,
           );
         }
+        const docFp = this.computeSubstantiveFingerprint(doc);
         let allocatedByThisCallSeq: number | null = null;
         let needsReallocationAfterAbandon = false;
         for (let attempt = 0; attempt < 6; attempt++) {
@@ -1412,6 +1507,7 @@ export class GlobalEventRepository implements OnModuleInit {
                   candIngestedMs,
                   candCollectorNodeId,
                   candCollectorOrderMs,
+                  docFp,
                 )
               ) {
                 return {
@@ -1437,7 +1533,6 @@ export class GlobalEventRepository implements OnModuleInit {
             }
             const existingSeq = existing.revisionSeq ?? 1;
             const contentChanged = !this.hasSameSubstantiveContent(existing, doc);
-            const docFp = this.computeSubstantiveFingerprint(doc);
             const hasDurableLedger = Boolean(
               this.closureRepo && typeof this.closureRepo.create === 'function',
             );
@@ -1524,7 +1619,7 @@ export class GlobalEventRepository implements OnModuleInit {
             const docToWrite: Partial<GlobalEventDoc> = {
               ...doc,
               revisionSeq: authoritativeSeq,
-              payloadBytes: liveBsonBytes,
+              payloadBytes: persistedPayloadBytes,
             };
 
             if (
@@ -1668,6 +1763,23 @@ export class GlobalEventRepository implements OnModuleInit {
                   : undefined,
               );
               if (commitOutcome === 'abandoned_lost' || commitOutcome === 'superseded_lost') {
+                const rollbackDoc = this.buildPlainRollbackDoc(existing, doc.location ?? canonicalEvent.location);
+                if (typeof this.repo.updateMany === 'function') {
+                  await this.repo.updateMany(
+                    {
+                      ...(existing._id !== undefined ? { _id: existing._id } : { eventId: canonicalEvent.id }),
+                      revisionSeq: authoritativeSeq,
+                    } as Partial<GlobalEventDoc> & Record<string, unknown>,
+                    rollbackDoc,
+                  );
+                } else if (id && typeof this.repo.updateById === 'function') {
+                  const liveNow = await this.repo.findOne({
+                    eventId: canonicalEvent.id,
+                  } as Partial<GlobalEventDoc> & Record<string, unknown>);
+                  if (liveNow && (liveNow.revisionSeq ?? 1) === authoritativeSeq) {
+                    await this.repo.updateById(id, rollbackDoc);
+                  }
+                }
                 allocatedByThisCallSeq = null;
                 needsReallocationAfterAbandon = true;
                 continue;
@@ -1734,7 +1846,6 @@ export class GlobalEventRepository implements OnModuleInit {
             lifecycle = await this.closureRepo.findOne({ eventId: canonicalEvent.id } as Partial<GlobalEventClosureDoc> &
               Record<string, unknown>);
           }
-          const docFp = this.computeSubstantiveFingerprint(doc);
           let createSeq = 1;
           let createContentChanged = true;
           let ledgerClosed = candClosed;
@@ -1747,6 +1858,7 @@ export class GlobalEventRepository implements OnModuleInit {
                 candIngestedMs,
                 candCollectorNodeId,
                 candCollectorOrderMs,
+                docFp,
               )
             ) {
               return { accepted: false, contentChanged: false };
@@ -1784,24 +1896,35 @@ export class GlobalEventRepository implements OnModuleInit {
           const docToCreate: Partial<GlobalEventDoc> = {
             ...doc,
             revisionSeq: createSeq,
-            payloadBytes: liveBsonBytes,
+            payloadBytes: persistedPayloadBytes,
           };
-          if (
-            allocatedByThisCallSeq !== null &&
-            createSeq === allocatedByThisCallSeq &&
-            hasDurableLedgerCreate
-          ) {
-            const allocStatus = await this.isAllocationStillLive(canonicalEvent.id, createSeq, {
-              closed: candClosed,
-              contentFingerprint: docFp,
-            });
-            if (allocStatus !== 'live') {
-              if (allocStatus === 'superseded') {
-                await this.abandonStagingOutboxRowIfUncommitted(canonicalEvent.id, createSeq);
+          if (hasDurableLedgerCreate) {
+            if (allocatedByThisCallSeq !== null && createSeq === allocatedByThisCallSeq) {
+              const allocStatus = await this.isAllocationStillLive(canonicalEvent.id, createSeq, {
+                closed: candClosed,
+                contentFingerprint: docFp,
+              });
+              if (allocStatus !== 'live') {
+                if (allocStatus === 'superseded') {
+                  await this.abandonStagingOutboxRowIfUncommitted(canonicalEvent.id, createSeq);
+                }
+                allocatedByThisCallSeq = null;
+                needsReallocationAfterAbandon = true;
+                continue;
               }
-              allocatedByThisCallSeq = null;
-              needsReallocationAfterAbandon = true;
-              continue;
+            } else if (this.closureRepo && typeof this.closureRepo.findOne === 'function') {
+              const preLedger = await this.closureRepo.findOne({
+                eventId: canonicalEvent.id,
+              } as Partial<GlobalEventClosureDoc> & Record<string, unknown>);
+              if (
+                this.isSupersededByCurrentLedger(preLedger, createSeq, {
+                  closed: candClosed,
+                  contentFingerprint: docFp,
+                })
+              ) {
+                needsReallocationAfterAbandon = true;
+                continue;
+              }
             }
           }
           let createdDoc: GlobalEventDoc;
@@ -1823,13 +1946,12 @@ export class GlobalEventRepository implements OnModuleInit {
             const commitOutcome = await this.markRevisionLiveCommitted(
               canonicalEvent.id,
               createSeq,
-              isNewlyAllocated
-                ? {
-                    requireOutbox: true,
-                    expectUnclosed: !candClosed,
-                    expectedFingerprint: docFp,
-                  }
-                : undefined,
+              {
+                requireOutbox: isNewlyAllocated,
+                verifyLiveOwnership: true,
+                expectUnclosed: !candClosed,
+                expectedFingerprint: docFp,
+              },
             );
             if (commitOutcome === 'abandoned_lost' || commitOutcome === 'superseded_lost') {
               const createdId =
@@ -1942,6 +2064,7 @@ export class GlobalEventRepository implements OnModuleInit {
                 candIngestedMs,
                 candCollectorNodeId,
                 candCollectorOrderMs,
+                docFp,
               )
             : false;
           if (
@@ -1976,9 +2099,15 @@ export class GlobalEventRepository implements OnModuleInit {
               const commitOutcome = await this.markRevisionLiveCommitted(
                 canonicalEvent.id,
                 liveLatestSeq,
-                isAllocatedMatch ? { requireOutbox: true } : undefined,
+                isAllocatedMatch
+                  ? {
+                      requireOutbox: true,
+                      expectUnclosed: !candClosed,
+                      expectedFingerprint: docFp,
+                    }
+                  : undefined,
               );
-              if (commitOutcome === 'abandoned_lost') {
+              if (commitOutcome === 'abandoned_lost' || commitOutcome === 'superseded_lost') {
                 throw new Error(
                   `Exhausted CAS retries updating live event ${canonicalEvent.id}; retry required`,
                 );
@@ -2118,6 +2247,7 @@ export class GlobalEventRepository implements OnModuleInit {
     revisionSeq: number,
     options?: {
       requireOutbox?: boolean;
+      verifyLiveOwnership?: boolean;
       expectUnclosed?: boolean;
       expectedFingerprint?: string;
     },
@@ -2126,6 +2256,10 @@ export class GlobalEventRepository implements OnModuleInit {
     let outboxConfirmed = false;
     if (this.outboxRepo && typeof this.outboxRepo.updateMany === 'function') {
       const outboxKey = `${eventId}#${revisionSeq}`;
+      const ownershipCheck = {
+        closed: options?.expectUnclosed === true ? false : undefined,
+        contentFingerprint: options?.expectedFingerprint,
+      };
       if (options?.requireOutbox && typeof this.outboxRepo.findOne === 'function') {
         const preRow = await this.outboxRepo.findOne({
           outboxKey,
@@ -2140,32 +2274,36 @@ export class GlobalEventRepository implements OnModuleInit {
           outboxConfirmed = true;
         } else if (preRow && preRow.status === 'abandoned') {
           return 'abandoned_lost';
-        } else {
-          const ledgerSuperseded =
-            preLedger !== null &&
-            ((preLedger.revisionSeq ?? 0) > revisionSeq ||
-              (preLedger.liveCommittedSeq ?? 0) > revisionSeq ||
-              (options.expectUnclosed === true && this.isLedgerClosed(preLedger)) ||
-              Boolean(
-                options.expectedFingerprint &&
-                  preLedger.contentFingerprint &&
-                  preLedger.contentFingerprint !== options.expectedFingerprint &&
-                  (preLedger.revisionSeq ?? 0) >= revisionSeq,
-              ));
-          if (ledgerSuperseded) {
-            if (!preRow && preLedger && (preLedger.foldPublishedSeq ?? 0) >= revisionSeq) {
-              const liveDoc = await this.repo.findOne({
-                eventId,
-              } as Partial<GlobalEventDoc> & Record<string, unknown>);
-              if (liveDoc && (liveDoc.revisionSeq ?? 1) > revisionSeq) {
-                outboxConfirmed = true;
-              } else {
-                return 'superseded_lost';
-              }
+        } else if (this.isSupersededByCurrentLedger(preLedger, revisionSeq, ownershipCheck)) {
+          if (!preRow && preLedger && (preLedger.foldPublishedSeq ?? 0) >= revisionSeq) {
+            const liveDoc = await this.repo.findOne({
+              eventId,
+            } as Partial<GlobalEventDoc> & Record<string, unknown>);
+            if (liveDoc && (liveDoc.revisionSeq ?? 1) > revisionSeq) {
+              outboxConfirmed = true;
             } else {
-              await this.abandonStagingOutboxRowIfUncommitted(eventId, revisionSeq);
               return 'superseded_lost';
             }
+          } else {
+            await this.abandonStagingOutboxRowIfUncommitted(eventId, revisionSeq);
+            return 'superseded_lost';
+          }
+        }
+      } else if (
+        !options?.requireOutbox &&
+        options?.verifyLiveOwnership === true &&
+        this.closureRepo &&
+        typeof this.closureRepo.findOne === 'function'
+      ) {
+        const preLedger = await this.closureRepo.findOne({
+          eventId,
+        } as Partial<GlobalEventClosureDoc> & Record<string, unknown>);
+        if (this.isSupersededByCurrentLedger(preLedger, revisionSeq, ownershipCheck)) {
+          const liveDoc = await this.repo.findOne({
+            eventId,
+          } as Partial<GlobalEventDoc> & Record<string, unknown>);
+          if (!liveDoc || (liveDoc.revisionSeq ?? 1) <= revisionSeq) {
+            return 'superseded_lost';
           }
         }
       }
@@ -2580,6 +2718,8 @@ export class GlobalEventRepository implements OnModuleInit {
           collectorNodeId: candCollectorNodeId,
           collectorOrderAt: candCollectorOrderDate,
           closedCollectorOrderAt: state.closed ? candCollectorOrderDate : null,
+          collectorOrderIngestedAt: candCollectorOrderDate ? ingestedDate : null,
+          closedCollectorOrderIngestedAt: state.closed && candCollectorOrderDate ? ingestedDate : null,
           closedAt: state.closed ? now : null,
           revisionSeq: allocSeq,
           foldPublishedSeq: initialFoldPublishedSeq,
@@ -2641,6 +2781,7 @@ export class GlobalEventRepository implements OnModuleInit {
           ingestedMs,
           candCollectorNodeId,
           candCollectorOrderMs,
+          state.contentFingerprint,
         )
       ) {
         return { accepted: false, ledger: existing, allocatedSeq: prevSeq, contentChanged: false };
@@ -2683,19 +2824,68 @@ export class GlobalEventRepository implements OnModuleInit {
       let nextCollectorNodeId: string | null = existing.collectorNodeId ?? null;
       let nextCollectorOrderAt: Date | null = existing.collectorOrderAt ?? null;
       let nextClosedCollectorOrderAt: Date | null = existing.closedCollectorOrderAt ?? null;
+      let nextCollectorOrderIngestedAt: Date | null =
+        existing.collectorOrderIngestedAt !== undefined
+          ? (existing.collectorOrderIngestedAt ?? null)
+          : (existing.collectorOrderAt ? (existing.ingestedAt ?? null) : null);
+      let nextClosedCollectorOrderIngestedAt: Date | null =
+        existing.closedCollectorOrderIngestedAt !== undefined
+          ? (existing.closedCollectorOrderIngestedAt ?? null)
+          : (existing.closedCollectorOrderAt
+              ? (existing.closedIngestedAt ?? existing.ingestedAt ?? null)
+              : null);
+      const prevOpenColMs = this.toComparableMs(existing.collectorOrderAt);
+      const prevClosedColMs = this.toComparableMs(existing.closedCollectorOrderAt);
+      const sameCollectorNode = Boolean(
+        candCollectorNodeId && (!existing.collectorNodeId || existing.collectorNodeId === candCollectorNodeId),
+      );
       if (!existingClosed && state.closed) {
         nextCollectorNodeId = candCollectorNodeId ?? nextCollectorNodeId;
         nextClosedCollectorOrderAt = candCollectorOrderDate;
-        nextCollectorOrderAt = existing.collectorOrderAt ?? candCollectorOrderDate;
+        nextClosedCollectorOrderIngestedAt = candCollectorOrderDate ? ingestedDate : null;
+        if (!existing.collectorOrderAt && candCollectorOrderDate) {
+          nextCollectorOrderAt = candCollectorOrderDate;
+          nextCollectorOrderIngestedAt = ingestedDate;
+        }
       } else if (existingClosed && state.closed) {
         if (candCollectorNodeId) {
           nextCollectorNodeId = candCollectorNodeId;
-          nextClosedCollectorOrderAt = candCollectorOrderDate ?? nextClosedCollectorOrderAt;
-          nextCollectorOrderAt = candCollectorOrderDate ?? nextCollectorOrderAt;
+          if (!sameCollectorNode) {
+            nextClosedCollectorOrderAt = candCollectorOrderDate;
+            nextClosedCollectorOrderIngestedAt = candCollectorOrderDate ? ingestedDate : null;
+            nextCollectorOrderAt = candCollectorOrderDate;
+            nextCollectorOrderIngestedAt = candCollectorOrderDate ? ingestedDate : null;
+          } else if (candCollectorOrderMs !== null) {
+            if (prevClosedColMs === null || candCollectorOrderMs > prevClosedColMs) {
+              nextClosedCollectorOrderAt = candCollectorOrderDate;
+              nextClosedCollectorOrderIngestedAt = ingestedDate;
+            } else if (candCollectorOrderMs === prevClosedColMs) {
+              nextClosedCollectorOrderIngestedAt = maxDate(
+                nextClosedCollectorOrderIngestedAt,
+                ingestedDate,
+              );
+            }
+            if (prevOpenColMs === null || candCollectorOrderMs > prevOpenColMs) {
+              nextCollectorOrderAt = candCollectorOrderDate;
+              nextCollectorOrderIngestedAt = ingestedDate;
+            } else if (candCollectorOrderMs === prevOpenColMs) {
+              nextCollectorOrderIngestedAt = maxDate(nextCollectorOrderIngestedAt, ingestedDate);
+            }
+          }
         }
       } else if (candCollectorNodeId) {
         nextCollectorNodeId = candCollectorNodeId;
-        nextCollectorOrderAt = candCollectorOrderDate ?? nextCollectorOrderAt;
+        if (!sameCollectorNode) {
+          nextCollectorOrderAt = candCollectorOrderDate;
+          nextCollectorOrderIngestedAt = candCollectorOrderDate ? ingestedDate : null;
+        } else if (candCollectorOrderMs !== null) {
+          if (prevOpenColMs === null || candCollectorOrderMs > prevOpenColMs) {
+            nextCollectorOrderAt = candCollectorOrderDate;
+            nextCollectorOrderIngestedAt = ingestedDate;
+          } else if (candCollectorOrderMs === prevOpenColMs) {
+            nextCollectorOrderIngestedAt = maxDate(nextCollectorOrderIngestedAt, ingestedDate);
+          }
+        }
       }
 
       const fpMatchesTip = existing.contentFingerprint
@@ -2740,6 +2930,10 @@ export class GlobalEventRepository implements OnModuleInit {
           this.toComparableMs(nextCollectorOrderAt) &&
         this.toComparableMs(existing.closedCollectorOrderAt) ===
           this.toComparableMs(nextClosedCollectorOrderAt) &&
+        this.toComparableMs(existing.collectorOrderIngestedAt) ===
+          this.toComparableMs(nextCollectorOrderIngestedAt) &&
+        this.toComparableMs(existing.closedCollectorOrderIngestedAt) ===
+          this.toComparableMs(nextClosedCollectorOrderIngestedAt) &&
         existing.contentFingerprint === nextFp &&
         Boolean(existing.contentPersistedAt);
       if (unchanged) {
@@ -2767,6 +2961,8 @@ export class GlobalEventRepository implements OnModuleInit {
         collectorNodeId: nextCollectorNodeId,
         collectorOrderAt: nextCollectorOrderAt,
         closedCollectorOrderAt: nextClosedCollectorOrderAt,
+        collectorOrderIngestedAt: nextCollectorOrderIngestedAt,
+        closedCollectorOrderIngestedAt: nextClosedCollectorOrderIngestedAt,
         closedAt: nextClosedAt,
         revisionSeq: nextSeq,
         contentPersistedAt: nextContentPersistedAt,
@@ -2794,6 +2990,16 @@ export class GlobalEventRepository implements OnModuleInit {
           closedCollectorOrderAt:
             existing.closedCollectorOrderAt !== undefined && existing.closedCollectorOrderAt !== null
               ? existing.closedCollectorOrderAt
+              : null,
+          collectorOrderIngestedAt:
+            existing.collectorOrderIngestedAt !== undefined &&
+            existing.collectorOrderIngestedAt !== null
+              ? existing.collectorOrderIngestedAt
+              : null,
+          closedCollectorOrderIngestedAt:
+            existing.closedCollectorOrderIngestedAt !== undefined &&
+            existing.closedCollectorOrderIngestedAt !== null
+              ? existing.closedCollectorOrderIngestedAt
               : null,
           contentFingerprint: existing.contentFingerprint ?? null,
         };
@@ -4372,8 +4578,8 @@ export class GlobalEventRepository implements OnModuleInit {
             if (!canBatch) {
               if (chunkEntries.length > 0) break;
               if (entry.knownBytes > remainingBudget) {
-                budgetExhausted = true;
-                break;
+                cursor += 1;
+                continue;
               }
               chunkEntries.push(entry);
               chunkIsTruncated = entry.isTruncated;
@@ -4384,8 +4590,8 @@ export class GlobalEventRepository implements OnModuleInit {
             }
             if (chunkEntries.length === 0) {
               if (entry.knownBytes > remainingBudget) {
-                budgetExhausted = true;
-                break;
+                cursor += 1;
+                continue;
               }
               chunkEntries.push(entry);
               chunkMaxBytes = entry.knownBytes;
@@ -4515,7 +4721,7 @@ export class GlobalEventRepository implements OnModuleInit {
         const ev = hydratedByCandKey.get(candKey);
         const evBytes = hydratedBytesByCandKey.get(candKey);
         if (!ev || evBytes === undefined) continue;
-        if (returnedBytes + evBytes > maxHydratedBytes) break;
+        if (returnedBytes + evBytes > maxHydratedBytes) continue;
         result.push(ev);
         returnedBytes += evBytes;
       }

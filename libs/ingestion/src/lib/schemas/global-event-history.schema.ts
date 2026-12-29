@@ -147,6 +147,14 @@ export class GlobalEventClosureSchema {
   @Prop({ type: Date, default: null })
   closedIngestedAt?: Date | null;
 
+  /** Server ingestion timestamp paired with `collectorOrderAt` for same-collector tie breaks. */
+  @Prop({ type: Date, default: null })
+  collectorOrderIngestedAt?: Date | null;
+
+  /** Server ingestion timestamp paired with `closedCollectorOrderAt` for same-collector closed tie breaks. */
+  @Prop({ type: Date, default: null })
+  closedCollectorOrderIngestedAt?: Date | null;
+
   /** Sidecar collector node identity for same-collector revision ordering. */
   @Prop({ type: String, default: null })
   collectorNodeId?: string | null;
@@ -224,6 +232,8 @@ export interface GlobalEventClosureDoc {
   collectorNodeId?: string | null;
   collectorOrderAt?: Date | null;
   closedCollectorOrderAt?: Date | null;
+  collectorOrderIngestedAt?: Date | null;
+  closedCollectorOrderIngestedAt?: Date | null;
   closedAt?: Date | null;
   revisionSeq?: number;
   foldPublishedSeq?: number;

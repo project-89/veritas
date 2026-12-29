@@ -9484,7 +9484,7 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         const entries = await foldRepo.read({ limit: 20 });
         const baseEntry = entries.find((e) => e.eventId === 'urn:veritas:event:cf-r51-fold-1');
         const revEntry = entries.find((e) =>
-          e.eventId.startsWith('urn:veritas:event:cf-r51-fold-1:rev:'),
+          e.eventId.startsWith('urn:veritas:event-rev:cf-r51-fold-1:rev:'),
         );
         expect(baseEntry).toBeDefined();
         expect(revEntry).toBeDefined();
@@ -20257,6 +20257,620 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
       expect(re.test('M 5.8 earthquake - 30km W of Santiago  ')).toBe(true);
       expect(re.test('Major seismic swarm  ')).toBe(true);
       expect(re.test('Volcano and seismicity alert raised to orange  ')).toBe(false);
+    });
+  });
+
+  describe('Round 69 targeted regressions', () => {
+    const makeR69MongoDb = (opts?: { withAggregate?: boolean }) => {
+      const docs: Array<Record<string, unknown>> = [];
+      const closures: Array<Record<string, unknown>> = [];
+      const outboxRows: Array<Record<string, unknown>> = [];
+      const foldRows: Array<Record<string, unknown>> = [];
+      const foldCursors: Array<Record<string, unknown>> = [];
+      let nextId = 1;
+
+      const readDotPath = (obj: Record<string, unknown>, path: string): unknown => {
+        const parts = path.split('.');
+        let cur: unknown = obj;
+        for (const p of parts) {
+          if (cur && typeof cur === 'object' && p in (cur as Record<string, unknown>)) {
+            cur = (cur as Record<string, unknown>)[p];
+          } else {
+            return undefined;
+          }
+        }
+        return cur;
+      };
+
+      const setDotPath = (target: Record<string, unknown>, path: string, value: unknown): void => {
+        const parts = path.split('.');
+        let cur: Record<string, unknown> = target;
+        for (let i = 0; i < parts.length - 1; i += 1) {
+          const p = parts[i]!;
+          if (!cur[p] || typeof cur[p] !== 'object' || Array.isArray(cur[p])) {
+            cur[p] = {};
+          }
+          cur = cur[p] as Record<string, unknown>;
+        }
+        cur[parts[parts.length - 1]!] = value;
+      };
+
+      const applyProjection = (
+        row: Record<string, unknown>,
+        projection: Record<string, 1>,
+      ): Record<string, unknown> => {
+        const out: Record<string, unknown> = {};
+        for (const [path, include] of Object.entries(projection)) {
+          if (include !== 1) continue;
+          const val = path.includes('.') ? readDotPath(row, path) : row[path];
+          if (val !== undefined) {
+            if (path.includes('.')) setDotPath(out, path, val);
+            else out[path] = val;
+          }
+        }
+        return out;
+      };
+
+      const matchFilter = (row: Record<string, unknown>, filter: Record<string, unknown>): boolean => {
+        for (const [k, cond] of Object.entries(filter)) {
+          if (k === '$or' && Array.isArray(cond)) {
+            if (!cond.some((sub) => matchFilter(row, sub as Record<string, unknown>))) return false;
+            continue;
+          }
+          if (k === '$expr') continue;
+          const val = k.includes('.') ? readDotPath(row, k) : row[k];
+          if (cond && typeof cond === 'object' && !(cond instanceof Date)) {
+            const c = cond as Record<string, unknown>;
+            if ('$in' in c && Array.isArray(c['$in'])) {
+              if (!c['$in'].some((item) => (item === null ? val === null || val === undefined : val === item))) {
+                return false;
+              }
+            }
+            if ('$nin' in c && Array.isArray(c['$nin'])) {
+              if (c['$nin'].some((item) => (item === null ? val === null || val === undefined : val === item))) {
+                return false;
+              }
+            }
+            if ('$ne' in c && val === c['$ne']) return false;
+            if ('$gt' in c) {
+              const a = val instanceof Date ? val.getTime() : val;
+              const b = c['$gt'] instanceof Date ? (c['$gt'] as Date).getTime() : c['$gt'];
+              if (!(typeof a === 'number' && typeof b === 'number' && a > b)) return false;
+            }
+            if ('$gte' in c) {
+              const a = val instanceof Date ? val.getTime() : val;
+              const b = c['$gte'] instanceof Date ? (c['$gte'] as Date).getTime() : c['$gte'];
+              if (!(typeof a === 'number' && typeof b === 'number' && a >= b)) return false;
+            }
+            if ('$lt' in c) {
+              const a = val instanceof Date ? val.getTime() : val;
+              const b = c['$lt'] instanceof Date ? (c['$lt'] as Date).getTime() : c['$lt'];
+              if (!(typeof a === 'number' && typeof b === 'number' && a < b)) return false;
+            }
+            if ('$lte' in c) {
+              const a = val instanceof Date ? val.getTime() : val;
+              const b = c['$lte'] instanceof Date ? (c['$lte'] as Date).getTime() : c['$lte'];
+              if (!(typeof a === 'number' && typeof b === 'number' && a <= b)) return false;
+            }
+            continue;
+          }
+          if (cond === null) {
+            if (val !== null && val !== undefined) return false;
+          } else if (cond instanceof Date) {
+            if (!(val instanceof Date) || val.getTime() !== cond.getTime()) return false;
+          } else if (val !== cond) {
+            return false;
+          }
+        }
+        return true;
+      };
+
+      const sortRows = (rows: Array<Record<string, unknown>>, sort?: Record<string, 1 | -1>) => {
+        if (!sort) return rows;
+        const entries = Object.entries(sort);
+        return [...rows].sort((a, b) => {
+          for (const [f, dir] of entries) {
+            const av = a[f] instanceof Date ? (a[f] as Date).getTime() : a[f];
+            const bv = b[f] instanceof Date ? (b[f] as Date).getTime() : b[f];
+            if (av !== bv) {
+              if (av == null) return -1 * dir;
+              if (bv == null) return 1 * dir;
+              return (av < bv ? -1 : 1) * dir;
+            }
+          }
+          return 0;
+        });
+      };
+
+      const makeCol = (rows: Array<Record<string, unknown>>, uniqueField?: string) => ({
+        findOne: jest.fn(async (filter: Record<string, unknown>) => {
+          const hit = rows.find((r) => matchFilter(r, filter));
+          return hit ? { ...hit } : null;
+        }),
+        create: jest.fn(async (doc: Record<string, unknown>) => {
+          if (uniqueField && rows.some((r) => r[uniqueField] === doc[uniqueField])) {
+            throw Object.assign(new Error(`E11000 duplicate key on ${uniqueField}`), { code: 11000 });
+          }
+          const created = { _id: `r69-${nextId++}`, createdAt: new Date(), ...doc };
+          rows.push(created);
+          return { ...created };
+        }),
+        updateMany: jest.fn(async (filter: Record<string, unknown>, update: Record<string, unknown>) => {
+          let modified = 0;
+          for (const row of rows) {
+            if (!matchFilter(row, filter)) continue;
+            let changed = false;
+            for (const [k, v] of Object.entries(update)) {
+              if (row[k] !== v) changed = true;
+              row[k] = v;
+            }
+            if (changed) modified += 1;
+          }
+          return modified;
+        }),
+        deleteMany: jest.fn(async (filter: Record<string, unknown>) => {
+          let deleted = 0;
+          for (let i = rows.length - 1; i >= 0; i -= 1) {
+            if (matchFilter(rows[i]!, filter)) {
+              rows.splice(i, 1);
+              deleted += 1;
+            }
+          }
+          return deleted;
+        }),
+        deleteById: jest.fn(async (id: string) => {
+          const idx = rows.findIndex((r) => r['_id'] === id);
+          if (idx === -1) return null;
+          return rows.splice(idx, 1)[0] ?? null;
+        }),
+        find: jest.fn(
+          async (
+            filter: Record<string, unknown> = {},
+            findOpts?: {
+              sort?: Record<string, 1 | -1>;
+              limit?: number;
+              skip?: number;
+              projection?: Record<string, 1>;
+            },
+          ) => {
+            let res = sortRows(
+              rows.filter((r) => matchFilter(r, filter)),
+              findOpts?.sort,
+            );
+            if (typeof findOpts?.skip === 'number' && findOpts.skip > 0) {
+              res = res.slice(findOpts.skip);
+            }
+            if (typeof findOpts?.limit === 'number' && findOpts.limit > 0) {
+              res = res.slice(0, findOpts.limit);
+            }
+            return res.map((r) =>
+              findOpts?.projection ? applyProjection(r, findOpts.projection) : { ...r },
+            );
+          },
+        ),
+        ...(opts?.withAggregate
+          ? {
+              aggregate: jest.fn(async (pipeline: Array<Record<string, unknown>>) => {
+                const match = (pipeline[0]?.['$match'] as Record<string, unknown>) ?? {};
+                const exprStage = pipeline.find((s) => '$expr' in ((s['$match'] as Record<string, unknown>) ?? {}));
+                let res = rows.filter((r) => matchFilter(r, match));
+                if (exprStage) {
+                  const lteArgs = ((exprStage['$match'] as { $expr?: { $lte?: unknown[] } })?.$expr?.$lte) ?? [];
+                  const cap = typeof lteArgs[1] === 'number' ? lteArgs[1] : Number.POSITIVE_INFINITY;
+                  res = res.filter((r) => {
+                    const sz =
+                      typeof r['payloadBytes'] === 'number'
+                        ? (r['payloadBytes'] as number)
+                        : Buffer.byteLength(JSON.stringify(r), 'utf8');
+                    return sz <= cap;
+                  });
+                  const lim = pipeline.find((s) => '$limit' in s)?.['$limit'] as number | undefined;
+                  if (typeof lim === 'number' && lim > 0) res = res.slice(0, lim);
+                  return res.map((r) => ({ ...r }));
+                }
+                const sort = pipeline[1]?.['$sort'] as Record<string, 1 | -1> | undefined;
+                const limit = pipeline[2]?.['$limit'] as number | undefined;
+                res = sortRows(res, sort);
+                if (typeof limit === 'number' && limit > 0) res = res.slice(0, limit);
+                return res.map((r) => ({
+                  ...r,
+                  eventIdTruncated: false,
+                  hasStoredPayloadBytes: typeof r['payloadBytes'] === 'number',
+                  payloadBytes:
+                    typeof r['payloadBytes'] === 'number'
+                      ? r['payloadBytes']
+                      : Buffer.byteLength(JSON.stringify(r), 'utf8'),
+                }));
+              }),
+            }
+          : {}),
+        ensureIndexes: jest.fn(async () => undefined),
+      });
+
+      const eventCol = makeCol(docs, 'eventId');
+      const closureCol = makeCol(closures, 'eventId');
+      const outboxCol = makeCol(outboxRows, 'outboxKey');
+      const foldCol = makeCol(foldRows, 'eventId');
+      const foldCursorCol = makeCol(foldCursors, 'key');
+      const noopCol = makeCol([]);
+
+      const dbService = {
+        registerModel: jest.fn(),
+        getRepository: jest.fn((name: string) => {
+          if (name === 'GlobalEvent') return eventCol;
+          if (name === 'GlobalEventClosure') return closureCol;
+          if (name === 'GlobalEventFoldOutbox') return outboxCol;
+          if (name === 'FoldJournal') return foldCol;
+          if (name === 'FoldJournalCursor') return foldCursorCol;
+          return noopCol;
+        }),
+      };
+
+      return { docs, closures, outboxRows, foldRows, eventCol, closureCol, outboxCol, foldCol, dbService };
+    };
+
+    const mkR69Event = (id: string, ingestedMs: number, overrides: Record<string, unknown> = {}) => ({
+      id,
+      source: 'Cloudflare Radar',
+      category: 'network' as const,
+      severity: 'high' as const,
+      title: `Event ${id}`,
+      description: `Desc ${id}`,
+      timestamp: new Date(ingestedMs - 60_000).toISOString(),
+      location: { lat: 32, lng: 53, label: 'Iran', countryCode: 'IR', region: 'me' },
+      magnitude: 0.8,
+      metadata: { ongoing: true, endDate: null },
+      expiresAt: new Date(ingestedMs + 7 * 24 * 60 * 60 * 1000).toISOString(),
+      provenance: {
+        sourceTier: 'tier-1' as const,
+        observationType: 'sensor' as const,
+        observedAt: new Date(ingestedMs - 60_000).toISOString(),
+        ingestedAt: new Date(ingestedMs).toISOString(),
+        degradedMode: false,
+      },
+      ...overrides,
+    });
+
+    it('blocks published revision replay from resurrecting a durably closed outage both pre-create and post-create', async () => {
+      const baseMs = Date.now() - 120_000;
+      const startIso = new Date(baseMs - 60_000).toISOString();
+      const endIso = new Date(baseMs + 5_000).toISOString();
+
+      for (const mode of ['pre-create', 'post-create-toctou'] as const) {
+        const { docs, closures, outboxRows, eventCol, dbService } = makeR69MongoDb();
+        const repoA = new GlobalEventRepository(dbService as never);
+        const repoB = new GlobalEventRepository(dbService as never);
+        await repoA.onModuleInit();
+        await repoB.onModuleInit();
+
+        const eventId = `cf-r69-pub-reuse-${mode}`;
+        expect(
+          (
+            await repoA.upsertEvent(
+              mkR69Event(eventId, baseMs, {
+                timestamp: startIso,
+                metadata: { ongoing: true, endDate: null },
+              }),
+            )
+          ).accepted,
+        ).toBe(true);
+        // Mark rev 1 published and expire live document.
+        closures[0]!['foldPublishedSeq'] = 1;
+        outboxRows.splice(0, outboxRows.length);
+        docs.splice(0, docs.length);
+
+        const origCreate = eventCol.create.getMockImplementation()!;
+        let paused = false;
+        let releaseA!: () => void;
+        let aPaused!: () => void;
+        const gate = new Promise<void>((r) => {
+          releaseA = r;
+        });
+        const ready = new Promise<void>((r) => {
+          aPaused = r;
+        });
+        const bClose = async () => {
+          await repoB.upsertEvent(
+            mkR69Event(eventId, baseMs + 20_000, {
+              timestamp: startIso,
+              expiresAt: new Date(baseMs - 1_000).toISOString(),
+              metadata: { ongoing: false, endDate: endIso },
+            }),
+          );
+          // Expire B's closed rev 2 doc.
+          docs.splice(0, docs.length);
+        };
+        eventCol.create.mockImplementation(async (doc: Record<string, unknown>) => {
+          if (!paused && doc['revisionSeq'] === 1) {
+            paused = true;
+            if (mode === 'pre-create') {
+              aPaused();
+              await gate;
+            } else {
+              await bClose();
+            }
+          }
+          return origCreate(doc);
+        });
+
+        // Replay identical rev 1 with newer ingestion timestamp (reuses published rev 1).
+        const aPromise = repoA.upsertEvent(
+          mkR69Event(eventId, baseMs + 10_000, {
+            timestamp: startIso,
+            metadata: { ongoing: true, endDate: null },
+          }),
+        );
+        if (mode === 'pre-create') {
+          await ready;
+          await bClose();
+          releaseA();
+        }
+        const aRes = await aPromise;
+        expect(aRes.accepted).toBe(false);
+        expect(await repoA.getEventById(eventId)).toBeNull();
+        expect(closures.find((c) => c['eventId'] === eventId)?.['closed']).toBe(true);
+        expect(closures.find((c) => c['eventId'] === eventId)?.['revisionSeq']).toBe(2);
+      }
+    });
+
+    it('pairs collector tie-break server timestamps and allows incomplete revision recovery after regressed server clocks', async () => {
+      const { docs, closures, outboxRows, eventCol, dbService } = makeR69MongoDb();
+      const repo = new GlobalEventRepository(dbService as never);
+      await repo.onModuleInit();
+      const baseMs = Date.now() - 120_000;
+      const startIso = new Date(baseMs - 60_000).toISOString();
+      const mkEv = (title: string, colOffset: number, srvOffset: number) =>
+        mkR69Event('sidecar:r69-col:evt-1', baseMs + srvOffset, {
+          title,
+          timestamp: startIso,
+          metadata: {
+            ongoing: true,
+            endDate: null,
+            collectorNodeId: 'r69-col',
+            collectorIngestedAt: new Date(baseMs + colOffset).toISOString(),
+          },
+          provenance: {
+            sourceTier: 'tier-2' as const,
+            observationType: 'sensor' as const,
+            observedAt: startIso,
+            ingestedAt: new Date(baseMs + srvOffset).toISOString(),
+            degradedMode: false,
+          },
+        });
+
+      // 1. Persist A (collector=1000, server=0).
+      expect((await repo.upsertEvent(mkEv('State A', 1000, 0))).accepted).toBe(true);
+      // 2. Submit B (collector=4000, server=-5000) and fail live update after ledger advances.
+      eventCol.updateMany.mockRejectedValueOnce(new Error('live update crash'));
+      await expect(repo.upsertEvent(mkEv('State B', 4000, -5000))).rejects.toThrow(/live update crash/);
+      expect((closures[0]?.['collectorOrderAt'] as Date).getTime()).toBe(baseMs + 4000);
+      expect((closures[0]?.['collectorOrderIngestedAt'] as Date).getTime()).toBe(baseMs - 5000);
+
+      // 3. Retry B (collector=4000, server=-4000) -> must succeed and commit live B!
+      const retryB = await repo.upsertEvent(mkEv('State B', 4000, -4000));
+      expect(retryB.accepted).toBe(true);
+      expect(docs[0]?.['title']).toBe('State B');
+      expect(outboxRows.find((r) => r['outboxKey'] === 'sidecar:r69-col:evt-1#2')?.['status']).toBe(
+        'committed',
+      );
+
+      // 4. Newer correction C with same collector time (4000) and higher regressed server time (-3000)
+      // matches between shouldAcceptEventRevision and upsertEvent.
+      const evC = mkEv('State C', 4000, -3000);
+      const currentLive = (await repo.getEventById('sidecar:r69-col:evt-1'))!;
+      expect(shouldAcceptEventRevision(currentLive, evC, true)).toBe(true);
+      const resC = await repo.upsertEvent(evC);
+      expect(resC.accepted).toBe(true);
+      expect(docs[0]?.['title']).toBe('State C');
+    });
+
+    it('conditionally rolls back superseded live updates without overwriting concurrent winners and throws on retries-exhausted superseded_lost', async () => {
+      const baseMs = Date.now() - 120_000;
+      const startIso = new Date(baseMs - 60_000).toISOString();
+      const endIso = new Date(baseMs + 10_000).toISOString();
+
+      // 1. B allocates closed rev 3 and fails live write while A writes rev 2 -> A rolls live back to rev 1.
+      {
+        const { docs, closures, outboxRows, eventCol, dbService } = makeR69MongoDb();
+        const repoA = new GlobalEventRepository(dbService as never);
+        const repoB = new GlobalEventRepository(dbService as never);
+        await repoA.onModuleInit();
+        await repoB.onModuleInit();
+
+        expect(
+          (
+            await repoA.upsertEvent(
+              mkR69Event('cf-r69-rollback', baseMs, {
+                title: 'Committed Rev 1',
+                timestamp: startIso,
+                metadata: { ongoing: true, endDate: null },
+              }),
+            )
+          ).accepted,
+        ).toBe(true);
+
+        const origUpdateMany = eventCol.updateMany.getMockImplementation()!;
+        let paused = false;
+        let releaseA!: () => void;
+        let aPaused!: () => void;
+        const gate = new Promise<void>((r) => {
+          releaseA = r;
+        });
+        const ready = new Promise<void>((r) => {
+          aPaused = r;
+        });
+        eventCol.updateMany.mockImplementation(
+          async (filter: Record<string, unknown>, update: Record<string, unknown>) => {
+            if (!paused && update['revisionSeq'] === 2) {
+              paused = true;
+              aPaused();
+              await gate;
+            }
+            if (update['revisionSeq'] === 3) {
+              throw new Error('B live write failed');
+            }
+            return origUpdateMany(filter, update);
+          },
+        );
+
+        const aPromise = repoA.upsertEvent(
+          mkR69Event('cf-r69-rollback', baseMs + 1000, {
+            title: 'Obsolete Rev 2',
+            timestamp: startIso,
+            metadata: { ongoing: true, endDate: null },
+          }),
+        );
+        await ready;
+
+        await expect(
+          repoB.upsertEvent(
+            mkR69Event('cf-r69-rollback', baseMs + 2000, {
+              title: 'Closed Rev 3',
+              timestamp: startIso,
+              metadata: { ongoing: false, endDate: endIso },
+            }),
+          ),
+        ).rejects.toThrow(/B live write failed/);
+
+        releaseA();
+        const aRes = await aPromise;
+        expect(aRes.accepted).toBe(false);
+        expect(docs[0]?.['title']).toBe('Committed Rev 1');
+        expect(docs[0]?.['revisionSeq']).toBe(1);
+        expect(closures[0]?.['closed']).toBe(true);
+        expect(closures[0]?.['revisionSeq']).toBe(3);
+        expect(outboxRows.find((r) => r['outboxKey'] === 'cf-r69-rollback#2')?.['status']).toBe(
+          'abandoned',
+        );
+      }
+
+      // 2. Retries-exhausted path throws on superseded_lost instead of returning accepted: true.
+      {
+        const { closures, outboxRows, eventCol, closureCol, dbService } = makeR69MongoDb();
+        const repo = new GlobalEventRepository(dbService as never);
+        await repo.onModuleInit();
+
+        const targetEv = mkR69Event('cf-r69-exhaust', baseMs, {
+          title: 'Target Rev 1',
+          timestamp: startIso,
+          metadata: { ongoing: true, endDate: null },
+        });
+        expect((await repo.upsertEvent(targetEv)).accepted).toBe(true);
+        // Simulate 6 CAS failures returning 0, then supersede the ledger BETWEEN latestLifecycle read
+        // and the retries-exhausted markRevisionLiveCommitted call.
+        const origFindOne = eventCol.findOne.getMockImplementation()!;
+        const origClosureFindOne = closureCol.findOne.getMockImplementation()!;
+        const origUpdateMany = eventCol.updateMany.getMockImplementation()!;
+        let casAttempts = 0;
+        let injectedAfterLatest = false;
+        const retryEv = mkR69Event('cf-r69-exhaust', baseMs + 1000, {
+          title: 'Retry Rev 2',
+          timestamp: startIso,
+          metadata: { ongoing: true, endDate: null },
+        });
+        eventCol.updateMany.mockImplementation(
+          async (filter: Record<string, unknown>, update: Record<string, unknown>) => {
+            if (update['revisionSeq'] === 2) {
+              casAttempts += 1;
+              return 0;
+            }
+            return origUpdateMany(filter, update);
+          },
+        );
+        eventCol.findOne.mockImplementation(async (q: Record<string, unknown>) => {
+          const hit = await origFindOne(q);
+          if (hit && casAttempts >= 6) {
+            return {
+              ...hit,
+              title: 'Retry Rev 2',
+              description: retryEv.description,
+              revisionSeq: 2,
+              provenance: retryEv.provenance,
+            };
+          }
+          return hit;
+        });
+        closureCol.findOne.mockImplementation(async (q: Record<string, unknown>) => {
+          const res = await origClosureFindOne(q);
+          if (casAttempts >= 6 && !injectedAfterLatest) {
+            injectedAfterLatest = true;
+            closures[0]!['closed'] = true;
+            closures[0]!['revisionSeq'] = 3;
+            outboxRows.push({
+              outboxKey: 'cf-r69-exhaust#2',
+              eventId: 'cf-r69-exhaust',
+              seq: 2,
+              status: 'staging',
+              fingerprint: '0'.repeat(64),
+              emitTs: baseMs + 1000,
+              event: {},
+            });
+          }
+          return res;
+        });
+        // Even with matching live doc, ledger supersession on final markRevisionLiveCommitted must throw.
+        await expect(repo.upsertEvent(retryEv)).rejects.toThrow(/Exhausted CAS retries|retry required/i);
+      }
+    });
+
+    it('accounts for JSON backslash expansion in payloadBytes and skips oversized events without emptying the feed', async () => {
+      for (const withAggregate of [false, true]) {
+        const { dbService } = makeR69MongoDb({ withAggregate });
+        const repo = new GlobalEventRepository(dbService as never);
+        await repo.onModuleInit();
+        const now = Date.now();
+        await repo.upsertEvent(
+          mkR69Event(`small-${withAggregate ? 'agg' : 'find'}`, now - 2000, {
+            title: 'Small eligible event',
+            metadata: { ongoing: true, endDate: null },
+          }),
+        );
+        await repo.upsertEvent(
+          mkR69Event(`slash-${withAggregate ? 'agg' : 'find'}`, now, {
+            title: 'Backslash bomb',
+            metadata: { ongoing: true, endDate: null, blob: '\\'.repeat(5 * 1024 * 1024) },
+          }),
+        );
+        const res = await repo.getRecentEvents({ limit: 10 });
+        expect(res.map((e) => e.id)).toEqual([`small-${withAggregate ? 'agg' : 'find'}`]);
+      }
+    });
+
+    it('rejects duplicate Fold ID collisions with mismatched drain identity in FoldJournalRepository', async () => {
+      const { dbService } = makeR69MongoDb();
+      const foldRepo = new FoldJournalRepository(dbService as never);
+      await foldRepo.onModuleInit();
+
+      const makeFold = (id: string, title: string) => ({
+        specVersion: '0.7' as const,
+        id,
+        kind: 'x.veritas.global-event',
+        title,
+        at: { t: Date.now(), worldDate: '2026-12-29T12:00' },
+        author: { kind: 'ingest' as const, id: 'urn:veritas:connector:test' },
+        capture: { scope: { workspace: 'veritas', space: 'global-events' } },
+        changes: [],
+      });
+
+      const id1 = `urn:veritas:event-rev:${encodeURIComponent('sidecar:n:evt')}:rev:2:123456789abc`;
+      const id2 = 'urn:veritas:event:sidecar:n:evt:rev:2:123456789abc';
+      const r1 = await foldRepo.appendChecked([makeFold(id1, 'Rev 2 base')], {
+        drainEventId: 'sidecar:n:evt',
+        drainSeq: 2,
+      });
+      const r2 = await foldRepo.appendChecked([makeFold(id2, 'Rev 1 distinct')], {
+        drainEventId: 'sidecar:n:evt:rev:2:123456789abc',
+        drainSeq: 1,
+      });
+      expect(r1).toEqual({ written: 1, duplicate: 0, failed: 0 });
+      expect(r2).toEqual({ written: 1, duplicate: 0, failed: 0 });
+
+      // Forced identical Fold ID with mismatched drain identity must fail instead of reporting duplicate.
+      const mismatch = await foldRepo.appendChecked([makeFold(id1, 'Collision')], {
+        drainEventId: 'sidecar:n:other',
+        drainSeq: 1,
+      });
+      expect(mismatch).toEqual({ written: 0, duplicate: 0, failed: 1 });
     });
   });
 });

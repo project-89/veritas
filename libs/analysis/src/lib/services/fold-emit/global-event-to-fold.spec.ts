@@ -139,4 +139,18 @@ describe('globalEventToFold', () => {
       expect(endDateChange).toBeUndefined();
     }
   });
+
+  it('produces disjoint revision IDs when a source event ID embeds :rev: segments', () => {
+    const rev2OfBase = globalEventToFold(makeEvent({ id: 'sidecar:n:evt' }), {
+      revisionSeq: 2,
+      revisionHash: '123456789abc',
+    });
+    const rev1OfCollidingId = globalEventToFold(
+      makeEvent({ id: 'sidecar:n:evt:rev:2:123456789abc' }),
+    );
+    expect(rev2OfBase.id).not.toBe(rev1OfCollidingId.id);
+    expect(rev2OfBase.id).toContain('urn:veritas:event-rev:');
+    expect(rev2OfBase.id).toContain('sidecar%3An%3Aevt');
+    expect(rev1OfCollidingId.id).toBe('urn:veritas:event:sidecar:n:evt:rev:2:123456789abc');
+  });
 });

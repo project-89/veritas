@@ -388,11 +388,34 @@ export class FoldJournalRepository implements OnModuleInit {
             currentLeaseExpiresAt = nextExp;
           }
           clearStagedOnRelease = true;
+          const assertDuplicateMatchesDrainIdentity = (existingRow: unknown): void => {
+            if (!existingRow || typeof existingRow !== 'object') return;
+            const row = existingRow as { drainEventId?: unknown; drainSeq?: unknown };
+            if (
+              options?.drainEventId !== undefined &&
+              row.drainEventId != null &&
+              row.drainEventId !== options.drainEventId
+            ) {
+              throw new Error(
+                `Fold journal duplicate ID collision for ${event.id}: existing drainEventId ${String(row.drainEventId)} != ${options.drainEventId}`,
+              );
+            }
+            if (
+              typeof options?.drainSeq === 'number' &&
+              typeof row.drainSeq === 'number' &&
+              row.drainSeq !== options.drainSeq
+            ) {
+              throw new Error(
+                `Fold journal duplicate ID collision for ${event.id}: existing drainSeq ${row.drainSeq} != ${options.drainSeq}`,
+              );
+            }
+          };
           const existing = await this.repo.find(
             { eventId: event.id, published: { $ne: false } } as Record<string, unknown>,
             { limit: 1 },
           );
           if (existing.length > 0) {
+            assertDuplicateMatchesDrainIdentity(existing[0]);
             duplicate++;
             continue;
           }
@@ -452,6 +475,7 @@ export class FoldJournalRepository implements OnModuleInit {
                 { limit: 1 },
               );
               if (committed.length > 0) {
+                assertDuplicateMatchesDrainIdentity(committed[0]);
                 clearStagedOnRelease = true;
                 duplicate++;
                 continue;
