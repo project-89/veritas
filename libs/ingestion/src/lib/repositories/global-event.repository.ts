@@ -1839,6 +1839,7 @@ export class GlobalEventRepository implements OnModuleInit {
   private buildValidStagingPromotionFilter(
     eventId: string,
     revisionSeq: number,
+    expectedFingerprint?: string,
   ): Record<string, unknown> {
     const outboxKey = `${eventId}#${revisionSeq}`;
     const filter: Record<string, unknown> = {
@@ -1862,6 +1863,13 @@ export class GlobalEventRepository implements OnModuleInit {
       { $eq: [{ $type: '$event.id' }, 'string'] },
       { $eq: ['$event.id', { $literal: eventId }] },
     ];
+    if (typeof expectedFingerprint === 'string' && expectedFingerprint.length > 0) {
+      filter['fingerprint'] = expectedFingerprint;
+      exprs.push(
+        { $eq: [{ $type: '$fingerprint' }, 'string'] },
+        { $eq: ['$fingerprint', { $literal: expectedFingerprint }] },
+      );
+    }
     this.attachCasExprs(filter, exprs);
     return filter;
   }
@@ -2696,6 +2704,14 @@ export class GlobalEventRepository implements OnModuleInit {
             const parsedExistingLedgerSeq = existingLifecycle
               ? this.readValidLiveRevisionSeq(existingLifecycle)
               : 0;
+            if (parsedExistingLiveSeq < 1 && (!existingLifecycle || parsedExistingLedgerSeq < 1)) {
+              await this.deferFoldOutboxRetry(canonicalEvent.id, undefined, 5_000).catch(
+                () => undefined,
+              );
+              throw new Error(
+                `Cannot upsert event ${canonicalEvent.id}: malformed live revisionSeq without valid lifecycle ledger`,
+              );
+            }
             const existingSeq =
               parsedExistingLiveSeq >= 1
                 ? parsedExistingLiveSeq
@@ -3730,6 +3746,85 @@ export class GlobalEventRepository implements OnModuleInit {
       if (!isDuplicate) {
         throw err;
       }
+      if (typeof this.outboxRepo.findOne !== 'function') {
+        throw new Error(`Outbox sequence collision at ${outboxKey}: cannot verify existing row`);
+      }
+      const existingRow: GlobalEventFoldOutboxDoc | null = await this.outboxRepo.findOne(
+        { outboxKey } as Partial<GlobalEventFoldOutboxDoc> & Record<string, unknown>,
+        { lean: true },
+      );
+      if (status === 'committed') {
+        if (this.isValidCommittedOutboxRow(existingRow, event.id, seq)) {
+          if (existingRow.fingerprint === snap.fingerprint) {
+            return;
+          }
+          throw new Error(`Outbox committed collision at ${outboxKey}: fingerprint mismatch`);
+        }
+        const stagingCand = existingRow as GlobalEventFoldOutboxDoc | null;
+        if (
+          stagingCand &&
+          stagingCand.status === 'staging' &&
+          stagingCand.eventId === event.id &&
+          this.readValidPositiveIntSeq(stagingCand.seq) === seq &&
+          stagingCand.outboxKey === outboxKey
+        ) {
+          if (typeof this.outboxRepo.updateMany !== 'function') {
+            throw new Error(
+              `Cannot promote existing staging outbox row ${outboxKey}: updateMany unavailable`,
+            );
+          }
+          const modified =
+            this.isValidStagingOutboxRow(stagingCand, event.id, seq) &&
+            stagingCand.fingerprint === snap.fingerprint
+              ? await this.outboxRepo.updateMany(
+                  this.buildValidStagingPromotionFilter(
+                    event.id,
+                    seq,
+                    snap.fingerprint,
+                  ) as Partial<GlobalEventFoldOutboxDoc> & Record<string, unknown>,
+                  { status: 'committed', nextAttemptAt: new Date() },
+                )
+              : await this.outboxRepo.updateMany(
+                  this.buildOutboxIdentityFilter(event.id, seq, {
+                    status: 'staging',
+                  }) as Partial<GlobalEventFoldOutboxDoc> & Record<string, unknown>,
+                  {
+                    fingerprint: snap.fingerprint,
+                    emitTs: snap.emitTs,
+                    event: snap.event,
+                    payloadBytes,
+                    status: 'committed',
+                    nextAttemptAt: new Date(),
+                  },
+                );
+          if (modified === 0) {
+            const fresh = await this.outboxRepo.findOne(
+              { outboxKey } as Partial<GlobalEventFoldOutboxDoc> & Record<string, unknown>,
+              { lean: true },
+            );
+            if (
+              !this.isValidCommittedOutboxRow(fresh, event.id, seq) ||
+              fresh.fingerprint !== snap.fingerprint
+            ) {
+              throw new Error(
+                `Failed to establish committed outbox row ${outboxKey} from staging`,
+              );
+            }
+          }
+          return;
+        }
+        throw new Error(`Outbox sequence collision at ${outboxKey}: incompatible existing row`);
+      }
+      if (
+        (this.isValidStagingOutboxRow(existingRow, event.id, seq) ||
+          this.isValidCommittedOutboxRow(existingRow, event.id, seq)) &&
+        existingRow.fingerprint === snap.fingerprint
+      ) {
+        return;
+      }
+      throw new Error(
+        `Outbox sequence collision at ${outboxKey}: existing row does not match allocated revision`,
+      );
     }
   }
 
@@ -3755,10 +3850,18 @@ export class GlobalEventRepository implements OnModuleInit {
       return;
     }
     const outboxKey = `${eventId}#${committedSeq}`;
+    const expectedFp =
+      ledger &&
+      this.readValidLiveRevisionSeq(ledger) === committedSeq &&
+      typeof ledger.contentFingerprint === 'string' &&
+      ledger.contentFingerprint.length > 0
+        ? ledger.contentFingerprint
+        : undefined;
     await this.outboxRepo.updateMany(
       this.buildValidStagingPromotionFilter(
         eventId,
         committedSeq,
+        expectedFp,
       ) as Partial<GlobalEventFoldOutboxDoc> & Record<string, unknown>,
       { status: 'committed', nextAttemptAt: new Date() },
     );
@@ -3771,7 +3874,8 @@ export class GlobalEventRepository implements OnModuleInit {
         row &&
         (row.status === 'staging' ||
           (row.status === 'committed' &&
-            !this.isValidCommittedOutboxRow(row, eventId, committedSeq)) ||
+            (!this.isValidCommittedOutboxRow(row, eventId, committedSeq) ||
+              (expectedFp !== undefined && row.fingerprint !== expectedFp))) ||
           (row.status !== 'committed' && row.status !== 'abandoned'))
       ) {
         throw new Error(
@@ -3936,9 +4040,13 @@ export class GlobalEventRepository implements OnModuleInit {
   ): Promise<'committed' | 'abandoned_lost' | 'superseded_lost'> {
     if (revisionSeq <= 0) return 'committed';
     let outboxConfirmed = false;
+    const expectedFp =
+      typeof options?.expectedFingerprint === 'string' && options.expectedFingerprint.length > 0
+        ? options.expectedFingerprint
+        : undefined;
     const ownershipCheck = {
       closed: options?.expectUnclosed === true ? false : undefined,
-      contentFingerprint: options?.expectedFingerprint,
+      contentFingerprint: expectedFp,
     };
     const outboxKey = `${eventId}#${revisionSeq}`;
     let preRow: GlobalEventFoldOutboxDoc | null = null;
@@ -3955,11 +4063,17 @@ export class GlobalEventRepository implements OnModuleInit {
         return 'abandoned_lost';
       }
       if (preRow && preRow.status === 'committed') {
-        if (!this.isValidCommittedOutboxRow(preRow, eventId, revisionSeq)) {
+        if (
+          !this.isValidCommittedOutboxRow(preRow, eventId, revisionSeq) ||
+          (expectedFp !== undefined && preRow.fingerprint !== expectedFp)
+        ) {
           throw new Error(`Invalid or mismatched committed outbox row ${outboxKey}`);
         }
       } else if (preRow && preRow.status === 'staging') {
-        if (!this.isValidStagingOutboxRow(preRow, eventId, revisionSeq)) {
+        if (
+          !this.isValidStagingOutboxRow(preRow, eventId, revisionSeq) ||
+          (expectedFp !== undefined && preRow.fingerprint !== expectedFp)
+        ) {
           throw new Error(`Invalid or mismatched staging outbox row ${outboxKey}`);
         }
       } else if (preRow) {
@@ -4026,6 +4140,7 @@ export class GlobalEventRepository implements OnModuleInit {
           this.buildValidStagingPromotionFilter(
             eventId,
             revisionSeq,
+            expectedFp,
           ) as Partial<GlobalEventFoldOutboxDoc> & Record<string, unknown>,
           { status: 'committed', nextAttemptAt: new Date() },
         );
@@ -4044,20 +4159,27 @@ export class GlobalEventRepository implements OnModuleInit {
                 )
               : null;
           if (row && row.status === 'committed') {
-            if (!this.isValidCommittedOutboxRow(row, eventId, revisionSeq)) {
+            if (
+              !this.isValidCommittedOutboxRow(row, eventId, revisionSeq) ||
+              (expectedFp !== undefined && row.fingerprint !== expectedFp)
+            ) {
               throw new Error(`Invalid or mismatched committed outbox row ${outboxKey}`);
             }
             outboxConfirmed = true;
           } else if (row && row.status === 'abandoned') {
             return 'abandoned_lost';
           } else if (row && row.status === 'staging') {
-            if (!this.isValidStagingOutboxRow(row, eventId, revisionSeq)) {
+            if (
+              !this.isValidStagingOutboxRow(row, eventId, revisionSeq) ||
+              (expectedFp !== undefined && row.fingerprint !== expectedFp)
+            ) {
               throw new Error(`Invalid or mismatched staging outbox row ${outboxKey}`);
             }
             const retried = await this.outboxRepo.updateMany(
               this.buildValidStagingPromotionFilter(
                 eventId,
                 revisionSeq,
+                expectedFp,
               ) as Partial<GlobalEventFoldOutboxDoc> & Record<string, unknown>,
               { status: 'committed', nextAttemptAt: new Date() },
             );
@@ -4069,7 +4191,10 @@ export class GlobalEventRepository implements OnModuleInit {
                 { lean: true },
               );
               if (row && row.status === 'committed') {
-                if (!this.isValidCommittedOutboxRow(row, eventId, revisionSeq)) {
+                if (
+                  !this.isValidCommittedOutboxRow(row, eventId, revisionSeq) ||
+                  (expectedFp !== undefined && row.fingerprint !== expectedFp)
+                ) {
                   throw new Error(`Invalid or mismatched committed outbox row ${outboxKey}`);
                 }
                 outboxConfirmed = true;
@@ -4561,9 +4686,7 @@ export class GlobalEventRepository implements OnModuleInit {
           allocSeq = sameAsExisting ? prevSeq : prevSeq + 1;
           createdContentChanged = !sameAsExisting;
           initialFoldPublishedSeq = bootstrapOutbox.initialFoldPublishedSeq;
-          if (!sameAsExisting) {
-            bootstrapPrevSeq = prevSeq;
-          }
+          bootstrapPrevSeq = prevSeq;
         }
         const initialLiveCommittedSeq = state.bootstrapExisting
           ? Math.max(1, state.bootstrapExisting.seq)
@@ -4610,14 +4733,16 @@ export class GlobalEventRepository implements OnModuleInit {
             );
           }
           const createdLedgerDoc = await this.closureRepo.create(createPayload);
-          await this.stageOutboxRow(
-            event,
-            doc,
-            allocSeq,
-            state.contentFingerprint,
-            ingestedMs,
-            'staging',
-          );
+          if (allocSeq !== bootstrapPrevSeq) {
+            await this.stageOutboxRow(
+              event,
+              doc,
+              allocSeq,
+              state.contentFingerprint,
+              ingestedMs,
+              'staging',
+            );
+          }
           return {
             accepted: true,
             ledger: createdLedgerDoc

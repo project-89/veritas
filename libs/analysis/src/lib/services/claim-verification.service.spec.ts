@@ -11494,6 +11494,91 @@ describe('ClaimVerificationService', () => {
           status: 'verified',
         });
       }
+
+      const rejectSubstitutedClippedDelims: ReadonlyArray<[string, string]> = [
+        ['{"note":"123 routes"}', '[123'],
+        ['{"note":"123 routes"}', '123]'],
+        ['{"note":"hello true"}', ':true'],
+        ['{"note":"123 routes"}', '["123'],
+        ['{"note":"hello true"}', 'true]'],
+        ['{"note":"hello true"}', 'true"]'],
+        ['{"note":"hello true"}', 'true}'],
+      ];
+      for (const [snip, ex] of rejectSubstitutedClippedDelims) {
+        expect({ snip, ex, status: (await runCase('verified', snip, ex)).status }).toEqual({
+          snip,
+          ex,
+          status: 'unverified',
+        });
+      }
+
+      const allowMatchedClippedDelims: ReadonlyArray<[string, string]> = [
+        ['{"note":"123 routes"}', ':"123'],
+        ['{"note":"hello true"}', 'true"}'],
+        ['{"arr":["123 routes"]}', '["123'],
+      ];
+      for (const [snip, ex] of allowMatchedClippedDelims) {
+        expect({ snip, ex, status: (await runCase('verified', snip, ex)).status }).toEqual({
+          snip,
+          ex,
+          status: 'verified',
+        });
+      }
+
+      const rejectFabricatedClippedOuter: ReadonlyArray<[string, string]> = [
+        ['{"note":"123 routes"}', '"note":"123!"'],
+        ['{"note":"123 routes"}', '"note":"123"'],
+        ['{"note":"123 routes"}', '"note":"123!'],
+        ['{"a":"hello 123","b":1}', '"123","b":1'],
+        ['{"a":"hello 123","b":1}', '!123","b":1'],
+        ['Alert {"note":"hello brave world"} logged', '"brave"'],
+      ];
+      for (const [snip, ex] of rejectFabricatedClippedOuter) {
+        expect({ snip, ex, status: (await runCase('verified', snip, ex)).status }).toEqual({
+          snip,
+          ex,
+          status: 'unverified',
+        });
+      }
+
+      const allowExactClippedOuterPunct: ReadonlyArray<[string, string]> = [
+        ['{"note":"123! routes"}', '"note":"123!'],
+        ['{"a":"hello !123","b":1}', '!123","b":1'],
+      ];
+      for (const [snip, ex] of allowExactClippedOuterPunct) {
+        expect({ snip, ex, status: (await runCase('verified', snip, ex)).status }).toEqual({
+          snip,
+          ex,
+          status: 'verified',
+        });
+      }
+
+      const rejectTokenlessMiddleMismatch: ReadonlyArray<[string, string]> = [
+        ['["hello 123","","456 world"]', '123","456'],
+        ['["hello 123",[],"456 world"]', '123","456'],
+        ['["hello 123",{},"456 world"]', '123",[],"456'],
+      ];
+      for (const [snip, ex] of rejectTokenlessMiddleMismatch) {
+        expect({ snip, ex, status: (await runCase('verified', snip, ex)).status }).toEqual({
+          snip,
+          ex,
+          status: 'unverified',
+        });
+      }
+
+      const allowTokenlessMiddleMatch: ReadonlyArray<[string, string]> = [
+        ['["hello 123","","456 world"]', '123","","456'],
+        ['["hello 123",[],"456 world"]', '123",[],"456'],
+        ['["hello 123",[]]', '123",[]'],
+        ['[[],"456 world"]', '[],"456'],
+      ];
+      for (const [snip, ex] of allowTokenlessMiddleMatch) {
+        expect({ snip, ex, status: (await runCase('verified', snip, ex)).status }).toEqual({
+          snip,
+          ex,
+          status: 'verified',
+        });
+      }
     });
   });
 });

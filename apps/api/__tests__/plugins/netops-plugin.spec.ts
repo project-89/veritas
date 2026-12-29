@@ -30074,7 +30074,7 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
       // 2. upsertLifecycleLedger bootstrap inspects existing outbox and defers/throws on malformed rows.
       {
         const { docs, closures, outboxRows, dbService } = makeR72HydratedDb();
-        docs.push({
+        const bootIngDoc = {
           _id: 'boot-ing-1',
           eventId: 'boot-ing',
           revisionSeq: 3,
@@ -30088,7 +30088,13 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
           magnitude: 0.8,
           metadata: {},
           expiresAt: new Date(nowMs + 86_400_000),
-        });
+        };
+        docs.push(bootIngDoc);
+        const repo = new GlobalEventRepository(dbService as never);
+        await repo.onModuleInit();
+        const bootFpFn = (
+          repo as unknown as { computeSubstantiveFingerprint: (d: Record<string, unknown>) => string }
+        ).computeSubstantiveFingerprint.bind(repo);
         for (const seq of [1, 2, 3]) {
           outboxRows.push({
             _id: new mongoose.Types.ObjectId(),
@@ -30096,13 +30102,11 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
             eventId: 'boot-ing',
             seq,
             status: 'committed',
-            fingerprint: `${seq}`.repeat(64),
+            fingerprint: seq === 3 ? bootFpFn(bootIngDoc) : `${seq}`.repeat(64),
             emitTs: nowMs - 60_000 + seq,
             event: baseEvent('boot-ing', `rev-${seq}`),
           });
         }
-        const repo = new GlobalEventRepository(dbService as never);
-        await repo.onModuleInit();
         const up = await repo.upsertEvent(baseEvent('boot-ing', 'rev-4', 5_000));
         expect(up.accepted).toBe(true);
         expect(up.revisionSeq).toBe(4);
@@ -30555,6 +30559,261 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         outboxRepo.find = async () => null;
         await expect(repo.repairOrDeferMissingLedgerOutbox('null-ev', nowMs)).resolves.toBe('deferred');
         expect(closures).toEqual([]);
+      }
+    });
+
+    it('promotes prior live staging rows on bootstrap, rejects outbox collisions by fingerprint, and defers malformed live revisionSeq', async () => {
+      const nowMs = Date.now();
+      const makeEvent = (id: string, title: string, tsOffsetMs = 0) => ({
+        id,
+        source: 'Cloudflare Radar',
+        category: 'network' as const,
+        severity: 'high' as const,
+        title,
+        description: `desc-${title}`,
+        timestamp: new Date(nowMs - 60_000 + tsOffsetMs).toISOString(),
+        location: { lat: 32, lng: 53, label: 'Iran', countryCode: 'IR', region: 'me' },
+        magnitude: 0.8,
+        metadata: {},
+        expiresAt: new Date(nowMs + 86_400_000).toISOString(),
+      });
+      const makeLiveDoc = (id: string, title: string, revisionSeq: unknown) => ({
+        _id: `live-${id}`,
+        eventId: id,
+        revisionSeq,
+        source: 'Cloudflare Radar',
+        category: 'network',
+        severity: 'high',
+        title,
+        description: `desc-${title}`,
+        timestamp: new Date(nowMs - 60_000),
+        location: { lat: 32, lng: 53, label: 'Iran', countryCode: 'IR', region: 'me' },
+        magnitude: 0.8,
+        metadata: {},
+        expiresAt: new Date(nowMs + 86_400_000),
+      });
+
+      // 1. Bootstrap promotes existing staging row for prior live revision 3 before advancing to 4.
+      {
+        const { docs, closures, outboxRows, dbService } = makeR72HydratedDb();
+        const live3 = makeLiveDoc('boot-stage-ev', 'rev-3', 3);
+        docs.push(live3);
+        const repo = new GlobalEventRepository(dbService as never);
+        await repo.onModuleInit();
+        const fpFn = (
+          repo as unknown as { computeSubstantiveFingerprint: (d: Record<string, unknown>) => string }
+        ).computeSubstantiveFingerprint.bind(repo);
+        outboxRows.push({
+          _id: new mongoose.Types.ObjectId(),
+          outboxKey: 'boot-stage-ev#3',
+          eventId: 'boot-stage-ev',
+          seq: 3,
+          status: 'staging',
+          fingerprint: fpFn(live3),
+          emitTs: nowMs - 60_000,
+          event: makeEvent('boot-stage-ev', 'rev-3'),
+        });
+        const up = await repo.upsertEvent(makeEvent('boot-stage-ev', 'rev-4', 5_000));
+        expect(up.accepted).toBe(true);
+        expect(up.revisionSeq).toBe(4);
+        const lc = await repo.getLifecycleState('boot-stage-ev');
+        expect(lc?.revisionSnapshots.map((s) => s.seq)).toEqual([3, 4]);
+        expect(lc?.revisionSnapshots.map((s) => (s.event as { title: string }).title)).toEqual([
+          'rev-3',
+          'rev-4',
+        ]);
+        expect(closures[0]?.['abandonedSeqs']).toEqual([]);
+        expect(outboxRows.find((r) => r['outboxKey'] === 'boot-stage-ev#3')?.['status']).toBe(
+          'committed',
+        );
+
+        // Same-content bootstrap also promotes prior staging row at rev 3 cleanly.
+        const same = makeR72HydratedDb();
+        const sameLive3 = makeLiveDoc('boot-same-ev', 'rev-3', 3);
+        same.docs.push(sameLive3);
+        const sameRepo = new GlobalEventRepository(same.dbService as never);
+        await sameRepo.onModuleInit();
+        same.outboxRows.push({
+          _id: new mongoose.Types.ObjectId(),
+          outboxKey: 'boot-same-ev#3',
+          eventId: 'boot-same-ev',
+          seq: 3,
+          status: 'staging',
+          fingerprint: fpFn(sameLive3),
+          emitTs: nowMs - 60_000,
+          event: makeEvent('boot-same-ev', 'rev-3'),
+        });
+        const sameUp = await sameRepo.upsertEvent(makeEvent('boot-same-ev', 'rev-3', 0));
+        expect(sameUp.accepted).toBe(true);
+        expect(sameUp.revisionSeq).toBe(3);
+        expect(same.outboxRows.find((r) => r['outboxKey'] === 'boot-same-ev#3')?.['status']).toBe(
+          'committed',
+        );
+      }
+
+      // 2. Outbox sequence collision rejects mismatched staging and committed payloads and checks fingerprint on promotion.
+      {
+        const { docs, closures, outboxRows, dbService } = makeR72HydratedDb();
+        const live3 = makeLiveDoc('coll-stage-ev', 'old', 3);
+        docs.push(live3);
+        const repo = new GlobalEventRepository(dbService as never);
+        await repo.onModuleInit();
+        const fpFn = (
+          repo as unknown as { computeSubstantiveFingerprint: (d: Record<string, unknown>) => string }
+        ).computeSubstantiveFingerprint.bind(repo);
+        outboxRows.push({
+          _id: new mongoose.Types.ObjectId(),
+          outboxKey: 'coll-stage-ev#3',
+          eventId: 'coll-stage-ev',
+          seq: 3,
+          status: 'committed',
+          fingerprint: fpFn(live3),
+          emitTs: nowMs - 60_000,
+          event: makeEvent('coll-stage-ev', 'old'),
+        });
+        const closureCol = dbService.getRepository('GlobalEventClosure') as unknown as {
+          create: (d: Record<string, unknown>) => Promise<Record<string, unknown>>;
+        };
+        const origClosureCreate = closureCol.create;
+        closureCol.create = async (d) => {
+          const created = await origClosureCreate(d);
+          outboxRows.push({
+            _id: new mongoose.Types.ObjectId(),
+            outboxKey: 'coll-stage-ev#4',
+            eventId: 'coll-stage-ev',
+            seq: 4,
+            status: 'staging',
+            fingerprint: 's'.repeat(64),
+            emitTs: nowMs - 10_000,
+            event: makeEvent('coll-stage-ev', 'stale'),
+          });
+          return created;
+        };
+        await expect(repo.upsertEvent(makeEvent('coll-stage-ev', 'new', 5_000))).rejects.toThrow(
+          /Outbox sequence collision/,
+        );
+        expect(docs[0]?.['revisionSeq']).toBe(3);
+        expect(docs[0]?.['title']).toBe('old');
+        expect(outboxRows.find((r) => r['outboxKey'] === 'coll-stage-ev#4')?.['status']).toBe(
+          'staging',
+        );
+        expect(closures[0]?.['liveCommittedSeq']).toBe(3);
+
+        // Pre-existing committed collision at rev 4 also rejects without overwriting live.
+        const comm = makeR72HydratedDb();
+        const commLive3 = makeLiveDoc('coll-comm-ev', 'old', 3);
+        comm.docs.push(commLive3);
+        const commRepo = new GlobalEventRepository(comm.dbService as never);
+        await commRepo.onModuleInit();
+        comm.outboxRows.push(
+          {
+            _id: new mongoose.Types.ObjectId(),
+            outboxKey: 'coll-comm-ev#3',
+            eventId: 'coll-comm-ev',
+            seq: 3,
+            status: 'committed',
+            fingerprint: fpFn(commLive3),
+            emitTs: nowMs - 60_000,
+            event: makeEvent('coll-comm-ev', 'old'),
+          },
+          {
+            _id: new mongoose.Types.ObjectId(),
+            outboxKey: 'coll-comm-ev#4',
+            eventId: 'coll-comm-ev',
+            seq: 4,
+            status: 'committed',
+            fingerprint: 'c'.repeat(64),
+            emitTs: nowMs - 10_000,
+            event: makeEvent('coll-comm-ev', 'stale'),
+          },
+        );
+        await expect(commRepo.upsertEvent(makeEvent('coll-comm-ev', 'new', 5_000))).rejects.toThrow(
+          /Outbox sequence collision/,
+        );
+        expect(comm.docs[0]?.['revisionSeq']).toBe(3);
+        expect(comm.docs[0]?.['title']).toBe('old');
+
+        // markRevisionLiveCommitted enforces expectedFingerprint on staging and committed rows; filter casts in Mongoose.
+        const fpDb = makeR72HydratedDb();
+        fpDb.closures.push({
+          _id: new mongoose.Types.ObjectId(),
+          eventId: 'fp-ev',
+          revisionSeq: 1,
+          liveCommittedSeq: 0,
+          foldPublishedSeq: 0,
+          outboxCompactedThroughSeq: 0,
+        });
+        fpDb.outboxRows.push({
+          _id: new mongoose.Types.ObjectId(),
+          outboxKey: 'fp-ev#1',
+          eventId: 'fp-ev',
+          seq: 1,
+          status: 'staging',
+          fingerprint: 'a'.repeat(64),
+          event: { id: 'fp-ev' },
+        });
+        const fpRepo = new GlobalEventRepository(fpDb.dbService as never);
+        await fpRepo.onModuleInit();
+        const markFn = (
+          fpRepo as unknown as {
+            markRevisionLiveCommitted: (
+              eventId: string,
+              seq: number,
+              opts?: Record<string, unknown>,
+            ) => Promise<string>;
+          }
+        ).markRevisionLiveCommitted.bind(fpRepo);
+        await expect(
+          markFn('fp-ev', 1, { requireOutbox: true, expectedFingerprint: 'b'.repeat(64) }),
+        ).rejects.toThrow(/Invalid or mismatched staging outbox row/);
+        expect(fpDb.closures[0]?.['liveCommittedSeq']).toBe(0);
+        fpDb.outboxRows[0]!['status'] = 'committed';
+        await expect(
+          markFn('fp-ev', 1, { requireOutbox: true, expectedFingerprint: 'b'.repeat(64) }),
+        ).rejects.toThrow(/Invalid or mismatched committed outbox row/);
+
+        const filterFn = (
+          fpRepo as unknown as {
+            buildValidStagingPromotionFilter: (
+              e: string,
+              s: number,
+              fp?: string,
+            ) => Record<string, unknown>;
+          }
+        ).buildValidStagingPromotionFilter.bind(fpRepo);
+        const OutboxProbe = (mongoose.models['GlobalEventFoldOutboxFpProbe'] ??
+          mongoose.model(
+            'GlobalEventFoldOutboxFpProbe',
+            GlobalEventFoldOutboxModel,
+          )) as mongoose.Model<Record<string, unknown>>;
+        const promoFilter = filterFn('A', 1, 'f'.repeat(64));
+        expect(() => OutboxProbe.find(promoFilter).cast(OutboxProbe)).not.toThrow();
+        expect(promoFilter['fingerprint']).toBe('f'.repeat(64));
+      }
+
+      // 3. Malformed live revisionSeq without valid ledger defers and rejects without fabricating history.
+      {
+        const { docs, closures, outboxRows, dbService } = makeR72HydratedDb();
+        docs.push(makeLiveDoc('bad-seq-ev', 'old', [3]));
+        outboxRows.push({
+          _id: new mongoose.Types.ObjectId(),
+          outboxKey: 'bad-seq-ev#3',
+          eventId: 'bad-seq-ev',
+          seq: 3,
+          status: 'committed',
+          fingerprint: 'a'.repeat(64),
+          emitTs: nowMs - 60_000,
+          event: makeEvent('bad-seq-ev', 'old'),
+        });
+        const repo = new GlobalEventRepository(dbService as never);
+        await repo.onModuleInit();
+        await expect(repo.upsertEvent(makeEvent('bad-seq-ev', 'new', 5_000))).rejects.toThrow(
+          /malformed live revisionSeq/,
+        );
+        expect(closures).toEqual([]);
+        expect(docs[0]?.['revisionSeq']).toEqual([3]);
+        expect(docs[0]?.['title']).toBe('old');
+        expect(outboxRows.map((r) => r['seq'])).toEqual([3]);
       }
     });
   });
