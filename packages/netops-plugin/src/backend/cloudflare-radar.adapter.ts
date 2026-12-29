@@ -332,12 +332,14 @@ export function mapCloudflareOutages(
         explicitMatch ?? inferredMatch ?? unlocatedFallback ?? inferredFallback;
       const countryAsn = selectedAsn?.asn;
       const countryAsnName = selectedAsn?.name;
-      const baseId = rawId || `${centroid.code}-${countryAsn ?? 'region'}-${observedAt}`;
-      const id = multiCountry ? `cf-outage-${baseId}-${centroid.code}` : `cf-outage-${baseId}`;
-      const place =
-        countryAsn && countryAsnName
+      const id = rawId
+        ? `cf-outage-${rawId}-${centroid.code}`
+        : `cf-outage-${centroid.code}-${countryAsn ?? 'region'}-${observedAt}`;
+      const place = countryAsn
+        ? countryAsnName
           ? `${countryAsnName} (AS${countryAsn}, ${centroid.name})`
-          : centroid.name;
+          : `AS${countryAsn} (${centroid.name})`
+        : centroid.name;
       const description =
         (typeof item.description === 'string' && item.description.trim()) ||
         `Cloudflare Radar reported a ${outageType} event affecting ${place}${cause ? ` (cause: ${cause})` : ''}.`;

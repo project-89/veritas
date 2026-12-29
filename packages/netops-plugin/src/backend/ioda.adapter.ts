@@ -773,11 +773,12 @@ export class IodaSignalAdapter implements SignalAdapter {
       return [];
     }
     const untilSec = Math.floor((hasParsedEnd ? parsedEnd : nowMs) / 1000);
-    const fromSec = Math.floor(
-      (hasParsedStart
-        ? parsedStart
-        : untilSec * 1000 - IODA_DEFAULT_WINDOW_HOURS * 3600 * 1000) / 1000,
-    );
+    const fromSec = hasParsedStart
+      ? Math.ceil(parsedStart / 1000)
+      : Math.floor((untilSec * 1000 - IODA_DEFAULT_WINDOW_HOURS * 3600 * 1000) / 1000);
+    if (hasParsedStart && fromSec > untilSec) {
+      return [];
+    }
 
     if (this.cacheStore) {
       try {

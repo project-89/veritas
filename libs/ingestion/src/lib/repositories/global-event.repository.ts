@@ -14,6 +14,8 @@ import { GlobalEventModel } from '../schemas/global-event.schema';
 // Stored document shape (what Mongo actually holds)
 // ---------------------------------------------------------------------------
 
+const ONGOING_STALE_WINDOW_MS = 24 * 60 * 60 * 1000;
+
 interface GlobalEventDoc {
   _id: string;
   eventId: string;
@@ -23,8 +25,9 @@ interface GlobalEventDoc {
   title: string;
   description: string;
   timestamp: Date;
-  endTimestamp?: Date;
+  endTimestamp?: Date | null;
   ongoing?: boolean;
+  ongoingUntil?: Date | null;
   location: {
     lat: number;
     lng: number;
@@ -71,7 +74,7 @@ function bucketTimestamp(timestamp: Date): string {
 }
 
 function eventSignature(doc: GlobalEventDoc): string {
-  return [
+  const base = [
     doc.source,
     doc.category,
     normalizeTitle(doc.title),
@@ -79,6 +82,21 @@ function eventSignature(doc: GlobalEventDoc): string {
     roundCoord(doc.location.lng),
     bucketTimestamp(doc.timestamp),
   ].join('|');
+  if (doc.category === 'network') {
+    const rawSourceEventId = doc.metadata['sourceEventId'];
+    const sourceEventId =
+      typeof rawSourceEventId === 'string' && rawSourceEventId.trim()
+        ? rawSourceEventId.trim()
+        : doc.eventId;
+    const rawAsn = doc.metadata['asn'];
+    const asn =
+      typeof rawAsn === 'string' || typeof rawAsn === 'number' ? String(rawAsn).trim() : '';
+    const rawDatasource = doc.metadata['iodaDatasource'];
+    const iodaDatasource =
+      typeof rawDatasource === 'string' ? rawDatasource.trim().toLowerCase() : '';
+    return `${base}|net:${sourceEventId}|${asn}|${iodaDatasource}`;
+  }
+  return base;
 }
 
 function hasExactCoordinates(doc: GlobalEventDoc): boolean {
@@ -461,15 +479,38 @@ export class GlobalEventRepository implements OnModuleInit {
 
   private toDocument(event: GlobalEvent): Partial<GlobalEventDoc> {
     const startMs = new Date(event.timestamp).getTime();
+    const expiresAtDate = new Date(event.expiresAt);
+    const expiresAtMs = expiresAtDate.getTime();
     const rawOngoing = event.metadata?.['ongoing'];
     const rawEnd = event.metadata?.['endDate'];
-    let intervalFields: { ongoing?: boolean; endTimestamp?: Date } = {};
+    const rawProv =
+      event.provenance ??
+      (event.metadata?.['provenance'] && typeof event.metadata['provenance'] === 'object'
+        ? (event.metadata['provenance'] as { ingestedAt?: unknown })
+        : undefined);
+    const ingestedMs =
+      typeof rawProv?.ingestedAt === 'string'
+        ? Date.parse(rawProv.ingestedAt)
+        : rawProv?.ingestedAt instanceof Date
+          ? rawProv.ingestedAt.getTime()
+          : Number.NaN;
+
+    let ongoing = false;
+    let endTimestamp: Date | null = null;
+    let ongoingUntil: Date | null = null;
+
     if (rawOngoing === true && (rawEnd === null || rawEnd === undefined)) {
-      intervalFields = { ongoing: true };
+      ongoing = true;
+      const staleCapMs = Number.isFinite(ingestedMs)
+        ? Math.min(expiresAtMs, ingestedMs + ONGOING_STALE_WINDOW_MS)
+        : expiresAtMs;
+      ongoingUntil = Number.isFinite(staleCapMs) ? new Date(staleCapMs) : expiresAtDate;
     } else if (typeof rawEnd === 'string') {
       const endMs = Date.parse(rawEnd);
       if (Number.isFinite(endMs) && Number.isFinite(startMs) && endMs >= startMs) {
-        intervalFields = { endTimestamp: new Date(endMs), ongoing: false };
+        ongoing = false;
+        endTimestamp = new Date(endMs);
+        ongoingUntil = null;
       }
     }
     return {
@@ -481,7 +522,9 @@ export class GlobalEventRepository implements OnModuleInit {
       description:
         event.description?.trim() || `${event.source}: ${event.title?.trim() || 'Untitled event'}`,
       timestamp: new Date(event.timestamp),
-      ...intervalFields,
+      ongoing,
+      endTimestamp,
+      ongoingUntil,
       location: {
         ...event.location,
         lat: Number.isFinite(event.location.lat) ? event.location.lat : 0,
@@ -490,7 +533,7 @@ export class GlobalEventRepository implements OnModuleInit {
       },
       magnitude: event.magnitude,
       metadata: event.metadata,
-      expiresAt: new Date(event.expiresAt),
+      expiresAt: expiresAtDate,
       ...(event.provenance !== undefined ? { provenance: event.provenance } : {}),
     };
   }
@@ -505,22 +548,25 @@ export class GlobalEventRepository implements OnModuleInit {
   async getRecentEvents(options?: GlobalEventQueryOptions): Promise<GlobalEvent[]> {
     this.ensureInitialized();
     try {
-      const filter: Record<string, unknown> = {};
+      const baseFilter: Record<string, unknown> = {};
 
       if (options?.category) {
-        filter['category'] = options.category;
+        baseFilter['category'] = options.category;
       }
       if (options?.severity) {
-        filter['severity'] = options.severity;
+        baseFilter['severity'] = options.severity;
       }
       if (options?.region) {
-        filter['location.region'] = options.region;
+        baseFilter['location.region'] = options.region;
       }
+      const requestedLimit = options?.limit ?? 200;
+      const filter: Record<string, unknown> = { ...baseFilter };
+      let sinceDate: Date | undefined;
       if (options?.since) {
-        const sinceDate = new Date(options.since);
+        sinceDate = new Date(options.since);
         filter['$or'] = [
           { timestamp: { $gte: sinceDate } },
-          { ongoing: true, expiresAt: { $gt: sinceDate } },
+          { ongoing: true, ongoingUntil: { $gt: sinceDate } },
           { endTimestamp: { $gte: sinceDate } },
         ];
       }
@@ -528,13 +574,52 @@ export class GlobalEventRepository implements OnModuleInit {
       const docs = await this.repo.find(
         filter as Partial<GlobalEventDoc> & Record<string, unknown>,
         {
-          limit: options?.limit ?? 200,
+          limit: requestedLimit,
           sort: { timestamp: -1 },
         },
       );
 
-      const dedupedDocs = this.dedupeDocs(docs);
-      return dedupedDocs.map((d) => this.toGlobalEvent(d));
+      const ongoingFilter: Record<string, unknown> | undefined = sinceDate
+        ? {
+            ...baseFilter,
+            ongoing: true,
+            ongoingUntil: { $gt: sinceDate },
+          }
+        : undefined;
+      const mergedDocs = ongoingFilter
+        ? [
+            ...docs,
+            ...(await this.repo.find(
+              ongoingFilter as Partial<GlobalEventDoc> & Record<string, unknown>,
+              {
+                limit: Math.min(requestedLimit, 50),
+                sort: { timestamp: -1 },
+              },
+            )),
+          ]
+        : docs;
+
+      const dedupedDocs = this.dedupeDocs(mergedDocs);
+      const boundedDocs =
+        dedupedDocs.length <= requestedLimit
+          ? dedupedDocs
+          : (() => {
+              const ongoingDocs: GlobalEventDoc[] = [];
+              const otherDocs: GlobalEventDoc[] = [];
+              for (const d of dedupedDocs) {
+                if (d.ongoing === true) {
+                  ongoingDocs.push(d);
+                } else {
+                  otherDocs.push(d);
+                }
+              }
+              const keptOngoing = ongoingDocs.slice(0, Math.min(requestedLimit, 50));
+              const keptOther = otherDocs.slice(0, Math.max(0, requestedLimit - keptOngoing.length));
+              return [...keptOngoing, ...keptOther].sort(
+                (a, b) => b.timestamp.getTime() - a.timestamp.getTime(),
+              );
+            })();
+      return boundedDocs.map((d) => this.toGlobalEvent(d));
     } catch (error: unknown) {
       const err = error as Error;
       this.logger.error(`Error in getRecentEvents: ${err.message}`, err.stack);

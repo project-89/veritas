@@ -367,8 +367,8 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
   private pluginInitialized = false;
   private parsedPluginRegistrations: ParsedPluginRegistration[] = [];
 
-  // Deduplication: eventId → timestamp (ms)
-  private readonly seen = new Map<string, number>();
+  // Deduplication: eventId → last seen timestamp (ms) + substantive state fingerprint
+  private readonly seen = new Map<string, { ts: number; fingerprint: string }>();
 
   // Content-level dedup: signatures of recently accepted events, so the SAME
   // real-world happening arriving from a different source (a distinct id) is
@@ -1508,16 +1508,21 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
       if (this.destroyed) break;
       const normalizedEvent = this.sanitizeEvent(event);
 
-      if (this.isDuplicate(normalizedEvent.id)) {
-        deduplicated += 1;
-        continue;
-      }
-      if (this.isContentDuplicate(normalizedEvent)) {
+      const fingerprint = this.eventUpdateFingerprint(normalizedEvent);
+      const prevSeen = this.seen.get(normalizedEvent.id);
+      if (prevSeen) {
+        if (prevSeen.fingerprint === fingerprint) {
+          deduplicated += 1;
+          continue;
+        }
+        // Same ID with a substantive update (e.g., outage closure, severity/title/timestamp change):
+        // bypass cross-source content dedup and propagate the updated record to SSE + repository.
+      } else if (this.isContentDuplicate(normalizedEvent)) {
         deduplicated += 1;
         continue;
       }
 
-      this.seen.set(normalizedEvent.id, Date.now());
+      this.seen.set(normalizedEvent.id, { ts: Date.now(), fingerprint });
       this.subject.next(normalizedEvent);
       accepted += 1;
 
@@ -1552,8 +1557,19 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
   // Deduplication
   // ---------------------------------------------------------------------------
 
-  private isDuplicate(eventId: string): boolean {
-    return this.seen.has(eventId);
+  private eventUpdateFingerprint(event: GlobalEvent): string {
+    const meta = event.metadata ?? {};
+    const ongoingState =
+      meta['ongoing'] === true ? '1' : meta['ongoing'] === false ? '0' : 'u';
+    const endDateState =
+      typeof meta['endDate'] === 'string'
+        ? meta['endDate']
+        : meta['endDate'] === null
+          ? 'null'
+          : 'u';
+    const causeState = typeof meta['outageCause'] === 'string' ? meta['outageCause'] : '';
+    const mag = Number.isFinite(event.magnitude) ? event.magnitude.toFixed(2) : '0';
+    return `${ongoingState}|${endDateState}|${event.severity}|${event.timestamp}|${event.title}|${mag}|${causeState}`;
   }
 
   /**
@@ -1589,8 +1605,8 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
   /** Remove entries older than the dedup window. */
   private pruneDedup(): void {
     const cutoff = Date.now() - DEDUP_WINDOW_MS;
-    for (const [id, ts] of this.seen) {
-      if (ts < cutoff) {
+    for (const [id, entry] of this.seen) {
+      if (entry.ts < cutoff) {
         this.seen.delete(id);
       }
     }

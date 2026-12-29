@@ -86,6 +86,7 @@ export interface CountryRoutingHealth {
   baselineAsns: number;
   asnDropPct: number;
   isAnomaly: boolean;
+  anomalyStartedAt?: string;
 }
 
 export function isRipeStatOk<T>(payload: RipeStatEnvelope<T> | null | undefined): boolean {
@@ -1540,6 +1541,22 @@ export function analyzeCountryRoutingHealth(
   const latestAsns = latestItem.asns;
   const prefixDropPct = pctDrop(latestV4Prefixes, baselineV4Prefixes);
   const asnDropPct = pctDrop(latestAsns, baselineAsns);
+  const isAnomaly = prefixDropPct >= prefixThreshold || asnDropPct >= asnThreshold;
+  let anomalyStartedAt: string | undefined;
+  if (isAnomaly) {
+    let dropStartIdx = activeSegments.length - 1;
+    while (dropStartIdx > 0) {
+      const prevSeg = activeSegments[dropStartIdx - 1]!;
+      const prevPrefixDrop = pctDrop(prevSeg.v4, baselineV4Prefixes);
+      const prevAsnDrop = pctDrop(prevSeg.asns, baselineAsns);
+      if (prevPrefixDrop >= prefixThreshold || prevAsnDrop >= asnThreshold) {
+        dropStartIdx -= 1;
+      } else {
+        break;
+      }
+    }
+    anomalyStartedAt = new Date(activeSegments[dropStartIdx]!.startMs).toISOString();
+  }
 
   return {
     countryCode: centroid.code,
@@ -1552,7 +1569,8 @@ export function analyzeCountryRoutingHealth(
     latestAsns,
     baselineAsns,
     asnDropPct,
-    isAnomaly: prefixDropPct >= prefixThreshold || asnDropPct >= asnThreshold,
+    isAnomaly,
+    ...(anomalyStartedAt ? { anomalyStartedAt } : {}),
   };
 }
 
@@ -1567,7 +1585,8 @@ export function mapRipeStatCountryAnomaly(
   const maxDrop = Math.max(health.prefixDropPct, health.asnDropPct);
   const magnitude =
     maxDrop >= 35 ? 0.94 : maxDrop >= 20 ? 0.84 : Math.min(0.79, 0.6 + (maxDrop / 100) * 0.5);
-  const observedSec = Math.floor(Date.parse(health.latestObservedAt) / 1000);
+  const anchorIso = health.anomalyStartedAt ?? health.latestObservedAt;
+  const anchorSec = Math.floor(Date.parse(anchorIso) / 1000);
   const rawRef = `https://stat.ripe.net/app/launchpad/${health.countryCode}`;
 
   const provenance: TelemetryProvenance = {
@@ -1581,7 +1600,7 @@ export function mapRipeStatCountryAnomaly(
   };
 
   return {
-    id: `ripestat-country-${health.countryCode}-${observedSec}`,
+    id: `ripestat-country-${health.countryCode}-${anchorSec}`,
     domain: 'social',
     source: 'RIPEstat (RIPE NCC)',
     title: `RIPEstat BGP drop: ${health.countryName} (${health.countryCode})`,
@@ -1595,6 +1614,7 @@ export function mapRipeStatCountryAnomaly(
       coordinates: { latitude: centroid.lat, longitude: centroid.lng },
       place: health.countryName,
       countryCode: health.countryCode,
+      anomalyStartedAt: anchorIso,
       ripestatV4Prefixes: health.latestV4Prefixes,
       ripestatBaselineV4Prefixes: health.baselineV4Prefixes,
       dropPct: health.prefixDropPct,
@@ -1631,6 +1651,44 @@ interface LookupOutcome {
   degraded: boolean;
   error: string | null;
   isCooldown?: boolean;
+}
+
+interface ResolvedRipeStatWindow {
+  effectiveStartMs: number;
+  startIso: string;
+  endIso: string | null;
+  cacheStart: string;
+  cacheEnd: string;
+  maxObservedMs: number;
+}
+
+function resolveRipeStatCountryWindow(
+  rawStart: string | undefined,
+  rawEnd: string | undefined,
+  nowMs: number,
+): ResolvedRipeStatWindow | null {
+  const parsedStart = rawStart ? Date.parse(rawStart) : Number.NaN;
+  const parsedEnd = rawEnd ? Date.parse(rawEnd) : Number.NaN;
+  const hasExplicitStart = Number.isFinite(parsedStart);
+  const hasExplicitEnd = Number.isFinite(parsedEnd);
+  if (
+    (hasExplicitStart && hasExplicitEnd && parsedStart > parsedEnd) ||
+    (hasExplicitStart && parsedStart > nowMs)
+  ) {
+    return null;
+  }
+  const effectiveEndMs = hasExplicitEnd ? parsedEnd : nowMs;
+  const effectiveStartMs = hasExplicitStart
+    ? parsedStart
+    : effectiveEndMs - 7 * 24 * 60 * 60 * 1000;
+  const startIso = new Date(effectiveStartMs).toISOString().slice(0, 19);
+  const endIso = hasExplicitEnd ? new Date(effectiveEndMs).toISOString().slice(0, 19) : null;
+  const cacheStart = hasExplicitStart ? startIso : startIso.slice(0, 13);
+  const cacheEnd = endIso ?? 'now';
+  const maxObservedMs = hasExplicitEnd
+    ? Math.min(effectiveEndMs, nowMs + 5 * 60 * 1000)
+    : nowMs + 5 * 60 * 1000;
+  return { effectiveStartMs, startIso, endIso, cacheStart, cacheEnd, maxObservedMs };
 }
 
 export class RipeStatSignalAdapter implements SignalAdapter {
@@ -1674,27 +1732,11 @@ export class RipeStatSignalAdapter implements SignalAdapter {
 
     const nowMs = this.nowFn();
     const ingestedAt = new Date(nowMs).toISOString();
-    const parsedStart = Date.parse(params.startDate);
-    const parsedEnd = Date.parse(params.endDate);
-    const hasExplicitStart = Number.isFinite(parsedStart);
-    const hasExplicitEnd = Number.isFinite(parsedEnd);
-    if (
-      (hasExplicitStart && hasExplicitEnd && parsedStart > parsedEnd) ||
-      (hasExplicitStart && parsedStart > nowMs)
-    ) {
+    const window = resolveRipeStatCountryWindow(params.startDate, params.endDate, nowMs);
+    if (!window) {
       return [];
     }
-    const effectiveEndMs = hasExplicitEnd ? parsedEnd : nowMs;
-    const effectiveStartMs = hasExplicitStart
-      ? parsedStart
-      : effectiveEndMs - 7 * 24 * 60 * 60 * 1000;
-    const startIso = new Date(effectiveStartMs).toISOString().slice(0, 19);
-    const endIso = hasExplicitEnd ? new Date(effectiveEndMs).toISOString().slice(0, 19) : null;
-    const cacheStart = hasExplicitStart ? startIso : startIso.slice(0, 13);
-    const cacheEnd = endIso ?? 'now';
-    const maxObservedMs = hasExplicitEnd
-      ? Math.min(effectiveEndMs, nowMs + 5 * 60 * 1000)
-      : nowMs + 5 * 60 * 1000;
+    const { effectiveStartMs, startIso, endIso, cacheStart, cacheEnd, maxObservedMs } = window;
     const countries = this.getWatchlist().slice(0, MAX_WATCHLIST_COUNTRIES);
     const out: ExternalSignal[] = [];
     let succeeded = 0;
@@ -2156,19 +2198,11 @@ export class RipeStatEvidenceAdapter implements EvidenceAdapter {
     retrievedAt: string,
     signal?: AbortSignal,
   ): Promise<LookupOutcome> {
-    const startMs = timeRange?.start ? Date.parse(timeRange.start) : Number.NaN;
-    const endMs = timeRange?.end ? Date.parse(timeRange.end) : Number.NaN;
-    const effectiveStartMs = Number.isFinite(startMs) ? startMs : nowMs - 7 * 24 * 60 * 60 * 1000;
-    const startIso = new Date(effectiveStartMs).toISOString().slice(0, 19);
-
-    const hasExplicitStart = Number.isFinite(startMs);
-    const hasExplicitEnd = Number.isFinite(endMs);
-    const endIso = hasExplicitEnd ? new Date(endMs).toISOString().slice(0, 19) : null;
-    const cacheStart = hasExplicitStart ? startIso : startIso.slice(0, 13);
-    const cacheEnd = endIso ?? 'now';
-    const maxObservedMs = hasExplicitEnd
-      ? Math.min(endMs, nowMs + 5 * 60 * 1000)
-      : nowMs + 5 * 60 * 1000;
+    const window = resolveRipeStatCountryWindow(timeRange?.start, timeRange?.end, nowMs);
+    if (!window) {
+      return { evidence: null, degraded: false, error: null };
+    }
+    const { effectiveStartMs, startIso, endIso, cacheStart, cacheEnd, maxObservedMs } = window;
 
     const url = new URL(`${RIPESTAT_BASE}/country-routing-stats/data.json`);
     url.searchParams.set('resource', countryCode);

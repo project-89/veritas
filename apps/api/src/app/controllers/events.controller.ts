@@ -136,7 +136,24 @@ export class EventsController {
       // the 12h ingestion window: the same place having the same kind of event
       // (repeated GDACS/USGS earthquake reports, etc.) should appear once in the
       // feed, even when the reports land days apart.
-      return dedupeGlobalEvents(events, { windowMs: FEED_DEDUP_WINDOW_MS }).slice(0, requested);
+      const deduped = dedupeGlobalEvents(events, { windowMs: FEED_DEDUP_WINDOW_MS });
+      if (deduped.length <= requested) {
+        return deduped;
+      }
+      const ongoing: GlobalEvent[] = [];
+      const other: GlobalEvent[] = [];
+      for (const ev of deduped) {
+        if (ev.metadata?.['ongoing'] === true && ev.metadata?.['endDate'] == null) {
+          ongoing.push(ev);
+        } else {
+          other.push(ev);
+        }
+      }
+      const keptOngoing = ongoing.slice(0, Math.min(requested, 50));
+      const keptOther = other.slice(0, Math.max(0, requested - keptOngoing.length));
+      return [...keptOngoing, ...keptOther].sort(
+        (a, b) => Date.parse(b.timestamp) - Date.parse(a.timestamp),
+      );
     });
   }
 

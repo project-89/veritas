@@ -72,12 +72,16 @@ export class GlobalEventSchema {
   timestamp!: Date;
 
   /** Optional interval end timestamp for events with known duration/endDate. */
-  @Prop({ type: Date, required: false })
-  endTimestamp?: Date;
+  @Prop({ type: Date, required: false, default: null })
+  endTimestamp?: Date | null;
 
   /** True when the upstream source explicitly marks the event as ongoing (`endDate: null`). */
-  @Prop({ type: Boolean, required: false })
+  @Prop({ type: Boolean, required: false, default: false })
   ongoing?: boolean;
+
+  /** Staleness cap for ongoing events so vanished upstream outages do not stay active for the full TTL. */
+  @Prop({ type: Date, required: false, default: null })
+  ongoingUntil?: Date | null;
 
   @Prop({ type: GeoLocationEmbed, required: true })
   location!: GeoLocationEmbed;
@@ -113,5 +117,5 @@ GlobalEventModel.index({ timestamp: -1 });
 GlobalEventModel.index({ category: 1, timestamp: -1 });
 GlobalEventModel.index({ severity: 1, timestamp: -1 });
 GlobalEventModel.index({ 'location.region': 1, timestamp: -1 });
-GlobalEventModel.index({ ongoing: 1, expiresAt: 1 });
+GlobalEventModel.index({ ongoing: 1, ongoingUntil: 1 });
 GlobalEventModel.index({ endTimestamp: -1 });

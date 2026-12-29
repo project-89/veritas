@@ -7955,7 +7955,9 @@ describe('ClaimVerificationService', () => {
       // strict provider/header precedence over count nouns, fail-closed all-caps ASNs, and holder-list cases).
       for (const [idx, [snippet, cited]] of ([
         ['Change <\u2212US$5 million', 'US$5 million'],
+        ['Change <\u2212US$5 million', '-US$5 million'],
         ['Change <-US$5 million', 'US$5 million'],
+        ['Change <-US$5 million', '-US$5 million'],
         ['Latency \u2a7b 5 ms', 'Latency \u2a7c 5 ms'],
         ['Latency \u2a7b 5 ms', 'Latency'],
         ['Origin AS \u2208 allowed', 'Origin AS \u2209 allowed'],
@@ -7991,9 +7993,9 @@ describe('ClaimVerificationService', () => {
       }
 
       for (const [idx, [snippet, cited]] of ([
-        ['Change <\u2212US$5 million', '-US$5 million'],
+        ['Change <\u2212US$5 million', '< -US$5 million'],
         ['Change <\u2212US$5 million', 'Change < -US$5 million'],
-        ['Change <-US$5 million', '-US$5 million'],
+        ['Change <-US$5 million', '<-US$5 million'],
         ['Change <-US$5 million', 'Change < -US$5 million'],
         ['Latency \u2a7b 5 ms', 'Latency \u2a7b 5 ms'],
         ['Origin AS \u2208 allowed', 'Origin AS \u2208 allowed'],
@@ -9623,6 +9625,124 @@ describe('ClaimVerificationService', () => {
         const t0 = Date.now();
         expect((await svc.verifySingleClaim(makeClaim({ claim: 'Case 60 oversized excerpt cap' }))).status).toBe('unverified');
         expect(Date.now() - t0).toBeLessThan(50);
+      }
+    });
+
+    it('Case 61 (R48): leading tilde ranges, leading comparison operators, expanded count-noun ranges, and early excerpt cap before tokenization', async () => {
+      mockEvidenceFetch(fetchSpy, [], []);
+      const makeSingleAdapter = (source: string, excerpt: string) => ({
+        name: `R48 ${source}`,
+        sourceType: 'network' as const,
+        claimDomains: ['r48'],
+        canVerify: () => true,
+        fetchEvidence: async () => [
+          {
+            source,
+            sourceType: 'network' as const,
+            credibilityScore: 0.9,
+            data: {},
+            excerpt,
+            relevance: 0.9,
+            freshness: 0.95,
+            stance: 'neutral' as const,
+            retrievedAt: '2026-12-28T05:00:00.000Z',
+          },
+        ],
+      });
+
+      for (const [idx, [snippet, cited]] of ([
+        // Leading tilde-range lower-bound truncation (Codex P1-3).
+        ['Latency 5~10 ms', '10 ms'],
+        ['Throughput 5 Gb/s ~ 20 Gb/s', '20 Gb/s'],
+        ['Loss 5% ~ 10% sustained', '10% sustained'],
+        // Leading comparison/inequality operator truncation (Codex P1-4).
+        ['Loss < 10% across AS13335', '10% across AS13335'],
+        ['Latency \u2264 10 ms', '10 ms'],
+        ['Peak <5 ms', '5 ms'],
+        ['Threshold >= 500 ms', '500 ms'],
+        ['Count != 0', '0'],
+        ['Budget < USD 10 million', 'USD 10 million'],
+        // Expanded count-noun spaced ranges (Codex P1-5).
+        ['Dropped 5 \u2013 10 connections', 'Dropped 5'],
+        ['Dropped 5 \u2013 10 connections', '10 connections'],
+        ['Affected 5 \u2013 10 subscribers', 'Affected 5'],
+        ['Affected 5 \u2013 10 subscribers', '10 subscribers'],
+        ['Traffic 10 \u2013 20 packets', 'Traffic 10'],
+        ['Traffic 10 \u2013 20 packets', '20 packets'],
+      ] as const).entries()) {
+        const svc = new ClaimVerificationService(makeConfigService('test-key'), undefined, undefined, [
+          makeSingleAdapter('Observer', snippet),
+        ]);
+        const cap: { calls?: number } = {};
+        installMockLlm(
+          svc,
+          {
+            status: 'verified',
+            confidence: 0.9,
+            supporting: [{ source: 'Observer', excerpt: cited, credibility: 'high' }],
+            contradicting: [],
+            reasoning: `Case 61 reject #${idx}`,
+            caveats: [],
+          },
+          cap,
+        );
+        expect((await svc.verifySingleClaim(makeClaim({ claim: `Case 61 reject #${idx}` }))).status).toBe('unverified');
+        expect(cap.calls).toBe(1);
+      }
+
+      for (const [idx, [snippet, cited]] of ([
+        // Full tilde ranges & prefix approximation controls.
+        ['Latency 5~10 ms', '5~10 ms'],
+        ['Throughput 5 Gb/s ~ 20 Gb/s', '5 Gb/s ~ 20 Gb/s'],
+        ['Loss 5% ~ 10% sustained', '5% ~ 10% sustained'],
+        ['Event took ~10 ms', 'Event took'],
+        ['Latency ~10 ms', '10 ms'],
+        // Full comparison operator controls & equality control.
+        ['Loss < 10% across AS13335', 'Loss < 10%'],
+        ['Loss < 10% across AS13335', '< 10% across AS13335'],
+        ['Latency \u2264 10 ms', 'Latency \u2264 10 ms'],
+        ['Latency \u2264 10 ms', '\u2264 10 ms'],
+        ['Peak <5 ms', 'Peak <5 ms'],
+        ['Peak <5 ms', '<5 ms'],
+        ['Latency = 10 ms', '10 ms'],
+        // Full count-noun ranges & bare byte/bit protection.
+        ['Dropped 5 \u2013 10 connections', 'Dropped 5 \u2013 10 connections'],
+        ['Affected 5 \u2013 10 subscribers', 'Affected 5 \u2013 10 subscribers'],
+        ['Traffic 10 \u2013 20 packets', 'Traffic 10 \u2013 20 packets'],
+        ['Packet size 64 B IP datagram', 'Packet size 64 B IP datagram'],
+      ] as const).entries()) {
+        const svc = new ClaimVerificationService(makeConfigService('test-key'), undefined, undefined, [
+          makeSingleAdapter('Observer', snippet),
+        ]);
+        installMockLlm(svc, {
+          status: 'verified',
+          confidence: 0.9,
+          supporting: [{ source: 'Observer', excerpt: cited, credibility: 'high' }],
+          contradicting: [],
+          reasoning: `Case 61 accept #${idx}`,
+          caveats: [],
+        });
+        expect((await svc.verifySingleClaim(makeClaim({ claim: `Case 61 accept #${idx}` }))).status).toBe('verified');
+      }
+
+      // Early excerpt length cap BEFORE tokenization (Codex P2-8).
+      for (const oversized of ['a'.repeat(15_000), '~~'.repeat(75_000)]) {
+        const svc = new ClaimVerificationService(makeConfigService('test-key'), undefined, undefined, [
+          makeSingleAdapter('Observer', 'short snippet'),
+        ]);
+        const tokSpy = jest.spyOn(svc as unknown as { tokenizeForGrounding: (s: string) => unknown }, 'tokenizeForGrounding');
+        installMockLlm(svc, {
+          status: 'verified',
+          confidence: 0.9,
+          supporting: [{ source: 'Observer', excerpt: oversized, credibility: 'high' }],
+          contradicting: [],
+          reasoning: 'Case 61 early excerpt cap',
+          caveats: [],
+        });
+        const t0 = Date.now();
+        expect((await svc.verifySingleClaim(makeClaim({ claim: 'Case 61 early excerpt cap' }))).status).toBe('unverified');
+        expect(Date.now() - t0).toBeLessThan(20);
+        expect(tokSpy).toHaveBeenCalledTimes(0);
       }
     });
   });

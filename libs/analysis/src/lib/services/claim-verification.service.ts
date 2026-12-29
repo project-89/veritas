@@ -338,11 +338,43 @@ const RANGE_RATE_PREPOSITION_RE = /^(?:per|each|every)$/i;
 
 const RANGE_RELATIVE_TIME_ADVERB_RE = /^(?:ago|later|earlier|prior|before|after|old)$/i;
 
-const RANGE_NON_UNIT_COUNT_NOUN_RE =
-  /^(?:users?|people|customers?|citizens?|residents?|victims?|workers?|troops?|soldiers?|countries|nations?|cities|provinces?|regions?|districts?|states|homes?|sites?|stations?|servers?|nodes?|routers?|networks?|cables?|operators?|providers?|isps?|planes?|ships?|vessels?|hospitals?|schools?|companies|firms|banks|protesters?|officials?|asns?|prefixes?|exchanges?|routes?|subnets?|endpoints?|domains?|ips?|alerts?|events?|incidents?|outages?|suspects?|devices?|accounts?)$/i;
+const SHARED_REGULAR_COUNT_NOUN_STEMS = [
+  'user',
+  'customer',
+  'citizen',
+  'resident',
+  'victim',
+  'worker',
+  'troop',
+  'soldier',
+  'subscriber',
+  'account',
+  'share',
+  'view',
+  'download',
+  'request',
+  'message',
+  'email',
+  'transaction',
+  'parameter',
+  'token',
+] as const;
 
-const BILLION_SCALE_COUNT_NOUN_RE =
-  /^(?:users|people|customers|citizens|residents|victims|workers|troops|soldiers|subscribers|accounts|dollars|euros|pounds|yen|yuan|pesos|rupees|shares|views|downloads|requests|queries|messages|emails|transactions|parameters|tokens)$/i;
+const SHARED_COUNT_NOUN_NON_UNIT_SRC =
+  `people|quer(?:y|ies)|${SHARED_REGULAR_COUNT_NOUN_STEMS.map((s) => `${s}s?`).join('|')}`;
+
+const SHARED_COUNT_NOUN_PLURAL_SRC =
+  `people|queries|${SHARED_REGULAR_COUNT_NOUN_STEMS.map((s) => `${s}s`).join('|')}`;
+
+const RANGE_NON_UNIT_COUNT_NOUN_RE = new RegExp(
+  `^(?:${SHARED_COUNT_NOUN_NON_UNIT_SRC}|countries|nations?|cities|provinces?|regions?|districts?|states|homes?|sites?|stations?|servers?|nodes?|routers?|networks?|cables?|operators?|providers?|isps?|planes?|ships?|vessels?|hospitals?|schools?|companies|firms|banks|protesters?|officials?|asns?|prefixes?|exchanges?|routes?|subnets?|endpoints?|domains?|ips?|alerts?|events?|incidents?|outages?|suspects?|devices?|connections?|packets?|frames?|flows?|sessions?|streams?|links?|ports?|peers?|hops?|paths?|tunnels?|probes?|sensors?|monitors?|targets?|hosts?|clusters?|instances?|containers?|services?|gateways?|switches?|firewalls?|prox(?:y|ies)|relays?|towers?|antennas?|satellites?|transponders?|channels?|carriers?|blocks?|records?|entr(?:y|ies)|files?|chunks?|shards?|jobs?|tasks?|threads?|processes?|errors?|failures?|drops?|timeouts?|retr(?:y|ies)|attacks?|breaches?|vulnerabilit(?:y|ies)|leaks?|hijacks?|disruptions?|blackouts?|shutdowns?)$`,
+  'i',
+);
+
+const BILLION_SCALE_COUNT_NOUN_RE = new RegExp(
+  `^(?:${SHARED_COUNT_NOUN_PLURAL_SRC}|dollars|euros|pounds|yen|yuan|pesos|rupees)$`,
+  'i',
+);
 
 const MONTH_NAME_RE =
   /^(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)$/i;
@@ -3310,6 +3342,103 @@ Rules:
     return false;
   }
 
+  private classifyTildeAt(
+    snippetTokens: ReadonlyArray<{
+      value: string;
+      rawValue: string;
+      start: number;
+      end: number;
+      sentenceIdx: number;
+      prevNumSep: string;
+    }>,
+    idx: number,
+    snippetNormalized: string,
+  ): { hasCandidate: boolean; isRange: boolean } {
+    const last = snippetTokens[idx]!;
+    const after = snippetTokens[idx + 1];
+    const afterAfter = snippetTokens[idx + 2];
+    const hasCandidate = Boolean(
+      after?.value === '~' &&
+        after.sentenceIdx === last.sentenceIdx &&
+        afterAfter &&
+        afterAfter.sentenceIdx === last.sentenceIdx &&
+        APPROX_OPERAND_RE.test(afterAfter.value),
+    );
+    if (!hasCandidate || !after || !afterAfter) {
+      return { hasCandidate: false, isRange: false };
+    }
+    const isPrefixApproxSpacing = after.start > last.end && afterAfter.start === after.end;
+    const {
+      lhs,
+      rhs,
+      postRhs,
+      rhsFollowedByRatePrep,
+      rhsFollowedByCountNoun,
+      rhsFollowedByOtherUnit,
+      rhsTokValue,
+    } = this.parseRangeSides(snippetTokens, snippetNormalized, idx, idx + 2);
+    const rhsIsRelativeTimeAdverbial = Boolean(
+      rhs?.dim === 'time' && postRhs && RANGE_RELATIVE_TIME_ADVERB_RE.test(postRhs.value),
+    );
+    let isRange = false;
+    if (lhs && rhs) {
+      if (
+        rhsIsRelativeTimeAdverbial &&
+        (isPrefixApproxSpacing || (lhs.dim !== 'bare' && lhs.dim !== 'time'))
+      ) {
+        isRange = false;
+      } else if (lhs.dim === 'year') {
+        const rhsYearNum = /^\d{4}$/.test(rhsTokValue) ? Number(rhsTokValue) : null;
+        const isFourDigitYear = rhsYearNum !== null && rhsYearNum >= 1900 && rhsYearNum <= 2100;
+        isRange =
+          rhs.dim === 'bare' &&
+          !rhs.hasScale &&
+          !rhsFollowedByOtherUnit &&
+          ((isFourDigitYear && (!rhsFollowedByCountNoun || !isPrefixApproxSpacing)) ||
+            (/^\d{2}$/.test(rhsTokValue) && !rhsFollowedByCountNoun));
+      } else if (lhs.dim === 'eth') {
+        isRange = rhs.dim === 'eth';
+      } else if (lhs.dim === 'time') {
+        if (rhs.dim === 'time') {
+          const lhsSec =
+            lhs.numVal !== undefined && lhs.unitFactor !== undefined
+              ? lhs.numVal * lhs.unitFactor
+              : undefined;
+          const rhsSec =
+            rhs.numVal !== undefined && rhs.unitFactor !== undefined
+              ? rhs.numVal * rhs.unitFactor
+              : undefined;
+          isRange = !(
+            isPrefixApproxSpacing &&
+            (rhsFollowedByRatePrep ||
+              (lhsSec !== undefined &&
+                rhsSec !== undefined &&
+                lhsSec > 0 &&
+                rhsSec > 0 &&
+                lhsSec > rhsSec))
+          );
+        } else {
+          isRange = rhs.dim === 'bare' && !rhsFollowedByCountNoun && !rhsFollowedByOtherUnit;
+        }
+      } else if (lhs.dim.startsWith('currency:') || lhs.dim !== 'bare') {
+        isRange =
+          rhs.dim === lhs.dim ||
+          (rhs.dim === 'bare' && !rhsFollowedByCountNoun && !rhsFollowedByOtherUnit);
+      } else {
+        // lhs.dim === 'bare'
+        if (
+          isPrefixApproxSpacing &&
+          (rhsFollowedByRatePrep || (lhs.hasScale && rhs.dim !== 'bare' && !rhs.hasScale))
+        ) {
+          isRange = false;
+        } else {
+          isRange = lhs.hasScale ? !rhsFollowedByOtherUnit : true;
+        }
+      }
+    }
+    return { hasCandidate, isRange };
+  }
+
   private hasLeadingNumericTruncation(
     snippetTokens: ReadonlyArray<{
       value: string;
@@ -3324,6 +3453,50 @@ Rules:
   ): boolean {
     if (startIdx <= 0) return false;
     const first = snippetTokens[startIdx]!;
+    const prev = snippetTokens[startIdx - 1]!;
+    if (prev.sentenceIdx === first.sentenceIdx) {
+      // Reject dropping the lower bound of a tilde range (e.g. `5~10 ms` -> `10 ms`,
+      // `5 Gb/s ~ 20 Gb/s` -> `20 Gb/s`, `5% ~ 10% sustained` -> `10% sustained`).
+      if (
+        prev.value === '~' &&
+        startIdx >= 2 &&
+        snippetTokens[startIdx - 2]!.sentenceIdx === first.sentenceIdx &&
+        this.classifyTildeAt(snippetTokens, startIdx - 2, snippetNormalized).isRange
+      ) {
+        return true;
+      }
+      // Reject dropping a leading comparison/inequality/negation operator on the left of a
+      // numeric operand (or negated equality/inequality before any value): e.g.
+      // `Loss < 10%` -> `10%`, `Latency ≤ 10 ms` -> `10 ms`, `Peak <5 ms` -> `5 ms`.
+      if (isComparisonOperatorToken(prev.value)) {
+        const isNegatedOp =
+          prev.value === '!=' ||
+          prev.value === '<>' ||
+          prev.value === '\u2260' ||
+          prev.value === '\u2262' ||
+          prev.value.endsWith('\u0338');
+        if (isNegatedOp) {
+          return true;
+        }
+        if (
+          prev.value !== '~' &&
+          prev.value !== '=' &&
+          prev.value !== ':=' &&
+          prev.value !== '=:'
+        ) {
+          const firstStartsNumeric =
+            parseScalarRangeToken(first.rawValue) !== null ||
+            APPROX_OPERAND_RE.test(first.value) ||
+            ((ISO_CURRENCY_EXACT_RE.test(first.value) || /^\p{Sc}$/u.test(first.value)) &&
+              startIdx + 1 < snippetTokens.length &&
+              snippetTokens[startIdx + 1]!.sentenceIdx === first.sentenceIdx &&
+              APPROX_OPERAND_RE.test(snippetTokens[startIdx + 1]!.value));
+          if (firstStartsNumeric) {
+            return true;
+          }
+        }
+      }
+    }
     if (first.prevNumSep === '') return false;
     if (
       first.prevNumSep === 'plus' ||
@@ -3360,86 +3533,8 @@ Rules:
     const checkTruncationAt = (idx: number): boolean => {
       const last = snippetTokens[idx]!;
       const after = snippetTokens[idx + 1];
-      const afterAfter = snippetTokens[idx + 2];
-      let isTildeRange = false;
-      const hasTildeApproxCandidate = Boolean(
-        after?.value === '~' &&
-          after.sentenceIdx === last.sentenceIdx &&
-          afterAfter &&
-          afterAfter.sentenceIdx === last.sentenceIdx &&
-          APPROX_OPERAND_RE.test(afterAfter.value),
-      );
-      if (hasTildeApproxCandidate && after && afterAfter) {
-        const isPrefixApproxSpacing = after.start > last.end && afterAfter.start === after.end;
-        const {
-          lhs,
-          rhs,
-          postRhs,
-          rhsFollowedByRatePrep,
-          rhsFollowedByCountNoun,
-          rhsFollowedByOtherUnit,
-          rhsTokValue,
-        } = this.parseRangeSides(snippetTokens, snippetNormalized, idx, idx + 2);
-        const rhsIsRelativeTimeAdverbial = Boolean(
-          rhs?.dim === 'time' && postRhs && RANGE_RELATIVE_TIME_ADVERB_RE.test(postRhs.value),
-        );
-        if (lhs && rhs) {
-          if (
-            rhsIsRelativeTimeAdverbial &&
-            (isPrefixApproxSpacing || (lhs.dim !== 'bare' && lhs.dim !== 'time'))
-          ) {
-            isTildeRange = false;
-          } else if (lhs.dim === 'year') {
-            const rhsYearNum = /^\d{4}$/.test(rhsTokValue) ? Number(rhsTokValue) : null;
-            const isFourDigitYear = rhsYearNum !== null && rhsYearNum >= 1900 && rhsYearNum <= 2100;
-            isTildeRange =
-              rhs.dim === 'bare' &&
-              !rhs.hasScale &&
-              !rhsFollowedByOtherUnit &&
-              ((isFourDigitYear && (!rhsFollowedByCountNoun || !isPrefixApproxSpacing)) ||
-                (/^\d{2}$/.test(rhsTokValue) && !rhsFollowedByCountNoun));
-          } else if (lhs.dim === 'eth') {
-            isTildeRange = rhs.dim === 'eth';
-          } else if (lhs.dim === 'time') {
-            if (rhs.dim === 'time') {
-              const lhsSec =
-                lhs.numVal !== undefined && lhs.unitFactor !== undefined
-                  ? lhs.numVal * lhs.unitFactor
-                  : undefined;
-              const rhsSec =
-                rhs.numVal !== undefined && rhs.unitFactor !== undefined
-                  ? rhs.numVal * rhs.unitFactor
-                  : undefined;
-              isTildeRange = !(
-                isPrefixApproxSpacing &&
-                (rhsFollowedByRatePrep ||
-                  (lhsSec !== undefined &&
-                    rhsSec !== undefined &&
-                    lhsSec > 0 &&
-                    rhsSec > 0 &&
-                    lhsSec > rhsSec))
-              );
-            } else {
-              isTildeRange =
-                rhs.dim === 'bare' && !rhsFollowedByCountNoun && !rhsFollowedByOtherUnit;
-            }
-          } else if (lhs.dim.startsWith('currency:') || lhs.dim !== 'bare') {
-            isTildeRange =
-              rhs.dim === lhs.dim ||
-              (rhs.dim === 'bare' && !rhsFollowedByCountNoun && !rhsFollowedByOtherUnit);
-          } else {
-            // lhs.dim === 'bare'
-            if (
-              isPrefixApproxSpacing &&
-              (rhsFollowedByRatePrep || (lhs.hasScale && rhs.dim !== 'bare' && !rhs.hasScale))
-            ) {
-              isTildeRange = false;
-            } else {
-              isTildeRange = lhs.hasScale ? !rhsFollowedByOtherUnit : true;
-            }
-          }
-        }
-      }
+      const { hasCandidate: hasTildeApproxCandidate, isRange: isTildeRange } =
+        this.classifyTildeAt(snippetTokens, idx, snippetNormalized);
       if (this.isDashNumericRangeAt(snippetTokens, idx, snippetNormalized)) {
         return true;
       }
@@ -5027,6 +5122,13 @@ Rules:
     side: 'supporting' | 'contradicting',
     sentSnippets: RetrievedSnippet[],
   ): RetrievedSnippet | null {
+    if (item.excerpt.length > MAX_CITATION_EXCERPT_CHARS) {
+      this.logger.debug(
+        `Dropping oversized ${side} citation excerpt from "${item.source}" (${item.excerpt.length} chars > ${MAX_CITATION_EXCERPT_CHARS})`,
+      );
+      return null;
+    }
+
     if (this.tokenizeForGrounding(item.excerpt).tokens.length === 0) {
       this.logger.debug(`Dropping empty ${side} citation from "${item.source}"`);
       return null;
@@ -5416,13 +5518,6 @@ Rules:
       return null;
     }
     const citationUrl = citationUrlSet.size === 1 ? [...citationUrlSet][0]! : null;
-
-    if (item.excerpt.length > MAX_CITATION_EXCERPT_CHARS) {
-      this.logger.debug(
-        `Dropping oversized ${side} citation excerpt from "${item.source}" (${item.excerpt.length} chars > ${MAX_CITATION_EXCERPT_CHARS})`,
-      );
-      return null;
-    }
 
     // Build all candidate excerpt matches via boundary-preserving token-sequence grounding.
     const matches: Array<{
