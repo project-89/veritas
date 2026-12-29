@@ -22633,15 +22633,27 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
 
       const readDotPath = (obj: Record<string, unknown>, path: string): unknown => {
         const parts = path.split('.');
-        let cur: unknown = unwrapDoc(obj);
-        for (const p of parts) {
-          if (cur && typeof cur === 'object') {
-            cur = unwrapDoc(cur)[p];
-          } else {
-            return undefined;
+        const step = (cur: unknown, idx: number): unknown => {
+          if (idx >= parts.length) return cur;
+          const p = parts[idx]!;
+          if (Array.isArray(cur)) {
+            const collected: unknown[] = [];
+            for (const item of cur) {
+              const next = step(item, idx);
+              if (Array.isArray(next)) {
+                collected.push(...next);
+              } else if (next !== undefined) {
+                collected.push(next);
+              }
+            }
+            return collected;
           }
-        }
-        return cur;
+          if (cur && typeof cur === 'object') {
+            return step(unwrapDoc(cur)[p], idx + 1);
+          }
+          return undefined;
+        };
+        return step(unwrapDoc(obj), 0);
       };
 
       const setDotPath = (target: Record<string, unknown>, path: string, value: unknown): void => {
@@ -22691,26 +22703,28 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
               }
             }
             if ('$ne' in c && val === c['$ne']) return false;
-            if ('$gt' in c) {
-              const a = val instanceof Date ? val.getTime() : val;
-              const b = c['$gt'] instanceof Date ? (c['$gt'] as Date).getTime() : c['$gt'];
-              if (!(typeof a === 'number' && typeof b === 'number' && a > b)) return false;
-            }
-            if ('$gte' in c) {
-              const a = val instanceof Date ? val.getTime() : val;
-              const b = c['$gte'] instanceof Date ? (c['$gte'] as Date).getTime() : c['$gte'];
-              if (!(typeof a === 'number' && typeof b === 'number' && a >= b)) return false;
-            }
-            if ('$lt' in c) {
-              const a = val instanceof Date ? val.getTime() : val;
-              const b = c['$lt'] instanceof Date ? (c['$lt'] as Date).getTime() : c['$lt'];
-              if (!(typeof a === 'number' && typeof b === 'number' && a < b)) return false;
-            }
-            if ('$lte' in c) {
-              const a = val instanceof Date ? val.getTime() : val;
-              const b = c['$lte'] instanceof Date ? (c['$lte'] as Date).getTime() : c['$lte'];
-              if (!(typeof a === 'number' && typeof b === 'number' && a <= b)) return false;
-            }
+            const cmpMatch = (
+              candidate: unknown,
+              bound: unknown,
+              op: '$gt' | '$gte' | '$lt' | '$lte',
+            ): boolean => {
+              const testOne = (rawVal: unknown): boolean => {
+                const a = rawVal instanceof Date ? rawVal.getTime() : rawVal;
+                const b = bound instanceof Date ? bound.getTime() : bound;
+                if (typeof a === 'number' && typeof b === 'number') {
+                  return op === '$gt' ? a > b : op === '$gte' ? a >= b : op === '$lt' ? a < b : a <= b;
+                }
+                if (typeof a === 'string' && typeof b === 'string') {
+                  return op === '$gt' ? a > b : op === '$gte' ? a >= b : op === '$lt' ? a < b : a <= b;
+                }
+                return false;
+              };
+              return Array.isArray(candidate) ? candidate.some(testOne) : testOne(candidate);
+            };
+            if ('$gt' in c && !cmpMatch(val, c['$gt'], '$gt')) return false;
+            if ('$gte' in c && !cmpMatch(val, c['$gte'], '$gte')) return false;
+            if ('$lt' in c && !cmpMatch(val, c['$lt'], '$lt')) return false;
+            if ('$lte' in c && !cmpMatch(val, c['$lte'], '$lte')) return false;
             continue;
           }
           if (cond === null) {
@@ -22849,8 +22863,48 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         find: jest.fn(
           async (
             filter: Record<string, unknown> = {},
-            findOpts?: { sort?: Record<string, 1 | -1>; limit?: number; skip?: number },
+            findOpts?: {
+              sort?: Record<string, 1 | -1>;
+              limit?: number;
+              skip?: number;
+              projection?: Record<string, 0 | 1>;
+            },
           ) => {
+            const projectRow = (
+              rawRow: Record<string, unknown>,
+              projection?: Record<string, 0 | 1>,
+            ): Record<string, unknown> => {
+              const plain = unwrapDoc(rawRow);
+              if (!projection) return plain;
+              const includeKeys = Object.entries(projection)
+                .filter(([, v]) => v === 1)
+                .map(([k]) => k);
+              if (includeKeys.length === 0) return plain;
+              const out: Record<string, unknown> = {};
+              if (projection['_id'] !== 0 && '_id' in plain) {
+                out['_id'] = plain['_id'];
+              }
+              for (const key of includeKeys) {
+                if (key === '_id') continue;
+                if (key.includes('.')) {
+                  const [head, ...rest] = key.split('.');
+                  if (head && rest.length === 1 && Array.isArray(plain[head])) {
+                    const leaf = rest[0]!;
+                    out[head] = (plain[head] as Array<Record<string, unknown>>).map((item) =>
+                      item && typeof item === 'object' && leaf in item ? { [leaf]: item[leaf] } : {},
+                    );
+                  } else {
+                    const val = readDotPath(plain, key);
+                    if (val !== undefined) {
+                      setDotPath(out, key, val);
+                    }
+                  }
+                } else if (key in plain) {
+                  out[key] = plain[key];
+                }
+              }
+              return out;
+            };
             let res = sortRows(
               rows.filter((r) => matchFilter(r, filter)),
               findOpts?.sort,
@@ -22861,7 +22915,10 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
             if (typeof findOpts?.limit === 'number' && findOpts.limit > 0) {
               res = res.slice(0, findOpts.limit);
             }
-            return res.map((r) => (useHydratedClosure ? hydrateClosure(r) : { ...unwrapDoc(r) }));
+            return res.map((r) => {
+              const projected = projectRow(r, findOpts?.projection);
+              return useHydratedClosure ? hydrateClosure(projected) : { ...projected };
+            });
           },
         ),
         ensureIndexes: jest.fn(async () => undefined),
@@ -24023,11 +24080,63 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
       const state = await repoA.getLifecycleState(eventId);
       expect(state?.liveMatchesLedger).toBe(false);
       expect(state?.liveCommittedSeq).toBe(1);
+      expect(state?.liveEvent).toBeNull();
+      expect(await repoA.getEventById(eventId)).toBeNull();
+      expect((await repoA.getRecentEvents({ limit: 10 })).some((e) => e.id === eventId)).toBe(false);
+      expect(
+        (await repoA.getRecentEvents({ limit: 10, projectedOnly: true })).some(
+          (e) => e.id === eventId,
+        ),
+      ).toBe(false);
 
       const replay = await agg.ingestExternalEventsDetailed([rev2Event]);
       expect(replay.accepted).toBe(1);
       expect(replay.deduplicated).toBe(0);
       expect(docs[0]!['revisionSeq']).toBe(3);
+
+      const postById = await repoA.getEventById(eventId);
+      expect(postById?.revisionSeq).toBe(3);
+      expect(postById?.title).toBe('Rev 2 Abandoned Before Rollback');
+      const postRecent = (await repoA.getRecentEvents({ limit: 10 })).find((e) => e.id === eventId);
+      expect(postRecent?.revisionSeq).toBe(3);
+      expect(postRecent?.title).toBe('Rev 2 Abandoned Before Rollback');
+
+      // Also verify an abandoned initial rev 1 (liveCommittedSeq === 0) is hidden from public reads.
+      const initId = 'cf-r75-abandoned-rev1';
+      docs.push({
+        _id: 'r75-init-1',
+        eventId: initId,
+        source: 'Cloudflare Radar',
+        category: 'network',
+        severity: 'high',
+        title: 'Abandoned Init Rev 1',
+        description: 'Desc',
+        timestamp: new Date(baseMs),
+        ongoing: true,
+        endTimestamp: null,
+        ongoingUntil: new Date(baseMs + 3600_000),
+        revisionSeq: 1,
+        location: { lat: 32, lng: 53, label: 'Iran', countryCode: 'IR', region: 'me' },
+        magnitude: 0.8,
+        metadata: { ongoing: true, endDate: null },
+        expiresAt: new Date(baseMs + 7 * 24 * 60 * 60 * 1000),
+      });
+      closures.push({
+        _id: new mongoose.Types.ObjectId(),
+        eventId: initId,
+        closed: false,
+        revisionSeq: 1,
+        foldPublishedSeq: 1,
+        lastAbandonedSeq: 1,
+        abandonedSeqs: [1],
+        abandonedSeqsOverflowThroughSeq: 0,
+        abandonedCount: 1,
+        liveCommittedSeq: 0,
+        outboxCompactedThroughSeq: 0,
+        source: 'Cloudflare Radar',
+      });
+      expect(await repoA.getEventById(initId)).toBeNull();
+      expect((await repoA.getRecentEvents({ limit: 10 })).some((e) => e.id === initId)).toBe(false);
 
       await agg.drainPendingFoldOutbox();
       const foldTitles = (await foldRepo.read({ limit: 10 }))
@@ -24557,6 +24666,417 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
       expect(r2[0]?.id).toBe(expectedId);
       expect(r3).toEqual([]);
       expect(r4[0]?.id).toBe(`ripestat-country-IR-${Math.floor((startMs + 81 * stepMs) / 1000)}`);
+    });
+
+    it('preserves legacy inline snapshots on partial migration failure, blocks gap abandonment, and unsets once published', async () => {
+      const baseMs = Date.now() - 120_000;
+      const startIso = new Date(baseMs - 60_000).toISOString();
+      const { closures, outboxRows, outboxCol, dbService } = makeR72HydratedDb();
+      const repo = new GlobalEventRepository(dbService as never);
+      await repo.onModuleInit();
+      const foldRepo = new FoldJournalRepository(dbService as never);
+      await foldRepo.onModuleInit();
+      const agg = new GlobalEventAggregationService(
+        { get: jest.fn() } as unknown as ModuleRef,
+        repo as never,
+        foldRepo,
+        [],
+        undefined,
+        [],
+      );
+
+      const eventId = 'cf-r75-legacy-partial-mig';
+      const ev1 = mkR72Event(eventId, baseMs, { title: 'Legacy Rev 1', timestamp: startIso });
+      const ev2 = mkR72Event(eventId, baseMs + 10_000, { title: 'Legacy Rev 2', timestamp: startIso });
+      closures.push({
+        _id: new mongoose.Types.ObjectId(),
+        eventId,
+        closed: false,
+        ingestedAt: new Date(baseMs + 10_000),
+        revisionSeq: 2,
+        foldPublishedSeq: 0,
+        lastAbandonedSeq: 0,
+        abandonedSeqs: [],
+        abandonedSeqsOverflowThroughSeq: 0,
+        abandonedCount: 0,
+        liveCommittedSeq: 2,
+        outboxCompactedThroughSeq: 0,
+        contentFingerprint: 'a'.repeat(64),
+        source: 'Cloudflare Radar',
+        revisionSnapshots: [
+          { seq: 2, fingerprint: 'a'.repeat(64), emitTs: baseMs + 10_000, event: ev2 as unknown as Record<string, unknown> },
+          { seq: 1, fingerprint: 'b'.repeat(64), emitTs: baseMs, event: ev1 as unknown as Record<string, unknown> },
+        ],
+      });
+
+      const origOutboxCreate = outboxCol.create.getMockImplementation()!;
+      outboxCol.create.mockImplementation(async (doc: Record<string, unknown>) => {
+        if (doc['outboxKey'] === `${eventId}#1`) {
+          throw new Error('transient outbox create error on #1');
+        }
+        return origOutboxCreate(doc);
+      });
+
+      await repo.getLifecycleState(eventId, { includeSnapshots: false });
+      expect(outboxRows.some((r) => r['outboxKey'] === `${eventId}#1`)).toBe(false);
+      expect(outboxRows.some((r) => r['outboxKey'] === `${eventId}#2`)).toBe(false);
+
+      // Even if #2 already exists while #1 fails, reconcileOutboxGap must stay in_flight and never abandon #1.
+      outboxRows.push({
+        _id: 'pre-existing-2',
+        outboxKey: `${eventId}#2`,
+        eventId,
+        seq: 2,
+        fingerprint: 'a'.repeat(64),
+        emitTs: baseMs + 10_000,
+        event: ev2 as unknown as Record<string, unknown>,
+        payloadBytes: 256,
+        status: 'committed',
+        attemptCount: 0,
+        nextAttemptAt: new Date(baseMs),
+        createdAt: new Date(baseMs - 120_000),
+      });
+      const gapRes = await repo.reconcileOutboxGap(eventId, 1, new Date(baseMs - 120_000), Date.now());
+      expect(gapRes).toBe('in_flight');
+      expect(closures[0]?.['abandonedSeqs']).toEqual([]);
+      expect(closures[0]?.['foldPublishedSeq']).toBe(0);
+
+      // Restore healthy outbox writes; drain must publish both [1, 2] and unset revisionSnapshots.
+      outboxCol.create.mockImplementation(origOutboxCreate);
+      await agg.drainPendingFoldOutbox();
+      const foldTitles = (await foldRepo.read({ limit: 10 }))
+        .filter((r) => r.eventId.includes(eventId))
+        .map((r) => (r.event as { title: string }).title);
+      expect(foldTitles).toEqual(['Legacy Rev 1', 'Legacy Rev 2']);
+      expect(closures[0]?.['abandonedSeqs']).toEqual([]);
+      expect(closures[0]?.['foldPublishedSeq']).toBe(2);
+      expect(closures[0]?.['revisionSnapshots']).toBeUndefined();
+      await agg.onModuleDestroy();
+    });
+
+    it('paginates legacy inline snapshot discovery with lightweight seq-only projection', async () => {
+      const baseMs = Date.now() - 60_000;
+      const { closures, closureCol, dbService } = makeR72HydratedDb();
+      const repo = new GlobalEventRepository(dbService as never);
+      await repo.onModuleInit();
+
+      // 120 already-published legacy ledgers sorted before 1 pending legacy ledger.
+      for (let i = 0; i < 120; i += 1) {
+        const padded = String(i).padStart(4, '0');
+        closures.push({
+          _id: new mongoose.Types.ObjectId(),
+          eventId: `legacy-a-${padded}`,
+          closed: false,
+          revisionSeq: 1,
+          foldPublishedSeq: 1,
+          lastAbandonedSeq: 0,
+          abandonedSeqs: [],
+          abandonedSeqsOverflowThroughSeq: 0,
+          abandonedCount: 0,
+          liveCommittedSeq: 1,
+          outboxCompactedThroughSeq: 0,
+          source: 'Cloudflare Radar',
+          revisionSnapshots: [
+            { seq: 1, fingerprint: 'c'.repeat(64), emitTs: baseMs, event: { blob: 'x'.repeat(2048) } },
+          ],
+        });
+      }
+      closures.push({
+        _id: new mongoose.Types.ObjectId(),
+        eventId: 'legacy-z-pending-first',
+        closed: false,
+        revisionSeq: 1,
+        foldPublishedSeq: 0,
+        lastAbandonedSeq: 0,
+        abandonedSeqs: [],
+        abandonedSeqsOverflowThroughSeq: 0,
+        abandonedCount: 0,
+        liveCommittedSeq: 1,
+        outboxCompactedThroughSeq: 0,
+        source: 'Cloudflare Radar',
+        revisionSnapshots: [
+          { seq: 1, fingerprint: 'd'.repeat(64), emitTs: baseMs, event: { title: 'Pending 1' } },
+        ],
+      });
+
+      closureCol.find.mockClear();
+      const firstIds = await repo.listPendingFoldOutboxEventIds(10);
+      expect(firstIds).toEqual(['legacy-z-pending-first']);
+      const scanCalls = closureCol.find.mock.calls.filter(
+        (c) =>
+          Boolean((c[0] as Record<string, unknown> | undefined)?.['revisionSnapshots.seq']),
+      );
+      expect(scanCalls.length).toBeGreaterThanOrEqual(2);
+      for (const call of scanCalls) {
+        const proj = (call[1] as { projection?: Record<string, number> } | undefined)?.projection;
+        expect(proj?.['revisionSnapshots.seq']).toBe(1);
+        expect(proj?.['revisionSnapshots']).toBeUndefined();
+      }
+
+      // Add > 20 pages (1,000+ rows at page size 50) ahead of a second pending ledger; rolling cursor must reach it.
+      closures.splice(0, closures.length);
+      for (let i = 0; i < 1020; i += 1) {
+        const padded = String(i).padStart(4, '0');
+        closures.push({
+          _id: new mongoose.Types.ObjectId(),
+          eventId: `legacy-b-${padded}`,
+          closed: false,
+          revisionSeq: 1,
+          foldPublishedSeq: 1,
+          lastAbandonedSeq: 0,
+          abandonedSeqs: [],
+          abandonedSeqsOverflowThroughSeq: 0,
+          abandonedCount: 0,
+          liveCommittedSeq: 1,
+          outboxCompactedThroughSeq: 0,
+          source: 'Cloudflare Radar',
+          revisionSnapshots: [{ seq: 1, fingerprint: 'e'.repeat(64), emitTs: baseMs, event: {} }],
+        });
+      }
+      closures.push({
+        _id: new mongoose.Types.ObjectId(),
+        eventId: 'legacy-zz-beyond-20-pages',
+        closed: false,
+        revisionSeq: 1,
+        foldPublishedSeq: 0,
+        lastAbandonedSeq: 0,
+        abandonedSeqs: [],
+        abandonedSeqsOverflowThroughSeq: 0,
+        abandonedCount: 0,
+        liveCommittedSeq: 1,
+        outboxCompactedThroughSeq: 0,
+        source: 'Cloudflare Radar',
+        revisionSnapshots: [{ seq: 1, fingerprint: 'f'.repeat(64), emitTs: baseMs, event: {} }],
+      });
+      const repoPaged = new GlobalEventRepository(dbService as never);
+      await repoPaged.onModuleInit();
+      const pass1 = await repoPaged.listPendingFoldOutboxEventIds(10);
+      expect(pass1).toEqual([]);
+      const pass2 = await repoPaged.listPendingFoldOutboxEventIds(10);
+      expect(pass2).toEqual(['legacy-zz-beyond-20-pages']);
+    });
+
+    it('splits separate RIPEstat outages when an intervening healthy sample appears between polls', async () => {
+      const startMs = Date.parse('2026-12-01T00:00:00.000Z');
+      const stepMs = 8 * 3_600_000;
+      const mkPoint = (k: number, v4: number) => ({
+        v4_prefixes_ris: v4,
+        asns_ris: 500,
+        timeline: [
+          {
+            starttime: new Date(startMs + k * stepMs).toISOString(),
+            endtime: new Date(startMs + k * stepMs).toISOString(),
+          },
+        ],
+      });
+      // k=21 is Dec 8 00:00Z (outage 1), k=22 is Dec 8 08:00Z (healthy recovery), k=23 is Dec 8 16:00Z (outage 2).
+      const poll1Stats = [
+        ...Array.from({ length: 21 }, (_, k) => mkPoint(k, 1000)),
+        mkPoint(21, 800),
+      ];
+      const poll2Stats = [
+        ...Array.from({ length: 19 }, (_, k) => mkPoint(k + 2, 1000)),
+        mkPoint(21, 800),
+        mkPoint(22, 1000),
+        mkPoint(23, 800),
+      ];
+      const poll3NonOverlap = [
+        ...Array.from({ length: 21 }, (_, k) => mkPoint(k + 30, 1000)),
+        mkPoint(51, 800),
+      ];
+      let poll = 0;
+      const fakeHttp = {
+        getJson: jest.fn(async () => {
+          poll += 1;
+          const stats = poll === 1 ? poll1Stats : poll === 2 ? poll2Stats : poll3NonOverlap;
+          return { status: 'ok', status_code: 200, data: { resource: 'IR', stats } };
+        }),
+      };
+      const adapter = new RipeStatSignalAdapter({
+        watchlist: () => ['IR'],
+        http: fakeHttp as never,
+        nowFn: () => startMs + 100 * stepMs,
+      });
+
+      const r1 = await adapter.fetchSignals({
+        keywords: [],
+        startDate: new Date(startMs).toISOString(),
+        endDate: new Date(startMs + 21 * stepMs).toISOString(),
+      });
+      const r2 = await adapter.fetchSignals({
+        keywords: [],
+        startDate: new Date(startMs + 2 * stepMs).toISOString(),
+        endDate: new Date(startMs + 23 * stepMs).toISOString(),
+      });
+      const r3 = await adapter.fetchSignals({
+        keywords: [],
+        startDate: new Date(startMs + 30 * stepMs).toISOString(),
+        endDate: new Date(startMs + 51 * stepMs).toISOString(),
+      });
+      const outage1Id = `ripestat-country-IR-${Math.floor((startMs + 21 * stepMs) / 1000)}`;
+      const outage2Id = `ripestat-country-IR-${Math.floor((startMs + 23 * stepMs) / 1000)}`;
+      const outage3Id = `ripestat-country-IR-${Math.floor((startMs + 51 * stepMs) / 1000)}`;
+      expect(r1[0]?.id).toBe(outage1Id);
+      expect(r2[0]?.id).toBe(outage2Id);
+      expect(r2[0]?.id).not.toBe(outage1Id);
+      expect(r3[0]?.id).toBe(outage3Id);
+    });
+
+    it('rejects metadata keys that collide after Unicode lone-surrogate normalization', async () => {
+      const { dbService } = makeR72HydratedDb();
+      const repo = new GlobalEventRepository(dbService as never);
+      await repo.onModuleInit();
+      const agg = new GlobalEventAggregationService(
+        { get: jest.fn() } as unknown as ModuleRef,
+        repo as never,
+        undefined,
+        [],
+        undefined,
+        [],
+      );
+      const baseMs = Date.now() - 30_000;
+      const topCollide = mkR72Event('cf-r75-uni-collide-top', baseMs, {
+        metadata: { '\uD800': 'a', '\uFFFD': 'b' },
+      });
+      const nestedCollide = mkR72Event('cf-r75-uni-collide-nested', baseMs, {
+        metadata: { nested: { 'k\uD800': 1, 'k\uD801': 2 } },
+      });
+
+      let topErr: unknown;
+      try {
+        await repo.upsertEvent(topCollide);
+      } catch (err) {
+        topErr = err;
+      }
+      expect(topErr).toBeInstanceOf(InvalidEventPayloadError);
+      expect((topErr as InvalidEventPayloadError).isPermanentValidationError).toBe(true);
+
+      let nestedErr: unknown;
+      try {
+        await repo.upsertEvent(nestedCollide);
+      } catch (err) {
+        nestedErr = err;
+      }
+      expect(nestedErr).toBeInstanceOf(InvalidEventPayloadError);
+      expect((nestedErr as InvalidEventPayloadError).isPermanentValidationError).toBe(true);
+
+      const detailed = await agg.ingestExternalEventsDetailed([topCollide, nestedCollide]);
+      expect(detailed.accepted).toBe(0);
+      expect(detailed.permanentFailedEventIds).toEqual([
+        'cf-r75-uni-collide-top',
+        'cf-r75-uni-collide-nested',
+      ]);
+      await agg.onModuleDestroy();
+    });
+
+    it('never fails ingest when Fold outbox storage reads reject transiently and drains later', async () => {
+      const baseMs = Date.now() - 60_000;
+      const startIso = new Date(baseMs - 30_000).toISOString();
+      const runCase = async (faultMethod: 'getPendingFoldOutboxIndex' | 'getPendingFoldOutboxRows') => {
+        const { closures, outboxRows, dbService } = makeR72HydratedDb();
+        const repo = new GlobalEventRepository(dbService as never);
+        await repo.onModuleInit();
+        const foldRepo = new FoldJournalRepository(dbService as never);
+        await foldRepo.onModuleInit();
+        const agg = new GlobalEventAggregationService(
+          { get: jest.fn() } as unknown as ModuleRef,
+          repo as never,
+          foldRepo,
+          [],
+          undefined,
+          [],
+        );
+        const sidecar = new SidecarIngestService(undefined, undefined, [
+          {
+            nodeId: 'r75-outbox-err',
+            name: 'Outbox Error Node',
+            token: 'r75-outbox-secret-token',
+            collectorType: 'mesh-gateway',
+            defaultPrivacyScope: 'local-only',
+          },
+        ]);
+        const origRows = repo.getPendingFoldOutboxRows.bind(repo);
+        const origIndex = repo.getPendingFoldOutboxIndex.bind(repo);
+        const origGetIndex = repo.getPendingFoldOutboxIndex;
+        let injected = false;
+        if (faultMethod === 'getPendingFoldOutboxIndex') {
+          jest.spyOn(repo, 'getPendingFoldOutboxIndex').mockImplementation(async (id, after, opts) => {
+            if (!injected) {
+              injected = true;
+              throw new Error('transient outbox index error');
+            }
+            return origIndex(id, after, opts);
+          });
+        } else {
+          // Force the getPendingFoldOutboxRows fallback branch inside drainPendingFoldRevisionsDetailed.
+          (repo as unknown as { getPendingFoldOutboxIndex?: unknown }).getPendingFoldOutboxIndex =
+            undefined;
+          jest.spyOn(repo, 'getPendingFoldOutboxRows').mockImplementation(async (id, after, opts) => {
+            if (!injected) {
+              injected = true;
+              throw new Error('transient outbox rows error');
+            }
+            return origRows(id, after, opts);
+          });
+        }
+
+        const sidecarRes = await sidecar.ingestEvents(
+          'r75-outbox-err',
+          {
+            events: [
+              {
+                id: `${faultMethod}-1`,
+                idempotencyKey: `${faultMethod}-k1`,
+                category: 'network',
+                severity: 'high',
+                title: `Outbox Fault Event 1 (${faultMethod})`,
+                timestamp: startIso,
+                location: { lat: 32, lng: 53, label: 'Iran', countryCode: 'IR' },
+              },
+              {
+                id: `${faultMethod}-2`,
+                idempotencyKey: `${faultMethod}-k2`,
+                category: 'network',
+                severity: 'high',
+                title: `Outbox Fault Event 2 (${faultMethod})`,
+                timestamp: startIso,
+                location: { lat: 32, lng: 53, label: 'Iran', countryCode: 'IR' },
+              },
+            ],
+          },
+          (evs) => agg.ingestExternalEventsDetailed(evs),
+        );
+        expect(injected).toBe(true);
+        expect(sidecarRes.accepted).toBe(2);
+        expect(sidecarRes.deduplicated).toBe(0);
+        // Drain lease on the faulted event must have been released cleanly and retry backed off.
+        const faultEventId = `sidecar:r75-outbox-err:${faultMethod}-1`;
+        const firstClosure = closures.find((c) => c['eventId'] === faultEventId);
+        expect(firstClosure?.['drainLeaseOwner']).toBeNull();
+        const backedOffRow = outboxRows.find((r) => r['eventId'] === faultEventId);
+        expect(backedOffRow?.['nextAttemptAt']).toBeInstanceOf(Date);
+        expect((backedOffRow?.['nextAttemptAt'] as Date).getTime()).toBeGreaterThan(Date.now());
+        if (backedOffRow) {
+          backedOffRow['nextAttemptAt'] = new Date(Date.now() - 1000);
+        }
+
+        if (faultMethod === 'getPendingFoldOutboxRows') {
+          repo.getPendingFoldOutboxIndex = origGetIndex;
+        }
+        await agg.drainPendingFoldOutbox();
+        const publishedTitles = (await foldRepo.read({ limit: 10 }))
+          .filter((r) => r.eventId.includes(faultMethod))
+          .map((r) => (r.event as { title: string }).title)
+          .sort();
+        expect(publishedTitles).toEqual([
+          `Outbox Fault Event 1 (${faultMethod})`,
+          `Outbox Fault Event 2 (${faultMethod})`,
+        ]);
+        await agg.onModuleDestroy();
+      };
+
+      await runCase('getPendingFoldOutboxIndex');
+      await runCase('getPendingFoldOutboxRows');
     });
   });
 });

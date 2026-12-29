@@ -87,6 +87,7 @@ export interface CountryRoutingHealth {
   asnDropPct: number;
   isAnomaly: boolean;
   anomalyStartedAt?: string;
+  priorAnchorContinuous?: boolean;
 }
 
 export function isRipeStatOk<T>(payload: RipeStatEnvelope<T> | null | undefined): boolean {
@@ -343,6 +344,12 @@ export function analyzeCountryRoutingHealth(
     maxObservedMs?: number;
     maxFutureMs?: number;
     resolution?: string | number;
+    priorAnomaly?: {
+      anchorMs: number;
+      lastObservedMs: number;
+      baselineV4: number;
+      baselineAsns: number;
+    };
   } = {},
 ): CountryRoutingHealth | null {
   const prefixThreshold = options.prefixDropThresholdPct ?? DEFAULT_PREFIX_DROP_THRESHOLD_PCT;
@@ -1543,6 +1550,7 @@ export function analyzeCountryRoutingHealth(
   const asnDropPct = pctDrop(latestAsns, baselineAsns);
   const isAnomaly = prefixDropPct >= prefixThreshold || asnDropPct >= asnThreshold;
   let anomalyStartedAt: string | undefined;
+  let priorAnchorContinuous = false;
   if (isAnomaly) {
     const prefixExit = prefixThreshold * 0.6;
     const asnExit = asnThreshold * 0.6;
@@ -1581,6 +1589,26 @@ export function analyzeCountryRoutingHealth(
       }
     }
     anomalyStartedAt = new Date(activeSegments[earliestTriggerIdx]!.startMs).toISOString();
+    const prior = options.priorAnomaly;
+    const firstSeg = activeSegments[0];
+    if (prior && firstSeg) {
+      const windowStartMs = firstSeg.startMs;
+      const latestMs = latestItem.observedEndMs;
+      const overlapsPrior =
+        windowStartMs <= prior.lastObservedMs && latestMs >= prior.anchorMs;
+      const refV4 = Math.max(baselineV4Prefixes, prior.baselineV4);
+      const refAsns = Math.max(baselineAsns, prior.baselineAsns);
+      const hasInterveningHealthy = activeSegments.slice(0, -1).some(
+        (seg) =>
+          seg.observedEndMs > prior.anchorMs &&
+          pctDrop(seg.v4, refV4) < prefixExit &&
+          pctDrop(seg.asns, refAsns) < asnExit,
+      );
+      if (overlapsPrior && !hasInterveningHealthy) {
+        priorAnchorContinuous = true;
+        anomalyStartedAt = new Date(prior.anchorMs).toISOString();
+      }
+    }
   }
 
   return {
@@ -1596,6 +1624,7 @@ export function analyzeCountryRoutingHealth(
     asnDropPct,
     isAnomaly,
     ...(anomalyStartedAt ? { anomalyStartedAt } : {}),
+    ...(priorAnchorContinuous ? { priorAnchorContinuous: true } : {}),
   };
 }
 
@@ -1729,7 +1758,16 @@ export class RipeStatSignalAdapter implements SignalAdapter {
   private readonly pollBudgetMs: number;
   private nextWatchlistCountry: string | null = null;
   private nextWatchlistIndex = 0;
-  private readonly activeAnomalyAnchorByCountry = new Map<string, string>();
+  private readonly activeAnomalyAnchorByCountry = new Map<
+    string,
+    {
+      anchorIso: string;
+      anchorMs: number;
+      lastObservedMs: number;
+      baselineV4: number;
+      baselineAsns: number;
+    }
+  >();
   private health: NetOpsAdapterHealth = { degraded: false, lastError: null, lastSuccessAt: null };
 
   constructor(options: RipeStatAdapterOptions = {}) {
@@ -1833,24 +1871,42 @@ export class RipeStatSignalAdapter implements SignalAdapter {
           completedCount = i + 1;
           const stats = payload.data?.stats;
           if (!Array.isArray(stats)) continue;
+          const prior = this.activeAnomalyAnchorByCountry.get(countryCode);
           const health = analyzeCountryRoutingHealth(countryCode, stats, {
             minObservedMs: effectiveStartMs,
             maxObservedMs,
             maxFutureMs: nowMs + 5 * 60 * 1000,
             resolution: payload.data?.resolution,
+            ...(prior && maxObservedMs >= prior.anchorMs ? { priorAnomaly: prior } : {}),
           });
-          let pinnedHealth = health;
           if (health?.isAnomaly) {
-            const pinnedAnchor = this.activeAnomalyAnchorByCountry.get(countryCode);
-            if (pinnedAnchor) {
-              pinnedHealth = { ...health, anomalyStartedAt: pinnedAnchor };
-            } else if (health.anomalyStartedAt) {
-              this.activeAnomalyAnchorByCountry.set(countryCode, health.anomalyStartedAt);
+            const latestMs = Date.parse(health.latestObservedAt);
+            const startIso = health.anomalyStartedAt ?? health.latestObservedAt;
+            const startMs = Date.parse(startIso);
+            if (health.priorAnchorContinuous && prior) {
+              if (Number.isFinite(latestMs)) {
+                prior.lastObservedMs = Math.max(prior.lastObservedMs, latestMs);
+              }
+            } else if (
+              (!prior || (Number.isFinite(latestMs) && latestMs >= prior.anchorMs)) &&
+              Number.isFinite(startMs) &&
+              Number.isFinite(latestMs)
+            ) {
+              this.activeAnomalyAnchorByCountry.set(countryCode, {
+                anchorIso: startIso,
+                anchorMs: startMs,
+                lastObservedMs: latestMs,
+                baselineV4: health.baselineV4Prefixes,
+                baselineAsns: health.baselineAsns,
+              });
             }
           } else if (health && !health.isAnomaly) {
-            this.activeAnomalyAnchorByCountry.delete(countryCode);
+            const latestMs = Date.parse(health.latestObservedAt);
+            if (!prior || (Number.isFinite(latestMs) && latestMs >= prior.anchorMs)) {
+              this.activeAnomalyAnchorByCountry.delete(countryCode);
+            }
           }
-          const signal = pinnedHealth ? mapRipeStatCountryAnomaly(pinnedHealth, ingestedAt) : null;
+          const signal = health ? mapRipeStatCountryAnomaly(health, ingestedAt) : null;
           if (signal) out.push(signal);
         } catch (err) {
           if (

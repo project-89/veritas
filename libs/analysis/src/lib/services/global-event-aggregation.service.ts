@@ -2037,6 +2037,8 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
         return { highestSeq: -1, publishedCount: 0 };
       }
     }
+    let highestPublishedSeq = -1;
+    let totalPublishedCount = 0;
     try {
       if (typeof this.eventRepo?.getLifecycleState === 'function') {
         const usePagedOutbox = typeof this.eventRepo.getPendingFoldOutboxRows === 'function';
@@ -2178,6 +2180,7 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
                           });
                         }
                         publishedSeq = expectedNext;
+                        highestPublishedSeq = publishedSeq;
                         expectedNext += 1;
                         expectedSeq = expectedNext;
                         handledProjectedStep = true;
@@ -2218,6 +2221,7 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
                     await this.eventRepo.markFoldPublished(eventId, idxRow.seq, { abandoned: true });
                   }
                   publishedSeq = idxRow.seq;
+                  highestPublishedSeq = publishedSeq;
                   expectedNext = idxRow.seq + 1;
                   expectedSeq = idxRow.seq + 1;
                   handledProjectedStep = true;
@@ -2358,6 +2362,7 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
                       });
                     }
                     publishedSeq = expectedNext;
+                    highestPublishedSeq = publishedSeq;
                     expectedNext += 1;
                     continue;
                   }
@@ -2406,6 +2411,7 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
                   await this.eventRepo.markFoldPublished(eventId, row.seq, { abandoned: true });
                 }
                 publishedSeq = row.seq;
+                highestPublishedSeq = publishedSeq;
                 expectedNext = row.seq + 1;
                 continue;
               }
@@ -2430,6 +2436,8 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
               }
               publishedSeq = row.seq;
               publishedCount += 1;
+              highestPublishedSeq = publishedSeq;
+              totalPublishedCount = publishedCount;
               expectedNext = row.seq + 1;
               if (bytesRead >= OUTBOX_DRAIN_BYTE_BUDGET) {
                 stopDrain = true;
@@ -2450,7 +2458,18 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
         fallback.emitTs,
         fallback.isRevision,
       );
+      if (ok) {
+        highestPublishedSeq = fallback.seq;
+        totalPublishedCount = 1;
+      }
       return { highestSeq: ok ? fallback.seq : 0, publishedCount: ok ? 1 : 0 };
+    } catch (err) {
+      this.logger.warn(`Fold outbox drain failed for ${eventId}: ${err}`);
+      await this.eventRepo?.deferFoldOutboxRetry?.(eventId).catch(() => undefined);
+      return {
+        highestSeq: totalPublishedCount > 0 ? highestPublishedSeq : -1,
+        publishedCount: totalPublishedCount,
+      };
     } finally {
       if (lease && typeof this.eventRepo?.releaseFoldDrainLease === 'function') {
         await this.eventRepo.releaseFoldDrainLease(eventId, lease).catch(() => undefined);

@@ -233,6 +233,13 @@ export class GlobalEventClosureSchema {
 }
 
 export const GlobalEventClosureModel = SchemaFactory.createForClass(GlobalEventClosureSchema);
+GlobalEventClosureModel.index(
+  { eventId: 1, _id: 1 },
+  {
+    name: 'legacy_revision_snapshots_eventId_idx',
+    partialFilterExpression: { 'revisionSnapshots.seq': { $gt: 0 } },
+  },
+);
 
 export interface GlobalEventClosureDoc {
   _id?: string;
