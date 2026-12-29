@@ -11405,6 +11405,95 @@ describe('ClaimVerificationService', () => {
           status: 'unverified',
         });
       }
+
+      const rejectClippedPrimitive: ReadonlyArray<[string, string]> = [
+        ['{"note":"123 routes"}', '"note":123'],
+        ['{"note":"true story"}', '"note":true'],
+        ['{"note":"null value"}', '"note":null'],
+        ['{"a":"hello 123","b":1}', '123,"b":1'],
+        ['{"a":"hello true","b":1}', 'true,"b":1'],
+        ['{"arr":["hello 123","456 world"]}', '123,456'],
+        ['{"arr":["hello 123","456 world"]}', '123",456'],
+        ['{"arr":["hello 123","456 world"]}', '123,"456'],
+        ['{"arr":["123 routes"]}', '[123'],
+        ['{"note":"123 routes"}', ':123'],
+      ];
+      for (const [snip, ex] of rejectClippedPrimitive) {
+        expect({ snip, ex, status: (await runCase('verified', snip, ex)).status }).toEqual({
+          snip,
+          ex,
+          status: 'unverified',
+        });
+      }
+
+      const allowClippedStringPrefix: ReadonlyArray<[string, string]> = [
+        ['{"note":"123 routes"}', '"note":"123'],
+        ['{"note":"true story"}', '"note":"true'],
+        ['{"note":":123 routes"}', '"note":":123'],
+        ['{"a":"hello 123","b":1}', '123","b":1'],
+        ['{"arr":["hello 123","456 world"]}', '123","456'],
+        ['{"arr":["123 routes"]}', '["123'],
+      ];
+      for (const [snip, ex] of allowClippedStringPrefix) {
+        expect({ snip, ex, status: (await runCase('verified', snip, ex)).status }).toEqual({
+          snip,
+          ex,
+          status: 'verified',
+        });
+      }
+
+      const allowClippedPunctOrSpace: ReadonlyArray<[string, string]> = [
+        ['{"name":"John Smith","flag":"yes!"}', 'Smith","flag":"yes!"'],
+        ['{"name":"John Smith","flag":"yes "}', 'Smith","flag":"yes "'],
+        ['{"flag":"!yes","name":"John Smith"}', '"!yes","name":"John'],
+      ];
+      for (const [snip, ex] of allowClippedPunctOrSpace) {
+        expect({ snip, ex, status: (await runCase('verified', snip, ex)).status }).toEqual({
+          snip,
+          ex,
+          status: 'verified',
+        });
+      }
+
+      const rejectClippedPunctOrSpace: ReadonlyArray<[string, string]> = [
+        ['{"name":"John Smith","flag":"yes!"}', 'Smith","flag":yes!'],
+        ['{"name":"John Smith","flag":"yes!"}', 'Smith","flag":"yes!!"'],
+        ['{"flag":"!yes","name":"John Smith"}', '!yes","name":"John'],
+      ];
+      for (const [snip, ex] of rejectClippedPunctOrSpace) {
+        expect({ snip, ex, status: (await runCase('verified', snip, ex)).status }).toEqual({
+          snip,
+          ex,
+          status: 'unverified',
+        });
+      }
+
+      const rejectMovedSentenceBreak: ReadonlyArray<[string, string]> = [
+        ['Routes. [] {}', 'Routes []. {}'],
+        ['[] {}. Routes', '[]. {} Routes'],
+        ['Routes [] . {}', 'Routes [] {}'],
+        ['Routes [] {}', 'Routes. [] {}'],
+      ];
+      for (const [snip, ex] of rejectMovedSentenceBreak) {
+        expect({ snip, ex, status: (await runCase('verified', snip, ex)).status }).toEqual({
+          snip,
+          ex,
+          status: 'unverified',
+        });
+      }
+
+      const allowPreservedSentenceBreak: ReadonlyArray<[string, string]> = [
+        ['Routes. [] {}', 'Routes. [] {}'],
+        ['[] {}. Routes', '[] {}. Routes'],
+        ['[] . {} Routes', '{} Routes'],
+      ];
+      for (const [snip, ex] of allowPreservedSentenceBreak) {
+        expect({ snip, ex, status: (await runCase('verified', snip, ex)).status }).toEqual({
+          snip,
+          ex,
+          status: 'verified',
+        });
+      }
     });
   });
 });

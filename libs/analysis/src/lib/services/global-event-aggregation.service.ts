@@ -2193,8 +2193,6 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
             status?: 'staging' | 'committed' | 'abandoned';
             nextAttemptAt?: Date;
             createdAt?: Date;
-            isLegacyInline?: boolean;
-            isSyntheticFallback?: boolean;
           };
           const useProjectedIndex =
             usePagedOutbox &&
@@ -2207,6 +2205,7 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
           let stopDrain = false;
           while (!stopDrain && expectedNext <= targetSeq && bytesRead < OUTBOX_DRAIN_BYTE_BUDGET) {
             let rows: OutboxLike[];
+            let rowsArePersistedOutbox = false;
             let hasMorePages = false;
             if (useProjectedIndex) {
               const indexRows = await this.eventRepo.getPendingFoldOutboxIndex!(
@@ -2400,6 +2399,7 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
                 selectedKeys.length > 0
                   ? await this.eventRepo.getFoldOutboxRowsByKeys!(selectedKeys)
                   : [];
+              rowsArePersistedOutbox = true;
               hasMorePages =
                 !stopDrain &&
                 !stopAfterPage &&
@@ -2411,16 +2411,25 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
                 upToSeq: targetSeq,
                 limit: OUTBOX_DRAIN_PAGE_SIZE,
               });
-              hasMorePages = rows.length >= OUTBOX_DRAIN_PAGE_SIZE;
+              rowsArePersistedOutbox = true;
+              hasMorePages = Array.isArray(rows) && rows.length >= OUTBOX_DRAIN_PAGE_SIZE;
             } else {
               rows = [...lifecycle.revisionSnapshots]
                 .map((s) => ({
                   ...s,
                   eventId,
                   status: 'committed' as const,
-                  isLegacyInline: true,
                 }))
                 .sort((a, b) => a.seq - b.seq);
+              rowsArePersistedOutbox = false;
+            }
+            if (!Array.isArray(rows)) {
+              this.logger.warn(`Refusing non-array outbox lookup result for ${eventId}`);
+              await this.eventRepo
+                .deferFoldOutboxRetry?.(eventId, expectedNext, 5_000)
+                .catch(() => undefined);
+              stopDrain = true;
+              break;
             }
             const fallbackAllowed =
               !usePagedOutbox ||
@@ -2449,9 +2458,9 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
                   emitTs: fallback.emitTs,
                   event: fallback.event as unknown as Record<string, unknown>,
                   status: 'committed',
-                  isSyntheticFallback: true,
                 },
               ];
+              rowsArePersistedOutbox = false;
             }
             if (rows.length === 0) {
               if (usePagedOutbox && publishedCount === 0 && !usedFallbackOnce) {
@@ -2465,7 +2474,7 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
             let retryPage = false;
             for (const row of rows) {
               const rowSeq = this.readSafePositiveInt(row.seq);
-              const isPersistedOutbox = !row.isLegacyInline && !row.isSyntheticFallback;
+              const isPersistedOutbox = rowsArePersistedOutbox;
               if (
                 rowSeq === null ||
                 (isPersistedOutbox &&
@@ -2547,15 +2556,15 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
               }
               if (stopDrain || retryPage) break;
 
-              let effectiveStatus: unknown = row.status;
+              const workingRow: OutboxLike = { ...row, seq: rowSeq };
+              let effectiveStatus: unknown = workingRow.status;
               if (effectiveStatus === 'staging') {
                 if (typeof this.eventRepo.reconcileStagingOutboxRow === 'function') {
                   effectiveStatus = await this.eventRepo.reconcileStagingOutboxRow(
                     eventId,
-                    {
-                      ...row,
-                      seq: rowSeq,
-                    } as Parameters<NonNullable<EventRepository['reconcileStagingOutboxRow']>>[1],
+                    workingRow as Parameters<
+                      NonNullable<EventRepository['reconcileStagingOutboxRow']>
+                    >[1],
                   );
                 } else {
                   effectiveStatus = lifecycle.liveMatchesLedger ? 'committed' : 'in_flight';
@@ -2608,7 +2617,7 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
                 stopDrain = true;
                 break;
               }
-              const snapEvent = row.event;
+              const snapEvent = workingRow.event;
               if (!this.isPlainEventObject(snapEvent) || snapEvent.id !== eventId) {
                 this.logger.warn(
                   `Refusing to emit mismatched or malformed outbox payload for ${eventId}#${rowSeq}`,
@@ -2624,7 +2633,7 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
                 snapEvent,
                 rowSeq,
                 this.eventUpdateFingerprint(snapEvent),
-                row.emitTs,
+                workingRow.emitTs,
                 rowSeq > 1,
                 assertFence,
               );
@@ -2654,10 +2663,17 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
           return { highestSeq: publishedSeq, publishedCount };
         }
       }
-      if (useLease && (!lease || leaseMissingLedger)) {
+      if (
+        useLease &&
+        (!lease || leaseMissingLedger || typeof this.eventRepo?.getLifecycleState === 'function')
+      ) {
         return { highestSeq: -1, publishedCount: 0 };
       }
       if (!fallback) return { highestSeq: 0, publishedCount: 0 };
+      const fallbackAssertFence =
+        lease && typeof this.eventRepo?.verifyFoldDrainLease === 'function'
+          ? () => this.eventRepo!.verifyFoldDrainLease!(eventId, lease!, fallback.seq)
+          : undefined;
       const ok = await this.emitToFoldAndMark(
         eventId,
         fallback.event,
@@ -2665,6 +2681,7 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
         fallback.fingerprint,
         fallback.emitTs,
         fallback.isRevision,
+        fallbackAssertFence,
       );
       if (ok) {
         highestPublishedSeq = fallback.seq;

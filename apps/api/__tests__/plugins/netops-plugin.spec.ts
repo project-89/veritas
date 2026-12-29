@@ -18209,7 +18209,7 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
       expect(updateSpy).toHaveBeenCalledWith('inv-missing', { name: 'Controller Rename' });
     });
 
-    it('runs InfraPivot domain, IP, and ASN lookups concurrently with a 5s crt.sh timeout', async () => {
+    it('runs InfraPivot domain, IP, and ASN lookups concurrently with a 12s crt.sh timeout', async () => {
       const http = new NetOpsHttpClient({
         nowFn: fixedNowFn,
         rateLimiter: fastLimiter(),
@@ -18281,7 +18281,7 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         await new Promise((r) => setTimeout(r, 5));
       }
       expect(completedPlatforms.sort()).toEqual(['asn-rdap', 'asn-ripe', 'ip-rdap', 'ip-ripe']);
-      expect(crtTimeoutMs).toBe(5_000);
+      expect(crtTimeoutMs).toBe(12_000);
 
       releaseCrt();
       const evidence = await fetchPromise;
@@ -29978,6 +29978,584 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
       }
       expect(found).toContain('valid-legacy');
       expect(found).not.toContain('spoof-bson-snap');
+    });
+
+    it('preserves reconciled staging payloads, enforces bootstrap/promotion/cleanup/compaction/lease/CAS invariants, blocks spoofed row flags, literalizes legacy cursors, and handles null deferral reads', async () => {
+      const nowMs = Date.now();
+      const baseEvent = (id: string, title: string, tsOffsetMs = 0) => ({
+        id,
+        source: 'Cloudflare Radar',
+        category: 'network' as const,
+        severity: 'high' as const,
+        title,
+        description: `desc-${title}`,
+        timestamp: new Date(nowMs - 60_000 + tsOffsetMs).toISOString(),
+        location: { lat: 32, lng: 53, label: 'Iran', countryCode: 'IR', region: 'me' },
+        magnitude: 0.8,
+        metadata: {},
+        expiresAt: new Date(nowMs + 86_400_000).toISOString(),
+      });
+
+      // 1. Staging reconciliation updates working copy consumed by emitter.
+      {
+        const emitted: Array<{ title: string; atT?: number }> = [];
+        const stagedEmitTs = nowMs + 10_000;
+        const committedEmitTs = nowMs + 20_000;
+        const stagedRow = {
+          outboxKey: 'reconcile-ev#2',
+          eventId: 'reconcile-ev',
+          seq: 2,
+          fingerprint: 's'.repeat(64),
+          emitTs: stagedEmitTs,
+          event: baseEvent('reconcile-ev', 'staged'),
+          payloadBytes: 256,
+          status: 'staging' as const,
+          createdAt: new Date(nowMs - 1_000),
+          nextAttemptAt: new Date(nowMs - 1_000),
+        };
+        const eventRepo = {
+          getLifecycleState: jest.fn(async () => ({
+            revisionSeq: 2,
+            foldPublishedSeq: 1,
+            liveCommittedSeq: 2,
+            outboxCompactedThroughSeq: 0,
+            closed: false,
+            liveMatchesLedger: true,
+            liveEvent: baseEvent('reconcile-ev', 'committed'),
+            revisionSnapshots: [],
+          })),
+          getPendingFoldOutboxRows: jest.fn(async () => [stagedRow]),
+          reconcileStagingOutboxRow: jest.fn(async (_id: string, row: Record<string, unknown>) => {
+            row['event'] = baseEvent('reconcile-ev', 'committed');
+            row['fingerprint'] = 'c'.repeat(64);
+            row['emitTs'] = committedEmitTs;
+            row['status'] = 'committed';
+            return 'committed' as const;
+          }),
+          markFoldPublished: jest.fn(async () => true),
+          deferFoldOutboxRetry: jest.fn(async () => undefined),
+        };
+        const foldJournal = {
+          enabled: true,
+          tryInitialize: jest.fn(async () => true),
+          appendChecked: jest.fn(async (rows: Array<{ title: string; at?: { t?: number } }>) => {
+            for (const r of rows) {
+              emitted.push({
+                title: r.title,
+                atT: r.at?.t,
+              });
+            }
+            return { written: rows.length, duplicate: 0, failed: 0 };
+          }),
+          append: jest.fn(async () => undefined),
+        };
+        const agg = new GlobalEventAggregationService(
+          { get: jest.fn() } as unknown as ModuleRef,
+          eventRepo as never,
+          foldJournal as never,
+          [],
+          undefined,
+          [],
+        );
+        const drainFn = (
+          agg as unknown as {
+            drainPendingFoldRevisionsDetailed: (
+              id: string,
+              upTo: number,
+            ) => Promise<{ highestSeq: number; publishedCount: number }>;
+          }
+        ).drainPendingFoldRevisionsDetailed.bind(agg);
+        const res = await drainFn('reconcile-ev', 2);
+        expect(res).toEqual({ highestSeq: 2, publishedCount: 1 });
+        expect(emitted).toEqual([{ title: 'committed', atT: committedEmitTs }]);
+        expect((stagedRow.event as { title: string }).title).toBe('staged');
+      }
+
+      // 2. upsertLifecycleLedger bootstrap inspects existing outbox and defers/throws on malformed rows.
+      {
+        const { docs, closures, outboxRows, dbService } = makeR72HydratedDb();
+        docs.push({
+          _id: 'boot-ing-1',
+          eventId: 'boot-ing',
+          revisionSeq: 3,
+          source: 'Cloudflare Radar',
+          category: 'network',
+          severity: 'high',
+          title: 'rev-3',
+          description: 'desc-rev-3',
+          timestamp: new Date(nowMs - 60_000),
+          location: { lat: 32, lng: 53, label: 'Iran', countryCode: 'IR', region: 'me' },
+          magnitude: 0.8,
+          metadata: {},
+          expiresAt: new Date(nowMs + 86_400_000),
+        });
+        for (const seq of [1, 2, 3]) {
+          outboxRows.push({
+            _id: new mongoose.Types.ObjectId(),
+            outboxKey: `boot-ing#${seq}`,
+            eventId: 'boot-ing',
+            seq,
+            status: 'committed',
+            fingerprint: `${seq}`.repeat(64),
+            emitTs: nowMs - 60_000 + seq,
+            event: baseEvent('boot-ing', `rev-${seq}`),
+          });
+        }
+        const repo = new GlobalEventRepository(dbService as never);
+        await repo.onModuleInit();
+        const up = await repo.upsertEvent(baseEvent('boot-ing', 'rev-4', 5_000));
+        expect(up.accepted).toBe(true);
+        expect(up.revisionSeq).toBe(4);
+        expect(closures[0]?.['foldPublishedSeq']).toBe(0);
+        expect(outboxRows.map((r) => r['seq']).sort((a, b) => Number(a) - Number(b))).toEqual([1, 2, 3, 4]);
+
+        // Malformed outbox row blocks bootstrap ledger creation.
+        const bad = makeR72HydratedDb();
+        bad.docs.push({
+          _id: 'boot-bad-1',
+          eventId: 'boot-bad',
+          revisionSeq: 3,
+          source: 'Cloudflare Radar',
+          category: 'network',
+          severity: 'high',
+          title: 'rev-3',
+          description: 'desc-rev-3',
+          timestamp: new Date(nowMs - 60_000),
+          location: { lat: 32, lng: 53, label: 'Iran', countryCode: 'IR', region: 'me' },
+          magnitude: 0.8,
+          metadata: {},
+          expiresAt: new Date(nowMs + 86_400_000),
+        });
+        bad.outboxRows.push({
+          _id: new mongoose.Types.ObjectId(),
+          outboxKey: 'other#1',
+          eventId: 'boot-bad',
+          seq: 1,
+          status: 'committed',
+          fingerprint: 'a'.repeat(64),
+          emitTs: nowMs - 60_000,
+          event: baseEvent('boot-bad', 'rev-1'),
+        });
+        const badRepo = new GlobalEventRepository(bad.dbService as never);
+        await badRepo.onModuleInit();
+        await expect(badRepo.upsertEvent(baseEvent('boot-bad', 'rev-4', 5_000))).rejects.toThrow(
+          /Cannot bootstrap lifecycle ledger/,
+        );
+        expect(bad.closures).toEqual([]);
+      }
+
+      // 3. markRevisionLiveCommitted rejects mismatched staging and unknown-status rows before claiming ledger; filter casts in Mongoose.
+      {
+        const { closures, outboxRows, dbService } = makeR72HydratedDb();
+        closures.push({
+          _id: new mongoose.Types.ObjectId(),
+          eventId: 'A',
+          revisionSeq: 1,
+          liveCommittedSeq: 0,
+          foldPublishedSeq: 0,
+          outboxCompactedThroughSeq: 0,
+        });
+        outboxRows.push({
+          _id: new mongoose.Types.ObjectId(),
+          outboxKey: 'A#1',
+          eventId: 'B',
+          seq: 99,
+          status: 'staging',
+          event: { id: 'B' },
+        });
+        const repo = new GlobalEventRepository(dbService as never);
+        await repo.onModuleInit();
+        const markFn = (
+          repo as unknown as {
+            markRevisionLiveCommitted: (
+              eventId: string,
+              seq: number,
+              opts?: Record<string, unknown>,
+            ) => Promise<string>;
+          }
+        ).markRevisionLiveCommitted.bind(repo);
+        await expect(markFn('A', 1, { requireOutbox: true })).rejects.toThrow(
+          /Invalid or mismatched staging outbox row/,
+        );
+        expect(closures[0]?.['liveCommittedSeq']).toBe(0);
+        expect(outboxRows[0]?.['status']).toBe('staging');
+
+        outboxRows[0]!['status'] = 'unknown';
+        await expect(markFn('A', 1, { requireOutbox: true })).rejects.toThrow(
+          /Invalid or mismatched outbox row/,
+        );
+        expect(closures[0]?.['liveCommittedSeq']).toBe(0);
+
+        const filterFn = (
+          repo as unknown as {
+            buildValidStagingPromotionFilter: (e: string, s: number) => Record<string, unknown>;
+          }
+        ).buildValidStagingPromotionFilter.bind(repo);
+        const OutboxProbe = (mongoose.models['GlobalEventFoldOutboxPromoteProbe'] ??
+          mongoose.model(
+            'GlobalEventFoldOutboxPromoteProbe',
+            GlobalEventFoldOutboxModel,
+          )) as mongoose.Model<Record<string, unknown>>;
+        const promoFilter = filterFn('A', 1);
+        expect(() => OutboxProbe.find(promoFilter).cast(OutboxProbe)).not.toThrow();
+        expect(promoFilter['eventId']).toBe('A');
+        expect(promoFilter['seq']).toBe(1);
+        expect(promoFilter['event.id']).toBe('A');
+      }
+
+      // 4. cleanupCoveredFoldOutboxRows requires full canonical identity and scopes deleteMany.
+      {
+        const { outboxRows, dbService } = makeR72HydratedDb();
+        const outboxCol = dbService.getRepository('GlobalEventFoldOutbox') as unknown as {
+          deleteMany: jest.Mock;
+        };
+        outboxRows.push(
+          { _id: 'bad-key', outboxKey: 'B#99', eventId: 'A', seq: 1 },
+          { _id: 'missing-eid', outboxKey: 'A#1', seq: 1 },
+          { _id: 'missing-seq', outboxKey: 'A#1', eventId: 'A' },
+          { _id: 'good-row', outboxKey: 'A#1', eventId: 'A', seq: 1 },
+        );
+        const origDelete = outboxCol.deleteMany;
+        const capturedDeletes: Array<Record<string, unknown>> = [];
+        outboxCol.deleteMany = jest.fn(async (f: Record<string, unknown>) => {
+          capturedDeletes.push(f);
+          return origDelete(f);
+        });
+        const repo = new GlobalEventRepository(dbService as never);
+        await repo.onModuleInit();
+        expect(await repo.cleanupCoveredFoldOutboxRows('A', 1)).toBe(1);
+        expect(capturedDeletes).toHaveLength(1);
+        expect(capturedDeletes[0]?.['outboxKey']).toBe('A#1');
+        expect(capturedDeletes[0]?.['eventId']).toBe('A');
+        expect(capturedDeletes[0]?.['seq']).toBe(1);
+        expect(outboxRows.some((r) => r['outboxKey'] === 'B#99')).toBe(true);
+      }
+
+      // 5. compactOutboxIfNeeded aborts before fencing/purging when oldest row has fractional seq.
+      {
+        const { closures, outboxRows, dbService } = makeR72HydratedDb();
+        closures.push({
+          _id: new mongoose.Types.ObjectId(),
+          eventId: 'cmp-ev',
+          revisionSeq: 1001,
+          foldPublishedSeq: 0,
+          outboxCompactedThroughSeq: 0,
+          drainLeaseEpoch: 0,
+        });
+        for (let i = 0; i < 1001; i += 1) {
+          const seq = i === 0 ? 1.5 : i + 1;
+          outboxRows.push({
+            _id: new mongoose.Types.ObjectId(),
+            outboxKey: `cmp-ev#${seq}`,
+            eventId: 'cmp-ev',
+            seq,
+            status: 'committed',
+          });
+        }
+        const repo = new GlobalEventRepository(dbService as never);
+        await repo.onModuleInit();
+        const compactFn = (
+          repo as unknown as { compactOutboxIfNeeded: (e: string, cap: number) => Promise<void> }
+        ).compactOutboxIfNeeded.bind(repo);
+        await compactFn('cmp-ev', 1000);
+        expect(closures[0]?.['outboxCompactedThroughSeq']).toBe(0);
+        expect(closures[0]?.['drainLeaseEpoch']).toBe(0);
+      }
+
+      // 6. verifyFoldDrainLease fallback CAS guards foldPublishedSeq and outboxCompactedThroughSeq.
+      {
+        const { closures, dbService } = makeR72HydratedDb();
+        closures.push({
+          _id: new mongoose.Types.ObjectId(),
+          eventId: 'lease-ev',
+          revisionSeq: 5,
+          foldPublishedSeq: 1,
+          outboxCompactedThroughSeq: 0,
+          drainLeaseOwner: 'owner-1',
+          drainLeaseEpoch: 2,
+          drainLeaseExpiresAt: nowMs + 10_000,
+        });
+        const closureCol = dbService.getRepository('GlobalEventClosure') as unknown as {
+          updateMany: jest.Mock;
+        };
+        const capturedUpdates: Array<Record<string, unknown>> = [];
+        let callIdx = 0;
+        closureCol.updateMany = jest.fn(async (filter: Record<string, unknown>) => {
+          callIdx += 1;
+          capturedUpdates.push(filter);
+          if (callIdx === 1) return 0; // force fallback path
+          return 0;
+        });
+        const repo = new GlobalEventRepository(dbService as never);
+        await repo.onModuleInit();
+        const ok = await repo.verifyFoldDrainLease('lease-ev', { owner: 'owner-1', epoch: 2 }, 3);
+        expect(ok).toBe(false);
+        expect(capturedUpdates.length).toBe(2);
+        const fallbackJson = JSON.stringify(capturedUpdates[1]);
+        expect(fallbackJson).toContain('foldPublishedSeq');
+        expect(fallbackJson).toContain('outboxCompactedThroughSeq');
+      }
+
+      // 7. Disappeared leased lifecycle refuses fallback emission.
+      {
+        const appendChecked = jest.fn(async () => ({ written: 1, duplicate: 0, failed: 0 }));
+        const verifyFoldDrainLease = jest.fn(async () => false);
+        const eventRepo = {
+          acquireFoldDrainLease: jest.fn(async () => ({ owner: 'o1', epoch: 1, expiresAt: nowMs + 5_000 })),
+          getLifecycleState: jest.fn(async () => null),
+          verifyFoldDrainLease,
+          releaseFoldDrainLease: jest.fn(async () => undefined),
+        };
+        const agg = new GlobalEventAggregationService(
+          { get: jest.fn() } as unknown as ModuleRef,
+          eventRepo as never,
+          { enabled: true, tryInitialize: jest.fn(async () => true), appendChecked, append: jest.fn() } as never,
+          [],
+          undefined,
+          [],
+        );
+        const drainFn = (
+          agg as unknown as {
+            drainPendingFoldRevisionsDetailed: (
+              id: string,
+              upTo: number,
+              fallback?: Record<string, unknown>,
+            ) => Promise<{ highestSeq: number; publishedCount: number }>;
+          }
+        ).drainPendingFoldRevisionsDetailed.bind(agg);
+        const res = await drainFn('gone-ev', 1, {
+          event: baseEvent('gone-ev', 'fallback'),
+          seq: 1,
+          fingerprint: 'f'.repeat(64),
+          emitTs: nowMs,
+          isRevision: false,
+        });
+        expect(res).toEqual({ highestSeq: -1, publishedCount: 0 });
+        expect(appendChecked).not.toHaveBeenCalled();
+      }
+
+      // 8. isSupersededByLedgerWatermark rejects coerced liveCommittedSeq wrappers/strings/arrays.
+      {
+        const { dbService } = makeR72HydratedDb();
+        const repo = new GlobalEventRepository(dbService as never);
+        await repo.onModuleInit();
+        const supFn = (
+          repo as unknown as {
+            isSupersededByLedgerWatermark: (
+              ledger: Record<string, unknown>,
+              candClosed: boolean,
+              candIngestedMs: number | null,
+              candCollectorNodeId: string | null,
+              candCollectorOrderMs: number | null,
+              candFp?: string,
+            ) => boolean;
+          }
+        ).isSupersededByLedgerWatermark.bind(repo);
+        for (const badCommitted of [[2], '2', mongoose.Types.Decimal128.fromString('2')]) {
+          expect(
+            supFn(
+              {
+                closed: false,
+                ingestedAt: new Date(nowMs),
+                contentFingerprint: 'fp-same',
+                revisionSeq: 2,
+                liveCommittedSeq: badCommitted,
+              },
+              false,
+              nowMs - 10_000,
+              null,
+              null,
+              'fp-same',
+            ),
+          ).toBe(false);
+        }
+      }
+
+      // 9. buildWrittenConcurrencyFilter & live upsert CAS use scalar $expr and cast cleanly in Mongoose.
+      {
+        const { dbService } = makeR72HydratedDb();
+        const repo = new GlobalEventRepository(dbService as never);
+        await repo.onModuleInit();
+        const EventProbe = (mongoose.models['GlobalEventCasProbe'] ??
+          mongoose.model(
+            'GlobalEventCasProbe',
+            GlobalEventModel,
+          )) as mongoose.Model<Record<string, unknown>>;
+        const buildFn = (
+          repo as unknown as {
+            buildWrittenConcurrencyFilter: (
+              base: Record<string, unknown>,
+              written: Record<string, unknown>,
+              existing: Record<string, unknown> | undefined,
+              seq: number,
+            ) => Record<string, unknown>;
+            applyCasCounterCondition: (
+              f: Record<string, unknown>,
+              exprs: Array<Record<string, unknown>>,
+              field: string,
+              raw: unknown,
+              parsed: number | null,
+              def?: number,
+            ) => void;
+            attachCasExprs: (f: Record<string, unknown>, exprs: Array<Record<string, unknown>>) => void;
+          }
+        );
+        const wf = buildFn.buildWrittenConcurrencyFilter.call(
+          repo,
+          { eventId: 'cas-ev' },
+          { ongoing: false, metadata: {} },
+          undefined,
+          2,
+        );
+        expect(wf['$expr']).toBeDefined();
+        expect(() => EventProbe.find(wf).cast(EventProbe)).not.toThrow();
+        for (const rawSeq of [[2], mongoose.Types.Decimal128.fromString('2'), ['bad']]) {
+          const liveFilter: Record<string, unknown> = { eventId: 'cas-ev' };
+          const exprs: Array<Record<string, unknown>> = [];
+          buildFn.applyCasCounterCondition.call(repo, liveFilter, exprs, 'revisionSeq', rawSeq, null, 1);
+          buildFn.attachCasExprs.call(repo, liveFilter, exprs);
+          expect(liveFilter['revisionSeq']).toBeUndefined();
+          expect(() => EventProbe.find(liveFilter).cast(EventProbe)).not.toThrow();
+        }
+      }
+
+      // 10. getLifecycleState excludes status-less/unknown outbox rows even when ledger claims committed.
+      {
+        const { closures, outboxRows, dbService } = makeR72HydratedDb();
+        closures.push({
+          _id: new mongoose.Types.ObjectId(),
+          eventId: 'stat-ev',
+          revisionSeq: 1,
+          liveCommittedSeq: 1,
+          foldPublishedSeq: 0,
+          outboxCompactedThroughSeq: 0,
+        });
+        outboxRows.push({
+          _id: new mongoose.Types.ObjectId(),
+          outboxKey: 'stat-ev#1',
+          eventId: 'stat-ev',
+          seq: 1,
+          fingerprint: 'a'.repeat(64),
+          emitTs: nowMs,
+          event: baseEvent('stat-ev', 'no-status'),
+        });
+        const repo = new GlobalEventRepository(dbService as never);
+        await repo.onModuleInit();
+        const lc = await repo.getLifecycleState('stat-ev');
+        expect(lc?.revisionSnapshots).toEqual([]);
+      }
+
+      // 11. Persisted outbox rows cannot self-exempt via isLegacyInline or isSyntheticFallback.
+      {
+        for (const flag of ['isLegacyInline', 'isSyntheticFallback'] as const) {
+          const appendChecked = jest.fn(async () => ({ written: 1, duplicate: 0, failed: 0 }));
+          const eventRepo = {
+            getLifecycleState: jest.fn(async () => ({
+              revisionSeq: 1,
+              foldPublishedSeq: 0,
+              liveCommittedSeq: 1,
+              outboxCompactedThroughSeq: 0,
+              closed: false,
+              liveMatchesLedger: true,
+              liveEvent: baseEvent('A', 'ok'),
+              revisionSnapshots: [],
+            })),
+            getPendingFoldOutboxRows: jest.fn(async () => [
+              {
+                outboxKey: 'B#1',
+                eventId: 'B',
+                seq: 1,
+                fingerprint: 'x'.repeat(64),
+                emitTs: nowMs,
+                event: baseEvent('A', 'spoof'),
+                status: 'committed' as const,
+                [flag]: true,
+              },
+            ]),
+            deferFoldOutboxRetry: jest.fn(async () => undefined),
+          };
+          const agg = new GlobalEventAggregationService(
+            { get: jest.fn() } as unknown as ModuleRef,
+            eventRepo as never,
+            { enabled: true, tryInitialize: jest.fn(async () => true), appendChecked, append: jest.fn() } as never,
+            [],
+            undefined,
+            [],
+          );
+          const drainFn = (
+            agg as unknown as {
+              drainPendingFoldRevisionsDetailed: (
+                id: string,
+                upTo: number,
+              ) => Promise<{ highestSeq: number; publishedCount: number }>;
+            }
+          ).drainPendingFoldRevisionsDetailed.bind(agg);
+          const res = await drainFn('A', 1);
+          expect(res.publishedCount).toBe(0);
+          expect(appendChecked).not.toHaveBeenCalled();
+        }
+      }
+
+      // 12. scanLegacySnapshots wraps dollar-prefixed cursor in $literal and casts in Mongoose.
+      {
+        const { closures, dbService } = makeR72HydratedDb();
+        closures.push({
+          _id: new mongoose.Types.ObjectId(),
+          eventId: '$$bad',
+          revisionSeq: 1,
+          foldPublishedSeq: 0,
+          outboxCompactedThroughSeq: 0,
+          revisionSnapshots: [{ seq: 1, fingerprint: 'a'.repeat(64), emitTs: nowMs - 60_000, event: { id: '$$bad' } }],
+        });
+        const closureCol = dbService.getRepository('GlobalEventClosure') as unknown as {
+          find: jest.Mock;
+        };
+        const capturedFilters: Array<Record<string, unknown>> = [];
+        const origFind = closureCol.find;
+        closureCol.find = jest.fn(async (f: Record<string, unknown>, opts?: Record<string, unknown>) => {
+          capturedFilters.push(f);
+          return origFind(f, opts);
+        });
+        const ClosureProbe = (mongoose.models['GlobalEventClosureCursorProbe'] ??
+          mongoose.model(
+            'GlobalEventClosureCursorProbe',
+            GlobalEventClosureModel,
+          )) as mongoose.Model<Record<string, unknown>>;
+        const repo = new GlobalEventRepository(dbService as never);
+        await repo.onModuleInit();
+        await repo.listPendingFoldOutboxEventIds(1, nowMs);
+        await repo.listPendingFoldOutboxEventIds(1, nowMs);
+        const dollarCursorFilter = capturedFilters.find((f) => JSON.stringify(f).includes('$$bad'));
+        expect(dollarCursorFilter).toBeDefined();
+        expect(JSON.stringify(dollarCursorFilter)).toContain('"$literal":"$$bad"');
+        expect(() => ClosureProbe.find(dollarCursorFilter!).cast(ClosureProbe)).not.toThrow();
+      }
+
+      // 13. repairOrDeferMissingLedgerOutbox returns 'deferred' when outboxRepo.find always returns null.
+      {
+        const { docs, closures, dbService } = makeR72HydratedDb();
+        docs.push({
+          _id: 'null-ev-1',
+          eventId: 'null-ev',
+          revisionSeq: 2,
+          source: 'Cloudflare Radar',
+          category: 'network',
+          severity: 'high',
+          title: 'null-test',
+          description: 'd',
+          timestamp: new Date(nowMs - 60_000),
+          location: { lat: 32, lng: 53, label: 'Iran', countryCode: 'IR', region: 'me' },
+          magnitude: 0.8,
+          metadata: {},
+          expiresAt: new Date(nowMs + 86_400_000),
+        });
+        const repo = new GlobalEventRepository(dbService as never);
+        await repo.onModuleInit();
+        const outboxRepo = (repo as unknown as { outboxRepo: { find: () => Promise<unknown> } }).outboxRepo;
+        outboxRepo.find = async () => null;
+        await expect(repo.repairOrDeferMissingLedgerOutbox('null-ev', nowMs)).resolves.toBe('deferred');
+        expect(closures).toEqual([]);
+      }
     });
   });
 });

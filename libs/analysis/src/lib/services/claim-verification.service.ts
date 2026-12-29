@@ -6265,18 +6265,33 @@ Rules:
         if (leadingTokenlessCited.length > 0) {
           const firstMatchIdx = getSnipIdx(0);
           const prevTokEnd = firstMatchIdx > 0 ? snippetTokens[firstMatchIdx - 1]!.end : 0;
-          const citedLeadBreak = /[.!?\n]/.test(
-            cNormalized.slice(leadingTokenlessCited[0]!.end, cTokensRef[0]!.start),
-          );
           const leadCandidates = sJsonSpans.filter(
-            (sp) =>
-              sp.start >= prevTokEnd &&
-              sp.end <= snipStart &&
-              (citedLeadBreak || !/[.!?\n]/.test(snippetNormalized.slice(sp.end, snipStart))),
+            (sp) => sp.start >= prevTokEnd && sp.end <= snipStart,
           );
           const chosenLead = leadCandidates.slice(-leadingTokenlessCited.length);
-          if (chosenLead.length > 0) {
-            extSnipStart = Math.min(extSnipStart, chosenLead[0]!.start);
+          if (chosenLead.length === leadingTokenlessCited.length) {
+            let leadGapsMatch = true;
+            for (let i = 0; i < chosenLead.length; i += 1) {
+              const citedNext =
+                i + 1 < leadingTokenlessCited.length
+                  ? leadingTokenlessCited[i + 1]!.start
+                  : cTokensRef[0]!.start;
+              const snipNext =
+                i + 1 < chosenLead.length ? chosenLead[i + 1]!.start : snipStart;
+              const citedHasBreak = /[.!?\n]/.test(
+                cNormalized.slice(leadingTokenlessCited[i]!.end, citedNext),
+              );
+              const snipHasBreak = /[.!?\n]/.test(
+                snippetNormalized.slice(chosenLead[i]!.end, snipNext),
+              );
+              if (citedHasBreak !== snipHasBreak) {
+                leadGapsMatch = false;
+                break;
+              }
+            }
+            if (leadGapsMatch) {
+              extSnipStart = Math.min(extSnipStart, chosenLead[0]!.start);
+            }
           }
         }
         const lastToken = cTokensRef[cTokensRef.length - 1]!;
@@ -6287,21 +6302,30 @@ Rules:
             lastMatchIdx + 1 < snippetTokens.length
               ? snippetTokens[lastMatchIdx + 1]!.start
               : snippetNormalized.length;
-          const citedTrailBreak = /[.!?\n]/.test(
-            cNormalized.slice(
-              lastToken.end,
-              trailingTokenlessCited[trailingTokenlessCited.length - 1]!.start,
-            ),
-          );
           const trailCandidates = sJsonSpans.filter(
-            (sp) =>
-              sp.start >= snipEnd &&
-              sp.end <= nextTokStart &&
-              (citedTrailBreak || !/[.!?\n]/.test(snippetNormalized.slice(snipEnd, sp.start))),
+            (sp) => sp.start >= snipEnd && sp.end <= nextTokStart,
           );
           const chosenTrail = trailCandidates.slice(0, trailingTokenlessCited.length);
-          if (chosenTrail.length > 0) {
-            extSnipEnd = Math.max(extSnipEnd, chosenTrail[chosenTrail.length - 1]!.end);
+          if (chosenTrail.length === trailingTokenlessCited.length) {
+            let trailGapsMatch = true;
+            for (let i = 0; i < chosenTrail.length; i += 1) {
+              const citedPrev =
+                i === 0 ? lastToken.end : trailingTokenlessCited[i - 1]!.end;
+              const snipPrev = i === 0 ? snipEnd : chosenTrail[i - 1]!.end;
+              const citedHasBreak = /[.!?\n]/.test(
+                cNormalized.slice(citedPrev, trailingTokenlessCited[i]!.start),
+              );
+              const snipHasBreak = /[.!?\n]/.test(
+                snippetNormalized.slice(snipPrev, chosenTrail[i]!.start),
+              );
+              if (citedHasBreak !== snipHasBreak) {
+                trailGapsMatch = false;
+                break;
+              }
+            }
+            if (trailGapsMatch) {
+              extSnipEnd = Math.max(extSnipEnd, chosenTrail[chosenTrail.length - 1]!.end);
+            }
           }
         }
       }
@@ -6524,7 +6548,99 @@ Rules:
             sSpanEnd < lastLex.end - 1 &&
             /[\p{L}\p{Nd}]/u.test(snippetNormalized.slice(sSpanEnd, lastLex.end - 1)),
         );
-        if (
+        if (outerLex && (leadingClipped || trailingClipped)) {
+          const firstLexIdx = firstLex ? outerLex.indexOf(firstLex) : -1;
+          const lastLexIdx = lastLex ? outerLex.indexOf(lastLex) : -1;
+          if (firstLex && firstLex === lastLex && firstLex.tok.startsWith('STR:')) {
+            if (trailingClipped && lastLexIdx > 0) {
+              const prevSrc = outerLex[lastLexIdx - 1]!;
+              const leadGap = cNormalized.slice(cLo, cTokensRef[firstOuterK]!.start);
+              if (leadGap.includes(prevSrc.tok)) {
+                const srcLead = snippetNormalized.slice(
+                  lastLex.start,
+                  snippetTokens[getSnipIdx(firstOuterK)]!.start,
+                );
+                if (
+                  !leadGap.endsWith(srcLead) ||
+                  !leadGap
+                    .slice(0, leadGap.length - srcLead.length)
+                    .trimEnd()
+                    .endsWith(prevSrc.tok)
+                ) {
+                  return false;
+                }
+              }
+            }
+            if (leadingClipped && firstLexIdx >= 0 && firstLexIdx + 1 < outerLex.length) {
+              const nextSrc = outerLex[firstLexIdx + 1]!;
+              const trailGap = cNormalized.slice(cTokensRef[lastOuterK]!.end, cHi);
+              if (trailGap.includes(nextSrc.tok)) {
+                const srcTrail = snippetNormalized.slice(
+                  snippetTokens[getSnipIdx(lastOuterK)]!.end,
+                  firstLex.end,
+                );
+                if (
+                  !trailGap.startsWith(srcTrail) ||
+                  !trailGap.slice(srcTrail.length).trimStart().startsWith(nextSrc.tok)
+                ) {
+                  return false;
+                }
+              }
+            }
+            continue;
+          }
+          if (leadingClipped && firstLex && firstLexIdx >= 0 && firstLexIdx + 1 < outerLex.length) {
+            let lastHeadClippedK = -1;
+            for (let k = firstOuterK; k <= lastOuterK; k += 1) {
+              if (snippetTokens[getSnipIdx(k)]!.end <= firstLex.end) {
+                lastHeadClippedK = k;
+              }
+            }
+            if (lastHeadClippedK !== -1) {
+              const nextSrc = outerLex[firstLexIdx + 1]!;
+              const srcTrail = snippetNormalized.slice(
+                snippetTokens[getSnipIdx(lastHeadClippedK)]!.end,
+                firstLex.end,
+              );
+              const nextTokStart =
+                lastHeadClippedK + 1 < cTokensRef.length
+                  ? cTokensRef[lastHeadClippedK + 1]!.start
+                  : cHi;
+              const gap = cNormalized.slice(cTokensRef[lastHeadClippedK]!.end, nextTokStart);
+              if (
+                !gap.startsWith(srcTrail) ||
+                !gap.slice(srcTrail.length).trimStart().startsWith(nextSrc.tok)
+              ) {
+                return false;
+              }
+            }
+          }
+          if (trailingClipped && lastLex && lastLexIdx > 0) {
+            let firstTailClippedK = -1;
+            for (let k = firstOuterK; k <= lastOuterK; k += 1) {
+              if (snippetTokens[getSnipIdx(k)]!.start >= lastLex.start) {
+                firstTailClippedK = k;
+                break;
+              }
+            }
+            if (firstTailClippedK !== -1) {
+              const prevSrc = outerLex[lastLexIdx - 1]!;
+              const srcLead = snippetNormalized.slice(
+                lastLex.start,
+                snippetTokens[getSnipIdx(firstTailClippedK)]!.start,
+              );
+              const prevTokEnd =
+                firstTailClippedK > 0 ? cTokensRef[firstTailClippedK - 1]!.end : cLo;
+              const gap = cNormalized.slice(prevTokEnd, cTokensRef[firstTailClippedK]!.start);
+              if (
+                !gap.endsWith(srcLead) ||
+                !gap.slice(0, gap.length - srcLead.length).trimEnd().endsWith(prevSrc.tok)
+              ) {
+                return false;
+              }
+            }
+          }
+        } else if (
           firstLex &&
           firstLex === lastLex &&
           firstLex.tok.startsWith('STR:') &&
@@ -6534,18 +6650,13 @@ Rules:
         }
         let effSStart = sSpanStart;
         let effSEnd = sSpanEnd;
-        if (!leadingClipped && firstLex && firstLex.tok.startsWith('STR:')) {
-          effSStart = Math.min(effSStart, firstLex.start);
-        }
-        if (!trailingClipped && lastLex && lastLex.tok.startsWith('STR:')) {
-          effSEnd = Math.max(effSEnd, lastLex.end);
-        }
         let effSLo = outer.start;
         let effSHi = outer.end;
         let effCStart = subStart;
         let effCEnd = subEnd;
         let effCLo = cLo;
         let effCHi = cHi;
+        let effFirstK = firstOuterK;
         let useWholeRaw = wholeCitationInOuter;
         if (leadingClipped || trailingClipped) {
           useWholeRaw = false;
@@ -6578,6 +6689,7 @@ Rules:
             }
             continue;
           }
+          effFirstK = firstUnclippedK;
           effSStart = snippetTokens[getSnipIdx(firstUnclippedK)]!.start;
           effSEnd = snippetTokens[getSnipIdx(lastUnclippedK)]!.end;
           for (const ms of matchedSourceSpans) {
@@ -6607,6 +6719,59 @@ Rules:
             ) {
               if (cj.start < effCStart) effCStart = cj.start;
               if (cj.end > effCEnd) effCEnd = cj.end;
+            }
+          }
+        }
+        const effOverlapLex = outerLex
+          ? outerLex.filter(
+              (t) => t.start >= effSLo && t.end <= effSHi && t.end > effSStart && t.start < effSEnd,
+            )
+          : [];
+        const effFirstLex = effOverlapLex[0];
+        const effLastLex = effOverlapLex[effOverlapLex.length - 1];
+        if (!leadingClipped && effFirstLex && effFirstLex.tok.startsWith('STR:')) {
+          effSStart = Math.min(effSStart, effFirstLex.start);
+          const srcLeadPrefix = snippetNormalized.slice(
+            effFirstLex.start,
+            snippetTokens[getSnipIdx(effFirstK)]!.start,
+          );
+          if (srcLeadPrefix.length > 1) {
+            const candCStart = cTokensRef[effFirstK]!.start - srcLeadPrefix.length;
+            if (
+              candCStart >= effCLo &&
+              cNormalized.slice(candCStart, cTokensRef[effFirstK]!.start) === srcLeadPrefix
+            ) {
+              effCStart = Math.min(effCStart, candCStart);
+            }
+          }
+        }
+        if (!trailingClipped && effLastLex && effLastLex.tok.startsWith('STR:')) {
+          effSEnd = Math.max(effSEnd, effLastLex.end);
+          let scanStart = effCStart;
+          if (scanStart > effCLo && cNormalized[scanStart - 1] === '"') {
+            scanStart -= 1;
+          }
+          let inStr = false;
+          let esc = false;
+          for (let idx = scanStart; idx < effCEnd; idx += 1) {
+            const ch = cNormalized[idx]!;
+            if (inStr) {
+              if (esc) esc = false;
+              else if (ch === '\\') esc = true;
+              else if (ch === '"') inStr = false;
+            } else if (ch === '"') {
+              inStr = true;
+            }
+          }
+          if (inStr) {
+            for (let idx = effCEnd; idx < effCHi; idx += 1) {
+              const ch = cNormalized[idx]!;
+              if (esc) esc = false;
+              else if (ch === '\\') esc = true;
+              else if (ch === '"') {
+                effCEnd = idx + 1;
+                break;
+              }
             }
           }
         }

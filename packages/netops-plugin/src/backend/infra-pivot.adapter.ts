@@ -738,7 +738,7 @@ export class InfraPivotEvidenceAdapter implements EvidenceAdapter {
         cacheKey: `crtsh:domain:${domain}`,
         cacheTtlMs: PIVOT_CACHE_TTL_MS,
         maxBytes: CRTSH_MAX_BYTES,
-        timeoutMs: 5_000,
+        timeoutMs: 12_000,
         signal,
         validate: (p) => {
           if (!Array.isArray(p)) {
