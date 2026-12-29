@@ -88,7 +88,7 @@ function isWorldMapEvent(event: GlobalEvent): boolean {
 }
 
 export default function WorldMapPage() {
-  const { events, connected, error } = useEventStream();
+  const { events, knownRevisions, connected, error } = useEventStream();
   const [selectedEvent, setSelectedEvent] = useState<GlobalEvent | null>(null);
   const [selectedVesselSnapshot, setSelectedVesselSnapshot] = useState<VesselRecord | null>(null);
   const [selectedObject, setSelectedObject] = useState<GlobeObjectSelection | null>(null);
@@ -425,7 +425,11 @@ export default function WorldMapPage() {
       seenIds.add(layer.id);
       const override = layerEnabledOverrides[layer.id];
       const withEnabled = override === undefined ? layer : { ...layer, enabled: override };
-      const reconciled = reconcileEventBackedLayerWithEvents(withEnabled, reconciledEvents);
+      const reconciled = reconcileEventBackedLayerWithEvents(
+        withEnabled,
+        reconciledEvents,
+        knownRevisions,
+      );
       combined.push(
         applyFiltersToEventBackedLayer(reconciled, {
           categories: filters.categories,
@@ -446,6 +450,7 @@ export default function WorldMapPage() {
   }, [
     capabilitiesSnapshot,
     reconciledEvents,
+    knownRevisions,
     filterCutoffMs,
     filters.categories,
     filters.severities,

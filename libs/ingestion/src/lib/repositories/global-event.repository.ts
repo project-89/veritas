@@ -12,6 +12,8 @@ import {
 import {
   type GlobalEventArchiveDoc,
   GlobalEventArchiveModel,
+  type GlobalEventClosureDoc,
+  GlobalEventClosureModel,
   type GlobalEventHistoryDoc,
   GlobalEventHistoryModel,
 } from '../schemas/global-event-history.schema';
@@ -33,6 +35,7 @@ interface GlobalEventDoc {
   endTimestamp?: Date | null;
   ongoing?: boolean;
   ongoingUntil?: Date | null;
+  revisionSeq?: number;
   location: {
     lat: number;
     lng: number;
@@ -262,6 +265,8 @@ export interface GlobalEventQueryOptions {
 export interface GlobalEventUpsertResult {
   accepted: boolean;
   current?: GlobalEvent;
+  revisionSeq?: number;
+  contentChanged?: boolean;
 }
 
 // ---------------------------------------------------------------------------
@@ -274,6 +279,7 @@ export class GlobalEventRepository implements OnModuleInit {
   private repo!: Repository<GlobalEventDoc>;
   private historyRepo?: Repository<GlobalEventHistoryDoc>;
   private archiveRepo?: Repository<GlobalEventArchiveDoc>;
+  private closureRepo?: Repository<GlobalEventClosureDoc>;
   private readonly writeLocks = new Map<string, Promise<void>>();
   private initialized = false;
 
@@ -314,13 +320,20 @@ export class GlobalEventRepository implements OnModuleInit {
       try {
         this.databaseService.registerModel('GlobalEventHistory', GlobalEventHistoryModel);
         this.databaseService.registerModel('GlobalEventArchive', GlobalEventArchiveModel);
+        this.databaseService.registerModel('GlobalEventClosure', GlobalEventClosureModel);
       } catch {
-        this.logger.warn('GlobalEvent history/archive models already registered');
+        this.logger.warn('GlobalEvent history/archive/closure models already registered');
       }
       this.historyRepo =
         this.databaseService.getRepository<GlobalEventHistoryDoc>('GlobalEventHistory');
       this.archiveRepo =
         this.databaseService.getRepository<GlobalEventArchiveDoc>('GlobalEventArchive');
+      try {
+        this.closureRepo =
+          this.databaseService.getRepository<GlobalEventClosureDoc>('GlobalEventClosure');
+      } catch {
+        this.closureRepo = undefined;
+      }
       this.initialized = true;
       this.logger.log('GlobalEvent repository initialized');
     } catch (error: unknown) {
@@ -426,14 +439,31 @@ export class GlobalEventRepository implements OnModuleInit {
     return this.withEventWriteLock(event.id, async () => {
       try {
         const doc = this.toDocument(event);
+        const candClosed =
+          doc.ongoing !== true &&
+          (doc.endTimestamp instanceof Date || event.metadata?.['ongoing'] === false);
+        const candIngestedMs = this.toComparableMs(doc.provenance?.ingestedAt);
         for (let attempt = 0; attempt < 3; attempt++) {
           const existing = await this.repo.findOne({ eventId: event.id } as Partial<GlobalEventDoc> &
             Record<string, unknown>);
 
           if (existing) {
             if (!shouldAcceptEventRevision(existing, event, true)) {
-              return { accepted: false, current: this.toGlobalEvent(existing) };
+              return {
+                accepted: false,
+                current: this.toGlobalEvent(existing),
+                revisionSeq: existing.revisionSeq ?? 1,
+                contentChanged: false,
+              };
             }
+            const contentChanged = !this.hasSameSubstantiveContent(existing, doc);
+            const nextSeq = contentChanged
+              ? (existing.revisionSeq ?? 1) + 1
+              : (existing.revisionSeq ?? 1);
+            const docToWrite: Partial<GlobalEventDoc> = {
+              ...doc,
+              revisionSeq: nextSeq,
+            };
             const id =
               existing._id?.toString() ??
               ((existing as unknown as Record<string, unknown>)['id'] as string);
@@ -445,10 +475,11 @@ export class GlobalEventRepository implements OnModuleInit {
                 ongoing: existing.ongoing === true ? true : { $ne: true },
                 endTimestamp: existing.endTimestamp instanceof Date ? existing.endTimestamp : null,
                 'provenance.ingestedAt': existingIngested !== undefined ? existingIngested : null,
+                ...(existing.revisionSeq !== undefined ? { revisionSeq: existing.revisionSeq } : {}),
               };
               const modified = await this.repo.updateMany(
                 condFilter as Partial<GlobalEventDoc> & Record<string, unknown>,
-                doc,
+                docToWrite,
               );
               if (modified === 0) {
                 const latest = await this.repo.findOne({
@@ -458,41 +489,96 @@ export class GlobalEventRepository implements OnModuleInit {
                   continue;
                 }
                 if (!shouldAcceptEventRevision(latest, event, true)) {
-                  return { accepted: false, current: this.toGlobalEvent(latest) };
+                  return {
+                    accepted: false,
+                    current: this.toGlobalEvent(latest),
+                    revisionSeq: latest.revisionSeq ?? 1,
+                    contentChanged: false,
+                  };
                 }
-                if (this.hasSameConcurrencyToken(latest, existing) && this.isDocEquivalent(latest, doc)) {
-                  return { accepted: true, current: this.toGlobalEvent(latest) };
+                if (
+                  this.hasSameConcurrencyToken(latest, existing) &&
+                  this.isDocEquivalent(latest, docToWrite)
+                ) {
+                  return {
+                    accepted: true,
+                    current: this.toGlobalEvent(latest),
+                    revisionSeq: latest.revisionSeq ?? 1,
+                    contentChanged: false,
+                  };
                 }
                 continue;
               }
             } else {
-              await this.repo.updateById(id, doc);
+              await this.repo.updateById(id, docToWrite);
+            }
+
+            if (candClosed) {
+              await this.recordClosureTombstone(event, docToWrite);
             }
 
             // Append-only edit history: record substantive editorial changes.
-            let changes =
-              event.source === 'CoinGecko' ? [] : diffEventChanges(existing, doc as GlobalEventDoc);
-            const originalTitle = doc.metadata?.['originalTitle'];
-            if (
-              typeof originalTitle === 'string' &&
-              normalizeTitle(originalTitle) === normalizeTitle(existing.title)
-            ) {
-              changes = changes.filter((c) => c.field !== 'title');
-            }
-            if (changes.length > 0 && this.historyRepo) {
-              try {
-                await this.historyRepo.createMany(
-                  changes.map((c) => ({ ...c, eventId: event.id, source: event.source })),
-                );
-              } catch (err) {
-                this.logger.warn(`Event history append failed for ${event.id}: ${err}`);
+            if (contentChanged && this.historyRepo) {
+              let changes =
+                event.source === 'CoinGecko'
+                  ? []
+                  : diffEventChanges(existing, docToWrite as GlobalEventDoc);
+              const originalTitle = docToWrite.metadata?.['originalTitle'];
+              if (
+                typeof originalTitle === 'string' &&
+                normalizeTitle(originalTitle) === normalizeTitle(existing.title)
+              ) {
+                changes = changes.filter((c) => c.field !== 'title');
+              }
+              if (changes.length > 0) {
+                try {
+                  await this.historyRepo.createMany(
+                    changes.map((c) => ({ ...c, eventId: event.id, source: event.source })),
+                  );
+                } catch (err) {
+                  this.logger.warn(`Event history append failed for ${event.id}: ${err}`);
+                }
               }
             }
-            return { accepted: true, current: event };
+            return {
+              accepted: true,
+              current: event,
+              revisionSeq: nextSeq,
+              contentChanged,
+            };
           }
 
+          // Check durable no-TTL closure tombstone before inserting a fresh document (post-TTL expiry guard).
+          if (this.closureRepo && typeof this.closureRepo.findOne === 'function') {
+            let tombstone: GlobalEventClosureDoc | null = null;
+            try {
+              tombstone = await this.closureRepo.findOne({ eventId: event.id } as Partial<GlobalEventClosureDoc> &
+                Record<string, unknown>);
+            } catch (err) {
+              this.logger.warn(`Closure tombstone lookup failed for ${event.id}: ${err}`);
+              throw err;
+            }
+            if (tombstone) {
+              if (!candClosed) {
+                return { accepted: false, contentChanged: false };
+              }
+              const tombIngestedMs = this.toComparableMs(tombstone.ingestedAt);
+              if (
+                tombIngestedMs !== null &&
+                candIngestedMs !== null &&
+                candIngestedMs < tombIngestedMs
+              ) {
+                return { accepted: false, contentChanged: false };
+              }
+            }
+          }
+
+          const docToCreate: Partial<GlobalEventDoc> = {
+            ...doc,
+            revisionSeq: 1,
+          };
           try {
-            await this.repo.create(doc);
+            await this.repo.create(docToCreate);
           } catch (createErr) {
             const errCode = (createErr as { code?: unknown } | null)?.code;
             const isDuplicate =
@@ -501,6 +587,10 @@ export class GlobalEventRepository implements OnModuleInit {
               continue;
             }
             throw createErr;
+          }
+
+          if (candClosed) {
+            await this.recordClosureTombstone(event, docToCreate);
           }
 
           // Slim no-TTL archive row on first sight — the long-term memory the
@@ -531,7 +621,7 @@ export class GlobalEventRepository implements OnModuleInit {
               this.logger.warn(`Event archive append failed for ${event.id}: ${err}`);
             }
           }
-          return { accepted: true, current: event };
+          return { accepted: true, current: event, revisionSeq: 1, contentChanged: true };
         }
 
         const latest = await this.repo.findOne({ eventId: event.id } as Partial<GlobalEventDoc> &
@@ -560,11 +650,121 @@ export class GlobalEventRepository implements OnModuleInit {
   private hasSameConcurrencyToken(a: GlobalEventDoc, b: GlobalEventDoc): boolean {
     return (
       Boolean(a.ongoing) === Boolean(b.ongoing) &&
+      (a.revisionSeq ?? 1) === (b.revisionSeq ?? 1) &&
       this.toComparableMs(a.endTimestamp) === this.toComparableMs(b.endTimestamp) &&
       this.toComparableMs(a.provenance?.ingestedAt) ===
         this.toComparableMs(b.provenance?.ingestedAt) &&
       this.toComparableMs(a.timestamp) === this.toComparableMs(b.timestamp)
     );
+  }
+
+  private canonicalizeMetadata(value: unknown, depth = 0): unknown {
+    if (value === null || value === undefined) return value;
+    if (depth > 6) return String(value);
+    if (value instanceof Date) return value.toISOString();
+    if (Array.isArray(value)) {
+      return value.map((item) => this.canonicalizeMetadata(item, depth + 1));
+    }
+    if (typeof value === 'object') {
+      const out: Record<string, unknown> = {};
+      const rec = value as Record<string, unknown>;
+      for (const key of Object.keys(rec).sort()) {
+        if (
+          key === 'provenance' ||
+          key === 'ingestedAt' ||
+          key === 'ongoingUntil' ||
+          key === 'ongoingStale'
+        ) {
+          continue;
+        }
+        out[key] = this.canonicalizeMetadata(rec[key], depth + 1);
+      }
+      return out;
+    }
+    return value;
+  }
+
+  private hasSameSubstantiveContent(
+    existing: GlobalEventDoc,
+    next: Partial<GlobalEventDoc>,
+  ): boolean {
+    const locA = existing.location;
+    const locB = next.location;
+    const nextTitle = next.title ?? '';
+    const nextDesc = next.description ?? '';
+    if (
+      existing.title !== nextTitle ||
+      existing.description !== nextDesc ||
+      existing.severity !== next.severity ||
+      existing.magnitude !== next.magnitude ||
+      Boolean(existing.ongoing) !== Boolean(next.ongoing) ||
+      this.toComparableMs(existing.timestamp) !== this.toComparableMs(next.timestamp) ||
+      this.toComparableMs(existing.endTimestamp) !== this.toComparableMs(next.endTimestamp) ||
+      locA?.lat !== locB?.lat ||
+      locA?.lng !== locB?.lng ||
+      locA?.label !== locB?.label ||
+      locA?.countryCode !== locB?.countryCode ||
+      locA?.region !== locB?.region
+    ) {
+      return false;
+    }
+    try {
+      return (
+        JSON.stringify(this.canonicalizeMetadata(existing.metadata ?? {})) ===
+        JSON.stringify(this.canonicalizeMetadata(next.metadata ?? {}))
+      );
+    } catch {
+      return false;
+    }
+  }
+
+  private async recordClosureTombstone(
+    event: GlobalEvent,
+    doc: Partial<GlobalEventDoc>,
+  ): Promise<void> {
+    if (!this.closureRepo || typeof this.closureRepo.create !== 'function') return;
+    const ingestedMs = this.toComparableMs(doc.provenance?.ingestedAt);
+    const ingestedDate = ingestedMs !== null ? new Date(ingestedMs) : null;
+    const payload: Partial<GlobalEventClosureDoc> = {
+      eventId: event.id,
+      endTimestamp: doc.endTimestamp ?? null,
+      ingestedAt: ingestedDate,
+      closedAt: new Date(),
+      source: event.source,
+    };
+    try {
+      const existing =
+        typeof this.closureRepo.findOne === 'function'
+          ? await this.closureRepo.findOne({ eventId: event.id } as Partial<GlobalEventClosureDoc> &
+              Record<string, unknown>)
+          : null;
+      if (existing) {
+        const prevMs = this.toComparableMs(existing.ingestedAt);
+        const shouldUpdate =
+          (ingestedMs !== null && (prevMs === null || ingestedMs >= prevMs)) ||
+          (existing.endTimestamp == null && payload.endTimestamp != null);
+        if (!shouldUpdate) return;
+        const tombId =
+          existing._id?.toString() ??
+          ((existing as unknown as Record<string, unknown>)['id'] as string | undefined);
+        if (tombId && typeof this.closureRepo.updateById === 'function') {
+          await this.closureRepo.updateById(tombId, payload);
+        } else if (typeof this.closureRepo.updateMany === 'function') {
+          await this.closureRepo.updateMany(
+            { eventId: event.id } as Partial<GlobalEventClosureDoc> & Record<string, unknown>,
+            payload,
+          );
+        }
+        return;
+      }
+      await this.closureRepo.create(payload);
+    } catch (err) {
+      const errCode = (err as { code?: unknown } | null)?.code;
+      const isDuplicate = errCode === 11000 || /E11000|duplicate key/i.test(String(err));
+      if (!isDuplicate) {
+        this.logger.warn(`Closure tombstone write failed for ${event.id}: ${err}`);
+      }
+    }
   }
 
   private isDocEquivalent(existing: GlobalEventDoc, next: Partial<GlobalEventDoc>): boolean {

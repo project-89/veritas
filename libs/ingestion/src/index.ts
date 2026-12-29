@@ -94,6 +94,11 @@ export * from './types/social-media.types';
 
 export { FoldJournalRepository } from './lib/repositories/fold-journal.repository';
 export type { FoldCursor, FoldReadOptions } from './lib/repositories/fold-journal.repository';
+export {
+  GlobalEventClosureModel,
+  GlobalEventClosureSchema,
+  type GlobalEventClosureDoc,
+} from './lib/schemas/global-event-history.schema';
 
 export { BaseRateRepository } from './lib/repositories/base-rate.repository';
 export {

@@ -151,16 +151,27 @@ export function reconcileEventBackedLayerWithEvents<
     source?: string;
     location?: { lat: number; lng: number; label: string };
   },
->(layer: GlobeLayerDefinition, liveEvents: ReadonlyArray<T>): GlobeLayerDefinition {
+>(
+  layer: GlobeLayerDefinition,
+  liveEvents: ReadonlyArray<T>,
+  knownRevisions: ReadonlyArray<T> = [],
+): GlobeLayerDefinition {
   if (
     !isEventBackedNetworkLayer(layer) ||
-    liveEvents.length === 0 ||
+    (liveEvents.length === 0 && knownRevisions.length === 0) ||
     !Array.isArray(layer.points) ||
     layer.points.length === 0
   ) {
     return layer;
   }
   const liveById = new Map<string, T>();
+  for (const ev of knownRevisions) {
+    if (!ev || typeof ev.id !== 'string') continue;
+    const prev = liveById.get(ev.id);
+    if (!prev || shouldAcceptEventRevision(prev, ev, true)) {
+      liveById.set(ev.id, ev);
+    }
+  }
   for (const ev of liveEvents) {
     if (!ev || typeof ev.id !== 'string') continue;
     const prev = liveById.get(ev.id);

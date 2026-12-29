@@ -46,6 +46,7 @@ const SEVERITY_ORDER: Record<GlobalEvent['severity'], number> = {
  */
 export interface GlobalEventToFoldOptions {
   revisionHash?: string;
+  revisionSeq?: number;
   revisedAtMs?: number;
 }
 
@@ -182,7 +183,12 @@ export function globalEventToFold(
     typeof options?.revisedAtMs === 'number' && Number.isFinite(options.revisedAtMs)
       ? Math.max(baseT, options.revisedAtMs)
       : baseT;
-  const foldId = options?.revisionHash ? `${subject}:rev:${options.revisionHash}` : subject;
+  const foldId =
+    typeof options?.revisionSeq === 'number' && options.revisionSeq > 1
+      ? `${subject}:rev:${options.revisionSeq}${options.revisionHash ? `:${options.revisionHash}` : ''}`
+      : options?.revisionHash
+        ? `${subject}:rev:${options.revisionHash}`
+        : subject;
 
   return {
     specVersion: '0.7',

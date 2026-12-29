@@ -10326,5 +10326,122 @@ describe('ClaimVerificationService', () => {
         expect(largeRes.evidence.supporting).toHaveLength(25);
       }
     });
+
+    it('Case 65 (R52): preserves numeric rate denominators, quantity symbols, multi-word units, standalone technical path case, and linear URL-span overlap', async () => {
+      const fetchSpy = jest.spyOn(globalThis, 'fetch');
+      mockEvidenceFetch(fetchSpy, [], []);
+
+      const makeSingleAdapter = (source: string, excerpt: string, url?: string): EvidenceAdapter => ({
+        name: source,
+        sourceType: 'network',
+        claimDomains: ['network'],
+        canVerify: () => true,
+        fetchEvidence: async () => [
+          {
+            source,
+            sourceType: 'network',
+            excerpt,
+            ...(url ? { url } : {}),
+            stance: 'neutral',
+            credibilityScore: 0.9,
+            relevance: 0.9,
+            freshness: 1,
+            retrievedAt: '2026-01-01T00:00:00.000Z',
+            data: {},
+          },
+        ],
+      });
+
+      let pairIdx = 0;
+      const runGroundingPair = async (snippet: string, excerpt: string) => {
+        const svc = new ClaimVerificationService(makeConfigService('test-key'), undefined, undefined, [
+          makeSingleAdapter('Observer', snippet),
+        ]);
+        installMockLlm(svc, {
+          status: 'verified',
+          confidence: 0.9,
+          supporting: [{ source: 'Observer', excerpt, credibility: 'high' }],
+          contradicting: [],
+          reasoning: `Case 65 check ${pairIdx}`,
+          caveats: [],
+        });
+        return svc.verifySingleClaim(makeClaim({ claim: `Case 65 check ${++pairIdx}` }));
+      };
+
+      const rejectPairs: ReadonlyArray<[string, string]> = [
+        // Codex P1-5: numeric rate denominators, per-mille, and multiplier symbols.
+        ['There were 10 drops per 5 minutes.', 'There were 10 drops'],
+        ['There were 10 drops per 5 minutes.', 'There were 10 drops per 5'],
+        ['Packet loss was 5‰ today.', 'Packet loss was 5 today'],
+        ['Traffic rose 5.', 'Traffic rose 5×'],
+        ['Traffic rose 5×.', 'Traffic rose 5'],
+        // Claude P2-5: percent variants, vulgar fractions, radicals, primes, crypto currency, multi-word units.
+        ['fell 45％ today', 'fell 45‰ today'],
+        ['fell 45％ today', 'fell 45 today'],
+        ['fell ٤٥٪ today', 'fell ٤٥'],
+        ['1½ hosts', '1 hosts'],
+        ['√5 hosts', '5 hosts'],
+        ['size 5′ long', 'size 5″ long'],
+        ['size 5′ long', 'size 5 long'],
+        ['spent 5 ₿ today', 'spent 5'],
+        ['fell 45 basis points', 'fell 45'],
+        ['fell 45 basis points', 'fell 45 basis'],
+        ['rose 2 percentage points', 'rose 2'],
+        // Codex P2-10: standalone technical path case sensitivity.
+        ['Routing endpoint /api/peers changed.', 'Routing endpoint /api/Peers changed.'],
+      ];
+      for (const [snip, ex] of rejectPairs) {
+        const res = await runGroundingPair(snip, ex);
+        expect({ snip, ex, status: res.status }).toEqual({ snip, ex, status: 'unverified' });
+      }
+
+      const acceptPairs: ReadonlyArray<[string, string]> = [
+        ['There were 10 drops per 5 minutes.', 'There were 10 drops per 5 minutes'],
+        ['Packet loss was 5‰ today.', 'Packet loss was 5‰ today'],
+        ['Traffic rose 5×.', 'Traffic rose 5×'],
+        ['fell 45％ today', 'fell 45% today'],
+        ['fell ٤٥٪ today', 'fell ٤٥٪ today'],
+        ['1½ hosts', '1½ hosts'],
+        ['√5 hosts', '√5 hosts'],
+        ['size 5′ long', 'size 5′ long'],
+        ['spent 5 ₿ today', 'spent 5 ₿ today'],
+        ['fell 45 basis points', 'fell 45 basis points'],
+        ['rose 2 percentage points', 'rose 2 percentage points'],
+        ['Routing endpoint /api/peers changed.', 'Routing endpoint /api/peers changed.'],
+        ['Routing endpoint and/or gateway changed.', 'Routing endpoint AND/OR gateway changed.'],
+      ];
+      for (const [snip, ex] of acceptPairs) {
+        const res = await runGroundingPair(snip, ex);
+        expect({ snip, ex, status: res.status }).toEqual({ snip, ex, status: 'verified' });
+      }
+
+      // Codex P2-11: Linear O(E+S) overlap check over 80 explicit + 80 schemeless URLs.
+      {
+        const mixed = Array.from(
+          { length: 80 },
+          (_, i) => `https://exp${i}.example.com/Path/${i} bare${i}.example.net/Item/${i}`,
+        ).join(' ');
+        const svc = new ClaimVerificationService(makeConfigService('test-key'), undefined, undefined, [
+          makeSingleAdapter('Observer', mixed),
+        ]);
+        const t0 = Date.now();
+        const spans = (
+          svc as unknown as {
+            extractSchemelessUrlSpans: (
+              t: string,
+              exp: Array<{ start: number; end: number; hostEnd: number; normalized: string }>,
+            ) => unknown[];
+            extractNormalizedUrlSpans: (
+              t: string,
+            ) => Array<{ start: number; end: number; hostEnd: number; normalized: string }>;
+          }
+        );
+        const explicit = spans.extractNormalizedUrlSpans(mixed);
+        const schemeless = spans.extractSchemelessUrlSpans(mixed, explicit);
+        expect(explicit).toHaveLength(80);
+        expect(schemeless).toHaveLength(80);
+        expect(Date.now() - t0).toBeLessThan(100);
+      }
+    });
   });
 });

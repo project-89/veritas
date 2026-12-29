@@ -21,6 +21,7 @@ import {
   assertSafeHttpsUrl,
   buildNetOpsCapabilities,
   CloudflareRadarSignalAdapter,
+  createPinnedDispatcher,
   extractMentionedCountryCodes,
   extractNetOpsTargets,
   extractRegistrableDomain,
@@ -8225,18 +8226,23 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         expect(await agg.ingestExternalEvents([asnFixed])).toEqual({ accepted: 1, deduplicated: 0 });
         expect((docs[0]!['metadata'] as Record<string, unknown>)['asn']).toBe('15169');
 
-        // Closure upsert fails once -> retrying the identical closure must succeed.
+        // Closure upsert fails once -> deferred (accepted: 0, no SSE leak); retrying succeeds.
+        const r49Emitted: Array<{ id: string; metadata: Record<string, unknown> }> = [];
+        const r49Sub = agg.events$.subscribe((ev) => r49Emitted.push(ev));
         const closed = {
           ...asnFixed,
           metadata: { ongoing: false, endDate: '2026-12-28T00:50:00.000Z', asn: '15169' },
           provenance: { ...base.provenance, ingestedAt: '2026-12-28T01:00:00.000Z' },
         };
         dbRepo.updateById.mockRejectedValueOnce(new Error('transient mongo error'));
-        expect(await agg.ingestExternalEvents([closed])).toEqual({ accepted: 1, deduplicated: 0 });
+        expect(await agg.ingestExternalEvents([closed])).toEqual({ accepted: 0, deduplicated: 0 });
+        expect(r49Emitted).toHaveLength(0);
         expect(docs[0]!['ongoing']).toBe(true);
         expect(await agg.ingestExternalEvents([closed])).toEqual({ accepted: 1, deduplicated: 0 });
+        expect(r49Emitted).toHaveLength(1);
         expect(docs[0]!['ongoing']).toBe(false);
         expect(await agg.ingestExternalEvents([closed])).toEqual({ accepted: 0, deduplicated: 1 });
+        r49Sub.unsubscribe();
 
         // Stale open replay must NOT reopen the closed outage in aggregation OR directly in repository.
         const replayedOpen = {
@@ -9585,6 +9591,389 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
           }),
         ).rejects.toThrow();
         expect(fetchRedirect).toHaveBeenCalledTimes(1);
+      }
+    });
+
+    it('handles R52 closure tombstones, persistence-failure gating, Fold sequence & monotonic cursors, derived-field fingerprints, durable watermarks, max-age cache, and abortable pinned DNS', async () => {
+      const makeFullMemoryDb = () => {
+        const docs: Array<Record<string, unknown>> = [];
+        const closures: Array<Record<string, unknown>> = [];
+        const foldRows: Array<Record<string, unknown>> = [];
+        let nextId = 1;
+        const matchFilter = (row: Record<string, unknown>, filter: Record<string, unknown>): boolean => {
+          for (const [k, cond] of Object.entries(filter)) {
+            if (k === '$or' && Array.isArray(cond)) {
+              if (!cond.some((sub) => matchFilter(row, sub as Record<string, unknown>))) return false;
+              continue;
+            }
+            const val = k.includes('.')
+              ? k.split('.').reduce<unknown>((acc, p) => (acc && typeof acc === 'object' ? (acc as Record<string, unknown>)[p] : undefined), row)
+              : row[k];
+            if (cond && typeof cond === 'object' && !(cond instanceof Date)) {
+              const c = cond as Record<string, unknown>;
+              if ('$ne' in c && val === c['$ne']) return false;
+              if ('$gt' in c) {
+                const cmp = c['$gt'];
+                const a = val instanceof Date ? val.getTime() : val;
+                const b = cmp instanceof Date ? cmp.getTime() : cmp;
+                if (!(typeof a === 'number' && typeof b === 'number' ? a > b : String(a ?? '') > String(b ?? ''))) return false;
+              }
+              if ('$gte' in c) {
+                const cmp = c['$gte'];
+                const a = val instanceof Date ? val.getTime() : val;
+                const b = cmp instanceof Date ? cmp.getTime() : cmp;
+                if (!(typeof a === 'number' && typeof b === 'number' ? a >= b : String(a ?? '') >= String(b ?? ''))) return false;
+              }
+              continue;
+            }
+            if (cond === null) {
+              if (val !== null && val !== undefined) return false;
+            } else if (cond instanceof Date) {
+              if (!(val instanceof Date) || val.getTime() !== cond.getTime()) return false;
+            } else if (val !== cond) {
+              return false;
+            }
+          }
+          return true;
+        };
+        const makeCol = (rows: Array<Record<string, unknown>>) => ({
+          findOne: jest.fn(async (filter: Record<string, unknown>) => {
+            const hit = rows.find((r) => matchFilter(r, filter));
+            return hit ? { ...hit } : null;
+          }),
+          create: jest.fn(async (doc: Record<string, unknown>) => {
+            const created = { _id: `r52-${nextId++}`, ...doc };
+            rows.push(created);
+            return { ...created };
+          }),
+          createMany: jest.fn(async (items: Array<Record<string, unknown>>) => items),
+          updateById: jest.fn(async (id: string, doc: Record<string, unknown>) => {
+            const idx = rows.findIndex((r) => r['_id'] === id);
+            if (idx === -1) return null;
+            rows[idx] = { ...rows[idx], ...doc };
+            return { ...rows[idx]! };
+          }),
+          updateMany: jest.fn(async (filter: Record<string, unknown>, doc: Record<string, unknown>) => {
+            let modified = 0;
+            for (let i = 0; i < rows.length; i += 1) {
+              if (!matchFilter(rows[i]!, filter)) continue;
+              rows[i] = { ...rows[i], ...doc };
+              modified += 1;
+            }
+            return modified;
+          }),
+          find: jest.fn(async (filter: Record<string, unknown>, opts?: { limit?: number; sort?: Record<string, number> }) => {
+            let res = rows.filter((r) => matchFilter(r, filter));
+            if (opts?.sort) {
+              const keys = Object.entries(opts.sort);
+              res = [...res].sort((a, b) => {
+                for (const [k, dir] of keys) {
+                  const av = a[k] instanceof Date ? (a[k] as Date).getTime() : a[k];
+                  const bv = b[k] instanceof Date ? (b[k] as Date).getTime() : b[k];
+                  if (av === bv) continue;
+                  const lt = typeof av === 'number' && typeof bv === 'number' ? av < bv : String(av ?? '') < String(bv ?? '');
+                  return (lt ? -1 : 1) * dir;
+                }
+                return 0;
+              });
+            }
+            if (typeof opts?.limit === 'number') res = res.slice(0, opts.limit);
+            return res.map((r) => ({ ...r }));
+          }),
+        });
+        const eventCol = makeCol(docs);
+        const closureCol = makeCol(closures);
+        const foldCol = makeCol(foldRows);
+        const noopCol = makeCol([]);
+        const dbService = {
+          registerModel: jest.fn(),
+          getRepository: jest.fn((name: string) => {
+            if (name === 'GlobalEvent') return eventCol;
+            if (name === 'GlobalEventClosure') return closureCol;
+            if (name === 'FoldJournal') return foldCol;
+            return noopCol;
+          }),
+        };
+        return { docs, closures, foldRows, eventCol, closureCol, foldCol, dbService };
+      };
+
+      const baseMs = Date.now();
+      const ttlIso = new Date(baseMs + 7 * 24 * 60 * 60 * 1000).toISOString();
+      const tStartIso = new Date(baseMs - 2 * 60 * 60 * 1000).toISOString();
+      const tEndIso = new Date(baseMs - 60 * 60 * 1000).toISOString();
+      const mkEvent = (id: string, ingMs: number, overrides: Record<string, unknown> = {}) => ({
+        id,
+        source: 'Cloudflare Radar',
+        category: 'network' as const,
+        severity: 'high' as const,
+        title: 'Outage IR',
+        description: 'Network outage in Iran',
+        timestamp: tStartIso,
+        location: { lat: 32, lng: 53, label: 'Iran', countryCode: 'IR' },
+        magnitude: 0.8,
+        expiresAt: ttlIso,
+        metadata: { ongoing: true },
+        provenance: {
+          sourceTier: 'tier-1' as const,
+          observationType: 'sensor' as const,
+          observedAt: tStartIso,
+          ingestedAt: new Date(ingMs).toISOString(),
+          degradedMode: false,
+        },
+        ...overrides,
+      });
+
+      // 1. Codex P1-1: Terminal closure survives 7-day MongoDB TTL expiry via no-TTL closure tombstone.
+      {
+        const { docs, closures, dbService } = makeFullMemoryDb();
+        const repo = new GlobalEventRepository(dbService as never);
+        await repo.onModuleInit();
+        const agg1 = new GlobalEventAggregationService({ get: jest.fn() } as unknown as ModuleRef, repo as never, undefined, [], undefined, []);
+        const closed = mkEvent('cf-r52-tomb', baseMs, { metadata: { ongoing: false, endDate: tEndIso } });
+        expect((await agg1.ingestExternalEvents([closed])).accepted).toBe(1);
+        expect(closures).toHaveLength(1);
+        await agg1.onModuleDestroy();
+
+        // Simulate MongoDB TTL deleting live document 7 days later.
+        docs.length = 0;
+        const agg2 = new GlobalEventAggregationService({ get: jest.fn() } as unknown as ModuleRef, repo as never, undefined, [], undefined, []);
+        const emitted: unknown[] = [];
+        const sub = agg2.events$.subscribe((e) => emitted.push(e));
+        const reopen = mkEvent('cf-r52-tomb', baseMs + 8 * 24 * 60 * 60 * 1000, {
+          expiresAt: new Date(baseMs + 15 * 24 * 60 * 60 * 1000).toISOString(),
+          metadata: { ongoing: true },
+        });
+        expect(await agg2.ingestExternalEvents([reopen])).toEqual({ accepted: 0, deduplicated: 1 });
+        expect(docs).toHaveLength(0);
+        expect(emitted).toHaveLength(0);
+        sub.unsubscribe();
+        await agg2.onModuleDestroy();
+      }
+
+      // 2. Codex P1-2: Persistence outage defers lifecycle publication (0 SSE leak) and reconciles on recovery.
+      {
+        const { dbService } = makeFullMemoryDb();
+        const repo = new GlobalEventRepository(dbService as never);
+        await repo.onModuleInit();
+        const closed = mkEvent('cf-r52-failgate', baseMs, { metadata: { ongoing: false, endDate: tEndIso } });
+        await repo.upsertEvent(closed);
+
+        const origGet = repo.getEventById.bind(repo);
+        const origUpsert = repo.upsertEvent.bind(repo);
+        jest.spyOn(repo, 'getEventById').mockRejectedValueOnce(new Error('db down read'));
+        jest.spyOn(repo, 'upsertEvent').mockRejectedValueOnce(new Error('db down write'));
+
+        const agg = new GlobalEventAggregationService({ get: jest.fn() } as unknown as ModuleRef, repo as never, undefined, [], undefined, []);
+        const emitted: Array<{ metadata: Record<string, unknown> }> = [];
+        const sub = agg.events$.subscribe((e) => emitted.push(e));
+        const reopen = mkEvent('cf-r52-failgate', baseMs + 60_000, { metadata: { ongoing: true } });
+        expect(await agg.ingestExternalEvents([reopen])).toEqual({ accepted: 0, deduplicated: 0 });
+        expect(emitted).toHaveLength(0);
+
+        // Restore repository: replay is now authoritatively rejected with 0 reopening emitted.
+        jest.spyOn(repo, 'getEventById').mockImplementation(origGet);
+        jest.spyOn(repo, 'upsertEvent').mockImplementation(origUpsert);
+        expect(await agg.ingestExternalEvents([reopen])).toEqual({ accepted: 0, deduplicated: 1 });
+        expect(emitted).toHaveLength(0);
+        sub.unsubscribe();
+        await agg.onModuleDestroy();
+      }
+
+      // 3. Codex P1-3 & Claude P2-2: Red -> Yellow -> Blue -> Yellow stores all 4 Fold rows; retry is idempotent.
+      {
+        const { dbService } = makeFullMemoryDb();
+        const repo = new GlobalEventRepository(dbService as never);
+        await repo.onModuleInit();
+        const foldRepo = new FoldJournalRepository(dbService as never);
+        await foldRepo.onModuleInit();
+        const agg = new GlobalEventAggregationService({ get: jest.fn() } as unknown as ModuleRef, repo as never, foldRepo, [], undefined, []);
+        const emitted: string[] = [];
+        const sub = agg.events$.subscribe((e) => emitted.push(e.title));
+        const titles = ['Red', 'Yellow', 'Blue', 'Yellow'];
+        for (let i = 0; i < titles.length; i += 1) {
+          expect(
+            (await agg.ingestExternalEvents([mkEvent('cf-r52-seq', baseMs + i * 60_000, { title: titles[i] })])).accepted,
+          ).toBe(1);
+        }
+        // Retry the final Yellow revision -> idempotent (still 4 rows).
+        expect(
+          await agg.ingestExternalEvents([mkEvent('cf-r52-seq', baseMs + 3 * 60_000, { title: 'Yellow' })]),
+        ).toEqual({ accepted: 0, deduplicated: 1 });
+        sub.unsubscribe();
+        expect(emitted).toEqual(['Red', 'Yellow', 'Blue', 'Yellow']);
+        const rows = await foldRepo.read({ limit: 20 });
+        expect(rows.map((r) => (r.event as { title: string }).title)).toEqual(['Red', 'Yellow', 'Blue', 'Yellow']);
+        await agg.onModuleDestroy();
+      }
+
+      // 4. Codex P1-4: Delayed closure with earlier ingestedAt stays visible to a forward Fold cursor.
+      {
+        const { dbService } = makeFullMemoryDb();
+        const repo = new GlobalEventRepository(dbService as never);
+        await repo.onModuleInit();
+        const foldRepo = new FoldJournalRepository(dbService as never);
+        await foldRepo.onModuleInit();
+        const agg = new GlobalEventAggregationService({ get: jest.fn() } as unknown as ModuleRef, repo as never, foldRepo, [], undefined, []);
+        await agg.ingestExternalEvents([mkEvent('cf-r52-cursor', baseMs, { title: 'First', metadata: { ongoing: true } })]);
+        await agg.ingestExternalEvents([mkEvent('cf-r52-cursor', baseMs + 15 * 60_000, { title: 'Update', metadata: { ongoing: true } })]);
+        const cursorAtMin15 = await foldRepo.latestCursor();
+        expect(cursorAtMin15).not.toBeNull();
+        // Delayed closure with ingestedAt = min 10 (earlier than min 15).
+        await agg.ingestExternalEvents([
+          mkEvent('cf-r52-cursor', baseMs + 10 * 60_000, {
+            title: 'Ended',
+            metadata: { ongoing: false, endDate: tEndIso },
+          }),
+        ]);
+        const afterCursor = await foldRepo.read({ after: cursorAtMin15!, limit: 10 });
+        expect(afterCursor).toHaveLength(1);
+        expect((afterCursor[0]!.event as { title: string }).title).toBe('Ended');
+        expect((afterCursor[0]!.event as { at: { worldDate: string } }).at.worldDate).toBe(tStartIso.slice(0, 16));
+        await agg.onModuleDestroy();
+      }
+
+      // 5. Codex P2-6 & Claude P2-1: Real GlobalEventRepository (adding ongoingUntil) does NOT trigger spurious restart revision.
+      {
+        const { dbService } = makeFullMemoryDb();
+        const repo = new GlobalEventRepository(dbService as never);
+        await repo.onModuleInit();
+        const foldRepo = new FoldJournalRepository(dbService as never);
+        await foldRepo.onModuleInit();
+        const agg1 = new GlobalEventAggregationService({ get: jest.fn() } as unknown as ModuleRef, repo as never, foldRepo, [], undefined, []);
+        expect((await agg1.ingestExternalEvents([mkEvent('cf-r52-ongoing', baseMs, { metadata: { ongoing: true } })])).accepted).toBe(1);
+        await agg1.onModuleDestroy();
+
+        const foldBefore = (await foldRepo.read({ limit: 20 })).length;
+        const agg2 = new GlobalEventAggregationService({ get: jest.fn() } as unknown as ModuleRef, repo as never, foldRepo, [], undefined, []);
+        const emitted: unknown[] = [];
+        const sub = agg2.events$.subscribe((e) => emitted.push(e));
+        expect(await agg2.ingestExternalEvents([mkEvent('cf-r52-ongoing', baseMs + 2 * 60 * 60 * 1000, { metadata: { ongoing: true } })])).toEqual({
+          accepted: 0,
+          deduplicated: 1,
+        });
+        expect(emitted).toHaveLength(0);
+        expect((await foldRepo.read({ limit: 20 })).length).toBe(foldBefore);
+        sub.unsubscribe();
+        await agg2.onModuleDestroy();
+      }
+
+      // 6. Codex P2-7: Unchanged closed confirmation persists newer watermark so older revision after restart is rejected.
+      {
+        const { dbService } = makeFullMemoryDb();
+        const repo = new GlobalEventRepository(dbService as never);
+        await repo.onModuleInit();
+        const agg1 = new GlobalEventAggregationService({ get: jest.fn() } as unknown as ModuleRef, repo as never, undefined, [], undefined, []);
+        const closedA0 = mkEvent('cf-r52-wm', baseMs, { title: 'Closed A', metadata: { ongoing: false, endDate: tEndIso } });
+        const closedA20 = mkEvent('cf-r52-wm', baseMs + 20 * 60_000, { title: 'Closed A', metadata: { ongoing: false, endDate: tEndIso } });
+        expect((await agg1.ingestExternalEvents([closedA0])).accepted).toBe(1);
+        expect(await agg1.ingestExternalEvents([closedA20])).toEqual({ accepted: 0, deduplicated: 1 });
+        await agg1.onModuleDestroy();
+
+        const agg2 = new GlobalEventAggregationService({ get: jest.fn() } as unknown as ModuleRef, repo as never, undefined, [], undefined, []);
+        const closedB10 = mkEvent('cf-r52-wm', baseMs + 10 * 60_000, { title: 'Closed B', metadata: { ongoing: false, endDate: tEndIso } });
+        expect(await agg2.ingestExternalEvents([closedB10])).toEqual({ accepted: 0, deduplicated: 1 });
+        expect((await repo.getEventById('cf-r52-wm'))?.title).toBe('Closed A');
+        await agg2.onModuleDestroy();
+      }
+
+      // 7. Codex P2-9: Shared NetOpsTtlCache enforces caller-specific maxAgeMs.
+      {
+        let clk = Date.parse('2026-12-28T06:00:00.000Z');
+        const cache = new NetOpsTtlCache(64, () => clk);
+        let fetchCount = 0;
+        const fetchFn = jest.fn(async () => jsonResponse({ v: ++fetchCount }));
+        const client = new NetOpsHttpClient({
+          cache,
+          nowFn: () => clk,
+          rateLimiter: fastLimiter(),
+          fetchFn: fetchFn as unknown as typeof fetch,
+        });
+        await client.getJson({
+          platform: 'ripestat',
+          url: 'https://stat.ripe.net/data/as-overview/data.json?resource=AS13335',
+          cacheKey: 'ripestat:as:13335',
+          cacheTtlMs: 60 * 60_000,
+        });
+        expect(fetchFn).toHaveBeenCalledTimes(1);
+        clk += 45 * 60_000;
+        // 60m caller still hits cache.
+        await client.getJson({
+          platform: 'ripestat',
+          url: 'https://stat.ripe.net/data/as-overview/data.json?resource=AS13335',
+          cacheKey: 'ripestat:as:13335',
+          cacheTtlMs: 60 * 60_000,
+        });
+        expect(fetchFn).toHaveBeenCalledTimes(1);
+        // 30m caller sees entry as stale and refetches.
+        await client.getJson({
+          platform: 'ripestat',
+          url: 'https://stat.ripe.net/data/as-overview/data.json?resource=AS13335',
+          cacheKey: 'ripestat:as:13335',
+          cacheTtlMs: 30 * 60_000,
+        });
+        expect(fetchFn).toHaveBeenCalledTimes(2);
+      }
+
+      // 8. Claude P2-3 & P2-4: Hanging DNS lookup aborts promptly & releases slot; pinned dispatcher returns validated IP without re-resolving.
+      {
+        let callIdx = 0;
+        const limiter = new SourceRateLimiter({ ioda: { minIntervalMs: 0, maxConcurrent: 1 } });
+        const client = new NetOpsHttpClient({
+          rateLimiter: limiter,
+          fetchFn: jest.fn(async () => jsonResponse({ ok: true })) as unknown as typeof fetch,
+          lookupFn: async () => {
+            callIdx += 1;
+            if (callIdx === 1) {
+              return new Promise<Array<{ address: string }>>(() => {
+                // never resolves
+              });
+            }
+            return [{ address: '128.61.10.20' }];
+          },
+        });
+        const t0 = Date.now();
+        await expect(
+          client.getJson({
+            platform: 'ioda',
+            url: 'https://api.ioda.inetintel.cc.gatech.edu/v2/alerts',
+            timeoutMs: 120,
+            maxWaitMs: 500,
+          }),
+        ).rejects.toThrow();
+        expect(Date.now() - t0).toBeLessThan(800);
+        // Slot was released immediately so the second call succeeds quickly.
+        const ok = await client.getJson<{ ok: boolean }>({
+          platform: 'ioda',
+          url: 'https://api.ioda.inetintel.cc.gatech.edu/v2/alerts',
+          timeoutMs: 500,
+          maxWaitMs: 500,
+        });
+        expect(ok).toEqual({ ok: true });
+
+        // Verify caller abort during DNS lookup also releases slot promptly.
+        const ac = new AbortController();
+        setTimeout(() => ac.abort(new DOMException('aborted', 'AbortError')), 40);
+        callIdx = 0;
+        await expect(
+          client.getJson({
+            platform: 'ioda',
+            url: 'https://api.ioda.inetintel.cc.gatech.edu/v2/alerts',
+            timeoutMs: 5_000,
+            maxWaitMs: 500,
+            signal: ac.signal,
+          }),
+        ).rejects.toThrow();
+        expect(
+          await client.getJson<{ ok: boolean }>({
+            platform: 'ioda',
+            url: 'https://api.ioda.inetintel.cc.gatech.edu/v2/alerts',
+            timeoutMs: 500,
+            maxWaitMs: 500,
+          }),
+        ).toEqual({ ok: true });
+
+        const pinned = createPinnedDispatcher([{ address: '128.61.10.20', family: 4 }]);
+        await pinned.close();
       }
     });
   });

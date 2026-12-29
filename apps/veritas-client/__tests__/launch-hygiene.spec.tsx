@@ -4,7 +4,12 @@ import path from 'node:path';
 import PerspectivesPage from '../app/perspectives/page';
 import { EventDetailFlyout } from '../components/nerv/event-detail-flyout';
 import { NervNav } from '../components/nerv/nerv-nav';
-import { mergeEvents, prefetchRecentEvents, useEventStream } from '../lib/use-event-stream';
+import {
+  mergeEvents,
+  prefetchRecentEvents,
+  recordKnownEventRevisions,
+  useEventStream,
+} from '../lib/use-event-stream';
 import {
   applyFiltersToEventBackedLayer,
   excludeOverlayOwnedEvents,
@@ -1214,5 +1219,94 @@ describe('VF-01 launch hygiene', () => {
     expect(step2[0]!.metadata.ongoing).toBe(false);
     const step3 = mergeEvents(step2, [reopenRev]);
     expect(step3[0]!.metadata.ongoing).toBe(false);
+  });
+
+  it('retains accepted closures in knownRevisions after 500-event feed eviction (R52)', () => {
+    const nowMs = Date.now();
+    const ttl = new Date(nowMs + 7 * 24 * 60 * 60 * 1000).toISOString();
+    const makeProv = (ingMs: number, obsMs = nowMs - 3 * 60 * 60 * 1000) => ({
+      sourceTier: 'tier-1' as const,
+      observationType: 'sensor' as const,
+      observedAt: new Date(obsMs).toISOString(),
+      ingestedAt: new Date(ingMs).toISOString(),
+      degradedMode: false,
+    });
+    const oldOngoing = {
+      id: 'cf-r52-evict-1',
+      source: 'Cloudflare Radar',
+      category: 'network' as const,
+      severity: 'high' as const,
+      title: 'Outage IR',
+      description: 'Active',
+      timestamp: new Date(nowMs - 48 * 60 * 60 * 1000).toISOString(),
+      location: { lat: 32, lng: 53, label: 'Iran', countryCode: 'IR' },
+      magnitude: 0.8,
+      expiresAt: ttl,
+      metadata: { ongoing: true },
+      provenance: makeProv(nowMs - 10 * 60 * 1000, nowMs - 48 * 60 * 60 * 1000),
+    };
+    const recent500 = Array.from({ length: 500 }, (_, i) => ({
+      ...oldOngoing,
+      id: `pt-r52-${i}`,
+      title: `Point ${i}`,
+      category: 'political' as const,
+      metadata: {},
+      timestamp: new Date(nowMs - (500 - i) * 1000).toISOString(),
+      provenance: makeProv(nowMs - (500 - i) * 1000, nowMs - (500 - i) * 1000),
+    }));
+    const closedOld = {
+      ...oldOngoing,
+      metadata: { ongoing: false, endDate: new Date(nowMs - 2 * 60 * 1000).toISOString() },
+      provenance: makeProv(nowMs - 1 * 60 * 1000, nowMs - 48 * 60 * 60 * 1000),
+    };
+    const newerPt = {
+      ...recent500[499]!,
+      id: 'pt-r52-newest',
+      title: 'Point newest',
+      timestamp: new Date(nowMs + 5_000).toISOString(),
+      provenance: makeProv(nowMs + 5_000, nowMs + 5_000),
+    };
+
+    // Reserve keeps ongoing outage in the 500-event feed initially; closure arrives and then gets evicted by newerPt.
+    const initial = mergeEvents([oldOngoing, ...recent500], []);
+    expect(initial.some((e) => e.id === oldOngoing.id)).toBe(true);
+    let ledger = recordKnownEventRevisions(new Map(), [oldOngoing, closedOld]);
+    const afterClose = mergeEvents(initial, [closedOld]);
+    const afterEvict = mergeEvents(afterClose, [newerPt]);
+    expect(afterEvict).toHaveLength(500);
+    expect(afterEvict.some((e) => e.id === oldOngoing.id)).toBe(false);
+    ledger = recordKnownEventRevisions(ledger, afterEvict);
+
+    const staleOverlay: GlobeLayerDefinition = {
+      id: 'netops-outages',
+      name: 'NetOps Outages',
+      kind: 'points',
+      enabled: true,
+      accentColor: '#B388FF',
+      itemCount: 1,
+      capability: { status: 'available', pluginId: 'veritas.plugin.netops' },
+      points: [
+        {
+          id: oldOngoing.id,
+          lat: 32,
+          lng: 53,
+          altitude: 0.015,
+          color: '#FF1744',
+          size: 1.4,
+          label: oldOngoing.title,
+          data: oldOngoing,
+        },
+      ],
+    };
+    // Codex P2-8: Passing knownRevisions prevents evicted closure from resurrecting stale ongoing overlay point.
+    const reconciled = reconcileEventBackedLayerWithEvents(
+      staleOverlay,
+      afterEvict,
+      Array.from(ledger.values()),
+    );
+    expect((reconciled.points?.[0]?.data as typeof closedOld).metadata.ongoing).toBe(false);
+    expect((reconciled.points?.[0]?.data as typeof closedOld).metadata.endDate).toBe(
+      closedOld.metadata.endDate,
+    );
   });
 });

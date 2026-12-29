@@ -83,6 +83,10 @@ export class GlobalEventSchema {
   @Prop({ type: Date, required: false, default: null })
   ongoingUntil?: Date | null;
 
+  /** Monotonically increasing revision counter for accepted substantive updates to this event. */
+  @Prop({ type: Number, required: false, default: 1 })
+  revisionSeq?: number;
+
   @Prop({ type: GeoLocationEmbed, required: true })
   location!: GeoLocationEmbed;
 

@@ -35,8 +35,25 @@ export class FoldJournalRepository implements OnModuleInit {
   private readonly logger = new Logger(FoldJournalRepository.name);
   private repo!: Repository<FoldJournalEntry>;
   private initialized = false;
+  private lastJournalT: number | null = null;
+  private appendChain: Promise<void> = Promise.resolve();
 
   constructor(@Optional() private readonly databaseService?: DatabaseService) {}
+
+  private async withAppendLock<T>(fn: () => Promise<T>): Promise<T> {
+    const prev = this.appendChain;
+    let release!: () => void;
+    const next = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    this.appendChain = prev.catch(() => undefined).then(() => next);
+    await prev.catch(() => undefined);
+    try {
+      return await fn();
+    } finally {
+      release();
+    }
+  }
 
   async onModuleInit() {
     if (!this.databaseService) {
@@ -70,32 +87,45 @@ export class FoldJournalRepository implements OnModuleInit {
    */
   async append(events: FoldEvent[]): Promise<number> {
     if (!this.initialized || events.length === 0) return 0;
-    let written = 0;
-    for (const event of events) {
-      try {
-        const existing = await this.repo.find({ eventId: event.id } as Record<string, unknown>, {
-          limit: 1,
-        });
-        if (existing.length > 0) continue;
-
-        await this.repo.create({
-          eventId: event.id,
-          t: event.at.t,
-          workspace: event.capture.scope.workspace,
-          space: event.capture.scope.space ?? null,
-          kind: event.kind,
-          event: event as unknown as Record<string, unknown>,
-        });
-        written++;
-      } catch (error: unknown) {
-        const err = error as Error;
-        // A unique-index collision means a concurrent writer got there first,
-        // which is the idempotent outcome we wanted anyway.
-        this.logger.debug(`Fold journal append skipped for ${event.id}: ${err.message}`);
+    return this.withAppendLock(async () => {
+      if (this.lastJournalT === null) {
+        const tail = await this.latestCursor();
+        if (tail) this.lastJournalT = tail.t;
       }
-    }
-    if (written > 0) this.logger.debug(`Fold journal: appended ${written} record(s)`);
-    return written;
+      let written = 0;
+      for (const event of events) {
+        try {
+          const existing = await this.repo.find({ eventId: event.id } as Record<string, unknown>, {
+            limit: 1,
+          });
+          if (existing.length > 0) continue;
+
+          // Monotonic journal publication key: keeps delayed closures visible to forward cursors
+          // while preserving the original observation timestamp inside `event.at`.
+          const journalT =
+            this.lastJournalT !== null && event.at.t <= this.lastJournalT
+              ? this.lastJournalT + 1
+              : event.at.t;
+          await this.repo.create({
+            eventId: event.id,
+            t: journalT,
+            workspace: event.capture.scope.workspace,
+            space: event.capture.scope.space ?? null,
+            kind: event.kind,
+            event: event as unknown as Record<string, unknown>,
+          });
+          this.lastJournalT = journalT;
+          written++;
+        } catch (error: unknown) {
+          const err = error as Error;
+          // A unique-index collision means a concurrent writer got there first,
+          // which is the idempotent outcome we wanted anyway.
+          this.logger.debug(`Fold journal append skipped for ${event.id}: ${err.message}`);
+        }
+      }
+      if (written > 0) this.logger.debug(`Fold journal: appended ${written} record(s)`);
+      return written;
+    });
   }
 
   /**

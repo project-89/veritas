@@ -1,5 +1,6 @@
 import { lookup as dnsLookup } from 'node:dns/promises';
 import { isIP } from 'node:net';
+import { Agent as UndiciAgent } from 'undici';
 import { SourceRateLimiter } from '@veritas/shared/utils';
 import { assertPublicIpAddress, assertSafeHttpsUrl } from './netops-validation';
 
@@ -24,10 +25,75 @@ function estimateCachedValueBytes(value: unknown): number {
   }
 }
 
+export interface PinnedAddress {
+  address: string;
+  family: 4 | 6;
+}
+
+export function createPinnedDispatcher(pinned: ReadonlyArray<PinnedAddress>): UndiciAgent {
+  const normalized: PinnedAddress[] = pinned.map((entry) => ({
+    address: entry.address,
+    family: entry.family,
+  }));
+  return new UndiciAgent({
+    connect: {
+      lookup: (
+        _hostname: string,
+        options: { all?: boolean; family?: number | 'IPv4' | 'IPv6' },
+        callback: (
+          err: NodeJS.ErrnoException | null,
+          address: string | PinnedAddress[],
+          family?: number,
+        ) => void,
+      ) => {
+        const wantFamily =
+          options?.family === 4 || options?.family === 'IPv4'
+            ? 4
+            : options?.family === 6 || options?.family === 'IPv6'
+              ? 6
+              : null;
+        const filtered =
+          wantFamily !== null ? normalized.filter((e) => e.family === wantFamily) : normalized;
+        const candidates = filtered.length > 0 ? filtered : normalized;
+        if (options?.all) {
+          callback(null, candidates);
+          return;
+        }
+        const first = candidates[0]!;
+        callback(null, first.address, first.family);
+      },
+    },
+  });
+}
+
+function raceWithSignal<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
+  if (signal.aborted) {
+    promise.catch(() => undefined);
+    return Promise.reject(makeAbortError(signal));
+  }
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => {
+      promise.catch(() => undefined);
+      reject(makeAbortError(signal));
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
+    promise.then(
+      (value) => {
+        signal.removeEventListener('abort', onAbort);
+        resolve(value);
+      },
+      (err) => {
+        signal.removeEventListener('abort', onAbort);
+        reject(err);
+      },
+    );
+  });
+}
+
 export class NetOpsTtlCache {
   private readonly store = new Map<
     string,
-    { value: unknown; expiresAt: number; approxBytes: number }
+    { value: unknown; createdAt: number; expiresAt: number; approxBytes: number }
   >();
   private totalBytes = 0;
 
@@ -47,12 +113,22 @@ export class NetOpsTtlCache {
     if (this.totalBytes < 0) this.totalBytes = 0;
   }
 
-  get<T>(key: string): T | undefined {
+  get<T>(key: string, maxAgeMs?: number): T | undefined {
     const entry = this.store.get(key);
     if (!entry) return undefined;
-    if (entry.expiresAt <= this.nowFn()) {
+    const now = this.nowFn();
+    if (entry.expiresAt <= now) {
       this.store.delete(key);
       this.totalBytes = Math.max(0, this.totalBytes - entry.approxBytes);
+      return undefined;
+    }
+    // Enforce caller-specific max age without evicting entries valid for longer-TTL callers.
+    if (
+      maxAgeMs !== undefined &&
+      Number.isFinite(maxAgeMs) &&
+      maxAgeMs >= 0 &&
+      now - entry.createdAt > maxAgeMs
+    ) {
       return undefined;
     }
     // Refresh recency order for LRU eviction.
@@ -86,7 +162,7 @@ export class NetOpsTtlCache {
         this.totalBytes = Math.max(0, this.totalBytes - oldestEntry.approxBytes);
       }
     }
-    this.store.set(key, { value, expiresAt: now + ttlMs, approxBytes });
+    this.store.set(key, { value, createdAt: now, expiresAt: now + ttlMs, approxBytes });
     this.totalBytes += approxBytes;
   }
 
@@ -283,12 +359,14 @@ function isRedirectStatus(status: number): boolean {
 
 export class NetOpsHttpClient {
   private readonly fetchFn: typeof fetch;
+  private readonly usesDefaultFetch: boolean;
   private readonly rateLimiter: SourceRateLimiter;
   private readonly cache: NetOpsTtlCache;
   private readonly lookupFn?: (hostname: string) => Promise<ReadonlyArray<{ address: string }>>;
   private readonly inFlight = new Map<string, InFlightEntry>();
 
   constructor(deps: NetOpsHttpClientDeps = {}) {
+    this.usesDefaultFetch = !deps.fetchFn;
     this.fetchFn = deps.fetchFn ?? ((input, init) => globalThis.fetch(input, init));
     this.rateLimiter = deps.rateLimiter ?? SourceRateLimiter.instance;
     this.cache = deps.cache ?? new NetOpsTtlCache(DEFAULT_CACHE_MAX_ENTRIES, deps.nowFn);
@@ -296,10 +374,15 @@ export class NetOpsHttpClient {
       deps.lookupFn ?? (deps.fetchFn ? undefined : (host) => dnsLookup(host, { all: true }));
   }
 
-  private async assertSafeResolvedHost(url: URL, platform: NetOpsPlatform): Promise<void> {
-    if (!this.lookupFn) return;
+  private async assertSafeResolvedHost(
+    url: URL,
+    platform: NetOpsPlatform,
+    signal: AbortSignal,
+  ): Promise<PinnedAddress[]> {
+    if (!this.lookupFn) return [];
     const bareHost = url.hostname.replace(/^\[|\]$/g, '').replace(/\.+$/, '');
-    if (isIP(bareHost) !== 0) {
+    const ipFamily = isIP(bareHost);
+    if (ipFamily !== 0) {
       try {
         assertPublicIpAddress(bareHost);
       } catch (err) {
@@ -309,12 +392,15 @@ export class NetOpsHttpClient {
           platform,
         );
       }
-      return;
+      return [{ address: bareHost, family: ipFamily === 6 ? 6 : 4 }];
     }
     let addrs: ReadonlyArray<{ address: string }>;
     try {
-      addrs = await this.lookupFn(bareHost);
+      addrs = await raceWithSignal(this.lookupFn(bareHost), signal);
     } catch (err) {
+      if (isAbortError(err) || (err instanceof Error && err.name === 'TimeoutError')) {
+        throw err;
+      }
       throw new NetOpsHttpError(
         `${platform} DNS lookup failed for ${bareHost}: ${err instanceof Error ? err.message : String(err)}`,
         undefined,
@@ -328,9 +414,11 @@ export class NetOpsHttpClient {
         platform,
       );
     }
+    const pinned: PinnedAddress[] = [];
     for (const entry of addrs) {
+      const addr = entry?.address ?? '';
       try {
-        assertPublicIpAddress(entry?.address ?? '');
+        assertPublicIpAddress(addr);
       } catch (err) {
         throw new NetOpsHttpError(
           err instanceof Error ? err.message : String(err),
@@ -338,7 +426,13 @@ export class NetOpsHttpClient {
           platform,
         );
       }
+      const cleaned = addr.trim().replace(/^\[|\]$/g, '');
+      const fam = isIP(cleaned);
+      if (fam === 4 || fam === 6) {
+        pinned.push({ address: cleaned, family: fam });
+      }
     }
+    return pinned;
   }
 
   getCacheSize(): number {
@@ -358,7 +452,7 @@ export class NetOpsHttpClient {
     const ttlMs = options.cacheTtlMs ?? 0;
 
     if (ttlMs > 0) {
-      const cached = this.cache.get<T>(cacheKey);
+      const cached = this.cache.get<T>(cacheKey, ttlMs);
       if (cached !== undefined) {
         if (options.validate) {
           options.validate(cached);
@@ -483,14 +577,24 @@ export class NetOpsHttpClient {
         async () => {
           const combined = createCombinedSignal(sharedSignal, timeoutMs);
           let response: Response | undefined;
+          let dispatcher: UndiciAgent | undefined;
           try {
-            await this.assertSafeResolvedHost(currentUrl, options.platform);
-            response = await this.fetchFn(currentUrl.toString(), {
+            const pinned = await this.assertSafeResolvedHost(
+              currentUrl,
+              options.platform,
+              combined.signal,
+            );
+            const init: RequestInit & { dispatcher?: UndiciAgent } = {
               method: 'GET',
               headers: currentHeaders,
               redirect: 'manual',
               signal: combined.signal,
-            });
+            };
+            if (this.usesDefaultFetch && pinned.length > 0) {
+              dispatcher = createPinnedDispatcher(pinned);
+              init.dispatcher = dispatcher;
+            }
+            response = await this.fetchFn(currentUrl.toString(), init);
 
             if (isRedirectStatus(response.status)) {
               const location = response.headers?.get?.('location');
@@ -569,6 +673,9 @@ export class NetOpsHttpClient {
             }
             throw new NetOpsHttpError(redacted, response?.status, options.platform);
           } finally {
+            if (dispatcher) {
+              void dispatcher.close().catch(() => undefined);
+            }
             combined.cleanup();
           }
         },

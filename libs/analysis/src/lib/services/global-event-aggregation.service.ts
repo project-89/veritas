@@ -382,6 +382,7 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
       fingerprint: string;
       persistedFingerprint: string | null;
       lastEmittedAtMs: number;
+      revisionSeq: number;
       event: GlobalEvent;
     }
   >();
@@ -1581,10 +1582,18 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
     return { reconciled: Array.from(batchById.values()), droppedDuplicates };
   }
 
-  private parseUpsertResult(res: unknown): { accepted: boolean; current?: GlobalEvent } {
+  private parseUpsertResult(res: unknown): {
+    accepted: boolean;
+    current?: GlobalEvent;
+    revisionSeq?: number;
+  } {
     if (res && typeof res === 'object' && 'accepted' in res) {
-      const typed = res as { accepted: unknown; current?: GlobalEvent };
-      return { accepted: typed.accepted !== false, current: typed.current };
+      const typed = res as { accepted: unknown; current?: GlobalEvent; revisionSeq?: unknown };
+      return {
+        accepted: typed.accepted !== false,
+        current: typed.current,
+        revisionSeq: typeof typed.revisionSeq === 'number' ? typed.revisionSeq : undefined,
+      };
     }
     return { accepted: true };
   }
@@ -1649,6 +1658,7 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
                       fingerprint: cf,
                       persistedFingerprint: cf,
                       lastEmittedAtMs: prevSeen.lastEmittedAtMs,
+                      revisionSeq: res.revisionSeq ?? prevSeen.revisionSeq,
                       event: res.current,
                     });
                   }
@@ -1683,21 +1693,32 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
             ) {
               prevSeen.event = normalizedEvent;
               prevSeen.ts = nowWall;
-              if (this.eventRepo && !this.destroyed && isOngoingEventActive(normalizedEvent, candIngestedMs)) {
+              // Persist newer ingestion watermarks for ALL revision-aware events (including closed ones).
+              if (this.eventRepo && !this.destroyed) {
                 try {
                   const res = this.parseUpsertResult(
                     await this.eventRepo.upsertEvent(normalizedEvent),
                   );
-                  if (!res.accepted && res.current) {
-                    const cf = this.eventUpdateFingerprint(res.current);
-                    prevSeen.event = res.current;
-                    prevSeen.fingerprint = cf;
-                    prevSeen.persistedFingerprint = cf;
+                  if (!res.accepted) {
+                    if (res.current) {
+                      const cf = this.eventUpdateFingerprint(res.current);
+                      const shouldReconcile = prevSeen.fingerprint !== cf;
+                      prevSeen.event = res.current;
+                      prevSeen.fingerprint = cf;
+                      prevSeen.persistedFingerprint = cf;
+                      prevSeen.revisionSeq = res.revisionSeq ?? prevSeen.revisionSeq;
+                      if (shouldReconcile && !this.destroyed) {
+                        this.subject.next(res.current);
+                      }
+                    }
                     deduplicated += 1;
                     return;
                   }
+                  if (typeof res.revisionSeq === 'number') {
+                    prevSeen.revisionSeq = res.revisionSeq;
+                  }
                 } catch (err) {
-                  this.logger.warn(`Failed to refresh ongoing event ${normalizedEvent.id}: ${err}`);
+                  this.logger.warn(`Failed to refresh event watermark ${normalizedEvent.id}: ${err}`);
                 }
               }
               if (
@@ -1713,28 +1734,40 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
             return;
           }
 
-          // Persist BEFORE emitting so repository rejections never leak stale state to SSE/Fold.
+          // Persist BEFORE emitting; defer lifecycle-sensitive publication if persistence fails.
           let persistedNow = alreadyPersisted;
+          let nextRevisionSeq = alreadyEmitted
+            ? prevSeen.revisionSeq
+            : prevSeen.revisionSeq + 1;
           if (this.eventRepo && !alreadyPersisted && !this.destroyed) {
             try {
               const res = this.parseUpsertResult(await this.eventRepo.upsertEvent(normalizedEvent));
               if (!res.accepted) {
                 if (res.current) {
                   const cf = this.eventUpdateFingerprint(res.current);
+                  const shouldReconcile = prevSeen.fingerprint !== cf;
                   this.seen.set(normalizedEvent.id, {
                     ts: Date.now(),
                     fingerprint: cf,
                     persistedFingerprint: cf,
                     lastEmittedAtMs: prevSeen.lastEmittedAtMs,
+                    revisionSeq: res.revisionSeq ?? prevSeen.revisionSeq,
                     event: res.current,
                   });
+                  if (shouldReconcile && !this.destroyed) {
+                    this.subject.next(res.current);
+                  }
                 }
                 deduplicated += 1;
                 return;
               }
               persistedNow = true;
+              if (typeof res.revisionSeq === 'number') {
+                nextRevisionSeq = res.revisionSeq;
+              }
             } catch (err) {
               this.logger.warn(`Failed to persist event ${normalizedEvent.id}: ${err}`);
+              return;
             }
           }
           if (this.destroyed) return;
@@ -1745,6 +1778,7 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
             fingerprint,
             persistedFingerprint: persistedNow ? fingerprint : prevSeen.persistedFingerprint,
             lastEmittedAtMs: alreadyEmitted ? prevSeen.lastEmittedAtMs : emitTs,
+            revisionSeq: nextRevisionSeq,
             event: normalizedEvent,
           });
           if (!alreadyEmitted) {
@@ -1760,6 +1794,7 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
                 .slice(0, 12);
               await this.foldJournal.append([
                 globalEventToFold(normalizedEvent, {
+                  revisionSeq: nextRevisionSeq,
                   revisionHash,
                   revisedAtMs: emitTs,
                 }),
@@ -1775,6 +1810,8 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
         // Check DB before cross-source content dedup for lifecycle-aware events so
         // a closure for an already-persisted event is never dropped as a duplicate.
         let isRevisionOfExisting = false;
+        let lookupFailed = false;
+        let branchBRevisionSeq = 1;
         if (
           this.supportsRevisionUpdates(normalizedEvent) &&
           typeof this.eventRepo?.getEventById === 'function'
@@ -1783,7 +1820,8 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
           try {
             existingInDb = await this.eventRepo.getEventById(normalizedEvent.id);
           } catch (err) {
-            this.logger.debug(`getEventById failed for ${normalizedEvent.id}: ${err}`);
+            lookupFailed = true;
+            this.logger.warn(`getEventById failed for ${normalizedEvent.id}: ${err}`);
           }
           if (existingInDb) {
             const existingIngested = this.readEventIngestedAtMs(existingInDb);
@@ -1794,6 +1832,7 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
                 fingerprint: cf,
                 persistedFingerprint: cf,
                 lastEmittedAtMs: Number.isFinite(existingIngested) ? existingIngested : Date.now(),
+                revisionSeq: 1,
                 event: existingInDb,
               });
               deduplicated += 1;
@@ -1801,30 +1840,39 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
             }
             const existingFp = this.eventUpdateFingerprint(existingInDb);
             if (existingFp === fingerprint) {
+              let refreshedSeq = 1;
+              // Persist newer ingestion watermarks for ALL revision-aware events (including closed ones).
               if (
                 this.eventRepo &&
                 !this.destroyed &&
-                isOngoingEventActive(normalizedEvent, candIngestedMs)
+                Number.isFinite(candIngestedMs) &&
+                (!Number.isFinite(existingIngested) || candIngestedMs > existingIngested)
               ) {
                 try {
                   const res = this.parseUpsertResult(
                     await this.eventRepo.upsertEvent(normalizedEvent),
                   );
-                  if (!res.accepted && res.current) {
-                    const cf = this.eventUpdateFingerprint(res.current);
-                    const currIngested = this.readEventIngestedAtMs(res.current);
-                    this.seen.set(normalizedEvent.id, {
-                      ts: Date.now(),
-                      fingerprint: cf,
-                      persistedFingerprint: cf,
-                      lastEmittedAtMs: Number.isFinite(currIngested) ? currIngested : nowWall,
-                      event: res.current,
-                    });
+                  if (!res.accepted) {
+                    if (res.current) {
+                      const cf = this.eventUpdateFingerprint(res.current);
+                      const currIngested = this.readEventIngestedAtMs(res.current);
+                      this.seen.set(normalizedEvent.id, {
+                        ts: Date.now(),
+                        fingerprint: cf,
+                        persistedFingerprint: cf,
+                        lastEmittedAtMs: Number.isFinite(currIngested) ? currIngested : nowWall,
+                        revisionSeq: res.revisionSeq ?? 1,
+                        event: res.current,
+                      });
+                    }
                     deduplicated += 1;
                     return;
                   }
+                  if (typeof res.revisionSeq === 'number') {
+                    refreshedSeq = res.revisionSeq;
+                  }
                 } catch (err) {
-                  this.logger.warn(`Failed to refresh ongoing event ${normalizedEvent.id}: ${err}`);
+                  this.logger.warn(`Failed to refresh event watermark ${normalizedEvent.id}: ${err}`);
                 }
               }
               const prevEmitMs = Number.isFinite(existingIngested) ? existingIngested : nowWall;
@@ -1838,6 +1886,7 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
                 fingerprint,
                 persistedFingerprint: fingerprint,
                 lastEmittedAtMs: shouldEmitHeartbeat ? candIngestedMs : prevEmitMs,
+                revisionSeq: refreshedSeq,
                 event: normalizedEvent,
               });
               if (shouldEmitHeartbeat) {
@@ -1847,15 +1896,16 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
               return;
             }
             isRevisionOfExisting = true;
+            branchBRevisionSeq = 2;
           }
         }
 
-        if (!isRevisionOfExisting && this.isContentDuplicate(normalizedEvent)) {
+        if (!isRevisionOfExisting && !lookupFailed && this.isContentDuplicate(normalizedEvent)) {
           deduplicated += 1;
           return;
         }
 
-        // Persist BEFORE emitting when a repository is configured so post-TTL stale replays are suppressed.
+        // Persist BEFORE emitting; defer lifecycle-sensitive publication if persistence fails.
         let persistedNow = !this.eventRepo;
         if (this.eventRepo && !this.destroyed) {
           try {
@@ -1869,6 +1919,7 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
                   fingerprint: cf,
                   persistedFingerprint: cf,
                   lastEmittedAtMs: Number.isFinite(currIngested) ? currIngested : Date.now(),
+                  revisionSeq: res.revisionSeq ?? 1,
                   event: res.current,
                 });
               }
@@ -1876,8 +1927,14 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
               return;
             }
             persistedNow = true;
+            if (typeof res.revisionSeq === 'number') {
+              branchBRevisionSeq = res.revisionSeq;
+            }
           } catch (err) {
             this.logger.warn(`Failed to persist event ${normalizedEvent.id}: ${err}`);
+            if (this.supportsRevisionUpdates(normalizedEvent)) {
+              return;
+            }
           }
         }
         if (this.destroyed) return;
@@ -1888,6 +1945,7 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
           fingerprint,
           persistedFingerprint: persistedNow ? fingerprint : null,
           lastEmittedAtMs: emitTs,
+          revisionSeq: branchBRevisionSeq,
           event: normalizedEvent,
         });
         this.subject.next(normalizedEvent);
@@ -1897,13 +1955,14 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
         // in Veritas depends on it, and a failure here must never affect ingest.
         if (this.foldJournal?.enabled && !this.destroyed) {
           try {
-            if (isRevisionOfExisting) {
+            if (isRevisionOfExisting || branchBRevisionSeq > 1) {
               const revisionHash = createHash('sha256')
                 .update(fingerprint)
                 .digest('hex')
                 .slice(0, 12);
               await this.foldJournal.append([
                 globalEventToFold(normalizedEvent, {
+                  revisionSeq: branchBRevisionSeq,
                   revisionHash,
                   revisedAtMs: emitTs,
                 }),
@@ -1951,7 +2010,14 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
       const out: Record<string, unknown> = {};
       const rec = value as Record<string, unknown>;
       for (const key of Object.keys(rec).sort()) {
-        if (key === 'provenance' || key === 'ingestedAt') continue;
+        if (
+          key === 'provenance' ||
+          key === 'ingestedAt' ||
+          key === 'ongoingUntil' ||
+          key === 'ongoingStale'
+        ) {
+          continue;
+        }
         out[key] = this.canonicalizeForFingerprint(rec[key], depth + 1);
       }
       return out;

@@ -114,3 +114,40 @@ export interface GlobalEventArchiveDoc {
   timestamp: Date;
   createdAt?: Date;
 }
+
+/**
+ * Durable closure tombstones WITHOUT a TTL index so closed outages/events
+ * cannot silently reopen if the live `global_events` document expires after 7 days.
+ */
+@Schema({
+  collection: 'global_event_closures',
+  timestamps: { createdAt: true, updatedAt: false },
+})
+export class GlobalEventClosureSchema {
+  @Prop({ required: true, unique: true, index: true })
+  eventId!: string;
+
+  @Prop({ type: Date, default: null })
+  endTimestamp?: Date | null;
+
+  @Prop({ type: Date, default: null })
+  ingestedAt?: Date | null;
+
+  @Prop({ type: Date, required: true })
+  closedAt!: Date;
+
+  @Prop({ required: true })
+  source!: string;
+}
+
+export const GlobalEventClosureModel = SchemaFactory.createForClass(GlobalEventClosureSchema);
+
+export interface GlobalEventClosureDoc {
+  _id?: string;
+  eventId: string;
+  endTimestamp?: Date | null;
+  ingestedAt?: Date | null;
+  closedAt: Date;
+  source: string;
+  createdAt?: Date;
+}

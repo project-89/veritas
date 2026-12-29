@@ -1141,7 +1141,7 @@ const APPROX_OPERAND_RE = new RegExp(
 const SIGN_LEFT_BOUNDARY_SRC = `(?:^|[\\s([,:";=<>!/'{^*\`_~\\u2013\\u2014\\u201c\\u201d\\u2190-\\u2194\\u21d0-\\u21d4\\u27f5-\\u27fa\\uff08\\uff0c\\uff1a\\uff1b\\uff01\\uff0f\\uff3b\\u3001\\u300c\\u300e\\u3010]|${UNICODE_RELATIONAL_OP_TOKEN_SRC})`;
 
 const GROUNDING_TOKEN_RE = new RegExp(
-  `<->|-+>|=>|<-(?!(?:(?:[a-z]{1,3})?\\p{Sc}|${ISO_CURRENCY_CODE_SRC}(?![\\p{L}])${ISO_NUM_GUARD_SRC})?(?:\\p{Nd}|\\.\\p{Nd}))|(?:[\\u00b1\\u2213](?!(?:(?:[a-z]{1,3})?\\p{Sc}|${ISO_CURRENCY_CODE_SRC}(?![\\p{L}])${ISO_NUM_GUARD_SRC})?(?:\\p{Nd}|\\.\\p{Nd})))|[\\u2190-\\u2194\\u21d0-\\u21d4\\u27f5-\\u27fa]|(?:(?::=|=:(?!:))\\u0338?)|!=|<=|>=|<>|${UNICODE_RELATIONAL_OP_TOKEN_SRC}|<|>|=|~|\\d{4}-\\d{2}-\\d{2}(?:t\\d{2}:\\d{2}(?::\\d{2}(?:\\.\\d+)?)?(?:z|[+-]\\d{2}:?\\d{2})?)?|0x[0-9a-f]+|(?:(?:[0-9a-f]{1,4}:){2,}(?:[0-9a-f:.]*[0-9a-f]|:)?|[0-9a-f]{1,4}::(?:[0-9a-f:.]*[0-9a-f])?|::(?:[0-9a-f:.]*[0-9a-f])?)(?:\\/\\d{1,3})?|(?:\\d{1,3}\\.){3}\\d{1,3}(?:\\/\\d{1,2})?|(?:[\\u00b1\\u2213]|(?<=${SIGN_LEFT_BOUNDARY_SRC})[-+])${ISO_CURRENCY_CODE_SRC}(?![\\p{L}])${ISO_NUM_GUARD_SRC}(?:\\p{Nd}+(?:,\\p{Nd}{3})*(?:\\.\\p{Nd}+)?|\\.\\p{Nd}+)(?:(?:e|\\^)[+-]?\\p{Nd}+|x10\\^[+-]?\\p{Nd}+)?(?:%|[\\p{L}]+)?(?:[/-](?:[\\p{L}\\p{N}\\p{M}]+(?:,\\p{Nd}{3})*(?:\\.\\p{Nd}+)?|\\.\\p{Nd}+))*|(?<![\\p{L}\\p{N}])${ISO_CURRENCY_CODE_SRC}(?![\\p{L}])${ISO_NUM_GUARD_SRC}\\p{Nd}+(?:,\\p{Nd}{3})+(?:\\.\\p{Nd}+)?(?:%|[\\p{L}]+)?(?:[/-](?:[\\p{L}\\p{N}\\p{M}]+(?:,\\p{Nd}{3})*(?:\\.\\p{Nd}+)?|\\.\\p{Nd}+))*|(?:[\\u00b1\\u2213]|(?<=${SIGN_LEFT_BOUNDARY_SRC})[-+])?(?:(?:[a-z]{1,3})?\\p{Sc})?(?:\\p{Nd}+(?:,\\p{Nd}{3})*(?:\\.\\p{Nd}+)?|\\.\\p{Nd}+)(?:(?:e|\\^)[+-]?\\p{Nd}+|x10\\^[+-]?\\p{Nd}+)?(?:%|[\\p{L}]+)?|[%\\p{Sc}]|[\\p{L}][\\p{L}\\p{N}\\p{M}]*(?:['./-][\\p{L}\\p{N}\\p{M}]+)*`,
+  `<->|-+>|=>|<-(?!(?:(?:[a-z]{1,3})?\\p{Sc}|${ISO_CURRENCY_CODE_SRC}(?![\\p{L}])${ISO_NUM_GUARD_SRC})?(?:\\p{Nd}|\\.\\p{Nd}))|(?:[\\u00b1\\u2213](?!(?:(?:[a-z]{1,3})?\\p{Sc}|${ISO_CURRENCY_CODE_SRC}(?![\\p{L}])${ISO_NUM_GUARD_SRC})?(?:\\p{Nd}|\\.\\p{Nd})))|[\\u2190-\\u2194\\u21d0-\\u21d4\\u27f5-\\u27fa]|(?:(?::=|=:(?!:))\\u0338?)|!=|<=|>=|<>|${UNICODE_RELATIONAL_OP_TOKEN_SRC}|<|>|=|~|\\d{4}-\\d{2}-\\d{2}(?:t\\d{2}:\\d{2}(?::\\d{2}(?:\\.\\d+)?)?(?:z|[+-]\\d{2}:?\\d{2})?)?|0x[0-9a-f]+|(?:(?:[0-9a-f]{1,4}:){2,}(?:[0-9a-f:.]*[0-9a-f]|:)?|[0-9a-f]{1,4}::(?:[0-9a-f:.]*[0-9a-f])?|::(?:[0-9a-f:.]*[0-9a-f])?)(?:\\/\\d{1,3})?|(?:\\d{1,3}\\.){3}\\d{1,3}(?:\\/\\d{1,2})?|(?:[\\u00b1\\u2213]|(?<=${SIGN_LEFT_BOUNDARY_SRC})[-+])${ISO_CURRENCY_CODE_SRC}(?![\\p{L}])${ISO_NUM_GUARD_SRC}(?:\\p{Nd}+(?:,\\p{Nd}{3})*(?:\\.\\p{Nd}+)?|\\.\\p{Nd}+)(?:(?:e|\\^)[+-]?\\p{Nd}+|x10\\^[+-]?\\p{Nd}+)?(?:%|[\\p{L}]+)?(?:[/-](?:[\\p{L}\\p{N}\\p{M}]+(?:,\\p{Nd}{3})*(?:\\.\\p{Nd}+)?|\\.\\p{Nd}+))*|(?<![\\p{L}\\p{N}])${ISO_CURRENCY_CODE_SRC}(?![\\p{L}])${ISO_NUM_GUARD_SRC}\\p{Nd}+(?:,\\p{Nd}{3})+(?:\\.\\p{Nd}+)?(?:%|[\\p{L}]+)?(?:[/-](?:[\\p{L}\\p{N}\\p{M}]+(?:,\\p{Nd}{3})*(?:\\.\\p{Nd}+)?|\\.\\p{Nd}+))*|(?:[\\u00b1\\u2213]|(?<=${SIGN_LEFT_BOUNDARY_SRC})[-+])?[\\u221a-\\u221c]?(?:(?:[a-z]{1,3})?\\p{Sc})?(?:\\p{Nd}+(?:,\\p{Nd}{3})*(?:\\.\\p{Nd}+)?|\\.\\p{Nd}+)[\\u00bc-\\u00be\\u2150-\\u215e]?(?:(?:e|\\^)[+-]?\\p{Nd}+|x10\\^[+-]?\\p{Nd}+)?(?:%|\\u2030|\\u2031|\\u00b0|\\u2032|\\u2033|\\u00d7(?!\\p{Nd})|[\\p{L}]+)?|[%\\p{Sc}\\u2030\\u2031\\u00b0\\u2032\\u2033\\u221a-\\u221c\\u00bc-\\u00be\\u2150-\\u215e]|[\\p{L}][\\p{L}\\p{N}\\p{M}]*(?:['./-][\\p{L}\\p{N}\\p{M}]+)*`,
   'giu',
 );
 
@@ -2916,6 +2916,7 @@ Rules:
       .replace(ISO_CURRENCY_SPACE_NUM_RE, '$1')
       .replace(ETH_CURRENCY_SPACE_NUM_RE, '$1')
       .replace(/[\u2018\u2019]/g, "'")
+      .replace(/[\uff05\ufe6a\u066a]/g, '%')
       .replace(/(?<!\p{Nd})(\p{Nd}{1,3}(?:[\u00a0\u202f\u2009]\p{Nd}{3})+)(?!\p{Nd})/gu, (m) =>
         m.replace(/[\u00a0\u202f\u2009]/g, ','),
       );
@@ -3935,6 +3936,9 @@ Rules:
       ) {
         return true;
       }
+      if (/^[\u221a-\u221c]$/.test(prev.value) && /\p{Nd}/u.test(first.value)) {
+        return true;
+      }
       // Reject dropping a leading comparison/inequality/negation operator on the left of a
       // numeric operand (or negated equality/inequality before any value): e.g.
       // `Loss < 10%` -> `10%`, `Latency ≤ 10 ms` -> `10 ms`, `Peak <5 ms` -> `5 ms`.
@@ -4104,7 +4108,7 @@ Rules:
       endTok.value === 'per' &&
       afterEnd &&
       afterEnd.sentenceIdx === endSent &&
-      PER_RATE_TIME_UNIT_RE.test(afterEnd.value)
+      (PER_RATE_TIME_UNIT_RE.test(afterEnd.value) || parseScalarRangeToken(afterEnd.rawValue) !== null)
     ) {
       const prevTok = endIdx > 0 ? snippetTokens[endIdx - 1] : undefined;
       const prev2Tok = endIdx > 1 ? snippetTokens[endIdx - 2] : undefined;
@@ -4121,14 +4125,29 @@ Rules:
       }
     }
 
-    // Reject dropping `per <time-unit>` rate denominators (e.g. `100 packets per second` -> `100 packets`, `100 per s` -> `100`).
+    // Reject dropping `basis`/`percentage` trailing `point(s)` (`45 basis points` -> `45 basis`).
+    if (
+      (endTok.value === 'basis' || endTok.value === 'percentage') &&
+      afterEnd &&
+      afterEnd.sentenceIdx === endSent &&
+      /^points?$/.test(afterEnd.value) &&
+      endIdx > 0 &&
+      snippetTokens[endIdx - 1]!.sentenceIdx === endSent &&
+      parseScalarRangeToken(snippetTokens[endIdx - 1]!.rawValue) !== null
+    ) {
+      return true;
+    }
+
+    // Reject dropping `per <time-unit>` or `per <num> <unit/noun>` rate denominators
+    // (e.g. `100 packets per second` -> `100 packets`, `10 drops per 5 minutes` -> `10 drops`).
     if (
       afterEnd &&
       afterEnd.sentenceIdx === endSent &&
       afterEnd.value === 'per' &&
       afterEnd2 &&
       afterEnd2.sentenceIdx === endSent &&
-      PER_RATE_TIME_UNIT_RE.test(afterEnd2.value)
+      (PER_RATE_TIME_UNIT_RE.test(afterEnd2.value) ||
+        parseScalarRangeToken(afterEnd2.rawValue) !== null)
     ) {
       const prevTok = endIdx > 0 ? snippetTokens[endIdx - 1] : undefined;
       const prev2Tok = endIdx > 1 ? snippetTokens[endIdx - 2] : undefined;
@@ -4185,6 +4204,21 @@ Rules:
 
     const endBase = parseScalarRangeToken(endTok.rawValue);
     if (endBase) {
+      // Reject truncating a numeric denominator right after `per` (`10 drops per 5 minutes` -> `10 drops per 5`).
+      if (
+        endIdx > 0 &&
+        snippetTokens[endIdx - 1]!.sentenceIdx === endSent &&
+        snippetTokens[endIdx - 1]!.value === 'per' &&
+        afterEnd &&
+        afterEnd.sentenceIdx === endSent &&
+        (PER_RATE_TIME_UNIT_RE.test(afterEnd.value) || /^\p{L}[\p{L}\p{N}_-]*$/u.test(afterEnd.rawValue))
+      ) {
+        return true;
+      }
+      // Reject dropping a detached multiplier glyph (`5 ×` -> `5`).
+      if (/^[\t\p{Zs}]*\u00d7(?![\t\p{Zs}]*\p{Nd})/u.test(snippetNormalized.slice(endTok.end))) {
+        return true;
+      }
       let operandEndIdx = endIdx;
       let curDim = endBase.dim;
       const next1 = snippetTokens[operandEndIdx + 1];
@@ -4193,7 +4227,7 @@ Rules:
         next1 && next1.sentenceIdx === endSent && wsBetween(endTok.end, next1.start),
       );
       if (hasWsToNext1 && next1) {
-        // Reject dropping count-noun slash/per rate qualifiers (`100 requests/s` -> `100`, `100 packets per second` -> `100`).
+        // Reject dropping count-noun slash/per rate qualifiers (`100 requests/s` -> `100`, `100 packets per second` -> `100`, `10 drops per 5 minutes` -> `10`).
         const slashIdxInNext1 = next1.value.indexOf('/');
         if (
           slashIdxInNext1 > 0 &&
@@ -4217,13 +4251,22 @@ Rules:
             next2.value === 'per' &&
             next3 &&
             next3.sentenceIdx === endSent &&
-            PER_RATE_TIME_UNIT_RE.test(next3.value)
+            (PER_RATE_TIME_UNIT_RE.test(next3.value) || parseScalarRangeToken(next3.rawValue) !== null)
           ) {
             return true;
           }
         }
-        // Reject dropping detached percent symbol/word (`10 %` -> `10`).
-        if (next1.value === '%' || next1.value === 'percent' || next1.value === 'pct') {
+        // Reject dropping detached percent/per-mille/degree/prime/currency symbols (`10 %` -> `10`, `5 ₿` -> `5`).
+        if (/^(?:%|percent|pct|\u2030|\u2031|\u00b0|\u2032|\u2033|\p{Sc})$/u.test(next1.value)) {
+          return true;
+        }
+        // Reject dropping multi-word units (`45 basis points` -> `45`, `2 percentage points` -> `2`).
+        if (
+          (next1.value === 'basis' || next1.value === 'percentage') &&
+          next2 &&
+          next2.sentenceIdx === endSent &&
+          /^points?$/.test(next2.value)
+        ) {
           return true;
         }
         // Reject dropping scale suffixes (`$2 billion` -> `$2`, `1 million requests` -> `1`, `10 mm USD` -> `10`, `5 B users` -> `5`).
@@ -4457,6 +4500,8 @@ Rules:
         return true;
       }
       if (/^(?:to|per|or)\b/i.test(tail)) return true;
+      if (/^(?:basis|percentage)\s+points?\b/i.test(tail)) return true;
+      if (/^[\u2030\u2031\u00b0\u2032\u2033\p{Sc}]/u.test(tail)) return true;
       if (/^and\s+(?:\p{Sc}\s*)?\d/iu.test(tail)) return true;
       if (
         /^[a-zA-Z_-]+[\t\p{Zs}]*\/[\t\p{Zs}]*(?:s|sec|secs|second|seconds|min|mins|minute|minutes|hr|hrs|hour|hours|day|days)\b/iu.test(
@@ -4497,6 +4542,8 @@ Rules:
           (lastTok === 'to' ||
             lastTok === 'per' ||
             lastTok === 'between' ||
+            ((lastTok === 'basis' || lastTok === 'percentage') &&
+              /^points?\b/i.test(text.slice(cut).trimStart())) ||
             trailingAndAfterBetween ||
             lastTok === '-' ||
             lastTok === '\u2010' ||
@@ -4572,18 +4619,29 @@ Rules:
     return out;
   }
 
+  private isStandaloneTechnicalPathToken(normalizedText: string, tok: GroundingToken): boolean {
+    if (tok.start <= 0 || normalizedText[tok.start - 1] !== '/') return false;
+    const beforeSlash = tok.start === 1 ? '' : normalizedText[tok.start - 2]!;
+    if (beforeSlash && !/[\s([{"':,=]/.test(beforeSlash)) return false;
+    return /[a-zA-Z]/.test(tok.rawValue);
+  }
+
   private extractSchemelessUrlSpans(
     text: string,
     explicitSpans: ReadonlyArray<NormalizedUrlSpan>,
   ): NormalizedUrlSpan[] {
     const out: NormalizedUrlSpan[] = [];
     SCHEMELESS_MATCH_URL_RE.lastIndex = 0;
+    let expIdx = 0;
     let m: RegExpExecArray | null;
     while ((m = SCHEMELESS_MATCH_URL_RE.exec(text)) !== null) {
       const raw = m[1]!;
       const start = m.index;
       const end = start + raw.length;
-      if (explicitSpans.some((es) => es.end > start && es.start < end)) {
+      while (expIdx < explicitSpans.length && explicitSpans[expIdx]!.end <= start) {
+        expIdx += 1;
+      }
+      if (expIdx < explicitSpans.length && explicitSpans[expIdx]!.start < end) {
         continue;
       }
       if (/^\d{1,3}(?:\.\d{1,3}){3}(?:[:/?#]|$)/.test(raw)) {
@@ -4917,6 +4975,14 @@ Rules:
             for (let k = 0; k < m; k++) {
               const snipTok = snippetTokens[s + k]!;
               const citedTok = cTokens[k]!;
+              if (
+                (this.isStandaloneTechnicalPathToken(snippetNormalized, snipTok) ||
+                  this.isStandaloneTechnicalPathToken(cNormalized, citedTok)) &&
+                snipTok.rawValue !== citedTok.rawValue
+              ) {
+                allMatch = false;
+                break;
+              }
               if (!unitCaseKeysMatch(snipTok, citedTok, k === 0)) {
                 allMatch = false;
                 break;
@@ -4972,7 +5038,10 @@ Rules:
         }
         if (
           snippetTokens[s]!.value !== cTokens[0]!.value ||
-          !unitCaseKeysMatch(snippetTokens[s]!, cTokens[0]!, true)
+          !unitCaseKeysMatch(snippetTokens[s]!, cTokens[0]!, true) ||
+          ((this.isStandaloneTechnicalPathToken(snippetNormalized, snippetTokens[s]!) ||
+            this.isStandaloneTechnicalPathToken(cNormalized, cTokens[0]!)) &&
+            snippetTokens[s]!.rawValue !== cTokens[0]!.rawValue)
         ) {
           continue;
         }
@@ -5004,6 +5073,13 @@ Rules:
               break;
             }
             if (tok.value === want) {
+              if (
+                (this.isStandaloneTechnicalPathToken(snippetNormalized, tok) ||
+                  this.isStandaloneTechnicalPathToken(cNormalized, wantTok)) &&
+                tok.rawValue !== wantTok.rawValue
+              ) {
+                break;
+              }
               if (!unitCaseKeysMatch(tok, wantTok, false)) {
                 break;
               }

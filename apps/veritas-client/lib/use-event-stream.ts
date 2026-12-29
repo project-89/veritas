@@ -10,6 +10,7 @@ import { buildEventStreamUrl, fetchRecentEventsApi } from './api';
 import type { GlobalEvent } from './global-event.types';
 
 const MAX_EVENTS = 500;
+export const MAX_KNOWN_REVISIONS = 1000;
 const RECENT_EVENTS_CACHE_PREFIX = 'veritas:worldmap:recent-events:';
 const RECENT_EVENTS_CACHE_TTL_MS = 5 * 60 * 1000;
 const RECENT_EVENTS_REFRESH_INTERVAL_MS = 15 * 60 * 1000;
@@ -467,8 +468,57 @@ export function prefetchRecentEvents(force = false): Promise<GlobalEvent[]> {
   });
 }
 
+/**
+ * Bounded revision ledger independent of the 500-event display feed so accepted
+ * closures evicted from the visible feed still suppress stale ongoing overlay points.
+ */
+export function recordKnownEventRevisions(
+  ledger: ReadonlyMap<string, GlobalEvent>,
+  incoming: ReadonlyArray<GlobalEvent>,
+  maxSize = MAX_KNOWN_REVISIONS,
+): Map<string, GlobalEvent> {
+  if (incoming.length === 0) {
+    return ledger instanceof Map ? ledger : new Map(ledger);
+  }
+  const next = new Map(ledger);
+  let changed = false;
+  for (const ev of incoming) {
+    if (!ev || typeof ev.id !== 'string') continue;
+    const isLifecycleBearing =
+      ev.category === 'network' ||
+      typeof ev.metadata?.['ongoing'] === 'boolean' ||
+      typeof ev.metadata?.['endDate'] === 'string';
+    if (!isLifecycleBearing && !next.has(ev.id)) continue;
+    const prev = next.get(ev.id);
+    if (!prev || shouldAcceptEventRevision(prev, ev, true)) {
+      next.delete(ev.id);
+      next.set(ev.id, ev);
+      changed = true;
+    }
+  }
+  if (!changed) {
+    return ledger instanceof Map ? ledger : next;
+  }
+  while (next.size > maxSize) {
+    let evictKey: string | undefined;
+    for (const [k, v] of next) {
+      if (v.metadata?.['ongoing'] !== false && typeof v.metadata?.['endDate'] !== 'string') {
+        evictKey = k;
+        break;
+      }
+    }
+    if (evictKey === undefined) {
+      evictKey = next.keys().next().value;
+    }
+    if (evictKey === undefined) break;
+    next.delete(evictKey);
+  }
+  return next;
+}
+
 export function useEventStream(options?: { categories?: string[]; regions?: string[] }): {
   events: GlobalEvent[];
+  knownRevisions: GlobalEvent[];
   connected: boolean;
   error: string | null;
 } {
@@ -479,6 +529,12 @@ export function useEventStream(options?: { categories?: string[]; regions?: stri
   const [events, setEvents] = useState<GlobalEvent[]>(() => {
     const cached = readRecentEventsCache(scopeKey);
     return isCacheFresh(cached) ? cached!.events : [];
+  });
+  const [knownRevisionsMap, setKnownRevisionsMap] = useState<Map<string, GlobalEvent>>(() => {
+    const cached = readRecentEventsCache(scopeKey);
+    return isCacheFresh(cached)
+      ? recordKnownEventRevisions(new Map(), cached!.events)
+      : new Map();
   });
   const [connected, setConnected] = useState(false);
   const [recentError, setRecentError] = useState<string | null>(null);
@@ -492,6 +548,7 @@ export function useEventStream(options?: { categories?: string[]; regions?: stri
     const cached = readRecentEventsCache(scopeKey);
     if (isCacheFresh(cached)) {
       setEvents(cached!.events);
+      setKnownRevisionsMap((prev) => recordKnownEventRevisions(prev, cached!.events));
     } else {
       setEvents([]);
     }
@@ -500,6 +557,7 @@ export function useEventStream(options?: { categories?: string[]; regions?: stri
       .then((freshEvents) => {
         if (cancelled) return;
         setRecentError(null);
+        setKnownRevisionsMap((prev) => recordKnownEventRevisions(prev, freshEvents));
         setEvents((prev) => mergeEvents(prev, freshEvents));
       })
       .catch((err) => {
@@ -524,6 +582,7 @@ export function useEventStream(options?: { categories?: string[]; regions?: stri
           buf.push(parsed);
         }
         if (!matchesScope(parsed, categoriesKey, regionsKey)) return;
+        setKnownRevisionsMap((prev) => recordKnownEventRevisions(prev, [parsed]));
         setEvents((prev) => {
           const merged = mergeEvents(prev, [parsed]);
           // Preserve existing fetchedAt — a single streamed event does NOT prove
@@ -556,6 +615,7 @@ export function useEventStream(options?: { categories?: string[]; regions?: stri
         .then((freshEvents) => {
           if (cancelled) return;
           setRecentError(null);
+          setKnownRevisionsMap((prev) => recordKnownEventRevisions(prev, freshEvents));
           setEvents((prev) => mergeEvents(prev, freshEvents));
         })
         .catch(() => {
@@ -570,5 +630,6 @@ export function useEventStream(options?: { categories?: string[]; regions?: stri
     };
   }, [scopeKey, categoriesKey, regionsKey]);
 
-  return { events, connected, error: streamError ?? recentError };
+  const knownRevisions = Array.from(knownRevisionsMap.values());
+  return { events, knownRevisions, connected, error: streamError ?? recentError };
 }
