@@ -22815,11 +22815,17 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         uniqueField?: string,
         useHydratedClosure = false,
       ) => ({
-        findOne: jest.fn(async (filter: Record<string, unknown>) => {
-          const hit = rows.find((r) => matchFilter(r, filter));
-          if (!hit) return null;
-          return useHydratedClosure ? hydrateClosure(hit) : { ...unwrapDoc(hit) };
-        }),
+        findOne: jest.fn(
+          async (
+            filter: Record<string, unknown>,
+            findOpts?: { lean?: boolean; projection?: Record<string, 0 | 1> },
+          ) => {
+            const hit = rows.find((r) => matchFilter(r, filter));
+            if (!hit) return null;
+            const plain = { ...unwrapDoc(hit) };
+            return useHydratedClosure && !findOpts?.lean ? hydrateClosure(plain) : plain;
+          },
+        ),
         create: jest.fn(async (doc: Record<string, unknown>) => {
           if (uniqueField && rows.some((r) => unwrapDoc(r)[uniqueField] === doc[uniqueField])) {
             throw Object.assign(new Error(`E11000 duplicate key on ${uniqueField}`), { code: 11000 });
@@ -22869,6 +22875,7 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
               sort?: Record<string, 1 | -1>;
               limit?: number;
               skip?: number;
+              lean?: boolean;
               projection?: Record<string, 0 | 1>;
             },
           ) => {
@@ -22892,9 +22899,17 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
                   const [head, ...rest] = key.split('.');
                   if (head && rest.length === 1 && Array.isArray(plain[head])) {
                     const leaf = rest[0]!;
-                    out[head] = (plain[head] as Array<Record<string, unknown>>).map((item) =>
-                      item && typeof item === 'object' && leaf in item ? { [leaf]: item[leaf] } : {},
-                    );
+                    const existingArr = Array.isArray(out[head])
+                      ? (out[head] as Array<Record<string, unknown>>)
+                      : (plain[head] as Array<Record<string, unknown>>).map(() => ({}));
+                    const srcArr = plain[head] as Array<Record<string, unknown>>;
+                    out[head] = srcArr.map((item, idx) => {
+                      const target: Record<string, unknown> = { ...(existingArr[idx] ?? {}) };
+                      if (item && typeof item === 'object' && leaf in item) {
+                        target[leaf] = item[leaf];
+                      }
+                      return target;
+                    });
                   } else {
                     const val = readDotPath(plain, key);
                     if (val !== undefined) {
@@ -22919,7 +22934,9 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
             }
             return res.map((r) => {
               const projected = projectRow(r, findOpts?.projection);
-              return useHydratedClosure ? hydrateClosure(projected) : { ...projected };
+              return useHydratedClosure && !findOpts?.lean
+                ? hydrateClosure(projected)
+                : { ...projected };
             });
           },
         ),
@@ -25412,46 +25429,81 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
           const [a, b] = opObj['$ne'] as [unknown, unknown];
           return evalExpr(a, doc, vars) !== evalExpr(b, doc, vars);
         }
+        const bsonTypeRank = (v: unknown): number => {
+          if (v === undefined || v === null) return 1;
+          if (typeof v === 'number') return 2;
+          if (typeof v === 'string') return 3;
+          if (v instanceof Date) return 7;
+          if (Array.isArray(v)) return 5;
+          if (typeof v === 'boolean') return 6;
+          if (typeof v === 'object') return 4;
+          return 0;
+        };
+        const bsonCompare = (av: unknown, bv: unknown): number => {
+          const ar = bsonTypeRank(av);
+          const br = bsonTypeRank(bv);
+          if (ar !== br) return ar - br;
+          if (ar === 1) return 0;
+          if (ar === 2) {
+            const an = av as number;
+            const bn = bv as number;
+            if (Number.isNaN(an) && Number.isNaN(bn)) return 0;
+            if (Number.isNaN(an)) return -1;
+            if (Number.isNaN(bn)) return 1;
+            return an < bn ? -1 : an > bn ? 1 : 0;
+          }
+          if (ar === 3) {
+            return (av as string) < (bv as string) ? -1 : (av as string) > (bv as string) ? 1 : 0;
+          }
+          if (ar === 7) {
+            const at = (av as Date).getTime();
+            const bt = (bv as Date).getTime();
+            return at < bt ? -1 : at > bt ? 1 : 0;
+          }
+          return av === bv ? 0 : av! < bv! ? -1 : 1;
+        };
         if ('$gt' in opObj) {
           const [a, b] = opObj['$gt'] as [unknown, unknown];
-          const av = evalExpr(a, doc, vars);
-          const bv = evalExpr(b, doc, vars);
-          const an = av instanceof Date ? av.getTime() : (av as number);
-          const bn = bv instanceof Date ? bv.getTime() : (bv as number);
-          return an > bn;
+          return bsonCompare(evalExpr(a, doc, vars), evalExpr(b, doc, vars)) > 0;
         }
         if ('$gte' in opObj) {
           const [a, b] = opObj['$gte'] as [unknown, unknown];
-          const av = evalExpr(a, doc, vars);
-          const bv = evalExpr(b, doc, vars);
-          const an = av instanceof Date ? av.getTime() : (av as number);
-          const bn = bv instanceof Date ? bv.getTime() : (bv as number);
-          return an >= bn;
+          return bsonCompare(evalExpr(a, doc, vars), evalExpr(b, doc, vars)) >= 0;
         }
         if ('$lt' in opObj) {
           const [a, b] = opObj['$lt'] as [unknown, unknown];
-          const av = evalExpr(a, doc, vars);
-          const bv = evalExpr(b, doc, vars);
-          const an = av instanceof Date ? av.getTime() : (av as number);
-          const bn = bv instanceof Date ? bv.getTime() : (bv as number);
-          return an < bn;
+          return bsonCompare(evalExpr(a, doc, vars), evalExpr(b, doc, vars)) < 0;
         }
         if ('$not' in opObj) {
           const arg = opObj['$not'];
           return !evalExpr(Array.isArray(arg) ? arg[0] : arg, doc, vars);
         }
         if ('$and' in opObj) {
-          return (opObj['$and'] as unknown[]).every((sub) => Boolean(evalExpr(sub, doc, vars)));
+          const vals = (opObj['$and'] as unknown[]).map((sub) => Boolean(evalExpr(sub, doc, vars)));
+          return vals.every(Boolean);
         }
         if ('$or' in opObj) {
-          return (opObj['$or'] as unknown[]).some((sub) => Boolean(evalExpr(sub, doc, vars)));
+          const vals = (opObj['$or'] as unknown[]).map((sub) => Boolean(evalExpr(sub, doc, vars)));
+          return vals.some(Boolean);
         }
         if ('$isArray' in opObj) {
           return Array.isArray(evalExpr(opObj['$isArray'], doc, vars));
         }
         if ('$isNumber' in opObj) {
-          const v = evalExpr(opObj['$isNumber'], doc, vars);
-          return typeof v === 'number' && Number.isFinite(v);
+          return typeof evalExpr(opObj['$isNumber'], doc, vars) === 'number';
+        }
+        if ('$strLenCP' in opObj) {
+          const v = evalExpr(opObj['$strLenCP'], doc, vars);
+          if (typeof v !== 'string') {
+            throw new Error(`MongoDB $strLenCP requires a string, got ${v === null ? 'null' : typeof v}`);
+          }
+          return Array.from(v).length;
+        }
+        if ('$filter' in opObj) {
+          const spec = opObj['$filter'] as { input: unknown; as: string; cond: unknown };
+          const arr = evalExpr(spec.input, doc, vars);
+          if (!Array.isArray(arr)) return [];
+          return arr.filter((item) => Boolean(evalExpr(spec.cond, doc, { ...vars, [spec.as]: item })));
         }
         if ('$toString' in opObj) {
           const v = evalExpr(opObj['$toString'], doc, vars);
@@ -25917,6 +25969,74 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         attemptCount: 0,
         nextAttemptAt: new Date(nowMs),
       });
+
+      // Malformed string ledger counter ("0" > 2 in BSON type order) with staging outbox MUST be excluded.
+      docs.push(mkZoneDoc('str-committed-seq-rev2', 'SourceBadCounter', nowMs - 1 * hourMs, 2));
+      closures.push({
+        _id: new mongoose.Types.ObjectId(),
+        eventId: 'str-committed-seq-rev2',
+        revisionSeq: 2,
+        liveCommittedSeq: '0' as unknown as number,
+        foldPublishedSeq: 0,
+        lastAbandonedSeq: 0,
+        abandonedSeqs: [],
+        abandonedSeqsOverflowThroughSeq: 0,
+        source: 'SourceBadCounter',
+      });
+      outboxRows.push({
+        _id: new mongoose.Types.ObjectId(),
+        outboxKey: 'str-committed-seq-rev2#2',
+        eventId: 'str-committed-seq-rev2',
+        seq: 2,
+        fingerprint: 'f'.repeat(64),
+        emitTs: nowMs - hourMs,
+        event: { id: 'str-committed-seq-rev2' },
+        payloadBytes: 64,
+        status: 'staging',
+        attemptCount: 0,
+        nextAttemptAt: new Date(nowMs),
+      });
+
+      // Structurally incomplete snapshot array entry [{ seq: 2 }] with staging outbox MUST be excluded.
+      docs.push(mkZoneDoc('incomplete-snap-rev2', 'SourceBadSnap', nowMs - 1 * hourMs, 2));
+      closures.push({
+        _id: new mongoose.Types.ObjectId(),
+        eventId: 'incomplete-snap-rev2',
+        revisionSeq: 2,
+        liveCommittedSeq: 1,
+        foldPublishedSeq: 0,
+        lastAbandonedSeq: 0,
+        abandonedSeqs: [],
+        abandonedSeqsOverflowThroughSeq: 0,
+        revisionSnapshots: [{ seq: 2 }] as unknown as Array<{ seq: number }>,
+        source: 'SourceBadSnap',
+      });
+      outboxRows.push({
+        _id: new mongoose.Types.ObjectId(),
+        outboxKey: 'incomplete-snap-rev2#2',
+        eventId: 'incomplete-snap-rev2',
+        seq: 2,
+        fingerprint: '1'.repeat(64),
+        emitTs: nowMs - hourMs,
+        event: { id: 'incomplete-snap-rev2' },
+        payloadBytes: 64,
+        status: 'staging',
+        attemptCount: 0,
+        nextAttemptAt: new Date(nowMs),
+      });
+
+      // Malformed live revisionSeq values with NO matching closure MUST be excluded at stage 0.
+      for (const [suffix, badRev] of [
+        ['nan', Number.NaN],
+        ['obj', { bad: 1 }],
+        ['str', '1'],
+        ['zero', 0],
+        ['float', 1.5],
+      ] as const) {
+        docs.push(
+          mkZoneDoc(`no-closure-bad-rev-${suffix}`, 'SourceBadRev', nowMs - 1 * hourMs, badRev as unknown as number),
+        );
+      }
 
       // Committed outbox fallback (liveCommittedSeq=1, outbox #2 committed) MUST remain visible.
       docs.push(mkZoneDoc('committed-outbox-rev2', 'SourceA', nowMs - 30 * 60 * 1000, 2));
@@ -27862,6 +27982,526 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
       outboxCol.find.mockImplementation(origFind);
       (outboxCol as unknown as { aggregate: jest.Mock }).aggregate = jest.fn(async () => undefined);
       expect(await repo.listPendingFoldOutboxEventIds(10, nowMs)).toEqual([]);
+    });
+
+    it('uses lean closure reads and validates snapshot structure in claimDurableAbandonment and reconcileOutboxGap', async () => {
+      const ClosureModel =
+        mongoose.models['GlobalEventClosureRecoveryProbe'] ??
+        mongoose.model('GlobalEventClosureRecoveryProbe', GlobalEventClosureModel);
+      const nowMs = Date.now();
+      const rawClosures: Array<Record<string, unknown>> = [
+        {
+          _id: new mongoose.Types.ObjectId(),
+          eventId: 'rec-obj-snap',
+          revisionSeq: 2,
+          liveCommittedSeq: 1,
+          foldPublishedSeq: 0,
+          lastAbandonedSeq: 0,
+          abandonedSeqs: [],
+          abandonedSeqsOverflowThroughSeq: 0,
+          abandonedCount: 0,
+          outboxCompactedThroughSeq: 0,
+          revisionSnapshots: { seq: 2 },
+          source: 'Cloudflare Radar',
+        },
+        {
+          _id: new mongoose.Types.ObjectId(),
+          eventId: 'rec-incomplete-snap',
+          revisionSeq: 2,
+          liveCommittedSeq: 1,
+          foldPublishedSeq: 0,
+          lastAbandonedSeq: 0,
+          abandonedSeqs: [],
+          abandonedSeqsOverflowThroughSeq: 0,
+          abandonedCount: 0,
+          outboxCompactedThroughSeq: 0,
+          revisionSnapshots: [{ seq: 2 }],
+          source: 'Cloudflare Radar',
+        },
+      ];
+      const { outboxRows, closureCol, dbService } = makeR72HydratedDb();
+      const closureFindOne = jest.fn(
+        async (filter: Record<string, unknown>, opts?: { lean?: boolean }) => {
+          const hit = rawClosures.find((c) => c['eventId'] === filter['eventId']);
+          if (!hit) return null;
+          return opts?.lean ? { ...hit } : ClosureModel.hydrate({ ...hit });
+        },
+      );
+      const closureUpdateMany = jest.fn(
+        async (filter: Record<string, unknown>, update: Record<string, unknown>) => {
+          const hit = rawClosures.find((c) => c['eventId'] === filter['eventId'] || String(c['_id']) === String(filter['_id']));
+          if (!hit) return 0;
+          Object.assign(hit, update);
+          return 1;
+        },
+      );
+      closureCol.findOne = closureFindOne as never;
+      closureCol.updateMany = closureUpdateMany as never;
+
+      const repo = new GlobalEventRepository(dbService as never);
+      await repo.onModuleInit();
+
+      expect(await repo.reconcileOutboxGap('rec-obj-snap', 2, undefined, nowMs)).toBe('in_flight');
+      expect(await repo.reconcileOutboxGap('rec-incomplete-snap', 2, undefined, nowMs)).toBe('in_flight');
+      expect(outboxRows).toEqual([]);
+
+      const claimFn = (
+        repo as unknown as {
+          claimDurableAbandonment: (eventId: string, seq: number) => Promise<string>;
+        }
+      ).claimDurableAbandonment.bind(repo);
+      expect(await claimFn('rec-obj-snap', 2)).toBe('claimed');
+      expect(await claimFn('rec-incomplete-snap', 2)).toBe('claimed');
+      for (const call of closureFindOne.mock.calls) {
+        expect(call[1]).toEqual({ lean: true });
+      }
+    });
+
+    it('uses lean live-document reads and rejects malformed revisionSeq with or without a closure', async () => {
+      const EventModel =
+        mongoose.models['GlobalEventLeanProbe'] ??
+        mongoose.model('GlobalEventLeanProbe', GlobalEventModel);
+      const nowMs = Date.now();
+      const mkRawEvent = (eventId: string, revisionSeq: unknown) => ({
+        _id: new mongoose.Types.ObjectId(),
+        eventId,
+        source: 'Cloudflare Radar',
+        category: 'network',
+        severity: 'high',
+        title: `Event ${eventId}`,
+        description: 'desc',
+        timestamp: new Date(nowMs - 60_000),
+        location: { lat: 32, lng: 53, label: 'Iran', countryCode: 'IR', region: 'me' },
+        magnitude: 0.8,
+        metadata: { ongoing: true, endDate: null },
+        expiresAt: new Date(nowMs + 86_400_000),
+        ...(revisionSeq === '__omit__' ? {} : { revisionSeq }),
+      });
+
+      const badCases: Array<[string, unknown]> = [
+        ['obj', { bad: 1 }],
+        ['nan', Number.NaN],
+        ['str', '1'],
+        ['zero', 0],
+        ['neg', -1],
+        ['float', 1.5],
+      ];
+      const rawDocs: Array<Record<string, unknown>> = [
+        mkRawEvent('live-legacy-omit', '__omit__'),
+        mkRawEvent('live-legacy-null', null),
+        ...badCases.flatMap(([name, val]) => [
+          mkRawEvent(`live-bad-with-closure-${name}`, val),
+          mkRawEvent(`live-bad-no-closure-${name}`, val),
+        ]),
+      ];
+      const { closures, eventCol, dbService } = makeR72HydratedDb();
+      closures.push(
+        {
+          _id: new mongoose.Types.ObjectId(),
+          eventId: 'live-legacy-omit',
+          revisionSeq: 1,
+          liveCommittedSeq: 1,
+          source: 'Cloudflare Radar',
+        },
+        {
+          _id: new mongoose.Types.ObjectId(),
+          eventId: 'live-legacy-null',
+          revisionSeq: 1,
+          liveCommittedSeq: 1,
+          source: 'Cloudflare Radar',
+        },
+        ...badCases.map(([name]) => ({
+          _id: new mongoose.Types.ObjectId(),
+          eventId: `live-bad-with-closure-${name}`,
+          revisionSeq: 1,
+          liveCommittedSeq: 1,
+          source: 'Cloudflare Radar',
+        })),
+      );
+
+      // Confirm Mongoose hydration would coerce NaN/object revisionSeq into undefined if lean were omitted.
+      expect(EventModel.hydrate({ ...mkRawEvent('probe-nan', Number.NaN) }).get('revisionSeq')).toBeUndefined();
+      expect(EventModel.hydrate({ ...mkRawEvent('probe-obj', { bad: 1 }) }).get('revisionSeq')).toBeUndefined();
+
+      const eventFindOne = jest.fn(
+        async (filter: Record<string, unknown>, opts?: { lean?: boolean }) => {
+          const hit = rawDocs.find((d) => d['eventId'] === filter['eventId']);
+          if (!hit) return null;
+          return opts?.lean ? { ...hit } : EventModel.hydrate({ ...hit });
+        },
+      );
+      const eventFind = jest.fn(
+        async (filter: Record<string, unknown>, opts?: { lean?: boolean }) => {
+          const ids = (filter['eventId'] as { $in?: string[] } | undefined)?.$in;
+          const hits = ids ? rawDocs.filter((d) => ids.includes(String(d['eventId']))) : rawDocs;
+          return hits.map((h) => (opts?.lean ? { ...h } : EventModel.hydrate({ ...h })));
+        },
+      );
+      eventCol.findOne = eventFindOne as never;
+      eventCol.find = eventFind as never;
+
+      const repo = new GlobalEventRepository(dbService as never);
+      await repo.onModuleInit();
+
+      expect((await repo.getEventById('live-legacy-omit'))?.id).toBe('live-legacy-omit');
+      expect((await repo.getEventById('live-legacy-null'))?.id).toBe('live-legacy-null');
+      for (const [name] of badCases) {
+        expect(await repo.getEventById(`live-bad-with-closure-${name}`)).toBeNull();
+        expect(await repo.getEventById(`live-bad-no-closure-${name}`)).toBeNull();
+        const lc = await repo.getLifecycleState(`live-bad-with-closure-${name}`, {
+          includeSnapshots: false,
+        });
+        expect(lc?.liveMatchesLedger).toBe(false);
+        expect(lc?.liveEvent).toBeNull();
+      }
+      const recent = await repo.getRecentEvents({ limit: 50 });
+      expect(recent.map((e) => e.id).sort()).toEqual(['live-legacy-null', 'live-legacy-omit']);
+      for (const call of eventFindOne.mock.calls) {
+        expect(call[1]).toEqual({ lean: true });
+      }
+      for (const call of eventFind.mock.calls) {
+        expect(call[1]).toEqual(expect.objectContaining({ lean: true }));
+      }
+    });
+
+    it('fails closed on malformed string ledger counters across reads and recovery', async () => {
+      const nowMs = Date.now();
+      const { docs, closures, outboxRows, dbService } = makeR72HydratedDb();
+      const badLedgers: Array<{ eventId: string; patch: Record<string, unknown> }> = [
+        { eventId: 'cnt-str-committed-0', patch: { liveCommittedSeq: '0' } },
+        { eventId: 'cnt-str-committed-99', patch: { liveCommittedSeq: '99' } },
+        { eventId: 'cnt-str-published-5', patch: { foldPublishedSeq: '5', liveCommittedSeq: 1 } },
+        { eventId: 'cnt-str-compacted-bad', patch: { foldPublishedSeq: 2, outboxCompactedThroughSeq: 'bad', liveCommittedSeq: 1 } },
+      ];
+      for (const { eventId, patch } of badLedgers) {
+        docs.push({
+          _id: `doc-${eventId}`,
+          eventId,
+          revisionSeq: 2,
+          source: 'Cloudflare Radar',
+          category: 'network',
+          severity: 'high',
+          title: eventId,
+          description: 'uncommitted',
+          timestamp: new Date(nowMs - 60_000),
+          location: { lat: 32, lng: 53, label: 'Iran', countryCode: 'IR', region: 'me' },
+          magnitude: 0.8,
+          metadata: { ongoing: true, endDate: null },
+          expiresAt: new Date(nowMs + 86_400_000),
+        });
+        closures.push({
+          _id: new mongoose.Types.ObjectId(),
+          eventId,
+          revisionSeq: 2,
+          foldPublishedSeq: 0,
+          lastAbandonedSeq: 0,
+          abandonedSeqs: [],
+          abandonedSeqsOverflowThroughSeq: 0,
+          abandonedCount: 0,
+          outboxCompactedThroughSeq: 0,
+          source: 'Cloudflare Radar',
+          ...patch,
+        });
+        outboxRows.push({
+          _id: new mongoose.Types.ObjectId(),
+          outboxKey: `${eventId}#2`,
+          eventId,
+          seq: 2,
+          status: 'staging',
+          fingerprint: '2'.repeat(64),
+          emitTs: nowMs - 60_000,
+          event: { id: eventId },
+          payloadBytes: 64,
+          attemptCount: 0,
+          nextAttemptAt: new Date(nowMs),
+        });
+      }
+
+      const repo = new GlobalEventRepository(dbService as never);
+      await repo.onModuleInit();
+      const recentIds = (await repo.getRecentEvents({ limit: 20 })).map((e) => e.id);
+      const claimFn = (
+        repo as unknown as {
+          claimDurableAbandonment: (eventId: string, seq: number) => Promise<string>;
+        }
+      ).claimDurableAbandonment.bind(repo);
+      for (const { eventId } of badLedgers) {
+        expect(await repo.getEventById(eventId)).toBeNull();
+        expect(recentIds).not.toContain(eventId);
+        const lc = await repo.getLifecycleState(eventId, { includeSnapshots: false });
+        expect(lc?.liveMatchesLedger).toBe(false);
+        expect(lc?.liveEvent).toBeNull();
+        // Valid numeric foldPublishedSeq=2 must still block abandonment even if compaction watermark is corrupt.
+        expect(await claimFn(eventId, 2)).toBe(
+          eventId === 'cnt-str-compacted-bad' ? 'committed' : 'claimed',
+        );
+      }
+    });
+
+    it('projects recent candidate documents without $strLenCP errors under non-short-circuiting $and', async () => {
+      const nowMs = Date.now();
+      const { docs, eventCol, dbService } = makeR72HydratedDb();
+      docs.push(
+        {
+          _id: 'valid-proj-1',
+          eventId: 'valid-proj-1',
+          revisionSeq: 1,
+          source: 'Cloudflare Radar',
+          category: 'network',
+          severity: 'high',
+          title: 'Valid',
+          description: 'desc',
+          timestamp: new Date(nowMs - 30_000),
+          location: { lat: 32, lng: 53, label: 'Iran', countryCode: 'IR', region: 'me' },
+          magnitude: 0.8,
+          metadata: {},
+          expiresAt: new Date(nowMs + 86_400_000),
+        },
+        {
+          _id: 'bad-eid-obj',
+          eventId: { bad: 1 } as unknown as string,
+          revisionSeq: 1,
+          source: 'Cloudflare Radar',
+          category: 'network',
+          severity: 'high',
+          title: 'Bad Obj',
+          description: 'desc',
+          timestamp: new Date(nowMs - 20_000),
+          location: { lat: 32, lng: 53, label: 'Iran', countryCode: 'IR', region: 'me' },
+          magnitude: 0.8,
+          metadata: {},
+          expiresAt: new Date(nowMs + 86_400_000),
+        },
+        {
+          _id: 'bad-eid-num',
+          eventId: 123 as unknown as string,
+          revisionSeq: 1,
+          source: 'Cloudflare Radar',
+          category: 'network',
+          severity: 'high',
+          title: 'Bad Num',
+          description: 'desc',
+          timestamp: new Date(nowMs - 10_000),
+          location: { lat: 32, lng: 53, label: 'Iran', countryCode: 'IR', region: 'me' },
+          magnitude: 0.8,
+          metadata: {},
+          expiresAt: new Date(nowMs + 86_400_000),
+        },
+        {
+          _id: 'bad-eid-null',
+          eventId: null as unknown as string,
+          revisionSeq: 1,
+          source: 'Cloudflare Radar',
+          category: 'network',
+          severity: 'high',
+          title: 'Bad Null',
+          description: 'desc',
+          timestamp: new Date(nowMs - 5_000),
+          location: { lat: 32, lng: 53, label: 'Iran', countryCode: 'IR', region: 'me' },
+          magnitude: 0.8,
+          metadata: {},
+          expiresAt: new Date(nowMs + 86_400_000),
+        },
+      );
+
+      const strictEval = (expr: unknown, doc: Record<string, unknown>): unknown => {
+        if (typeof expr === 'string') {
+          if (expr === '$$ROOT') return doc;
+          if (expr === '$$REMOVE') return undefined;
+          if (expr.startsWith('$')) {
+            return expr
+              .slice(1)
+              .split('.')
+              .reduce<unknown>(
+                (acc, key) => (acc && typeof acc === 'object' ? (acc as Record<string, unknown>)[key] : undefined),
+                doc,
+              );
+          }
+          return expr;
+        }
+        if (Array.isArray(expr)) return expr.map((item) => strictEval(item, doc));
+        if (expr === null || typeof expr !== 'object' || expr instanceof Date) return expr;
+        const op = expr as Record<string, unknown>;
+        if ('$and' in op) {
+          const vals = (op['$and'] as unknown[]).map((sub) => Boolean(strictEval(sub, doc)));
+          return vals.every(Boolean);
+        }
+        if ('$or' in op) {
+          const vals = (op['$or'] as unknown[]).map((sub) => Boolean(strictEval(sub, doc)));
+          return vals.some(Boolean);
+        }
+        if ('$eq' in op) {
+          const [a, b] = op['$eq'] as [unknown, unknown];
+          return strictEval(a, doc) === strictEval(b, doc);
+        }
+        if ('$gt' in op) {
+          const [a, b] = op['$gt'] as [unknown, unknown];
+          return (strictEval(a, doc) as number) > (strictEval(b, doc) as number);
+        }
+        if ('$gte' in op) {
+          const [a, b] = op['$gte'] as [unknown, unknown];
+          return (strictEval(a, doc) as number) >= (strictEval(b, doc) as number);
+        }
+        if ('$type' in op) {
+          const v = strictEval(op['$type'], doc);
+          if (v === undefined) return 'missing';
+          if (v === null) return 'null';
+          if (v instanceof Date) return 'date';
+          if (Array.isArray(v)) return 'array';
+          if (typeof v === 'number') return 'double';
+          return typeof v;
+        }
+        if ('$strLenCP' in op) {
+          const v = strictEval(op['$strLenCP'], doc);
+          if (typeof v !== 'string') {
+            throw new Error(`MongoDB $strLenCP requires a string, got ${v === null ? 'null' : typeof v}`);
+          }
+          return Array.from(v).length;
+        }
+        if ('$substrCP' in op) {
+          const [s, start, len] = op['$substrCP'] as [unknown, unknown, unknown];
+          const str = strictEval(s, doc);
+          if (typeof str !== 'string') throw new Error('MongoDB $substrCP requires a string');
+          return Array.from(str).slice(strictEval(start, doc) as number, (strictEval(start, doc) as number) + (strictEval(len, doc) as number)).join('');
+        }
+        if ('$switch' in op) {
+          const spec = op['$switch'] as {
+            branches: Array<{ case: unknown; then: unknown }>;
+            default: unknown;
+          };
+          for (const br of spec.branches) {
+            if (strictEval(br.case, doc)) return strictEval(br.then, doc);
+          }
+          return strictEval(spec.default, doc);
+        }
+        if ('$toLower' in op) return String(strictEval(op['$toLower'], doc) ?? '').toLowerCase();
+        if ('$regexMatch' in op) {
+          const spec = op['$regexMatch'] as { input: unknown; regex: string; options?: string };
+          return new RegExp(spec.regex, spec.options ?? '').test(String(strictEval(spec.input, doc) ?? ''));
+        }
+        if ('$cond' in op) {
+          const [c, t, f] = op['$cond'] as [unknown, unknown, unknown];
+          return strictEval(c, doc) ? strictEval(t, doc) : strictEval(f, doc);
+        }
+        if ('$isNumber' in op) return typeof strictEval(op['$isNumber'], doc) === 'number';
+        if ('$subtract' in op) {
+          const [a, b] = op['$subtract'] as [unknown, unknown];
+          return (strictEval(a, doc) as number) - (strictEval(b, doc) as number);
+        }
+        if ('$floor' in op) return Math.floor(strictEval(op['$floor'], doc) as number);
+        if ('$bsonSize' in op) return 256;
+        if ('$convert' in op) {
+          const spec = op['$convert'] as { input: unknown; to: string; onError?: unknown; onNull?: unknown };
+          const v = strictEval(spec.input, doc);
+          if (v === null || v === undefined) return 'onNull' in spec ? strictEval(spec.onNull, doc) : null;
+          if (spec.to === 'string') return typeof v === 'object' ? strictEval(spec.onError, doc) : String(v);
+          return 'onError' in spec ? strictEval(spec.onError, doc) : v;
+        }
+        if ('$concat' in op) return (op['$concat'] as unknown[]).map((p) => String(strictEval(p, doc) ?? '')).join('');
+        if ('$ifNull' in op) {
+          const [a, b] = op['$ifNull'] as [unknown, unknown];
+          const av = strictEval(a, doc);
+          return av === null || av === undefined ? strictEval(b, doc) : av;
+        }
+        const out: Record<string, unknown> = {};
+        for (const [k, v] of Object.entries(op)) {
+          if (v === 1) out[k] = doc[k];
+          else out[k] = strictEval(v, doc);
+        }
+        return out;
+      };
+
+      (eventCol as unknown as { aggregate: jest.Mock }).aggregate = jest.fn(
+        async (pipeline: Array<Record<string, unknown>>) => {
+          const projectStage = pipeline.find((s) => '$project' in s)?.['$project'] as
+            | Record<string, unknown>
+            | undefined;
+          if (!projectStage) {
+            const idIn = (pipeline[0]?.['$match'] as { eventId?: { $in?: string[] } } | undefined)?.eventId?.$in;
+            return idIn ? docs.filter((d) => idIn.includes(String(d['eventId']))) : [...docs];
+          }
+          return docs.map((d) => strictEval(projectStage, d) as Record<string, unknown>);
+        },
+      );
+
+      const repo = new GlobalEventRepository(dbService as never);
+      await repo.onModuleInit();
+      const events = await repo.getRecentEvents({ limit: 10 });
+      expect(events.map((e) => e.id)).toEqual(['valid-proj-1']);
+    });
+
+    it('fails closed on indeterminate legacy outbox batch reads and indexes eventId for outbox recovery sorting', async () => {
+      const nowMs = Date.now();
+      const { closures, outboxRows, outboxCol, dbService } = makeR72HydratedDb();
+      const mkLegacyClosure = (eventId: string) => ({
+        _id: new mongoose.Types.ObjectId(),
+        eventId,
+        revisionSeq: 1,
+        foldPublishedSeq: 0,
+        lastAbandonedSeq: 0,
+        abandonedSeqs: [],
+        abandonedSeqsOverflowThroughSeq: 0,
+        abandonedCount: 0,
+        liveCommittedSeq: 1,
+        outboxCompactedThroughSeq: 0,
+        source: 'Cloudflare Radar',
+        revisionSnapshots: [
+          {
+            seq: 1,
+            fingerprint: 'a'.repeat(64),
+            emitTs: nowMs - 60_000,
+            event: { id: eventId },
+          },
+        ],
+      });
+      closures.push(mkLegacyClosure('leg-deferred'), mkLegacyClosure('leg-missing'));
+      outboxRows.push({
+        _id: new mongoose.Types.ObjectId(),
+        outboxKey: 'leg-deferred#1',
+        eventId: 'leg-deferred',
+        seq: 1,
+        status: 'committed',
+        nextAttemptAt: new Date(nowMs + 300_000),
+      });
+
+      const origOutboxFind = outboxCol.find.getMockImplementation()!;
+      const origOutboxFindOne = outboxCol.findOne.getMockImplementation()!;
+      const repo = new GlobalEventRepository(dbService as never);
+      await repo.onModuleInit();
+
+      // 1. Batched outbox find returning undefined falls back to outboxRepo.findOne (skips deferred, admits confirmed absent).
+      outboxCol.find.mockImplementation(
+        async (filter?: Record<string, unknown>, opts?: { limit?: number }) => {
+          if (filter && 'outboxKey' in filter) {
+            return undefined as unknown as Record<string, unknown>[];
+          }
+          return origOutboxFind(filter, opts);
+        },
+      );
+      expect(await repo.listPendingFoldOutboxEventIds(10, nowMs)).toEqual(['leg-missing']);
+
+      // 2. When fallback findOne also returns undefined, candidates are skipped (fail closed).
+      outboxCol.findOne.mockImplementation(async () => undefined as unknown as null);
+      expect(await repo.listPendingFoldOutboxEventIds(10, nowMs)).toEqual([]);
+
+      // 3. Valid empty-array result from batched find still admits confirmed-absent legacy candidates.
+      outboxCol.findOne.mockImplementation(origOutboxFindOne);
+      outboxCol.find.mockImplementation(
+        async (filter?: Record<string, unknown>, opts?: { limit?: number }) => {
+          if (filter && 'outboxKey' in filter) return [];
+          return origOutboxFind(filter, opts);
+        },
+      );
+      expect(await repo.listPendingFoldOutboxEventIds(10, nowMs)).toEqual([
+        'leg-deferred',
+        'leg-missing',
+      ]);
+
+      // 4. Outbox recovery index covers the full { status, nextAttemptAt, seq, eventId } sort key.
+      expect(GlobalEventFoldOutboxModel.indexes()).toContainEqual([
+        { status: 1, nextAttemptAt: 1, seq: 1, eventId: 1 },
+        expect.any(Object),
+      ]);
     });
   });
 });
