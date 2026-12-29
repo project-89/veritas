@@ -255,15 +255,14 @@ export class FoldJournalRepository implements OnModuleInit {
       const expired = cursorDoc.lockOwner == null || (cursorDoc.lockExpiresAt ?? 0) <= now;
       if (expired) {
         const prevEpoch = cursorDoc.lockEpoch ?? 0;
+        const prevLockExpiresAt =
+          typeof cursorDoc.lockExpiresAt === 'number' ? cursorDoc.lockExpiresAt : 0;
         const nextEpoch = prevEpoch + 1;
         const condFilter: Record<string, unknown> = {
           key: 'tail',
           lastT: cursorDoc.lastT ?? null,
           lockOwner: cursorDoc.lockOwner ?? null,
-          lockExpiresAt:
-            typeof cursorDoc.lockExpiresAt === 'number'
-              ? cursorDoc.lockExpiresAt
-              : { $in: [0, null] },
+          lockExpiresAt: prevLockExpiresAt === 0 ? { $in: [0, null] } : prevLockExpiresAt,
           lockEpoch: prevEpoch === 0 ? { $in: [0, null] } : prevEpoch,
           stagedEventId: cursorDoc.stagedEventId ?? null,
           stagedEpoch: cursorDoc.stagedEpoch ?? null,

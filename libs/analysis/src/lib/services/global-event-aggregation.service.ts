@@ -2702,7 +2702,11 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
 
         if (prevSeen) {
           if (!this.supportsRevisionUpdates(normalizedEvent)) {
-            if (this.eventRepo && prevSeen.persistedFingerprint === null && !this.destroyed) {
+            if (this.eventRepo && prevSeen.persistedFingerprint === null) {
+              if (this.destroyed) {
+                markFailed(normalizedEvent.id);
+                return;
+              }
               try {
                 const res = this.parseUpsertResult(await this.eventRepo.upsertEvent(normalizedEvent));
                 if (!res.accepted) {
@@ -2866,7 +2870,11 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
               let nextSeq = prevSeen.revisionSeq;
               let remoteContentChanged = false;
               let acceptedEvent = normalizedEvent;
-              if (this.eventRepo && !this.destroyed) {
+              if (this.eventRepo && this.destroyed) {
+                markFailed(normalizedEvent.id);
+                return;
+              }
+              if (this.eventRepo) {
                 try {
                   const res = this.parseUpsertResult(
                     await this.eventRepo.upsertEvent(normalizedEvent),
@@ -3193,7 +3201,11 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
                 Number.isFinite(candIngestedMs) &&
                 (!Number.isFinite(existingIngested) || candIngestedMs > existingIngested);
               // Persist newer collector or ingestion watermarks for ALL revision-aware events (including closed ones).
-              if (this.eventRepo && !this.destroyed && (coldCollectorAdvanced || coldServerAdvanced)) {
+              if (this.eventRepo && (coldCollectorAdvanced || coldServerAdvanced)) {
+                if (this.destroyed) {
+                  markFailed(normalizedEvent.id);
+                  return;
+                }
                 try {
                   const res = this.parseUpsertResult(
                     await this.eventRepo.upsertEvent(normalizedEvent),

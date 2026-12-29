@@ -112,6 +112,47 @@ function normalizeTitle(title: string): string {
   return title.trim().toLowerCase().replace(/\s+/g, ' ');
 }
 
+const LONE_SURROGATE_RE =
+  /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/;
+const LONE_SURROGATE_GLOBAL_RE =
+  /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g;
+
+function hasLoneSurrogate(value: string): boolean {
+  return LONE_SURROGATE_RE.test(value);
+}
+
+function toWellFormedUnicode(value: string): string {
+  return LONE_SURROGATE_RE.test(value)
+    ? value.replace(LONE_SURROGATE_GLOBAL_RE, '\uFFFD')
+    : value;
+}
+
+function sanitizeWellFormedValue(value: unknown, maxDepth: number, depth = 0): unknown {
+  if (typeof value === 'string') return toWellFormedUnicode(value);
+  if (!value || typeof value !== 'object' || value instanceof Date || depth >= maxDepth) {
+    return value;
+  }
+  if (Array.isArray(value)) {
+    let changed = false;
+    const mapped = value.map((item) => {
+      const next = sanitizeWellFormedValue(item, maxDepth, depth + 1);
+      if (next !== item) changed = true;
+      return next;
+    });
+    return changed ? mapped : value;
+  }
+  const rec = value as Record<string, unknown>;
+  let changed = false;
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(rec)) {
+    const safeKey = toWellFormedUnicode(k);
+    const safeVal = sanitizeWellFormedValue(v, maxDepth, depth + 1);
+    if (safeKey !== k || safeVal !== v) changed = true;
+    out[safeKey] = safeVal;
+  }
+  return changed ? out : value;
+}
+
 function normalizeText(value: string | undefined): string {
   return (value ?? '')
     .trim()
@@ -873,6 +914,17 @@ export class EventMetadataTooDeepError extends Error {
   }
 }
 
+export class InvalidEventPayloadError extends Error {
+  readonly isPermanentValidationError = true;
+  readonly eventId: string;
+
+  constructor(eventId: string, reason: string) {
+    super(`Event ${eventId} rejected: ${reason}`);
+    this.name = 'InvalidEventPayloadError';
+    this.eventId = eventId;
+  }
+}
+
 export interface GlobalEventUpsertResult {
   accepted: boolean;
   current?: GlobalEvent;
@@ -961,7 +1013,8 @@ export class GlobalEventRepository implements OnModuleInit {
       candFingerprint !== undefined &&
       ledger.contentFingerprint === candFingerprint &&
       ledgerClosed === candClosed &&
-      (ledger.liveCommittedSeq ?? 0) < (ledger.revisionSeq ?? 1);
+      ((ledger.liveCommittedSeq ?? 0) < (ledger.revisionSeq ?? 1) ||
+        this.isSeqAbandonedInLedger(ledger, ledger.revisionSeq ?? 1));
     if (
       ledger.collectorNodeId &&
       candCollectorNodeId &&
@@ -1316,6 +1369,14 @@ export class GlobalEventRepository implements OnModuleInit {
       if (prevCommitted === seq || prevPublished >= seq) {
         return 'committed';
       }
+      if (this.outboxRepo && typeof this.outboxRepo.findOne === 'function') {
+        const existingOutbox = await this.outboxRepo.findOne({
+          outboxKey: `${eventId}#${seq}`,
+        } as Partial<GlobalEventFoldOutboxDoc> & Record<string, unknown>);
+        if (existingOutbox && existingOutbox.status === 'committed') {
+          return 'committed';
+        }
+      }
       const { patch } = this.buildAbandonedLedgerPatch(ledger, seq);
       if (typeof this.closureRepo.updateMany === 'function') {
         const prevAbandoned = ledger.lastAbandonedSeq ?? 0;
@@ -1601,7 +1662,7 @@ export class GlobalEventRepository implements OnModuleInit {
     });
     // Conservative Fold journal BSON preflight mirroring globalEventToFold (which duplicates
     // title into x.veritas.headline and description into x.veritas.summary) + journal wrapper.
-    const foldId = `urn:veritas:event-rev:${encodeURIComponent(canonicalEvent.id)}:rev:999999:${'0'.repeat(12)}`;
+    const foldId = `urn:veritas:event-rev:${encodeURIComponent(toWellFormedUnicode(canonicalEvent.id))}:rev:999999:${'0'.repeat(12)}`;
     const foldObservedProv = {
       basis: 'observed',
       method: { kind: 'sensor', id: canonicalEvent.source },
@@ -1662,11 +1723,19 @@ export class GlobalEventRepository implements OnModuleInit {
     await this.ensureInitialized();
     return this.withEventWriteLock(event.id, async () => {
       try {
+        if (typeof event.id === 'string' && hasLoneSurrogate(event.id)) {
+          throw new InvalidEventPayloadError(
+            event.id,
+            'Event id contains ill-formed UTF-16 lone surrogate',
+          );
+        }
         const doc = this.toDocument(event);
         const canonicalEvent: GlobalEvent = {
           ...event,
+          source: doc.source ?? event.source,
           title: doc.title ?? event.title,
           description: doc.description ?? event.description,
+          location: doc.location ? { ...doc.location } : event.location,
           metadata: doc.metadata ?? event.metadata,
           ...(doc.provenance ? { provenance: doc.provenance as TelemetryProvenance } : {}),
         };
@@ -3633,6 +3702,8 @@ export class GlobalEventRepository implements OnModuleInit {
       }
       const owner = `${this.instanceId}:${now}:${Math.random().toString(36).slice(2, 8)}`;
       const prevEpoch = ledger.drainLeaseEpoch ?? 0;
+      const prevExpiresAt =
+        typeof ledger.drainLeaseExpiresAt === 'number' ? ledger.drainLeaseExpiresAt : 0;
       const nextEpoch = prevEpoch + 1;
       const expiresAt = now + leaseMs;
       if (typeof this.closureRepo.updateMany === 'function') {
@@ -3640,10 +3711,7 @@ export class GlobalEventRepository implements OnModuleInit {
           {
             ...(ledger._id !== undefined ? { _id: ledger._id } : { eventId }),
             drainLeaseOwner: ledger.drainLeaseOwner ?? null,
-            drainLeaseExpiresAt:
-              typeof ledger.drainLeaseExpiresAt === 'number'
-                ? ledger.drainLeaseExpiresAt
-                : { $in: [0, null] },
+            drainLeaseExpiresAt: prevExpiresAt === 0 ? { $in: [0, null] } : prevExpiresAt,
             drainLeaseEpoch: prevEpoch === 0 ? { $in: [0, null] } : prevEpoch,
           } as Partial<GlobalEventClosureDoc> & Record<string, unknown>,
           {
@@ -3702,16 +3770,15 @@ export class GlobalEventRepository implements OnModuleInit {
       return false;
     }
     if (typeof this.closureRepo.updateMany === 'function') {
-      const nextExpiresAt = Math.max(now + extendMs, (ledger.drainLeaseExpiresAt ?? 0) + 1);
+      const prevExpiresAt =
+        typeof ledger.drainLeaseExpiresAt === 'number' ? ledger.drainLeaseExpiresAt : 0;
+      const nextExpiresAt = Math.max(now + extendMs, prevExpiresAt + 1);
       const modified = await this.closureRepo.updateMany(
         {
           ...(ledger._id !== undefined ? { _id: ledger._id } : { eventId }),
           drainLeaseOwner: lease.owner,
           drainLeaseEpoch: lease.epoch,
-          drainLeaseExpiresAt:
-            typeof ledger.drainLeaseExpiresAt === 'number'
-              ? ledger.drainLeaseExpiresAt
-              : { $in: [0, null] },
+          drainLeaseExpiresAt: prevExpiresAt === 0 ? { $in: [0, null] } : prevExpiresAt,
         } as Partial<GlobalEventClosureDoc> & Record<string, unknown>,
         { drainLeaseExpiresAt: nextExpiresAt },
       );
@@ -4478,6 +4545,52 @@ export class GlobalEventRepository implements OnModuleInit {
       }
       if (rows.length < batchSize) break;
     }
+    if (
+      ids.length < safeLimit &&
+      this.closureRepo &&
+      typeof this.closureRepo.find === 'function'
+    ) {
+      try {
+        const legacyRows = await this.closureRepo.find(
+          {
+            revisionSnapshots: { $ne: null },
+            ...(ids.length > 0 ? { eventId: { $nin: ids } } : {}),
+          } as unknown as Partial<GlobalEventClosureDoc> & Record<string, unknown>,
+          {
+            limit: (safeLimit - ids.length) * 2,
+            projection: {
+              eventId: 1,
+              foldPublishedSeq: 1,
+              outboxCompactedThroughSeq: 1,
+              lastAbandonedSeq: 1,
+              abandonedSeqs: 1,
+              abandonedSeqsOverflowThroughSeq: 1,
+              liveCommittedSeq: 1,
+              revisionSnapshots: 1,
+            },
+          },
+        );
+        for (const c of legacyRows) {
+          if (!c || typeof c.eventId !== 'string' || seen.has(c.eventId)) continue;
+          if (!Array.isArray(c.revisionSnapshots) || c.revisionSnapshots.length === 0) continue;
+          const minSeq = Math.max(c.foldPublishedSeq ?? 0, c.outboxCompactedThroughSeq ?? 0);
+          const hasPendingInline = c.revisionSnapshots.some(
+            (s) =>
+              s &&
+              typeof s.seq === 'number' &&
+              s.seq > minSeq &&
+              !this.isSeqAbandonedInLedger(c, s.seq),
+          );
+          if (hasPendingInline) {
+            seen.add(c.eventId);
+            ids.push(c.eventId);
+            if (ids.length >= safeLimit) break;
+          }
+        }
+      } catch (err) {
+        this.logger.warn(`Failed to scan legacy inline Fold snapshots: ${err}`);
+      }
+    }
     return ids;
   }
 
@@ -4530,35 +4643,94 @@ export class GlobalEventRepository implements OnModuleInit {
     if (!ledger) return null;
     const live = await this.repo.findOne({ eventId } as Partial<GlobalEventDoc> &
       Record<string, unknown>);
+    const ledgerSeq = ledger.revisionSeq ?? 1;
+    const liveSeq = live ? (live.revisionSeq ?? 1) : 0;
+    const liveSeqAbandoned = live ? this.isSeqAbandonedInLedger(ledger, liveSeq) : false;
+    const ledgerTipAbandoned = this.isSeqAbandonedInLedger(ledger, ledgerSeq);
     const liveMatchesLedger = Boolean(
       live &&
-        (live.revisionSeq ?? 1) === (ledger.revisionSeq ?? 1) &&
+        !liveSeqAbandoned &&
+        !ledgerTipAbandoned &&
+        liveSeq === ledgerSeq &&
         (!ledger.contentFingerprint ||
           this.computeSubstantiveFingerprint(live) === ledger.contentFingerprint),
     );
     const liveCommittedSeq = Math.max(
       ledger.liveCommittedSeq ?? 0,
-      liveMatchesLedger ? (ledger.revisionSeq ?? 1) : live ? (live.revisionSeq ?? 1) : 0,
+      liveMatchesLedger ? ledgerSeq : live && !liveSeqAbandoned ? liveSeq : 0,
     );
     const foldPublishedSeq = ledger.foldPublishedSeq ?? 0;
     const outboxCompactedThroughSeq = ledger.outboxCompactedThroughSeq ?? 0;
+    const minSeq = Math.max(foldPublishedSeq, outboxCompactedThroughSeq);
+    const legacyInlineSnapshots = Array.isArray(ledger.revisionSnapshots)
+      ? ledger.revisionSnapshots.filter(
+          (s): s is GlobalEventRevisionSnapshot =>
+            Boolean(s) &&
+            typeof s.seq === 'number' &&
+            s.seq > minSeq &&
+            !this.isSeqAbandonedInLedger(ledger, s.seq),
+        )
+      : [];
+    if (
+      legacyInlineSnapshots.length > 0 &&
+      this.outboxRepo &&
+      typeof this.outboxRepo.create === 'function'
+    ) {
+      for (const snap of legacyInlineSnapshots) {
+        const outboxKey = `${eventId}#${snap.seq}`;
+        let payloadBytes = 2;
+        try {
+          payloadBytes = Buffer.byteLength(JSON.stringify(snap.event ?? {}), 'utf8');
+        } catch {
+          payloadBytes = 2;
+        }
+        try {
+          await this.outboxRepo.create({
+            outboxKey,
+            eventId,
+            seq: snap.seq,
+            fingerprint: snap.fingerprint,
+            emitTs: snap.emitTs,
+            event: snap.event,
+            payloadBytes,
+            status: 'committed',
+            attemptCount: 0,
+            nextAttemptAt: new Date(),
+          });
+        } catch (err) {
+          const errCode = (err as { code?: unknown } | null)?.code;
+          const isDuplicate = errCode === 11000 || /E11000|duplicate key/i.test(String(err));
+          if (!isDuplicate) {
+            this.logger.warn(`Failed to materialize legacy inline snapshot ${outboxKey}: ${err}`);
+          }
+        }
+      }
+    }
     const includeSnapshots = options?.includeSnapshots !== false;
-    let revisionSnapshots: GlobalEventRevisionSnapshot[] =
-      includeSnapshots && Array.isArray(ledger.revisionSnapshots) ? ledger.revisionSnapshots : [];
-    if (includeSnapshots && this.outboxRepo && typeof this.outboxRepo.find === 'function') {
-      const pendingRows = await this.getPendingFoldOutboxRows(
-        eventId,
-        Math.max(foldPublishedSeq, outboxCompactedThroughSeq),
-        { limit: MAX_UNPUBLISHED_SNAPSHOTS + 5 },
-      );
-      revisionSnapshots = pendingRows
-        .filter((r) => r.status !== 'abandoned')
-        .map((r) => ({
-          seq: r.seq,
-          fingerprint: r.fingerprint,
-          emitTs: r.emitTs,
-          event: r.event,
-        }));
+    let revisionSnapshots: GlobalEventRevisionSnapshot[] = [];
+    if (includeSnapshots) {
+      const merged = new Map<number, GlobalEventRevisionSnapshot>();
+      for (const snap of legacyInlineSnapshots) {
+        merged.set(snap.seq, snap);
+      }
+      if (this.outboxRepo && typeof this.outboxRepo.find === 'function') {
+        const pendingRows = await this.getPendingFoldOutboxRows(eventId, minSeq, {
+          limit: MAX_UNPUBLISHED_SNAPSHOTS + 5,
+        });
+        for (const r of pendingRows) {
+          if (r.status === 'abandoned') {
+            merged.delete(r.seq);
+          } else {
+            merged.set(r.seq, {
+              seq: r.seq,
+              fingerprint: r.fingerprint,
+              emitTs: r.emitTs,
+              event: r.event,
+            });
+          }
+        }
+      }
+      revisionSnapshots = Array.from(merged.values()).sort((a, b) => a.seq - b.seq);
     }
     return {
       revisionSeq: ledger.revisionSeq ?? 1,
@@ -4686,11 +4858,22 @@ export class GlobalEventRepository implements OnModuleInit {
         ongoingUntil = null;
       }
     }
-    const resolvedTitle = event.title?.trim() || `${event.source} event`;
-    const resolvedDescription =
-      event.description?.trim() || `${event.source}: ${event.title?.trim() || 'Untitled event'}`;
-    const resolvedLabel =
-      event.location.label?.trim() || event.location.region?.trim() || 'Unknown';
+    const safeSource = toWellFormedUnicode(event.source);
+    const safeRawTitle = event.title ? toWellFormedUnicode(event.title).trim() : '';
+    const safeRawDesc = event.description ? toWellFormedUnicode(event.description).trim() : '';
+    const resolvedTitle = safeRawTitle || `${safeSource} event`;
+    const resolvedDescription = safeRawDesc || `${safeSource}: ${safeRawTitle || 'Untitled event'}`;
+    const resolvedLabel = toWellFormedUnicode(
+      event.location.label?.trim() || event.location.region?.trim() || 'Unknown',
+    );
+    metadata = sanitizeWellFormedValue(metadata, MAX_CANONICAL_METADATA_DEPTH) as Record<
+      string,
+      unknown
+    >;
+    const safeStoredProvenance =
+      storedProvenance !== undefined && storedProvenance !== null
+        ? (sanitizeWellFormedValue(storedProvenance, 4) as TelemetryProvenance)
+        : storedProvenance;
     const candidateMeta = buildBoundedCandidateMeta(
       event.category,
       metadata,
@@ -4700,15 +4883,21 @@ export class GlobalEventRepository implements OnModuleInit {
     );
     const rawCountry =
       typeof event.location.countryCode === 'string' && event.location.countryCode.trim()
-        ? truncateUtf8Bytes(event.location.countryCode.trim(), MAX_EVENT_LOCATION_COUNTRY_BYTES)
+        ? truncateUtf8Bytes(
+            toWellFormedUnicode(event.location.countryCode.trim()),
+            MAX_EVENT_LOCATION_COUNTRY_BYTES,
+          )
         : '';
     const rawRegion =
       typeof event.location.region === 'string' && event.location.region.trim()
-        ? truncateUtf8Bytes(event.location.region.trim(), MAX_EVENT_LOCATION_REGION_BYTES)
+        ? truncateUtf8Bytes(
+            toWellFormedUnicode(event.location.region.trim()),
+            MAX_EVENT_LOCATION_REGION_BYTES,
+          )
         : '';
     return {
       eventId: event.id,
-      source: event.source,
+      source: safeSource,
       category: event.category,
       severity: event.severity,
       title: resolvedTitle,
@@ -4728,7 +4917,7 @@ export class GlobalEventRepository implements OnModuleInit {
       metadata,
       candidateMeta,
       expiresAt: expiresAtDate,
-      ...(storedProvenance !== undefined ? { provenance: storedProvenance } : {}),
+      ...(safeStoredProvenance !== undefined ? { provenance: safeStoredProvenance } : {}),
     };
   }
 

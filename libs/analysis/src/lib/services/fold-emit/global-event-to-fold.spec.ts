@@ -153,4 +153,18 @@ describe('globalEventToFold', () => {
     expect(rev2OfBase.id).toContain('sidecar%3An%3Aevt');
     expect(rev1OfCollidingId.id).toBe('urn:veritas:event:sidecar:n:evt:rev:2:123456789abc');
   });
+
+  it('does not throw URIError when event id or revisionHash contains lone surrogates', () => {
+    expect(() =>
+      globalEventToFold(makeEvent({ id: 'bad\uD800id' }), {
+        revisionSeq: 2,
+        revisionHash: 'h\uD83D',
+      }),
+    ).not.toThrow();
+    const out = globalEventToFold(makeEvent({ id: 'bad\uD800id' }), {
+      revisionSeq: 2,
+      revisionHash: 'h\uD83D',
+    });
+    expect(out.id).toContain(encodeURIComponent('\uFFFD'));
+  });
 });

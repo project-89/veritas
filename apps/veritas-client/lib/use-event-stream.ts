@@ -496,8 +496,8 @@ async function fetchRecentEventsWithRevisions(
   const mergeIntoScopedCache = (
     result: InFlightRecentResult,
   ): { events: GlobalEvent[]; observedRevisions: GlobalEvent[]; fetchSeq: number } => {
+    const allObserved = [...result.snapshot, ...result.liveEvents];
     if (scopeKey === defaultScopeKey) {
-      const allObserved = [...result.snapshot, ...result.liveEvents];
       return {
         events:
           readRecentEventsCache(defaultScopeKey)?.events ??
@@ -506,26 +506,28 @@ async function fetchRecentEventsWithRevisions(
         fetchSeq: result.fetchSeq,
       };
     }
-    const scopedSnapshot = result.snapshot.filter((ev) =>
-      matchesScope(ev, categoriesKey, regionsKey),
+    const scopedReconciled = filterEventsForScope(
+      allObserved.map((ev) => {
+        const known = sharedKnownRevisions.get(ev.id);
+        return known && !shouldAcceptEventRevision(known, ev, true) ? known : ev;
+      }),
+      categoriesKey,
+      regionsKey,
     );
-    const scopedLive = result.liveEvents.filter((ev) =>
-      matchesScope(ev, categoriesKey, regionsKey),
-    );
-    const scopedObserved = [...scopedSnapshot, ...scopedLive];
+    const scopedObserved = mergeEvents([], scopedReconciled, sharedKnownRevisions);
     const prevApplied = scopedCacheAppliedSeq.get(scopeKey) ?? 0;
     if (result.fetchSeq >= prevApplied) {
       scopedCacheAppliedSeq.set(scopeKey, result.fetchSeq);
       const fetchedAt = readRecentEventsCache(defaultScopeKey)?.fetchedAt ?? Date.now();
       return {
         events: writeRecentEventsCache(scopeKey, scopedObserved, fetchedAt),
-        observedRevisions: scopedObserved,
+        observedRevisions: allObserved,
         fetchSeq: result.fetchSeq,
       };
     }
     return {
       events: readRecentEventsCache(scopeKey)?.events ?? scopedObserved,
-      observedRevisions: scopedObserved,
+      observedRevisions: allObserved,
       fetchSeq: result.fetchSeq,
     };
   };
@@ -601,6 +603,7 @@ export function recordKnownEventRevisions(
   incoming: ReadonlyArray<GlobalEvent>,
   maxSize = MAX_KNOWN_REVISIONS,
   nowMs = Date.now(),
+  trackedIds?: ReadonlySet<string>,
 ): Map<string, GlobalEvent> {
   if (incoming.length === 0) {
     return ledger instanceof Map ? ledger : new Map(ledger);
@@ -613,7 +616,7 @@ export function recordKnownEventRevisions(
       ev.category === 'network' ||
       typeof ev.metadata?.['ongoing'] === 'boolean' ||
       typeof ev.metadata?.['endDate'] === 'string';
-    if (!isLifecycleBearing && !next.has(ev.id)) continue;
+    if (!isLifecycleBearing && !next.has(ev.id) && !trackedIds?.has(ev.id)) continue;
     const prev = next.get(ev.id);
     if (!prev || shouldAcceptEventRevision(prev, ev, true)) {
       next.delete(ev.id);
@@ -732,15 +735,30 @@ export function useEventStream(options?: { categories?: string[]; regions?: stri
   const [streamError, setStreamError] = useState<string | null>(null);
   const eventSourceRef = useRef<EventSource | null>(null);
 
-  const recordRevisions = useCallback((batch: ReadonlyArray<GlobalEvent>) => {
-    if (batch.length === 0) return;
-    sharedKnownRevisions = recordKnownEventRevisions(sharedKnownRevisions, batch);
-    const next = recordKnownEventRevisions(knownRevisionsRef.current, batch);
-    if (next !== knownRevisionsRef.current) {
-      knownRevisionsRef.current = next;
-      setKnownRevisionsMap(next);
-    }
-  }, []);
+  const recordRevisions = useCallback(
+    (batch: ReadonlyArray<GlobalEvent>, trackedIds?: ReadonlySet<string>) => {
+      if (batch.length === 0) return;
+      sharedKnownRevisions = recordKnownEventRevisions(
+        sharedKnownRevisions,
+        batch,
+        MAX_KNOWN_REVISIONS,
+        Date.now(),
+        trackedIds,
+      );
+      const next = recordKnownEventRevisions(
+        knownRevisionsRef.current,
+        batch,
+        MAX_KNOWN_REVISIONS,
+        Date.now(),
+        trackedIds,
+      );
+      if (next !== knownRevisionsRef.current) {
+        knownRevisionsRef.current = next;
+        setKnownRevisionsMap(next);
+      }
+    },
+    [],
+  );
 
   const recordOverlayRevisions = useCallback(
     (overlayEvents: ReadonlyArray<GlobalEvent>) => {
@@ -888,20 +906,34 @@ export function useEventStream(options?: { categories?: string[]; regions?: stri
       observedRevisions: GlobalEvent[],
     ) => {
       const prevSnapshot = eventsRef.current;
+      const scopedCached = readRecentEventsCache(scopeKey);
+      const trackedIds = new Set<string>(prevSnapshot.map((ev) => ev.id));
+      if (scopedCached) {
+        for (const ev of scopedCached.events) trackedIds.add(ev.id);
+      }
       setRecentError(null);
-      recordRevisions(observedRevisions);
+      recordRevisions(observedRevisions, trackedIds);
       const ledger = knownRevisionsRef.current;
-      const superseded = freshEvents.some((ev) => {
-        const k = ledger.get(ev.id);
-        return Boolean(k && k !== ev && !shouldAcceptEventRevision(k, ev, true));
-      });
-      if (superseded) {
+      const supersededList = (list: ReadonlyArray<GlobalEvent>) =>
+        list.some((ev) => {
+          const k = ledger.get(ev.id);
+          return Boolean(k && k !== ev && !shouldAcceptEventRevision(k, ev, true));
+        });
+      const prevSuperseded = supersededList(prevSnapshot);
+      const freshSuperseded = supersededList(freshEvents);
+      const cacheSuperseded = Boolean(scopedCached && supersededList(scopedCached.events));
+      const nextEvents = filterEventsForScope(
+        mergeEvents(prevSnapshot, freshEvents, ledger),
+        categoriesKey,
+        regionsKey,
+      );
+      if (freshSuperseded || prevSuperseded || cacheSuperseded) {
         const reconciled = filterEventsForScope(
-          mergeEvents(freshEvents, [], ledger),
+          mergeEvents(prevSuperseded ? nextEvents : freshEvents, freshEvents, ledger),
           categoriesKey,
           regionsKey,
         );
-        const existingFetchedAt = readRecentEventsCache(scopeKey)?.fetchedAt ?? 0;
+        const existingFetchedAt = scopedCached?.fetchedAt ?? 0;
         writeRecentEventsCache(scopeKey, reconciled, existingFetchedAt);
       }
       updateEventsState((prev) =>
@@ -927,8 +959,13 @@ export function useEventStream(options?: { categories?: string[]; regions?: stri
 
     const reconcileStaleObservedRevisions = (observedRevisions: GlobalEvent[]) => {
       if (observedRevisions.length === 0) return;
+      const scopedCached = readRecentEventsCache(scopeKey);
+      const trackedIds = new Set<string>(eventsRef.current.map((ev) => ev.id));
+      if (scopedCached) {
+        for (const ev of scopedCached.events) trackedIds.add(ev.id);
+      }
       const prevLedger = knownRevisionsRef.current;
-      recordRevisions(observedRevisions);
+      recordRevisions(observedRevisions, trackedIds);
       const nextLedger = knownRevisionsRef.current;
       if (nextLedger === prevLedger) return;
       const supersedesAny = (list: ReadonlyArray<GlobalEvent>) =>
@@ -941,7 +978,6 @@ export function useEventStream(options?: { categories?: string[]; regions?: stri
           ? filterEventsForScope(mergeEvents(prev, [], nextLedger), categoriesKey, regionsKey)
           : prev,
       );
-      const scopedCached = readRecentEventsCache(scopeKey);
       if (scopedCached && supersedesAny(scopedCached.events)) {
         writeRecentEventsCache(
           scopeKey,

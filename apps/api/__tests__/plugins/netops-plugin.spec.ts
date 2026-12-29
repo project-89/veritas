@@ -20,12 +20,14 @@ import {
   EventMetadataTooDeepError,
   EventPayloadTooLargeError,
   FoldJournalController,
+  FoldJournalCursorModel,
   FoldJournalRepository,
   GlobalEventClosureModel,
   GlobalEventFoldOutboxModel,
   GlobalEventModel,
   GlobalEventRepository,
   IngestionService,
+  InvalidEventPayloadError,
   InvestigationConcurrentModificationError,
   InvestigationController,
   InvestigationModel,
@@ -23960,6 +23962,601 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
       await agg.drainPendingFoldOutbox();
       expect(listSpy).toHaveBeenCalledTimes(2);
       await agg.onModuleDestroy();
+    });
+
+    it('never infers commitment for an explicitly abandoned live tip and reallocates on replay', async () => {
+      const baseMs = Date.now() - 180_000;
+      const startIso = new Date(baseMs - 60_000).toISOString();
+      const { docs, closures, outboxRows, eventCol, dbService } = makeR72HydratedDb();
+      const repoA = new GlobalEventRepository(dbService as never);
+      const repoB = new GlobalEventRepository(dbService as never);
+      await repoA.onModuleInit();
+      await repoB.onModuleInit();
+      const foldRepo = new FoldJournalRepository(dbService as never);
+      await foldRepo.onModuleInit();
+      const agg = new GlobalEventAggregationService(
+        { get: jest.fn() } as unknown as ModuleRef,
+        repoA as never,
+        foldRepo,
+        [],
+        undefined,
+        [],
+      );
+
+      const eventId = 'cf-r74-abandoned-live-tip';
+      await repoA.upsertEvent(
+        mkR72Event(eventId, baseMs, {
+          title: 'Rev 1',
+          timestamp: startIso,
+          metadata: { ongoing: true, endDate: null },
+        }),
+      );
+      await agg.drainPendingFoldOutbox();
+
+      const rev2Event = mkR72Event(eventId, baseMs + 20_000, {
+        title: 'Rev 2 Abandoned Before Rollback',
+        timestamp: startIso,
+        metadata: { ongoing: true, endDate: null },
+      });
+      const origEventUpdateMany = eventCol.updateMany.getMockImplementation()!;
+      eventCol.updateMany.mockRejectedValueOnce(new Error('pause after staging #2'));
+      await expect(repoB.upsertEvent(rev2Event)).rejects.toThrow(/pause after staging #2/);
+      eventCol.updateMany.mockImplementation(origEventUpdateMany);
+
+      const stagingRow = outboxRows.find((r) => r['outboxKey'] === `${eventId}#2`)!;
+      stagingRow['createdAt'] = new Date(Date.now() - 120_000);
+      stagingRow['emitTs'] = Date.now() - 120_000;
+
+      // Recovery wins abandonment CAS, then writer writes live rev 2 and crashes before commitment check/rollback.
+      const recOutcome = await repoA.reconcileStagingOutboxRow(
+        eventId,
+        { ...stagingRow } as never,
+        Date.now(),
+      );
+      expect(recOutcome).toBe('abandoned');
+      docs[0]!['title'] = 'Rev 2 Abandoned Before Rollback';
+      docs[0]!['revisionSeq'] = 2;
+      await repoA.markFoldPublished(eventId, 2, { abandoned: true });
+      expect(closures[0]!['abandonedSeqs']).toEqual([2]);
+      expect(closures[0]!['liveCommittedSeq']).toBe(1);
+
+      const state = await repoA.getLifecycleState(eventId);
+      expect(state?.liveMatchesLedger).toBe(false);
+      expect(state?.liveCommittedSeq).toBe(1);
+
+      const replay = await agg.ingestExternalEventsDetailed([rev2Event]);
+      expect(replay.accepted).toBe(1);
+      expect(replay.deduplicated).toBe(0);
+      expect(docs[0]!['revisionSeq']).toBe(3);
+
+      await agg.drainPendingFoldOutbox();
+      const foldTitles = (await foldRepo.read({ limit: 10 }))
+        .filter((r) => r.eventId.includes(eventId))
+        .map((r) => (r.event as { title: string }).title);
+      expect(foldTitles).toEqual(['Rev 1', 'Rev 2 Abandoned Before Rollback']);
+      await agg.onModuleDestroy();
+    });
+
+    it('reports transient failure when shutdown interrupts watermark refresh on warm and cold branches', async () => {
+      const baseMs = Date.now() - 120_000;
+      const startIso = new Date(baseMs - 60_000).toISOString();
+      const mkCollectorEv = (id: string, colOffset: number, srvOffset: number) => ({
+        id,
+        idempotencyKey: `k-${id}-${colOffset}`,
+        category: 'network',
+        severity: 'high',
+        title: `Collector ${id}`,
+        timestamp: startIso,
+        location: { lat: 32, lng: 53, label: 'Iran', countryCode: 'IR' },
+        provenance: {
+          sourceTier: 'tier-2',
+          observationType: 'sensor',
+          observedAt: startIso,
+          ingestedAt: new Date(baseMs + srvOffset).toISOString(),
+        },
+        metadata: {
+          ongoing: true,
+          endDate: null,
+          collectorIngestedAt: new Date(baseMs + colOffset).toISOString(),
+        },
+      });
+
+      const { dbService } = makeR72HydratedDb();
+      const repo = new GlobalEventRepository(dbService as never);
+      await repo.onModuleInit();
+      const sidecar = new SidecarIngestService(undefined, undefined, [
+        {
+          nodeId: 'r74-wm-node',
+          name: 'Watermark Node',
+          token: 'r74-wm-secret-token',
+          collectorType: 'mesh-gateway',
+          defaultPrivacyScope: 'local-only',
+        },
+      ]);
+
+      // 1. Warm Branch A watermark refresh interrupted by shutdown during drain/lifecycle lookup.
+      {
+        const foldStub = {
+          enabled: false,
+          tryInitialize: jest.fn(async () => false),
+          appendChecked: jest.fn(async () => ({ written: 0, duplicates: 0, failed: 0 })),
+          append: jest.fn(async () => undefined),
+        };
+        const agg = new GlobalEventAggregationService(
+          { get: jest.fn() } as unknown as ModuleRef,
+          repo as never,
+          foldStub as never,
+          [],
+          undefined,
+          [],
+        );
+        const upsertSpy = jest.spyOn(repo, 'upsertEvent');
+        await sidecar.ingestEvents(
+          'r74-wm-node',
+          { events: [mkCollectorEv('warm-wm', 1000, 1000)] },
+          (evs) => agg.ingestExternalEventsDetailed(evs),
+        );
+        upsertSpy.mockClear();
+        foldStub.tryInitialize.mockImplementationOnce(async () => {
+          await agg.onModuleDestroy();
+          return false;
+        });
+
+        let caught: unknown;
+        try {
+          await sidecar.ingestEvents(
+            'r74-wm-node',
+            { events: [mkCollectorEv('warm-wm', 5000, 5000)] },
+            (evs) => agg.ingestExternalEventsDetailed(evs),
+          );
+        } catch (err) {
+          caught = err;
+        }
+        expect(caught).toBeInstanceOf(ServiceUnavailableException);
+        expect((caught as ServiceUnavailableException).getResponse()).toEqual(
+          expect.objectContaining({ failedEventIds: ['sidecar:r74-wm-node:warm-wm'] }),
+        );
+        expect(upsertSpy).not.toHaveBeenCalled();
+        upsertSpy.mockRestore();
+      }
+
+      // 2. Cold Branch B watermark refresh interrupted by shutdown during getLifecycleState lookup.
+      {
+        const agg = new GlobalEventAggregationService(
+          { get: jest.fn() } as unknown as ModuleRef,
+          repo as never,
+          undefined,
+          [],
+          undefined,
+          [],
+        );
+        await sidecar.ingestEvents(
+          'r74-wm-node',
+          { events: [mkCollectorEv('cold-wm', 1000, 1000)] },
+          (evs) => agg.ingestExternalEventsDetailed(evs),
+        );
+        await agg.onModuleDestroy();
+
+        const coldAgg = new GlobalEventAggregationService(
+          { get: jest.fn() } as unknown as ModuleRef,
+          repo as never,
+          undefined,
+          [],
+          undefined,
+          [],
+        );
+        const origGetLifecycle = repo.getLifecycleState.bind(repo);
+        jest.spyOn(repo, 'getLifecycleState').mockImplementationOnce(async (id, opts) => {
+          const state = await origGetLifecycle(id, opts);
+          await coldAgg.onModuleDestroy();
+          return state;
+        });
+        const upsertSpy = jest.spyOn(repo, 'upsertEvent');
+        let caught: unknown;
+        try {
+          await sidecar.ingestEvents(
+            'r74-wm-node',
+            { events: [mkCollectorEv('cold-wm', 5000, 5000)] },
+            (evs) => coldAgg.ingestExternalEventsDetailed(evs),
+          );
+        } catch (err) {
+          caught = err;
+        }
+        expect(caught).toBeInstanceOf(ServiceUnavailableException);
+        expect((caught as ServiceUnavailableException).getResponse()).toEqual(
+          expect.objectContaining({ failedEventIds: ['sidecar:r74-wm-node:cold-wm'] }),
+        );
+        expect(upsertSpy).not.toHaveBeenCalled();
+        upsertSpy.mockRestore();
+      }
+    });
+
+    it('prefers logical eventId over Mongoose ObjectId virtual id during revision ordering', async () => {
+      const EventHydratedModel =
+        (mongoose.models['GlobalEventHydratedR74Test'] as mongoose.Model<Record<string, unknown>>) ??
+        mongoose.model('GlobalEventHydratedR74Test', GlobalEventModel as unknown as mongoose.Schema);
+      const baseMs = Date.now() - 60_000;
+      const startIso = new Date(baseMs).toISOString();
+      const hydratedStored = EventHydratedModel.hydrate({
+        _id: new mongoose.Types.ObjectId(),
+        eventId: 'cf-r74-logical-id',
+        source: 'Cloudflare Radar',
+        category: 'network',
+        severity: 'high',
+        title: 'Rev 5 Current',
+        description: 'Desc',
+        timestamp: new Date(baseMs),
+        ongoing: true,
+        endTimestamp: null,
+        revisionSeq: 5,
+        location: { lat: 32, lng: 53, label: 'Iran', countryCode: 'IR', region: 'me' },
+        magnitude: 0.8,
+        metadata: { ongoing: true, endDate: null },
+        expiresAt: new Date(baseMs + 7 * 24 * 60 * 60 * 1000),
+        provenance: {
+          sourceTier: 'tier-1',
+          observationType: 'sensor',
+          observedAt: startIso,
+          ingestedAt: startIso,
+          degradedMode: false,
+        },
+      });
+      expect(typeof (hydratedStored as unknown as { id?: string }).id).toBe('string');
+      expect((hydratedStored as unknown as { id?: string }).id).not.toBe('cf-r74-logical-id');
+
+      const incomingRev3 = mkR72Event('cf-r74-logical-id', baseMs, {
+        title: 'Stale Rev 3',
+        timestamp: startIso,
+        revisionSeq: 3,
+      });
+      expect(
+        shouldAcceptEventRevision(hydratedStored as unknown as Parameters<typeof shouldAcceptEventRevision>[0], incomingRev3, true),
+      ).toBe(false);
+
+      const { docs, eventCol, dbService } = makeR72HydratedDb();
+      docs.push((hydratedStored as unknown as { toObject: () => Record<string, unknown> }).toObject());
+      eventCol.findOne.mockImplementation(async () => hydratedStored as unknown as Record<string, unknown>);
+      const repo = new GlobalEventRepository(dbService as never);
+      await repo.onModuleInit();
+      const res = await repo.upsertEvent(incomingRev3);
+      expect(res.accepted).toBe(false);
+    });
+
+    it('does not record seq as abandoned when outbox row is already committed and liveCommittedSeq > seq', async () => {
+      const baseMs = Date.now() - 180_000;
+      const startIso = new Date(baseMs - 60_000).toISOString();
+      const { closures, outboxRows, dbService } = makeR72HydratedDb();
+      const repo = new GlobalEventRepository(dbService as never);
+      await repo.onModuleInit();
+      const eventId = 'cf-r74-stale-reconcile';
+
+      await repo.upsertEvent(
+        mkR72Event(eventId, baseMs, {
+          title: 'Rev 1',
+          timestamp: startIso,
+          metadata: { ongoing: true, endDate: null },
+        }),
+      );
+      await repo.upsertEvent(
+        mkR72Event(eventId, baseMs + 10_000, {
+          title: 'Rev 2',
+          timestamp: startIso,
+          metadata: { ongoing: true, endDate: null },
+        }),
+      );
+      expect(closures[0]!['liveCommittedSeq']).toBe(2);
+      expect(closures[0]!['foldPublishedSeq']).toBe(0);
+      expect(outboxRows.find((r) => r['outboxKey'] === `${eventId}#1`)?.['status']).toBe('committed');
+
+      const staleSnap = {
+        ...outboxRows.find((r) => r['outboxKey'] === `${eventId}#1`)!,
+        status: 'staging',
+      };
+      const outcome = await repo.reconcileStagingOutboxRow(eventId, staleSnap as never, Date.now());
+      expect(outcome).toBe('committed');
+      expect(closures[0]!['abandonedSeqs']).toEqual([]);
+      expect(closures[0]!['abandonedCount']).toBe(0);
+    });
+
+    it('discovers, migrates, and publishes legacy inline revisionSnapshots when outbox is empty', async () => {
+      const baseMs = Date.now() - 120_000;
+      const startIso = new Date(baseMs - 60_000).toISOString();
+      const { closures, outboxRows, dbService } = makeR72HydratedDb();
+      const repo = new GlobalEventRepository(dbService as never);
+      await repo.onModuleInit();
+      const foldRepo = new FoldJournalRepository(dbService as never);
+      await foldRepo.onModuleInit();
+      const agg = new GlobalEventAggregationService(
+        { get: jest.fn() } as unknown as ModuleRef,
+        repo as never,
+        foldRepo,
+        [],
+        undefined,
+        [],
+      );
+      const eventId = 'cf-r74-legacy-inline';
+      const snapEvent = mkR72Event(eventId, baseMs, {
+        title: 'Legacy Inline Snapshot Rev 1',
+        timestamp: startIso,
+      });
+      closures.push({
+        _id: new mongoose.Types.ObjectId(),
+        eventId,
+        closed: false,
+        ingestedAt: new Date(baseMs),
+        revisionSeq: 1,
+        foldPublishedSeq: 0,
+        lastAbandonedSeq: 0,
+        abandonedSeqs: [],
+        abandonedSeqsOverflowThroughSeq: 0,
+        abandonedCount: 0,
+        liveCommittedSeq: 1,
+        outboxCompactedThroughSeq: 0,
+        contentFingerprint: 'f'.repeat(64),
+        source: 'Cloudflare Radar',
+        revisionSnapshots: [
+          {
+            seq: 1,
+            fingerprint: 'f'.repeat(64),
+            emitTs: baseMs,
+            event: snapEvent as unknown as Record<string, unknown>,
+          },
+        ],
+      });
+
+      const state = await repo.getLifecycleState(eventId);
+      expect(state?.revisionSnapshots.map((s) => s.seq)).toEqual([1]);
+      outboxRows.splice(0, outboxRows.length);
+
+      const pendingIds = await repo.listPendingFoldOutboxEventIds(10);
+      expect(pendingIds).toContain(eventId);
+
+      await agg.drainPendingFoldOutbox();
+      const foldTitles = (await foldRepo.read({ limit: 10 }))
+        .filter((r) => r.eventId.includes(eventId))
+        .map((r) => (r.event as { title: string }).title);
+      expect(foldTitles).toEqual(['Legacy Inline Snapshot Rev 1']);
+      expect(closures[0]!['foldPublishedSeq']).toBe(1);
+      await agg.onModuleDestroy();
+    });
+
+    it('acquires leases on hydrated legacy GlobalEventClosure and FoldJournalCursor docs missing expiry fields', async () => {
+      const CursorHydratedModel =
+        (mongoose.models['FoldJournalCursorHydratedR74Test'] as mongoose.Model<Record<string, unknown>>) ??
+        mongoose.model(
+          'FoldJournalCursorHydratedR74Test',
+          FoldJournalCursorModel as unknown as mongoose.Schema,
+        );
+      const { closures, dbService } = makeR72HydratedDb();
+      const cursorRows: Array<Record<string, unknown>> = [
+        { _id: new mongoose.Types.ObjectId(), key: 'tail', lastT: null },
+      ];
+      const origGetRepo = dbService.getRepository.getMockImplementation()!;
+      const foldCursorCol = {
+        findOne: jest.fn(async () =>
+          CursorHydratedModel.hydrate({ ...cursorRows[0]! }) as unknown as Record<string, unknown>,
+        ),
+        create: jest.fn(async (d: Record<string, unknown>) => d),
+        updateMany: jest.fn(async (filter: Record<string, unknown>, update: Record<string, unknown>) => {
+          const raw = cursorRows[0]!;
+          for (const [k, cond] of Object.entries(filter)) {
+            const val = raw[k];
+            if (cond && typeof cond === 'object' && '$in' in (cond as Record<string, unknown>)) {
+              const arr = (cond as { $in: unknown[] }).$in;
+              if (!arr.some((item) => (item === null ? val === null || val === undefined : val === item))) {
+                return 0;
+              }
+            } else if (cond === null) {
+              if (val !== null && val !== undefined) return 0;
+            } else if (val !== cond) {
+              return 0;
+            }
+          }
+          Object.assign(raw, update);
+          return 1;
+        }),
+        ensureIndexes: jest.fn(async () => undefined),
+      };
+      dbService.getRepository.mockImplementation((name: string) =>
+        name === 'FoldJournalCursor'
+          ? (foldCursorCol as unknown as ReturnType<typeof origGetRepo>)
+          : origGetRepo(name),
+      );
+
+      closures.push({
+        _id: new mongoose.Types.ObjectId(),
+        eventId: 'cf-r74-legacy-lease',
+        closed: false,
+        revisionSeq: 1,
+        foldPublishedSeq: 0,
+        liveCommittedSeq: 1,
+        source: 'Cloudflare Radar',
+      });
+      const repo = new GlobalEventRepository(dbService as never);
+      await repo.onModuleInit();
+      const lease = await repo.acquireFoldDrainLease('cf-r74-legacy-lease');
+      expect(lease).not.toBeNull();
+      expect(lease).not.toBe('missing');
+
+      const foldRepo = new FoldJournalRepository(dbService as never);
+      await foldRepo.onModuleInit();
+      const appendRes = await foldRepo.appendChecked([
+        {
+          specVersion: '0.7',
+          id: 'urn:veritas:event:cf-r74-legacy-lease',
+          kind: 'x.veritas.global-event',
+          title: 'Legacy Lease Event',
+          at: { t: Date.now(), worldDate: '2026-12-29' },
+          author: { kind: 'ingest', id: 'urn:veritas:connector:test' },
+          magnitude: { value: 0.5, basis: 'estimated', scale: '0-1', method: { kind: 'system', id: 't' } },
+          capture: { scope: { workspace: 'veritas', space: 'global-events' } },
+          changes: [],
+        } as never,
+      ]);
+      expect(appendRes.failed).toBe(0);
+      expect(appendRes.written).toBe(1);
+    });
+
+    it('rejects ill-formed lone surrogates in sidecar payloads and normalizes non-ID lone surrogates cleanly', async () => {
+      const sidecar = new SidecarIngestService(undefined, undefined, [
+        {
+          nodeId: 'r74-uni',
+          name: 'Unicode Node',
+          token: 'r74-uni-secret-token',
+          collectorType: 'mesh-gateway',
+          defaultPrivacyScope: 'local-only',
+        },
+      ]);
+      const ts = new Date(Date.now() - 60_000).toISOString();
+      await expect(
+        sidecar.ingestEvents(
+          'r74-uni',
+          {
+            events: [
+              {
+                id: 'bad\uD800id',
+                category: 'network',
+                severity: 'high',
+                title: 'Valid title',
+                timestamp: ts,
+                location: { lat: 32, lng: 53, label: 'Iran', countryCode: 'IR' },
+              },
+            ],
+          },
+          async () => ({ accepted: 0, deduplicated: 0 }),
+        ),
+      ).rejects.toBeInstanceOf(BadRequestException);
+
+      await expect(
+        sidecar.ingestEvents(
+          'r74-uni',
+          {
+            events: [
+              {
+                id: 'ok-id',
+                category: 'network',
+                severity: 'high',
+                title: 'Broken emoji \uD83D',
+                timestamp: ts,
+                location: { lat: 32, lng: 53, label: 'Iran', countryCode: 'IR' },
+              },
+            ],
+          },
+          async () => ({ accepted: 0, deduplicated: 0 }),
+        ),
+      ).rejects.toBeInstanceOf(BadRequestException);
+
+      const { docs, dbService } = makeR72HydratedDb();
+      const repo = new GlobalEventRepository(dbService as never);
+      await repo.onModuleInit();
+
+      await expect(
+        repo.upsertEvent(mkR72Event('bad\uD800direct', Date.now() - 10_000)),
+      ).rejects.toBeInstanceOf(InvalidEventPayloadError);
+
+      const baseMs = Date.now() - 30_000;
+      const badTitleEv = mkR72Event('cf-r74-title-surrogate', baseMs, {
+        title: 'Truncated \uD83D headline',
+      });
+      const first = await repo.upsertEvent(badTitleEv);
+      expect(first.accepted).toBe(true);
+      expect(docs[0]!['title']).toBe('Truncated \uFFFD headline');
+      const second = await repo.upsertEvent(badTitleEv);
+      expect(second.accepted).toBe(true);
+      expect(second.contentChanged).toBe(false);
+    });
+
+    it('keeps a stable RIPEstat outage ID across noisy sliding-window baseline depression and resets on recovery', async () => {
+      const startMs = Date.parse('2026-12-01T00:00:00.000Z');
+      const stepMs = 8 * 3_600_000;
+      const healthyPattern = [0, 14, 6, 14, 2, 10, 14];
+      const series = Array.from({ length: 27 }, (_, k) => ({
+        v4_prefixes_ris: k <= 20 ? 1000 + healthyPattern[k % 7]! : k <= 22 ? 929 : 880,
+        asns_ris: 500,
+        timeline: [
+          {
+            starttime: new Date(startMs + k * stepMs).toISOString(),
+            endtime: new Date(startMs + k * stepMs).toISOString(),
+          },
+        ],
+      }));
+      const expectedAnchorSec = Math.floor((startMs + 21 * stepMs) / 1000);
+      const expectedId = `ripestat-country-IR-${expectedAnchorSec}`;
+
+      for (let endIdx = 21; endIdx <= 26; endIdx += 1) {
+        const win = series.slice(endIdx - 21, endIdx + 1);
+        const health = analyzeCountryRoutingHealth('IR', win);
+        expect(health?.isAnomaly).toBe(true);
+        const sig = mapRipeStatCountryAnomaly(health!, new Date(startMs + endIdx * stepMs).toISOString());
+        expect(sig?.id).toBe(expectedId);
+      }
+
+      // Adapter pins active country anchor across polls and clears it after recovery.
+      let poll = 0;
+      const fakeHttp = {
+        getJson: jest.fn(async () => {
+          poll += 1;
+          if (poll === 1) {
+            return { status: 'ok', status_code: 200, data: { resource: 'IR', stats: series.slice(0, 22) } };
+          }
+          if (poll === 2) {
+            return { status: 'ok', status_code: 200, data: { resource: 'IR', stats: series.slice(5, 27) } };
+          }
+          if (poll === 3) {
+            const recovered = Array.from({ length: 22 }, (_, i) => ({
+              v4_prefixes_ris: 1000,
+              asns_ris: 500,
+              timeline: [
+                {
+                  starttime: new Date(startMs + (30 + i) * stepMs).toISOString(),
+                  endtime: new Date(startMs + (30 + i) * stepMs).toISOString(),
+                },
+              ],
+            }));
+            return { status: 'ok', status_code: 200, data: { resource: 'IR', stats: recovered } };
+          }
+          const newOutage = Array.from({ length: 22 }, (_, i) => ({
+            v4_prefixes_ris: i < 21 ? 1000 : 800,
+            asns_ris: 500,
+            timeline: [
+              {
+                starttime: new Date(startMs + (60 + i) * stepMs).toISOString(),
+                endtime: new Date(startMs + (60 + i) * stepMs).toISOString(),
+              },
+            ],
+          }));
+          return { status: 'ok', status_code: 200, data: { resource: 'IR', stats: newOutage } };
+        }),
+      };
+      const adapter = new RipeStatSignalAdapter({
+        watchlist: () => ['IR'],
+        http: fakeHttp as never,
+        nowFn: () => startMs + 100 * stepMs,
+      });
+      const r1 = await adapter.fetchSignals({
+        keywords: [],
+        startDate: new Date(startMs).toISOString(),
+        endDate: new Date(startMs + 21 * stepMs).toISOString(),
+      });
+      const r2 = await adapter.fetchSignals({
+        keywords: [],
+        startDate: new Date(startMs + 5 * stepMs).toISOString(),
+        endDate: new Date(startMs + 26 * stepMs).toISOString(),
+      });
+      const r3 = await adapter.fetchSignals({
+        keywords: [],
+        startDate: new Date(startMs + 30 * stepMs).toISOString(),
+        endDate: new Date(startMs + 51 * stepMs).toISOString(),
+      });
+      const r4 = await adapter.fetchSignals({
+        keywords: [],
+        startDate: new Date(startMs + 60 * stepMs).toISOString(),
+        endDate: new Date(startMs + 81 * stepMs).toISOString(),
+      });
+      expect(r1[0]?.id).toBe(expectedId);
+      expect(r2[0]?.id).toBe(expectedId);
+      expect(r3).toEqual([]);
+      expect(r4[0]?.id).toBe(`ripestat-country-IR-${Math.floor((startMs + 81 * stepMs) / 1000)}`);
     });
   });
 });

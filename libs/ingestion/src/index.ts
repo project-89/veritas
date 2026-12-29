@@ -50,6 +50,7 @@ export {
   EventMetadataTooDeepError,
   EventPayloadTooLargeError,
   GlobalEventRepository,
+  InvalidEventPayloadError,
   MAX_EVENT_ID_BYTES,
   MAX_EVENT_LOCATION_COUNTRY_BYTES,
   MAX_EVENT_LOCATION_LABEL_BYTES,

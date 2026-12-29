@@ -966,4 +966,83 @@ describe('useEventStream reconnect & missed-closure reconciliation', () => {
     render(<RemountHarness />);
     expect(remounted?.events).toEqual([]);
   });
+
+  it('evicts non-ongoing point events moved out of scope during scoped refresh without needing by-ID probes', async () => {
+    const nowMs = Date.now();
+    for (const category of ['network', 'political'] as const) {
+      const scopeRegion = `eu-point-move-${category}`;
+      const pointV1InScope: GlobalEvent = {
+        id: `point-move-${category}`,
+        source: category === 'network' ? 'Cloudflare Radar' : 'ACLED',
+        category,
+        severity: 'high',
+        title: `Point ${category} event`,
+        description: 'Initial EU point event',
+        timestamp: new Date(nowMs - 120_000).toISOString(),
+        location: { lat: 48.85, lng: 2.35, label: 'Paris', countryCode: 'FR', region: scopeRegion },
+        magnitude: 0.7,
+        revisionSeq: 1,
+        metadata: {},
+        expiresAt: new Date(nowMs + 7 * 24 * 60 * 60 * 1000).toISOString(),
+        provenance: {
+          sourceTier: 'tier-2',
+          observationType: 'sensor',
+          observedAt: new Date(nowMs - 120_000).toISOString(),
+          ingestedAt: new Date(nowMs - 60_000).toISOString(),
+          degradedMode: false,
+        },
+      };
+      const pointV2OutOfScope: GlobalEvent = {
+        ...pointV1InScope,
+        revisionSeq: 2,
+        location: { ...pointV1InScope.location, region: 'asia' },
+        provenance: {
+          ...pointV1InScope.provenance!,
+          ingestedAt: new Date(nowMs).toISOString(),
+        },
+      };
+
+      const fetchByIdSpy = jest.spyOn(api, 'fetchEventByIdApi').mockResolvedValue(null);
+      jest
+        .spyOn(api, 'fetchRecentEventsApi')
+        .mockResolvedValueOnce([pointV1InScope])
+        .mockResolvedValueOnce([pointV2OutOfScope])
+        .mockResolvedValueOnce([]);
+
+      let captured: ReturnType<typeof useEventStream> | undefined;
+      function Harness() {
+        captured = useEventStream({ categories: [category], regions: [scopeRegion] });
+        return null;
+      }
+
+      const first = render(<Harness />);
+      const es = MockEventSource.instances[MockEventSource.instances.length - 1]!;
+
+      await waitFor(() => {
+        expect(captured?.events.map((e) => e.id)).toEqual([pointV1InScope.id]);
+      });
+
+      await act(async () => {
+        es.emitError();
+      });
+      await act(async () => {
+        es.emitOpen();
+      });
+
+      await waitFor(() => {
+        expect(captured?.events).toEqual([]);
+      });
+      expect(fetchByIdSpy).not.toHaveBeenCalled();
+
+      first.unmount();
+      let remounted: ReturnType<typeof useEventStream> | undefined;
+      function RemountHarness() {
+        remounted = useEventStream({ categories: [category], regions: [scopeRegion] });
+        return null;
+      }
+      render(<RemountHarness />);
+      expect(remounted?.events).toEqual([]);
+      jest.restoreAllMocks();
+    }
+  });
 });

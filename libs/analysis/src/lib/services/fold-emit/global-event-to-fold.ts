@@ -193,12 +193,16 @@ export function globalEventToFold(
     typeof options?.revisedAtMs === 'number' && Number.isFinite(options.revisedAtMs)
       ? Math.max(baseT, options.revisedAtMs)
       : baseT;
-  const encodedId = encodeURIComponent(event.id);
+  const safeEncodeComponent = (value: string): string =>
+    encodeURIComponent(
+      value.replace(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g, '\uFFFD'),
+    );
+  const encodedId = safeEncodeComponent(event.id);
   const foldId =
     typeof options?.revisionSeq === 'number' && options.revisionSeq > 1
-      ? `urn:veritas:event-rev:${encodedId}:rev:${options.revisionSeq}${options.revisionHash ? `:${encodeURIComponent(options.revisionHash)}` : ''}`
+      ? `urn:veritas:event-rev:${encodedId}:rev:${options.revisionSeq}${options.revisionHash ? `:${safeEncodeComponent(options.revisionHash)}` : ''}`
       : options?.revisionHash
-        ? `urn:veritas:event-rev:${encodedId}:rev:${encodeURIComponent(options.revisionHash)}`
+        ? `urn:veritas:event-rev:${encodedId}:rev:${safeEncodeComponent(options.revisionHash)}`
         : subject;
 
   return {

@@ -1561,6 +1561,25 @@ export function analyzeCountryRoutingHealth(
         break;
       }
     }
+    if (scanIdx > 0 && earliestTriggerIdx > scanIdx) {
+      const preSegments = activeSegments.slice(0, scanIdx);
+      const preOutageV4 = weightedMedian(
+        preSegments.map((item) => ({ value: item.v4, weight: item.sampleCount })),
+      );
+      const preOutageAsns = weightedMedian(
+        preSegments.map((item) => ({ value: item.asns, weight: item.sampleCount })),
+      );
+      for (let idx = scanIdx; idx < earliestTriggerIdx; idx += 1) {
+        const seg = activeSegments[idx]!;
+        if (
+          pctDrop(seg.v4, preOutageV4) >= prefixThreshold ||
+          pctDrop(seg.asns, preOutageAsns) >= asnThreshold
+        ) {
+          earliestTriggerIdx = idx;
+          break;
+        }
+      }
+    }
     anomalyStartedAt = new Date(activeSegments[earliestTriggerIdx]!.startMs).toISOString();
   }
 
@@ -1710,6 +1729,7 @@ export class RipeStatSignalAdapter implements SignalAdapter {
   private readonly pollBudgetMs: number;
   private nextWatchlistCountry: string | null = null;
   private nextWatchlistIndex = 0;
+  private readonly activeAnomalyAnchorByCountry = new Map<string, string>();
   private health: NetOpsAdapterHealth = { degraded: false, lastError: null, lastSuccessAt: null };
 
   constructor(options: RipeStatAdapterOptions = {}) {
@@ -1819,7 +1839,18 @@ export class RipeStatSignalAdapter implements SignalAdapter {
             maxFutureMs: nowMs + 5 * 60 * 1000,
             resolution: payload.data?.resolution,
           });
-          const signal = health ? mapRipeStatCountryAnomaly(health, ingestedAt) : null;
+          let pinnedHealth = health;
+          if (health?.isAnomaly) {
+            const pinnedAnchor = this.activeAnomalyAnchorByCountry.get(countryCode);
+            if (pinnedAnchor) {
+              pinnedHealth = { ...health, anomalyStartedAt: pinnedAnchor };
+            } else if (health.anomalyStartedAt) {
+              this.activeAnomalyAnchorByCountry.set(countryCode, health.anomalyStartedAt);
+            }
+          } else if (health && !health.isAnomaly) {
+            this.activeAnomalyAnchorByCountry.delete(countryCode);
+          }
+          const signal = pinnedHealth ? mapRipeStatCountryAnomaly(pinnedHealth, ingestedAt) : null;
           if (signal) out.push(signal);
         } catch (err) {
           if (

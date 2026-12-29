@@ -607,10 +607,13 @@ function readRevisionSeq(event: EventRevisionLike): number | null {
 }
 
 function readRevisionEntityId(event: EventRevisionLike): string | null {
-  const raw = event.id ?? event.eventId;
-  if (typeof raw !== 'string') return null;
-  const trimmed = raw.trim();
-  return trimmed.length > 0 ? trimmed : null;
+  for (const candidate of [event.eventId, event.id]) {
+    if (typeof candidate === 'string') {
+      const trimmed = candidate.trim();
+      if (trimmed.length > 0) return trimmed;
+    }
+  }
+  return null;
 }
 
 /**

@@ -124,6 +124,25 @@ export const sidecarGeoSchema = z
   })
   .strict();
 
+const LONE_SURROGATE_RE =
+  /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/;
+
+function containsLoneSurrogate(value: unknown, maxDepth: number, depth = 0): boolean {
+  if (typeof value === 'string') return LONE_SURROGATE_RE.test(value);
+  if (!value || typeof value !== 'object' || value instanceof Date || depth >= maxDepth) {
+    return false;
+  }
+  if (Array.isArray(value)) {
+    return value.some((item) => containsLoneSurrogate(item, maxDepth, depth + 1));
+  }
+  for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+    if (LONE_SURROGATE_RE.test(k) || containsLoneSurrogate(v, maxDepth, depth + 1)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 export const sidecarProvenanceInputSchema = z
   .object({
     sourceTier: z.enum(SOURCE_TIERS).optional(),
@@ -188,6 +207,12 @@ export const sidecarEventItemSchema = z
         message: `Sidecar event item exceeds maximum serialized UTF-8 size of ${MAX_SIDECAR_EVENT_BYTES} bytes or nesting depth`,
       });
     }
+    if (containsLoneSurrogate(item, MAX_SIDECAR_METADATA_DEPTH + 4)) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: 'Payload contains ill-formed UTF-16 lone surrogate',
+      });
+    }
   });
 
 export const sidecarEventsBatchSchema = z
@@ -196,7 +221,18 @@ export const sidecarEventsBatchSchema = z
     collectorGeo: sidecarGeoSchema.optional(),
     events: z.array(sidecarEventItemSchema).min(1).max(100),
   })
-  .strict();
+  .strict()
+  .superRefine((batch, ctx) => {
+    if (
+      containsLoneSurrogate(batch.batchId, 1) ||
+      containsLoneSurrogate(batch.collectorGeo, 4)
+    ) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: 'Payload contains ill-formed UTF-16 lone surrogate',
+      });
+    }
+  });
 
 export const sidecarEvidenceSeedItemSchema = z
   .object({
@@ -228,6 +264,12 @@ export const sidecarEvidenceSeedItemSchema = z
       ctx.addIssue({
         code: z.ZodIssueCode.custom,
         message: `Sidecar evidence seed item exceeds maximum serialized UTF-8 size of ${MAX_SIDECAR_EVENT_BYTES} bytes or nesting depth`,
+      });
+    }
+    if (containsLoneSurrogate(item, MAX_SIDECAR_METADATA_DEPTH + 4)) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: 'Payload contains ill-formed UTF-16 lone surrogate',
       });
     }
   });
