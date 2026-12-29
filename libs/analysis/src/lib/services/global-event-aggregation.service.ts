@@ -2227,10 +2227,16 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
                           stopDrain = true;
                           break;
                         }
-                        if (typeof this.eventRepo.markFoldPublished === 'function') {
-                          await this.eventRepo.markFoldPublished(eventId, expectedNext, {
+                        if (
+                          !(await this.markFoldRevisionPublished(eventId, expectedNext, {
                             abandoned: true,
-                          });
+                          }))
+                        ) {
+                          await this.eventRepo
+                            .deferFoldOutboxRetry?.(eventId, expectedNext, 5_000)
+                            .catch(() => undefined);
+                          stopDrain = true;
+                          break;
                         }
                         publishedSeq = expectedNext;
                         highestPublishedSeq = publishedSeq;
@@ -2270,8 +2276,16 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
                     stopDrain = true;
                     break;
                   }
-                  if (typeof this.eventRepo.markFoldPublished === 'function') {
-                    await this.eventRepo.markFoldPublished(eventId, idxRow.seq, { abandoned: true });
+                  if (
+                    !(await this.markFoldRevisionPublished(eventId, idxRow.seq, {
+                      abandoned: true,
+                    }))
+                  ) {
+                    await this.eventRepo
+                      .deferFoldOutboxRetry?.(eventId, idxRow.seq, 5_000)
+                      .catch(() => undefined);
+                    stopDrain = true;
+                    break;
                   }
                   publishedSeq = idxRow.seq;
                   highestPublishedSeq = publishedSeq;
@@ -2413,10 +2427,16 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
                       stopDrain = true;
                       break;
                     }
-                    if (typeof this.eventRepo.markFoldPublished === 'function') {
-                      await this.eventRepo.markFoldPublished(eventId, expectedNext, {
+                    if (
+                      !(await this.markFoldRevisionPublished(eventId, expectedNext, {
                         abandoned: true,
-                      });
+                      }))
+                    ) {
+                      await this.eventRepo
+                        .deferFoldOutboxRetry?.(eventId, expectedNext, 5_000)
+                        .catch(() => undefined);
+                      stopDrain = true;
+                      break;
                     }
                     publishedSeq = expectedNext;
                     highestPublishedSeq = publishedSeq;
@@ -2464,8 +2484,16 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
                   stopDrain = true;
                   break;
                 }
-                if (typeof this.eventRepo.markFoldPublished === 'function') {
-                  await this.eventRepo.markFoldPublished(eventId, row.seq, { abandoned: true });
+                if (
+                  !(await this.markFoldRevisionPublished(eventId, row.seq, {
+                    abandoned: true,
+                  }))
+                ) {
+                  await this.eventRepo
+                    .deferFoldOutboxRetry?.(eventId, row.seq, 5_000)
+                    .catch(() => undefined);
+                  stopDrain = true;
+                  break;
                 }
                 publishedSeq = row.seq;
                 highestPublishedSeq = publishedSeq;
@@ -2692,6 +2720,23 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
     }
   }
 
+  private async markFoldRevisionPublished(
+    eventId: string,
+    revisionSeq: number,
+    options?: { abandoned?: boolean },
+  ): Promise<boolean> {
+    if (typeof this.eventRepo?.markFoldPublished !== 'function') {
+      return true;
+    }
+    try {
+      const marked = await this.eventRepo.markFoldPublished(eventId, revisionSeq, options);
+      return marked !== false;
+    } catch (err) {
+      this.logger.warn(`Failed to mark Fold publication for ${eventId}: ${err}`);
+      return false;
+    }
+  }
+
   private async emitToFoldAndMark(
     event: GlobalEvent,
     revisionSeq: number,
@@ -2724,14 +2769,7 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
         await this.foldJournal.append([foldEv]);
       }
       if (!ok) return false;
-      if (typeof this.eventRepo?.markFoldPublished === 'function') {
-        try {
-          await this.eventRepo.markFoldPublished(event.id, revisionSeq);
-        } catch (err) {
-          this.logger.warn(`Failed to mark Fold publication for ${event.id}: ${err}`);
-        }
-      }
-      return true;
+      return await this.markFoldRevisionPublished(event.id, revisionSeq);
     } catch (err) {
       this.logger.warn(`Fold emit failed for ${event.id}: ${err}`);
       return false;
