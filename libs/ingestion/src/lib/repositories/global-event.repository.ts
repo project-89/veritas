@@ -1399,6 +1399,120 @@ export class GlobalEventRepository implements OnModuleInit {
     return 'live';
   }
 
+  private computeEventSizeMetrics(
+    canonicalEvent: GlobalEvent,
+    doc: Partial<GlobalEventDoc>,
+    candIngestedMs: number | null,
+  ): { persistedPayloadBytes: number; maxMeasuredBytes: number } {
+    const liveBsonBytes = this.measureBsonBytes({
+      ...doc,
+      revisionSeq: 1,
+      payloadBytes: 0,
+      payloadBytesVersion: PAYLOAD_BYTES_VERSION,
+    } as Record<string, unknown>);
+    const previewLiveDoc: GlobalEventDoc = {
+      ...(doc as GlobalEventDoc),
+      _id: '',
+      eventId: canonicalEvent.id,
+      source: doc.source ?? canonicalEvent.source,
+      category: doc.category ?? canonicalEvent.category,
+      severity: doc.severity ?? canonicalEvent.severity,
+      title: doc.title ?? canonicalEvent.title,
+      description: doc.description ?? canonicalEvent.description ?? '',
+      timestamp: doc.timestamp ?? new Date(canonicalEvent.timestamp),
+      location: doc.location ?? canonicalEvent.location,
+      magnitude: doc.magnitude ?? canonicalEvent.magnitude ?? 0,
+      metadata: doc.metadata ?? canonicalEvent.metadata ?? {},
+      expiresAt: doc.expiresAt ?? new Date(canonicalEvent.expiresAt),
+      createdAt: new Date(),
+      revisionSeq: 1,
+      payloadBytes: 0,
+      payloadBytesVersion: PAYLOAD_BYTES_VERSION,
+    };
+    let liveJsonBytes = liveBsonBytes;
+    try {
+      liveJsonBytes = Buffer.byteLength(
+        JSON.stringify(this.toGlobalEvent(previewLiveDoc, Date.now(), true)),
+        'utf8',
+      );
+    } catch {
+      liveJsonBytes = liveBsonBytes;
+    }
+    const persistedPayloadBytes = Math.max(liveBsonBytes, liveJsonBytes);
+    const previewSnap = this.buildRevisionSnapshot(
+      canonicalEvent,
+      doc,
+      999999,
+      '0'.repeat(64),
+      candIngestedMs,
+    );
+    const outboxBsonBytes = this.measureBsonBytes({
+      outboxKey: `${canonicalEvent.id}#999999`,
+      eventId: canonicalEvent.id,
+      seq: 999999,
+      fingerprint: '0'.repeat(64),
+      emitTs: previewSnap.emitTs,
+      event: previewSnap.event,
+      payloadBytes: 0,
+      status: 'staging',
+      attemptCount: 0,
+      nextAttemptAt: new Date(),
+    });
+    // Conservative Fold journal BSON preflight mirroring globalEventToFold (which duplicates
+    // title into x.veritas.headline and description into x.veritas.summary) + journal wrapper.
+    const foldId = `urn:veritas:event-rev:${encodeURIComponent(canonicalEvent.id)}:rev:999999:${'0'.repeat(12)}`;
+    const foldObservedProv = {
+      basis: 'observed',
+      method: { kind: 'sensor', id: canonicalEvent.source },
+    };
+    const foldDerivedProv = {
+      basis: 'derived',
+      method: { kind: 'system', id: 'veritas.global-event-aggregation' },
+    };
+    const foldBsonBytes = this.measureBsonBytes({
+      workspace: 'veritas',
+      eventId: foldId,
+      kind: 'x.veritas.global-event',
+      atT: previewSnap.emitTs,
+      worldDate: '2026-01-01',
+      authorId: `urn:veritas:connector:${canonicalEvent.source}`,
+      event: {
+        specVersion: '0.7',
+        id: foldId,
+        kind: 'x.veritas.global-event',
+        title: canonicalEvent.title,
+        description: canonicalEvent.description,
+        at: { t: previewSnap.emitTs, worldDate: '2026-01-01' },
+        location: canonicalEvent.location?.label ?? '',
+        author: { kind: 'ingest', id: `urn:veritas:connector:${canonicalEvent.source}` },
+        magnitude: { value: canonicalEvent.magnitude ?? 0, basis: 'estimated' },
+        changes: [
+          { verb: 'create', subject: foldId, nodeKind: 'x.veritas.global-event', provenance: foldObservedProv },
+          { verb: 'set', subject: foldId, component: 'x.veritas.headline', value: canonicalEvent.title, provenance: foldObservedProv },
+          { verb: 'set', subject: foldId, component: 'x.veritas.category', value: canonicalEvent.category, provenance: foldDerivedProv },
+          { verb: 'set', subject: foldId, component: 'x.veritas.severity', value: canonicalEvent.severity, provenance: foldDerivedProv },
+          { verb: 'set', subject: foldId, component: 'x.veritas.summary', value: canonicalEvent.description, provenance: foldObservedProv },
+          {
+            verb: 'set',
+            subject: foldId,
+            component: 'core.position',
+            value: canonicalEvent.location ?? {},
+            provenance: { basis: 'derived', method: { kind: 'classifier', id: 'veritas.geocodeFromText' } },
+          },
+          { verb: 'set', subject: foldId, component: 'x.veritas.ongoing', value: false, provenance: foldObservedProv },
+          { verb: 'set', subject: foldId, component: 'x.veritas.end-date', value: '2026-01-01T00:00:00.000Z', provenance: foldObservedProv },
+        ],
+        tags: [canonicalEvent.category, canonicalEvent.severity, canonicalEvent.source],
+        extra: { metadata: doc.metadata ?? {} },
+      },
+      createdAt: new Date(),
+    });
+    return {
+      persistedPayloadBytes,
+      maxMeasuredBytes: Math.max(liveBsonBytes, outboxBsonBytes, foldBsonBytes),
+    };
+  }
+
   /**
    * Upsert a GlobalEvent by its unique event id using a per-event mutex and
    * atomic conditional update (CAS) when `updateMany` is available.
@@ -1453,108 +1567,11 @@ export class GlobalEventRepository implements OnModuleInit {
         const candCollectorOrderMs = Number.isFinite(rawCandCollectorMs)
           ? rawCandCollectorMs
           : null;
-        const liveBsonBytes = this.measureBsonBytes({
-          ...doc,
-          revisionSeq: 1,
-          payloadBytes: 0,
-        } as Record<string, unknown>);
-        const previewLiveDoc: GlobalEventDoc = {
-          ...(doc as GlobalEventDoc),
-          _id: '',
-          eventId: canonicalEvent.id,
-          source: doc.source ?? canonicalEvent.source,
-          category: doc.category ?? canonicalEvent.category,
-          severity: doc.severity ?? canonicalEvent.severity,
-          title: doc.title ?? canonicalEvent.title,
-          description: doc.description ?? canonicalEvent.description ?? '',
-          timestamp: doc.timestamp ?? new Date(canonicalEvent.timestamp),
-          location: doc.location ?? canonicalEvent.location,
-          magnitude: doc.magnitude ?? canonicalEvent.magnitude ?? 0,
-          metadata: doc.metadata ?? canonicalEvent.metadata ?? {},
-          expiresAt: doc.expiresAt ?? new Date(canonicalEvent.expiresAt),
-          createdAt: new Date(),
-          revisionSeq: 1,
-          payloadBytes: 0,
-        };
-        let liveJsonBytes = liveBsonBytes;
-        try {
-          liveJsonBytes = Buffer.byteLength(
-            JSON.stringify(this.toGlobalEvent(previewLiveDoc, Date.now(), true)),
-            'utf8',
-          );
-        } catch {
-          liveJsonBytes = liveBsonBytes;
-        }
-        const persistedPayloadBytes = Math.max(liveBsonBytes, liveJsonBytes);
-        const previewSnap = this.buildRevisionSnapshot(
+        const { persistedPayloadBytes, maxMeasuredBytes } = this.computeEventSizeMetrics(
           canonicalEvent,
           doc,
-          999999,
-          '0'.repeat(64),
           candIngestedMs,
         );
-        const outboxBsonBytes = this.measureBsonBytes({
-          outboxKey: `${canonicalEvent.id}#999999`,
-          eventId: canonicalEvent.id,
-          seq: 999999,
-          fingerprint: '0'.repeat(64),
-          emitTs: previewSnap.emitTs,
-          event: previewSnap.event,
-          payloadBytes: 0,
-          status: 'staging',
-          attemptCount: 0,
-          nextAttemptAt: new Date(),
-        });
-        // Conservative Fold journal BSON preflight mirroring globalEventToFold (which duplicates
-        // title into x.veritas.headline and description into x.veritas.summary) + journal wrapper.
-        const foldId = `urn:veritas:event-rev:${encodeURIComponent(canonicalEvent.id)}:rev:999999:${'0'.repeat(12)}`;
-        const foldObservedProv = {
-          basis: 'observed',
-          method: { kind: 'sensor', id: canonicalEvent.source },
-        };
-        const foldDerivedProv = {
-          basis: 'derived',
-          method: { kind: 'system', id: 'veritas.global-event-aggregation' },
-        };
-        const foldBsonBytes = this.measureBsonBytes({
-          workspace: 'veritas',
-          eventId: foldId,
-          kind: 'x.veritas.global-event',
-          atT: previewSnap.emitTs,
-          worldDate: '2026-01-01',
-          authorId: `urn:veritas:connector:${canonicalEvent.source}`,
-          event: {
-            specVersion: '0.7',
-            id: foldId,
-            kind: 'x.veritas.global-event',
-            title: canonicalEvent.title,
-            description: canonicalEvent.description,
-            at: { t: previewSnap.emitTs, worldDate: '2026-01-01' },
-            location: canonicalEvent.location?.label ?? '',
-            author: { kind: 'ingest', id: `urn:veritas:connector:${canonicalEvent.source}` },
-            magnitude: { value: canonicalEvent.magnitude ?? 0, basis: 'estimated' },
-            changes: [
-              { verb: 'create', subject: foldId, nodeKind: 'x.veritas.global-event', provenance: foldObservedProv },
-              { verb: 'set', subject: foldId, component: 'x.veritas.headline', value: canonicalEvent.title, provenance: foldObservedProv },
-              { verb: 'set', subject: foldId, component: 'x.veritas.category', value: canonicalEvent.category, provenance: foldDerivedProv },
-              { verb: 'set', subject: foldId, component: 'x.veritas.severity', value: canonicalEvent.severity, provenance: foldDerivedProv },
-              { verb: 'set', subject: foldId, component: 'x.veritas.summary', value: canonicalEvent.description, provenance: foldObservedProv },
-              {
-                verb: 'set',
-                subject: foldId,
-                component: 'core.position',
-                value: canonicalEvent.location ?? {},
-                provenance: { basis: 'derived', method: { kind: 'classifier', id: 'veritas.geocodeFromText' } },
-              },
-              { verb: 'set', subject: foldId, component: 'x.veritas.ongoing', value: false, provenance: foldObservedProv },
-              { verb: 'set', subject: foldId, component: 'x.veritas.end-date', value: '2026-01-01T00:00:00.000Z', provenance: foldObservedProv },
-            ],
-            tags: [canonicalEvent.category, canonicalEvent.severity, canonicalEvent.source],
-            extra: { metadata: doc.metadata ?? {} },
-          },
-          createdAt: new Date(),
-        });
-        const maxMeasuredBytes = Math.max(liveBsonBytes, outboxBsonBytes, foldBsonBytes);
         if (maxMeasuredBytes > MAX_PERSISTED_EVENT_BSON_BYTES) {
           throw new EventPayloadTooLargeError(
             canonicalEvent.id,
@@ -1685,6 +1702,69 @@ export class GlobalEventRepository implements OnModuleInit {
               }
             }
 
+            // Preserve existing provenance when partial updates omit it so sizing, snapshots,
+            // returned state, and persisted storage all describe the same effective document.
+            let effectiveCanonicalEvent = canonicalEvent;
+            let effectiveDoc: Partial<GlobalEventDoc> = doc;
+            let effectivePersistedPayloadBytes = persistedPayloadBytes;
+            if (
+              existing.provenance !== undefined &&
+              existing.provenance !== null &&
+              doc.provenance === undefined
+            ) {
+              const prevProvRaw =
+                existing.provenance &&
+                typeof existing.provenance === 'object' &&
+                '_doc' in (existing.provenance as unknown as Record<string, unknown>)
+                  ? (((existing.provenance as unknown as { _doc?: typeof existing.provenance })
+                      ._doc) ?? existing.provenance)
+                  : existing.provenance;
+              const prevIngestedIso =
+                normalizeIsoTimestamp(prevProvRaw.ingestedAt) ?? String(prevProvRaw.ingestedAt);
+              const metaIngestedRaw = readMetadataProvenanceIngestedAt(doc.metadata);
+              const metaIngestedIso =
+                metaIngestedRaw !== undefined ? normalizeIsoTimestamp(metaIngestedRaw) : null;
+              const prevIngestedMs = this.toComparableMs(prevIngestedIso);
+              const metaIngestedMs =
+                metaIngestedIso !== null ? this.toComparableMs(metaIngestedIso) : null;
+              const chosenIngestedIso =
+                metaIngestedIso !== null &&
+                metaIngestedMs !== null &&
+                (prevIngestedMs === null || metaIngestedMs > prevIngestedMs)
+                  ? metaIngestedIso
+                  : prevIngestedIso;
+              const preservedProv: TelemetryProvenance = {
+                sourceTier: prevProvRaw.sourceTier as TelemetryProvenance['sourceTier'],
+                observationType:
+                  prevProvRaw.observationType as TelemetryProvenance['observationType'],
+                observedAt:
+                  normalizeIsoTimestamp(prevProvRaw.observedAt) ?? String(prevProvRaw.observedAt),
+                ingestedAt: chosenIngestedIso,
+                degradedMode: prevProvRaw.degradedMode,
+                ...(prevProvRaw.rawRef !== undefined && prevProvRaw.rawRef !== null
+                  ? { rawRef: prevProvRaw.rawRef }
+                  : {}),
+                ...(prevProvRaw.privacyScope !== undefined && prevProvRaw.privacyScope !== null
+                  ? { privacyScope: prevProvRaw.privacyScope as TelemetryProvenance['privacyScope'] }
+                  : {}),
+              };
+              effectiveDoc = { ...doc, provenance: preservedProv };
+              effectiveCanonicalEvent = { ...canonicalEvent, provenance: preservedProv };
+              const effectiveSizing = this.computeEventSizeMetrics(
+                effectiveCanonicalEvent,
+                effectiveDoc,
+                this.readDocIngestedAtMs(effectiveDoc),
+              );
+              if (effectiveSizing.maxMeasuredBytes > MAX_PERSISTED_EVENT_BSON_BYTES) {
+                throw new EventPayloadTooLargeError(
+                  effectiveCanonicalEvent.id,
+                  effectiveSizing.maxMeasuredBytes,
+                  MAX_PERSISTED_EVENT_BSON_BYTES,
+                );
+              }
+              effectivePersistedPayloadBytes = effectiveSizing.persistedPayloadBytes;
+            }
+
             // Persist durable lifecycle ledger + per-revision outbox staging row BEFORE updating
             // the live document so failures stay retryable and concurrent stale writes cannot
             // overwrite committed closures or collide on revisionSeq.
@@ -1701,13 +1781,18 @@ export class GlobalEventRepository implements OnModuleInit {
                       this.toComparableMs(existing.timestamp),
                   }
                 : undefined;
-              const ledgerRes = await this.upsertLifecycleLedger(canonicalEvent, doc, {
-                closed: candClosed || Boolean(existingLifecycle && this.isLedgerClosed(existingLifecycle)),
-                contentFingerprint: docFp,
-                contentChanged,
-                forceReallocate: needsReallocationAfterAbandon,
-                bootstrapExisting,
-              });
+              const ledgerRes = await this.upsertLifecycleLedger(
+                effectiveCanonicalEvent,
+                effectiveDoc,
+                {
+                  closed:
+                    candClosed || Boolean(existingLifecycle && this.isLedgerClosed(existingLifecycle)),
+                  contentFingerprint: docFp,
+                  contentChanged,
+                  forceReallocate: needsReallocationAfterAbandon,
+                  bootstrapExisting,
+                },
+              );
               if (!ledgerRes.accepted) {
                 const latest = await this.repo.findOne({
                   eventId: canonicalEvent.id,
@@ -1726,17 +1811,15 @@ export class GlobalEventRepository implements OnModuleInit {
               effectiveContentChanged = contentChanged || ledgerRes.contentChanged;
               if (
                 allocatedByThisCallSeq === null &&
-                (ledgerRes.contentChanged ||
-                  authoritativeSeq > existingSeq ||
-                  ledgerRes.reusedUnpublished === true)
+                (ledgerRes.contentChanged || authoritativeSeq > existingSeq)
               ) {
                 allocatedByThisCallSeq = authoritativeSeq;
               }
             }
             const docToWrite: Partial<GlobalEventDoc> = {
-              ...doc,
+              ...effectiveDoc,
               revisionSeq: authoritativeSeq,
-              payloadBytes: persistedPayloadBytes,
+              payloadBytes: effectivePersistedPayloadBytes,
               payloadBytesVersion: PAYLOAD_BYTES_VERSION,
             };
 
@@ -1816,7 +1899,7 @@ export class GlobalEventRepository implements OnModuleInit {
                     contentChanged: false,
                   };
                 }
-                if (!shouldAcceptEventRevision(latest, canonicalEvent, true)) {
+                if (!shouldAcceptEventRevision(latest, effectiveCanonicalEvent, true)) {
                   return {
                     accepted: false,
                     current: this.toGlobalEvent(latest, Date.now(), true),
@@ -1897,7 +1980,7 @@ export class GlobalEventRepository implements OnModuleInit {
               if (commitOutcome === 'abandoned_lost' || commitOutcome === 'superseded_lost') {
                 const rollbackUpdate = this.buildPlainRollbackUpdate(
                   existing,
-                  doc.location ?? canonicalEvent.location,
+                  effectiveDoc.location ?? effectiveCanonicalEvent.location,
                 );
                 if (typeof this.repo.updateMany === 'function') {
                   const rollbackFilter = this.buildWrittenConcurrencyFilter(
@@ -1979,7 +2062,7 @@ export class GlobalEventRepository implements OnModuleInit {
             }
             return {
               accepted: true,
-              current: canonicalEvent,
+              current: effectiveCanonicalEvent,
               revisionSeq: authoritativeSeq,
               contentChanged: effectiveContentChanged,
             };
@@ -2022,6 +2105,13 @@ export class GlobalEventRepository implements OnModuleInit {
           const hasDurableLedgerCreate = Boolean(
             this.closureRepo && typeof this.closureRepo.create === 'function',
           );
+          if (hasDurableLedgerCreate && lifecycle) {
+            await this.ensureCommittedStagingOutboxPromoted(
+              canonicalEvent.id,
+              lifecycle.liveCommittedSeq ?? 0,
+              lifecycle,
+            );
+          }
           if (hasDurableLedgerCreate) {
             const ledgerRes = await this.upsertLifecycleLedger(canonicalEvent, doc, {
               closed: ledgerClosed,
@@ -2034,9 +2124,20 @@ export class GlobalEventRepository implements OnModuleInit {
             }
             createSeq = ledgerRes.allocatedSeq;
             createContentChanged = ledgerRes.contentChanged;
+            const prevCommittedSeq = lifecycle?.liveCommittedSeq ?? 0;
+            const updatedCommittedSeq = ledgerRes.ledger.liveCommittedSeq ?? 0;
+            if (updatedCommittedSeq > prevCommittedSeq && updatedCommittedSeq < createSeq) {
+              await this.ensureCommittedStagingOutboxPromoted(
+                canonicalEvent.id,
+                updatedCommittedSeq,
+                ledgerRes.ledger,
+              );
+            }
+            const isIncompleteUncommittedReuse =
+              ledgerRes.reusedUnpublished === true && updatedCommittedSeq < createSeq;
             if (
               allocatedByThisCallSeq === null &&
-              (!lifecycle || ledgerRes.contentChanged || ledgerRes.reusedUnpublished === true)
+              (!lifecycle || ledgerRes.contentChanged || isIncompleteUncommittedReuse)
             ) {
               allocatedByThisCallSeq = createSeq;
             }
@@ -2399,6 +2500,44 @@ export class GlobalEventRepository implements OnModuleInit {
     }
   }
 
+  private async ensureCommittedStagingOutboxPromoted(
+    eventId: string,
+    committedSeq: number,
+    ledger: GlobalEventClosureDoc | null,
+  ): Promise<void> {
+    if (committedSeq <= 0) return;
+    if (
+      ledger &&
+      committedSeq <=
+        Math.max(
+          ledger.foldPublishedSeq ?? 0,
+          ledger.outboxCompactedThroughSeq ?? 0,
+          ledger.lastAbandonedSeq ?? 0,
+        )
+    ) {
+      return;
+    }
+    if (!this.outboxRepo || typeof this.outboxRepo.updateMany !== 'function') {
+      return;
+    }
+    const outboxKey = `${eventId}#${committedSeq}`;
+    await this.outboxRepo.updateMany(
+      { outboxKey, status: 'staging' } as Partial<GlobalEventFoldOutboxDoc> &
+        Record<string, unknown>,
+      { status: 'committed', nextAttemptAt: new Date() },
+    );
+    if (typeof this.outboxRepo.findOne === 'function') {
+      const row = await this.outboxRepo.findOne({
+        outboxKey,
+      } as Partial<GlobalEventFoldOutboxDoc> & Record<string, unknown>);
+      if (row && row.status === 'staging') {
+        throw new Error(
+          `Cannot advance post-TTL event ${eventId} past unpromoted committed revision ${committedSeq}`,
+        );
+      }
+    }
+  }
+
   private async claimDurableLiveCommit(
     eventId: string,
     seq: number,
@@ -2504,9 +2643,18 @@ export class GlobalEventRepository implements OnModuleInit {
       if (preRow && preRow.status === 'abandoned') {
         return 'abandoned_lost';
       }
-      if (options?.requireOutbox === true && preRow && preRow.status === 'committed') {
+      if (
+        options?.requireOutbox === true &&
+        !options?.requireTipOwnership &&
+        preRow &&
+        preRow.status === 'committed'
+      ) {
         outboxConfirmed = true;
-      } else if (options?.requireOutbox === true && !preRow) {
+      } else if (
+        options?.requireOutbox === true &&
+        !options?.requireTipOwnership &&
+        !preRow
+      ) {
         const preLedger =
           this.closureRepo && typeof this.closureRepo.findOne === 'function'
             ? await this.closureRepo.findOne({
@@ -2523,18 +2671,7 @@ export class GlobalEventRepository implements OnModuleInit {
           return 'abandoned_lost';
         }
         if ((preLedger.foldPublishedSeq ?? 0) >= revisionSeq) {
-          if (this.isSupersededByCurrentLedger(preLedger, revisionSeq, ownershipCheck)) {
-            const liveDoc = await this.repo.findOne({
-              eventId,
-            } as Partial<GlobalEventDoc> & Record<string, unknown>);
-            if (liveDoc && (liveDoc.revisionSeq ?? 1) > revisionSeq) {
-              outboxConfirmed = true;
-            } else {
-              return 'superseded_lost';
-            }
-          } else {
-            outboxConfirmed = true;
-          }
+          outboxConfirmed = true;
         } else {
           return 'abandoned_lost';
         }

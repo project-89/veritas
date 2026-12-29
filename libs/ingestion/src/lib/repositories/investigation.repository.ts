@@ -452,11 +452,14 @@ export class InvestigationRepository implements OnModuleInit {
   async setLastScanId(id: string, scanId: string): Promise<void> {
     this.ensureInitialized();
     try {
-      await this.updateVersionedChecked(
+      const updated = await this.updateVersionedChecked(
         id,
         { lastScanId: scanId } as Partial<Investigation>,
         undefined,
       );
+      if (!updated) {
+        throw new InvestigationNotFoundError(id);
+      }
     } catch (error: unknown) {
       const err = error as Error;
       this.logger.error(`Error setting lastScanId: ${err.message}`, err.stack);
@@ -479,7 +482,7 @@ export class InvestigationRepository implements OnModuleInit {
     for (let attempt = 0; attempt < 8; attempt++) {
       const investigation = await this.findById(id);
       if (!investigation) {
-        throw new Error(`Investigation not found: ${id}`);
+        throw new InvestigationNotFoundError(id);
       }
       const plain = toPlainInvestigationDoc(investigation);
       if (!plain) {
@@ -603,11 +606,14 @@ export class InvestigationRepository implements OnModuleInit {
   async archive(id: string): Promise<void> {
     this.ensureInitialized();
     try {
-      await this.updateVersionedChecked(
+      const updated = await this.updateVersionedChecked(
         id,
         { status: 'archived' } as Partial<Investigation>,
         undefined,
       );
+      if (!updated) {
+        throw new InvestigationNotFoundError(id);
+      }
       this.logger.log(`Archived investigation: ${id}`);
     } catch (error: unknown) {
       const err = error as Error;

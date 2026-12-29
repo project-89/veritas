@@ -8280,7 +8280,7 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
           provenance: { ...base.provenance, ingestedAt: '2026-12-28T01:00:00.000Z' },
         };
         dbRepo.updateById.mockRejectedValueOnce(new Error('transient mongo error'));
-        expect(await agg.ingestExternalEvents([closed])).toEqual({
+        expect(await agg.ingestExternalEventsDetailed([closed])).toEqual({
           accepted: 0,
           deduplicated: 0,
           failedEventIds: [closed.id],
@@ -9902,7 +9902,7 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         const emitted: Array<{ metadata: Record<string, unknown> }> = [];
         const sub = agg.events$.subscribe((e) => emitted.push(e));
         const reopen = mkEvent('cf-r52-failgate', baseMs + 60_000, { metadata: { ongoing: true } });
-        expect(await agg.ingestExternalEvents([reopen])).toEqual({
+        expect(await agg.ingestExternalEventsDetailed([reopen])).toEqual({
           accepted: 0,
           deduplicated: 0,
           failedEventIds: ['cf-r52-failgate'],
@@ -10358,7 +10358,7 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         const sub = agg.events$.subscribe((e) => emitted.push(e));
         const closed = mkEvent('cf-r53-tomb-fail', baseMs, { metadata: { ongoing: false, endDate: tEndIso } });
         closureCol.create.mockRejectedValueOnce(new Error('tombstone write failed'));
-        expect(await agg.ingestExternalEvents([closed])).toEqual({
+        expect(await agg.ingestExternalEventsDetailed([closed])).toEqual({
           accepted: 0,
           deduplicated: 0,
           failedEventIds: ['cf-r53-tomb-fail'],
@@ -10442,7 +10442,7 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         try {
           jest.spyOn(repo, 'upsertEvent').mockRejectedValueOnce(new Error('mongo write down'));
           const confirm7h = mkEvent('cf-r53-wmfail', baseMs + 7 * 60 * 60 * 1000, { metadata: { ongoing: true } });
-          expect(await agg.ingestExternalEvents([confirm7h])).toEqual({
+          expect(await agg.ingestExternalEventsDetailed([confirm7h])).toEqual({
             accepted: 0,
             deduplicated: 0,
             failedEventIds: ['cf-r53-wmfail'],
@@ -10875,7 +10875,7 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         const sub = agg.events$.subscribe((e) => emitted.push(e));
         const ev = mkEvent('cf-r54-first', baseMs, { metadata: { ongoing: true } });
         closureCol.create.mockRejectedValueOnce(new Error('ledger init write failed'));
-        expect(await agg.ingestExternalEvents([ev])).toEqual({
+        expect(await agg.ingestExternalEventsDetailed([ev])).toEqual({
           accepted: 0,
           deduplicated: 0,
           failedEventIds: ['cf-r54-first'],
@@ -11256,7 +11256,7 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         const closeEv = mkEvent('cf-r55-int', baseMs + 60_000, { title: 'Closed 2', metadata: { ongoing: false, endDate: tEndIso } });
         await agg1.ingestExternalEvents([openEv]);
         eventCol.updateMany.mockRejectedValueOnce(new Error('live close failed'));
-        expect(await agg1.ingestExternalEvents([closeEv])).toEqual({
+        expect(await agg1.ingestExternalEventsDetailed([closeEv])).toEqual({
           accepted: 0,
           deduplicated: 0,
           failedEventIds: ['cf-r55-int'],
@@ -12390,7 +12390,7 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         const agg = new GlobalEventAggregationService({ get: jest.fn() } as unknown as ModuleRef, repo as never, undefined, [], undefined, []);
         await repo.upsertEvent(mkEvent('cf-r57-cas', baseMs, { title: 'Initial' }));
         eventCol.updateMany.mockResolvedValue(0);
-        const res = await agg.ingestExternalEvents([
+        const res = await agg.ingestExternalEventsDetailed([
           mkEvent('cf-r57-cas', baseMs + 60_000, { title: 'Contended Update' }),
         ]);
         expect(res).toEqual({ accepted: 0, deduplicated: 0, failedEventIds: ['cf-r57-cas'] });
@@ -12836,7 +12836,7 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
 
         await agg.ingestExternalEvents([mkEvent('cf-r58-abc', baseMs, { title: 'A' })]);
         eventCol.updateMany.mockRejectedValueOnce(new Error('live write failed for B'));
-        const resB = await agg.ingestExternalEvents([mkEvent('cf-r58-abc', baseMs + 60_000, { title: 'B' })]);
+        const resB = await agg.ingestExternalEventsDetailed([mkEvent('cf-r58-abc', baseMs + 60_000, { title: 'B' })]);
         expect(resB.failedEventIds).toEqual(['cf-r58-abc']);
         await agg.ingestExternalEvents([mkEvent('cf-r58-abc', baseMs + 120_000, { title: 'C' })]);
         await agg.drainPendingFoldOutbox();
@@ -13239,7 +13239,7 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
 
         // 1a. First-create failure -> abandoned after 60s -> retried with identical content.
         eventCol.create.mockRejectedValueOnce(new Error('live create failed'));
-        expect((await agg.ingestExternalEvents([mkEvent('cf-r59-create', baseMs, { title: 'Outage Create' })])).failedEventIds).toEqual(['cf-r59-create']);
+        expect((await agg.ingestExternalEventsDetailed([mkEvent('cf-r59-create', baseMs, { title: 'Outage Create' })])).failedEventIds).toEqual(['cf-r59-create']);
         outboxRows[0]!['createdAt'] = new Date(baseMs - 120_000);
         await agg.drainPendingFoldOutbox();
         expect(closures.find((c) => c['eventId'] === 'cf-r59-create')?.['foldPublishedSeq']).toBe(1);
@@ -13256,7 +13256,7 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         await agg.ingestExternalEvents([mkEvent('cf-r59-close', baseMs, { title: 'Open Close' })]);
         eventCol.updateMany.mockRejectedValueOnce(new Error('live close failed'));
         expect(
-          (await agg.ingestExternalEvents([mkEvent('cf-r59-close', baseMs + 10_000, { title: 'Ended Close', metadata: { ongoing: false, endDate: tEndIso } })])).failedEventIds,
+          (await agg.ingestExternalEventsDetailed([mkEvent('cf-r59-close', baseMs + 10_000, { title: 'Ended Close', metadata: { ongoing: false, endDate: tEndIso } })])).failedEventIds,
         ).toEqual(['cf-r59-close']);
         const staleCloseRow = outboxRows.find((r) => r['eventId'] === 'cf-r59-close' && r['seq'] === 2)!;
         staleCloseRow['createdAt'] = new Date(baseMs - 120_000);
@@ -15002,7 +15002,7 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
       jest
         .spyOn(repo, 'upsertEvent')
         .mockRejectedValueOnce(new EventMetadataTooDeepError('cf-r62-future-agg', 16));
-      const permRes = await aggB.ingestExternalEvents([
+      const permRes = await aggB.ingestExternalEventsDetailed([
         mkR62Event('cf-r62-future-agg', Date.now() + 2_000, {
           title: 'Healthy Substantive Update',
           severity: 'critical',
@@ -16271,7 +16271,7 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
           },
         ],
       };
-      const emit = async (evs: unknown[]) => agg.ingestExternalEvents(evs as never);
+      const emit = async (evs: unknown[]) => agg.ingestExternalEventsDetailed(evs as never);
       expect((await sidecar.ingestEvents('r63-lc', openPayload, emit)).accepted).toBe(1);
       expect((await sidecar.ingestEvents('r63-lc', openPayload, emit)).deduplicated).toBe(1);
       expect((await sidecar.ingestEvents('r63-lc', closedPayload, emit)).accepted).toBe(1);
@@ -16819,7 +16819,7 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         provenance: { ingestedAt: new Date(Date.parse(baseTs) + offsetMs).toISOString() },
         ...(idempotencyKey ? { idempotencyKey } : {}),
       });
-      const emit = async (evs: unknown[]) => agg.ingestExternalEvents(evs as never);
+      const emit = async (evs: unknown[]) => agg.ingestExternalEventsDetailed(evs as never);
 
       expect((await sidecar.ingestEvents('r64-aba', { events: [mkItem('low', 1000)] }, emit)).accepted).toBe(1);
       expect((await sidecar.ingestEvents('r64-aba', { events: [mkItem('low', 1000)] }, emit)).deduplicated).toBe(1);
@@ -17147,7 +17147,7 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         ],
       };
 
-      const emit = async (evs: unknown[]) => agg.ingestExternalEvents(evs as never);
+      const emit = async (evs: unknown[]) => agg.ingestExternalEventsDetailed(evs as never);
       // 1. v1 fails persistence -> 503.
       await expect(
         sidecar.ingestEvents('r64-col', v1Payload, async () => ({
@@ -17918,13 +17918,13 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
       const batchAInFlight = new Promise<void>((resolve) => {
         batchAStarted = resolve;
       });
-      const emit = async (evs: unknown[]) => agg.ingestExternalEvents(evs as never);
+      const emit = async (evs: unknown[]) => agg.ingestExternalEventsDetailed(evs as never);
 
       const batchA = sidecar.ingestEvents(
         'r65-race-col',
         { events: [mkPayload('evt-x', 'State A'), mkPayload('evt-y', 'Slow Y')] },
         async (evs) => {
-          const res = await agg.ingestExternalEvents(evs as never);
+          const res = await agg.ingestExternalEventsDetailed(evs as never);
           batchAStarted();
           await batchAGate;
           return res;
@@ -18472,7 +18472,7 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         location: { lat: 32, lng: 53, label: 'Iran', countryCode: 'IR' },
         metadata: { ongoing: true, endDate: null },
       });
-      const emit = async (evs: unknown[]) => agg.ingestExternalEvents(evs as never);
+      const emit = async (evs: unknown[]) => agg.ingestExternalEventsDetailed(evs as never);
 
       // Persist A.
       expect(
@@ -18498,7 +18498,7 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         'r66-inflight',
         { events: [mkPayload('evt-x', 'State B'), mkPayload('evt-slow', 'Slow')] },
         async (evs) => {
-          const res = await agg.ingestExternalEvents(evs as never);
+          const res = await agg.ingestExternalEventsDetailed(evs as never);
           startedB();
           await gateB;
           return res;
@@ -20153,6 +20153,7 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
       const nodeToken = 'r68-http-filter-token';
       const mockGlobalEvents = {
         ingestExternalEvents: jest.fn(),
+        ingestExternalEventsDetailed: jest.fn(),
       };
       const moduleRef = await Test.createTestingModule({
         controllers: [SidecarIngestController],
@@ -20226,7 +20227,7 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
           location: { lat: 32, lng: 53, label: 'Iran', countryCode: 'IR' },
         });
 
-        mockGlobalEvents.ingestExternalEvents.mockResolvedValueOnce({
+        mockGlobalEvents.ingestExternalEventsDetailed.mockResolvedValueOnce({
           accepted: 1,
           deduplicated: 0,
           failedEventIds: ['sidecar:r68-http:tmp-1', 'sidecar:r68-http:perm-1'],
@@ -20237,7 +20238,7 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         expect(mixedRes.json['failedEventIds']).toEqual(['sidecar:r68-http:tmp-1']);
         expect(mixedRes.json['permanentFailedEventIds']).toEqual(['sidecar:r68-http:perm-1']);
 
-        mockGlobalEvents.ingestExternalEvents.mockResolvedValueOnce({
+        mockGlobalEvents.ingestExternalEventsDetailed.mockResolvedValueOnce({
           accepted: 1,
           deduplicated: 0,
           failedEventIds: ['sidecar:r68-http:perm-2'],
@@ -21867,6 +21868,741 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         },
       ]);
       expect(uninitRes).toEqual({ written: 0, duplicate: 0, failed: 2 });
+    });
+  });
+
+  describe('Round 71 unpublished refresh fencing, post-TTL promotion, published rollback guard, provenance sizing, ingestExternalEvents contract, and investigation delete races', () => {
+    const makeR71MongoDb = () => {
+      const docs: Array<Record<string, unknown>> = [];
+      const closures: Array<Record<string, unknown>> = [];
+      const outboxRows: Array<Record<string, unknown>> = [];
+      const foldRows: Array<Record<string, unknown>> = [];
+      const foldCursors: Array<Record<string, unknown>> = [];
+      let nextId = 1;
+
+      const unwrapDoc = (val: unknown): Record<string, unknown> => {
+        if (val && typeof val === 'object' && '_doc' in (val as Record<string, unknown>)) {
+          return ((val as { _doc?: Record<string, unknown> })._doc ?? val) as Record<string, unknown>;
+        }
+        return val as Record<string, unknown>;
+      };
+
+      const readDotPath = (obj: Record<string, unknown>, path: string): unknown => {
+        const parts = path.split('.');
+        let cur: unknown = unwrapDoc(obj);
+        for (const p of parts) {
+          if (cur && typeof cur === 'object') {
+            cur = unwrapDoc(cur)[p];
+          } else {
+            return undefined;
+          }
+        }
+        return cur;
+      };
+
+      const setDotPath = (target: Record<string, unknown>, path: string, value: unknown): void => {
+        const parts = path.split('.');
+        let cur: Record<string, unknown> = target;
+        for (let i = 0; i < parts.length - 1; i += 1) {
+          const p = parts[i]!;
+          if (!cur[p] || typeof cur[p] !== 'object' || Array.isArray(cur[p])) {
+            cur[p] = {};
+          }
+          cur = cur[p] as Record<string, unknown>;
+        }
+        cur[parts[parts.length - 1]!] = value;
+      };
+
+      const deleteDotPath = (target: Record<string, unknown>, path: string): void => {
+        const parts = path.split('.');
+        let cur: Record<string, unknown> = target;
+        for (let i = 0; i < parts.length - 1; i += 1) {
+          const p = parts[i]!;
+          const next = cur[p];
+          if (!next || typeof next !== 'object' || Array.isArray(next)) return;
+          cur = next as Record<string, unknown>;
+        }
+        delete cur[parts[parts.length - 1]!];
+      };
+
+      const matchFilter = (rawRow: Record<string, unknown>, filter: Record<string, unknown>): boolean => {
+        const row = unwrapDoc(rawRow);
+        for (const [k, cond] of Object.entries(filter)) {
+          if (k === '$or' && Array.isArray(cond)) {
+            if (!cond.some((sub) => matchFilter(row, sub as Record<string, unknown>))) return false;
+            continue;
+          }
+          if (k === '$expr') continue;
+          const val = k.includes('.') ? readDotPath(row, k) : row[k];
+          if (cond && typeof cond === 'object' && !(cond instanceof Date)) {
+            const c = cond as Record<string, unknown>;
+            if ('$in' in c && Array.isArray(c['$in'])) {
+              if (!c['$in'].some((item) => (item === null ? val === null || val === undefined : val === item))) {
+                return false;
+              }
+            }
+            if ('$nin' in c && Array.isArray(c['$nin'])) {
+              if (c['$nin'].some((item) => (item === null ? val === null || val === undefined : val === item))) {
+                return false;
+              }
+            }
+            if ('$ne' in c && val === c['$ne']) return false;
+            if ('$gt' in c) {
+              const a = val instanceof Date ? val.getTime() : val;
+              const b = c['$gt'] instanceof Date ? (c['$gt'] as Date).getTime() : c['$gt'];
+              if (!(typeof a === 'number' && typeof b === 'number' && a > b)) return false;
+            }
+            if ('$gte' in c) {
+              const a = val instanceof Date ? val.getTime() : val;
+              const b = c['$gte'] instanceof Date ? (c['$gte'] as Date).getTime() : c['$gte'];
+              if (!(typeof a === 'number' && typeof b === 'number' && a >= b)) return false;
+            }
+            if ('$lt' in c) {
+              const a = val instanceof Date ? val.getTime() : val;
+              const b = c['$lt'] instanceof Date ? (c['$lt'] as Date).getTime() : c['$lt'];
+              if (!(typeof a === 'number' && typeof b === 'number' && a < b)) return false;
+            }
+            if ('$lte' in c) {
+              const a = val instanceof Date ? val.getTime() : val;
+              const b = c['$lte'] instanceof Date ? (c['$lte'] as Date).getTime() : c['$lte'];
+              if (!(typeof a === 'number' && typeof b === 'number' && a <= b)) return false;
+            }
+            continue;
+          }
+          if (cond === null) {
+            if (val !== null && val !== undefined) return false;
+          } else if (cond instanceof Date) {
+            if (!(val instanceof Date) || val.getTime() !== cond.getTime()) return false;
+          } else if (cond instanceof mongoose.Types.ObjectId && val instanceof mongoose.Types.ObjectId) {
+            if (!val.equals(cond)) return false;
+          } else if (val !== cond) {
+            return false;
+          }
+        }
+        return true;
+      };
+
+      const applyUpdate = (row: Record<string, unknown>, update: Record<string, unknown>): boolean => {
+        let changed = false;
+        const hasOp = '$set' in update || '$unset' in update || '$inc' in update;
+        if (hasOp) {
+          if (update['$set'] && typeof update['$set'] === 'object') {
+            for (const [k, v] of Object.entries(update['$set'] as Record<string, unknown>)) {
+              if (k.includes('.')) {
+                if (readDotPath(row, k) !== v) changed = true;
+                setDotPath(row, k, v);
+              } else {
+                if (row[k] !== v) changed = true;
+                row[k] = v;
+              }
+            }
+          }
+          if (update['$unset'] && typeof update['$unset'] === 'object') {
+            for (const k of Object.keys(update['$unset'] as Record<string, unknown>)) {
+              if (k.includes('.')) {
+                if (readDotPath(row, k) !== undefined) changed = true;
+                deleteDotPath(row, k);
+              } else if (k in row) {
+                changed = true;
+                delete row[k];
+              }
+            }
+          }
+          if (update['$inc'] && typeof update['$inc'] === 'object') {
+            for (const [k, delta] of Object.entries(update['$inc'] as Record<string, number>)) {
+              const prev = typeof row[k] === 'number' ? (row[k] as number) : 0;
+              row[k] = prev + delta;
+              changed = true;
+            }
+          }
+          return changed;
+        }
+        for (const [k, v] of Object.entries(update)) {
+          if (v === undefined) continue;
+          if (row[k] !== v) changed = true;
+          row[k] = v;
+        }
+        return changed;
+      };
+
+      const sortRows = (rows: Array<Record<string, unknown>>, sort?: Record<string, 1 | -1>) => {
+        if (!sort) return rows;
+        const entries = Object.entries(sort);
+        return [...rows].sort((a, b) => {
+          for (const [f, dir] of entries) {
+            const av = a[f] instanceof Date ? (a[f] as Date).getTime() : a[f];
+            const bv = b[f] instanceof Date ? (b[f] as Date).getTime() : b[f];
+            if (av !== bv) {
+              if (av == null) return -1 * dir;
+              if (bv == null) return 1 * dir;
+              return (av < bv ? -1 : 1) * dir;
+            }
+          }
+          return 0;
+        });
+      };
+
+      const makeCol = (rows: Array<Record<string, unknown>>, uniqueField?: string) => ({
+        findOne: jest.fn(async (filter: Record<string, unknown>) => {
+          const hit = rows.find((r) => matchFilter(r, filter));
+          return hit ? { ...unwrapDoc(hit) } : null;
+        }),
+        create: jest.fn(async (doc: Record<string, unknown>) => {
+          if (uniqueField && rows.some((r) => unwrapDoc(r)[uniqueField] === doc[uniqueField])) {
+            throw Object.assign(new Error(`E11000 duplicate key on ${uniqueField}`), { code: 11000 });
+          }
+          const created = { _id: `r71-${nextId++}`, createdAt: new Date(), ...doc };
+          rows.push(created);
+          return { ...created };
+        }),
+        updateMany: jest.fn(async (filter: Record<string, unknown>, update: Record<string, unknown>) => {
+          let modified = 0;
+          for (const row of rows) {
+            if (!matchFilter(row, filter)) continue;
+            if (applyUpdate(unwrapDoc(row), update)) modified += 1;
+          }
+          return modified;
+        }),
+        updateById: jest.fn(async (id: string, update: Record<string, unknown>) => {
+          const row = rows.find((r) => String(unwrapDoc(r)['_id'] ?? '') === String(id));
+          if (!row) return null;
+          applyUpdate(unwrapDoc(row), update);
+          return row;
+        }),
+        deleteMany: jest.fn(async (filter: Record<string, unknown>) => {
+          let deleted = 0;
+          for (let i = rows.length - 1; i >= 0; i -= 1) {
+            if (matchFilter(rows[i]!, filter)) {
+              rows.splice(i, 1);
+              deleted += 1;
+            }
+          }
+          return deleted;
+        }),
+        deleteById: jest.fn(async (id: string) => {
+          const idx = rows.findIndex((r) => String(unwrapDoc(r)['_id'] ?? '') === String(id));
+          if (idx === -1) return null;
+          return rows.splice(idx, 1)[0] ?? null;
+        }),
+        find: jest.fn(
+          async (
+            filter: Record<string, unknown> = {},
+            findOpts?: { sort?: Record<string, 1 | -1>; limit?: number; skip?: number },
+          ) => {
+            let res = sortRows(
+              rows.filter((r) => matchFilter(r, filter)),
+              findOpts?.sort,
+            );
+            if (typeof findOpts?.skip === 'number' && findOpts.skip > 0) {
+              res = res.slice(findOpts.skip);
+            }
+            if (typeof findOpts?.limit === 'number' && findOpts.limit > 0) {
+              res = res.slice(0, findOpts.limit);
+            }
+            return res.map((r) => ({ ...unwrapDoc(r) }));
+          },
+        ),
+        ensureIndexes: jest.fn(async () => undefined),
+      });
+
+      const eventCol = makeCol(docs, 'eventId');
+      const closureCol = makeCol(closures, 'eventId');
+      const outboxCol = makeCol(outboxRows, 'outboxKey');
+      const foldCol = makeCol(foldRows, 'eventId');
+      const foldCursorCol = makeCol(foldCursors, 'key');
+      const noopCol = makeCol([]);
+
+      const dbService = {
+        registerModel: jest.fn(),
+        getRepository: jest.fn((name: string) => {
+          if (name === 'GlobalEvent') return eventCol;
+          if (name === 'GlobalEventClosure') return closureCol;
+          if (name === 'GlobalEventFoldOutbox') return outboxCol;
+          if (name === 'FoldJournal') return foldCol;
+          if (name === 'FoldJournalCursor') return foldCursorCol;
+          return noopCol;
+        }),
+      };
+
+      return { docs, closures, outboxRows, foldRows, eventCol, closureCol, outboxCol, foldCol, dbService };
+    };
+
+    const mkR71Event = (id: string, ingestedMs: number, overrides: Record<string, unknown> = {}) => ({
+      id,
+      source: 'Cloudflare Radar',
+      category: 'network' as const,
+      severity: 'high' as const,
+      title: `Event ${id}`,
+      description: `Desc ${id}`,
+      timestamp: new Date(ingestedMs - 60_000).toISOString(),
+      location: { lat: 32, lng: 53, label: 'Iran', countryCode: 'IR', region: 'me' },
+      magnitude: 0.8,
+      metadata: { ongoing: true, endDate: null },
+      expiresAt: new Date(ingestedMs + 7 * 24 * 60 * 60 * 1000).toISOString(),
+      provenance: {
+        sourceTier: 'tier-1' as const,
+        observationType: 'sensor' as const,
+        observedAt: new Date(ingestedMs - 60_000).toISOString(),
+        ingestedAt: new Date(ingestedMs).toISOString(),
+        degradedMode: false,
+      },
+      ...overrides,
+    });
+
+    it('fences unpublished revision refreshes and post-TTL already-committed replays against superseded closed ledgers', async () => {
+      const baseMs = Date.now() - 120_000;
+      const startIso = new Date(baseMs - 60_000).toISOString();
+      const endIso = new Date(baseMs + 30_000).toISOString();
+
+      // 1. Live unpublished rev 1 (foldPublishedSeq: 0, committed outbox row still present) refresh rolls back ongoingUntil.
+      {
+        const { docs, closures, outboxRows, eventCol, closureCol, dbService } = makeR71MongoDb();
+        const repoA = new GlobalEventRepository(dbService as never);
+        const repoB = new GlobalEventRepository(dbService as never);
+        await repoA.onModuleInit();
+        await repoB.onModuleInit();
+
+        expect(
+          (
+            await repoA.upsertEvent(
+              mkR71Event('cf-r71-unpub-refresh', baseMs, {
+                title: 'Ongoing Rev 1',
+                timestamp: startIso,
+                metadata: { ongoing: true, endDate: null },
+              }),
+            )
+          ).accepted,
+        ).toBe(true);
+        expect(closures[0]!['foldPublishedSeq']).toBe(0);
+        expect(
+          outboxRows.some((r) => r['outboxKey'] === 'cf-r71-unpub-refresh#1' && r['status'] === 'committed'),
+        ).toBe(true);
+        const initialOngoingUntilMs = (docs[0]!['ongoingUntil'] as Date).getTime();
+
+        const origUpdateMany = eventCol.updateMany.getMockImplementation()!;
+        const origClosureFindOne = closureCol.findOne.getMockImplementation()!;
+        let aWroteRefresh = false;
+        let bTriggered = false;
+        eventCol.updateMany.mockImplementation(
+          async (filter: Record<string, unknown>, update: Record<string, unknown>) => {
+            if (update['revisionSeq'] === 2) {
+              throw new Error('B closed rev 2 live write failed');
+            }
+            const res = await origUpdateMany(filter, update);
+            if (!aWroteRefresh && update['revisionSeq'] === 1) aWroteRefresh = true;
+            return res;
+          },
+        );
+        closureCol.findOne.mockImplementation(async (q: Record<string, unknown>) => {
+          if (aWroteRefresh && !bTriggered) {
+            bTriggered = true;
+            await expect(
+              repoB.upsertEvent(
+                mkR71Event('cf-r71-unpub-refresh', baseMs + 5000, {
+                  title: 'Closed Rev 2',
+                  timestamp: startIso,
+                  metadata: { ongoing: false, endDate: endIso },
+                }),
+              ),
+            ).rejects.toThrow(/B closed rev 2 live write failed/);
+          }
+          return origClosureFindOne(q);
+        });
+
+        const res = await repoA.upsertEvent(
+          mkR71Event('cf-r71-unpub-refresh', baseMs + 3600_000, {
+            title: 'Ongoing Rev 1',
+            timestamp: startIso,
+            metadata: { ongoing: true, endDate: null },
+          }),
+        );
+        expect(res.accepted).toBe(false);
+        expect((docs[0]!['ongoingUntil'] as Date).getTime()).toBe(initialOngoingUntilMs);
+        expect(closures[0]!['closed']).toBe(true);
+        expect(closures[0]!['revisionSeq']).toBe(2);
+      }
+
+      // 2. Post-TTL create replay of already-committed unpublished rev 1 is deleted when B allocates closed rev 2.
+      {
+        const { docs, closures, outboxRows, eventCol, closureCol, dbService } = makeR71MongoDb();
+        const repoA = new GlobalEventRepository(dbService as never);
+        const repoB = new GlobalEventRepository(dbService as never);
+        await repoA.onModuleInit();
+        await repoB.onModuleInit();
+
+        expect(
+          (
+            await repoA.upsertEvent(
+              mkR71Event('cf-r71-unpub-create', baseMs, {
+                title: 'Ongoing Rev 1',
+                timestamp: startIso,
+                metadata: { ongoing: true, endDate: null },
+              }),
+            )
+          ).accepted,
+        ).toBe(true);
+        expect(closures[0]!['liveCommittedSeq']).toBe(1);
+        expect(closures[0]!['foldPublishedSeq']).toBe(0);
+        expect(
+          outboxRows.some((r) => r['outboxKey'] === 'cf-r71-unpub-create#1' && r['status'] === 'committed'),
+        ).toBe(true);
+        docs.splice(0, docs.length);
+
+        const origCreate = eventCol.create.getMockImplementation()!;
+        const origClosureFindOne = closureCol.findOne.getMockImplementation()!;
+        let aCreated = false;
+        let bClosed = false;
+        eventCol.create.mockImplementation(async (doc: Record<string, unknown>) => {
+          const created = await origCreate(doc);
+          if (doc['eventId'] === 'cf-r71-unpub-create' && doc['revisionSeq'] === 1) {
+            aCreated = true;
+          }
+          return created;
+        });
+        closureCol.findOne.mockImplementation(async (q: Record<string, unknown>) => {
+          if (aCreated && !bClosed) {
+            bClosed = true;
+            closures[0]!['closed'] = true;
+            closures[0]!['endTimestamp'] = new Date(endIso);
+            closures[0]!['revisionSeq'] = 2;
+          }
+          return origClosureFindOne(q);
+        });
+
+        const res = await repoA.upsertEvent(
+          mkR71Event('cf-r71-unpub-create', baseMs + 3600_000, {
+            title: 'Ongoing Rev 1',
+            timestamp: startIso,
+            metadata: { ongoing: true, endDate: null },
+          }),
+        );
+        expect(res.accepted).toBe(false);
+        expect(docs).toHaveLength(0);
+        expect(closures[0]!['closed']).toBe(true);
+        expect(closures[0]!['revisionSeq']).toBe(2);
+      }
+    });
+
+    it('promotes a prior committed staging outbox row before post-TTL recreation so Fold publishes both revisions', async () => {
+      const baseMs = Date.now() - 120_000;
+      const startIso = new Date(baseMs - 60_000).toISOString();
+      const { docs, closures, outboxRows, outboxCol, dbService } = makeR71MongoDb();
+      const repo = new GlobalEventRepository(dbService as never);
+      await repo.onModuleInit();
+      const foldRepo = new FoldJournalRepository(dbService as never);
+      await foldRepo.onModuleInit();
+      const agg = new GlobalEventAggregationService(
+        { get: jest.fn() } as unknown as ModuleRef,
+        repo as never,
+        foldRepo,
+        [],
+        undefined,
+        [],
+      );
+
+      // Fail outbox promotion after live rev 1 claims liveCommittedSeq=1.
+      const origOutboxUpdateMany = outboxCol.updateMany.getMockImplementation()!;
+      outboxCol.updateMany.mockRejectedValueOnce(new Error('crash before outbox commit'));
+      await expect(
+        repo.upsertEvent(
+          mkR71Event('cf-r71-ttl-promote', baseMs, {
+            title: 'Rev 1 Committed',
+            timestamp: startIso,
+            metadata: { ongoing: true, endDate: null },
+          }),
+        ),
+      ).rejects.toThrow(/crash before outbox commit/);
+      outboxCol.updateMany.mockImplementation(origOutboxUpdateMany);
+
+      expect(closures[0]!['liveCommittedSeq']).toBe(1);
+      expect(
+        outboxRows.find((r) => r['outboxKey'] === 'cf-r71-ttl-promote#1')?.['status'],
+      ).toBe('staging');
+
+      // TTL deletes live rev 1 before recovery runs, then rev 2 arrives post-TTL.
+      docs.splice(0, docs.length);
+      const rev2 = await repo.upsertEvent(
+        mkR71Event('cf-r71-ttl-promote', baseMs + 20_000, {
+          title: 'Rev 2 Post-TTL',
+          timestamp: startIso,
+          metadata: { ongoing: true, endDate: null },
+        }),
+      );
+      expect(rev2.accepted).toBe(true);
+      expect(rev2.revisionSeq).toBe(2);
+      expect(
+        outboxRows.find((r) => r['outboxKey'] === 'cf-r71-ttl-promote#1')?.['status'],
+      ).toBe('committed');
+      expect(
+        outboxRows.find((r) => r['outboxKey'] === 'cf-r71-ttl-promote#2')?.['status'],
+      ).toBe('committed');
+
+      await agg.drainPendingFoldOutbox();
+      const foldTitles = (await foldRepo.read({ limit: 10 }))
+        .filter((r) => r.eventId.includes('cf-r71-ttl-promote'))
+        .map((r) => (r.event as { title: string }).title);
+      expect(foldTitles).toEqual(['Rev 1 Committed', 'Rev 2 Post-TTL']);
+      await agg.onModuleDestroy();
+    });
+
+    it('never rolls back a revision already published to Fold across update, create, and closure paths', async () => {
+      const baseMs = Date.now() - 120_000;
+      const startIso = new Date(baseMs - 60_000).toISOString();
+      const endIso = new Date(baseMs + 30_000).toISOString();
+
+      for (const pathKind of ['update', 'create', 'closure'] as const) {
+        const { docs, closures, outboxRows, eventCol, outboxCol, dbService } = makeR71MongoDb();
+        const repoA = new GlobalEventRepository(dbService as never);
+        await repoA.onModuleInit();
+        const eventId = `cf-r71-pub-keep-${pathKind}`;
+
+        if (pathKind !== 'create') {
+          expect(
+            (
+              await repoA.upsertEvent(
+                mkR71Event(eventId, baseMs, {
+                  title: 'Initial Open',
+                  timestamp: startIso,
+                  metadata: { ongoing: true, endDate: null },
+                }),
+              )
+            ).accepted,
+          ).toBe(true);
+          closures[0]!['foldPublishedSeq'] = 1;
+          outboxRows.splice(0, outboxRows.length);
+        }
+
+        const targetSeq = pathKind === 'create' ? 1 : 2;
+        const origCreate = eventCol.create.getMockImplementation()!;
+        const origUpdateMany = eventCol.updateMany.getMockImplementation()!;
+        const origOutboxFindOne = outboxCol.findOne.getMockImplementation()!;
+        let aWroteLive = false;
+        let drainedAndSuperseded = false;
+        eventCol.create.mockImplementation(async (doc: Record<string, unknown>) => {
+          const created = await origCreate(doc);
+          if (doc['eventId'] === eventId && doc['revisionSeq'] === targetSeq) {
+            aWroteLive = true;
+          }
+          return created;
+        });
+        eventCol.updateMany.mockImplementation(
+          async (filter: Record<string, unknown>, update: Record<string, unknown>) => {
+            const res = await origUpdateMany(filter, update);
+            if (update['revisionSeq'] === targetSeq && res > 0) {
+              aWroteLive = true;
+            }
+            return res;
+          },
+        );
+        outboxCol.findOne.mockImplementation(async (q: Record<string, unknown>) => {
+          if (aWroteLive && !drainedAndSuperseded && q['outboxKey'] === `${eventId}#${targetSeq}`) {
+            drainedAndSuperseded = true;
+            // Drainer commits, publishes targetSeq to Fold, and deletes the outbox row;
+            // Writer W then allocates targetSeq+1 in the ledger and crashes before writing live.
+            closures[0]!['liveCommittedSeq'] = targetSeq;
+            closures[0]!['foldPublishedSeq'] = targetSeq;
+            closures[0]!['revisionSeq'] = targetSeq + 1;
+            closures[0]!['closed'] = true;
+            outboxRows.splice(
+              0,
+              outboxRows.length,
+              ...outboxRows.filter((r) => r['outboxKey'] !== `${eventId}#${targetSeq}`),
+            );
+          }
+          return origOutboxFindOne(q);
+        });
+
+        const payload =
+          pathKind === 'closure'
+            ? mkR71Event(eventId, baseMs + 10_000, {
+                title: 'Closed Rev 2',
+                timestamp: startIso,
+                metadata: { ongoing: false, endDate: endIso },
+              })
+            : mkR71Event(eventId, baseMs + 10_000, {
+                title: pathKind === 'create' ? 'Created Rev 1' : 'Updated Rev 2',
+                timestamp: startIso,
+                metadata: { ongoing: true, endDate: null },
+              });
+
+        const res = await repoA.upsertEvent(payload);
+        expect(drainedAndSuperseded).toBe(true);
+        expect(res.accepted).toBe(true);
+        expect(res.revisionSeq).toBe(targetSeq);
+        expect(docs).toHaveLength(1);
+        expect(docs[0]!['revisionSeq']).toBe(targetSeq);
+        if (pathKind === 'closure') {
+          expect(docs[0]!['ongoing']).toBe(false);
+          expect(docs[0]!['endTimestamp']).toEqual(new Date(endIso));
+        }
+        expect(eventCol.deleteMany).not.toHaveBeenCalled();
+      }
+    });
+
+    it('preserves omitted provenance on partial updates across storage, payloadBytes, outbox snapshot, and returned event', async () => {
+      const { docs, outboxRows, dbService } = makeR71MongoDb();
+      const repo = new GlobalEventRepository(dbService as never);
+      await repo.onModuleInit();
+      const baseMs = Date.now() - 60_000;
+      const startIso = new Date(baseMs - 60_000).toISOString();
+      const bigRawRef = 'r'.repeat(300_000);
+
+      const first = await repo.upsertEvent(
+        mkR71Event('cf-r71-prov-keep', baseMs, {
+          title: 'Initial With Large Provenance',
+          timestamp: startIso,
+          provenance: {
+            sourceTier: 'tier-1',
+            observationType: 'sensor',
+            observedAt: startIso,
+            ingestedAt: new Date(baseMs).toISOString(),
+            degradedMode: false,
+            rawRef: bigRawRef,
+          },
+        }),
+      );
+      expect(first.accepted).toBe(true);
+
+      const partialUpdate = {
+        id: 'cf-r71-prov-keep',
+        source: 'Cloudflare Radar',
+        category: 'network' as const,
+        severity: 'critical' as const,
+        title: 'Updated Title Omitting Provenance',
+        description: 'Updated description',
+        timestamp: startIso,
+        location: { lat: 32, lng: 53, label: 'Iran', countryCode: 'IR', region: 'me' },
+        magnitude: 0.9,
+        metadata: {
+          ongoing: true,
+          endDate: null,
+          provenance: { ingestedAt: new Date(baseMs + 5000).toISOString() },
+        },
+        expiresAt: new Date(baseMs + 7 * 24 * 60 * 60 * 1000).toISOString(),
+      };
+      const updated = await repo.upsertEvent(partialUpdate);
+      expect(updated.accepted).toBe(true);
+      expect(updated.current?.provenance?.rawRef).toBe(bigRawRef);
+      expect(updated.current?.provenance?.ingestedAt).toBe(new Date(baseMs + 5000).toISOString());
+
+      const stored = docs[0]!;
+      const actualBsonBytes = mongoose.mongo.BSON.calculateObjectSize(stored);
+      expect(stored['payloadBytesVersion']).toBe(2);
+      expect(stored['payloadBytes'] as number).toBeGreaterThanOrEqual(actualBsonBytes - 1024);
+      expect(stored['payloadBytes'] as number).toBeGreaterThan(300_000);
+      expect((stored['provenance'] as Record<string, unknown>)['rawRef']).toBe(bigRawRef);
+
+      const rev2Row = outboxRows.find((r) => r['outboxKey'] === 'cf-r71-prov-keep#2')!;
+      const rev2Ev = rev2Row['event'] as { provenance?: { rawRef?: string } };
+      expect(rev2Ev.provenance?.rawRef).toBe(bigRawRef);
+
+      // Enforces MAX_PERSISTED_EVENT_BSON_BYTES when omitted preserved provenance pushes total over ceiling.
+      await expect(
+        repo.upsertEvent({
+          ...partialUpdate,
+          title: 'Too Big With Preserved Provenance',
+          metadata: {
+            ongoing: true,
+            endDate: null,
+            provenance: { ingestedAt: new Date(baseMs + 10_000).toISOString() },
+            blob: 'x'.repeat(MAX_PERSISTED_EVENT_BSON_BYTES - 100_000),
+          },
+        }),
+      ).rejects.toBeInstanceOf(EventPayloadTooLargeError);
+    });
+
+    it('keeps GlobalEventAggregationService.ingestExternalEvents strictly two-field while ingestExternalEventsDetailed reports failure IDs', async () => {
+      const { eventCol, dbService } = makeR71MongoDb();
+      const repo = new GlobalEventRepository(dbService as never);
+      await repo.onModuleInit();
+      const agg = new GlobalEventAggregationService(
+        { get: jest.fn() } as unknown as ModuleRef,
+        repo as never,
+        undefined,
+        [],
+        undefined,
+        [],
+      );
+
+      eventCol.create.mockRejectedValueOnce(new Error('transient storage failure'));
+      const ev = mkR71Event('cf-r71-contract', Date.now() - 1000);
+      const publicRes = await agg.ingestExternalEvents([ev]);
+      expect(publicRes).toEqual({ accepted: 0, deduplicated: 0 });
+      expect(Object.keys(publicRes).sort()).toEqual(['accepted', 'deduplicated']);
+
+      eventCol.create.mockRejectedValueOnce(new Error('transient storage failure'));
+      const detailedRes = await agg.ingestExternalEventsDetailed([ev]);
+      expect(detailedRes).toEqual({
+        accepted: 0,
+        deduplicated: 0,
+        failedEventIds: ['cf-r71-contract'],
+      });
+      await agg.onModuleDestroy();
+    });
+
+    it('throws NotFoundException (404) when investigation is deleted concurrently during archive, addEvidenceSeed, or setLastScanId', async () => {
+      const invId = 'inv-r71-del-race';
+      const baseInv = {
+        _id: invId,
+        id: invId,
+        query: 'test',
+        name: 'Test',
+        status: 'active',
+        __v: 1,
+        updatedAt: new Date(),
+        evidenceSeeds: [],
+      };
+      const invCol = {
+        findById: jest.fn(),
+        updateMany: jest.fn(),
+      };
+      const dbService = {
+        registerModel: jest.fn(),
+        getRepository: jest.fn((name: string) => (name === 'Investigation' ? invCol : {})),
+      };
+      const invRepo = new InvestigationRepository(dbService as never);
+      await invRepo.onModuleInit();
+      const controller = new InvestigationController(
+        invRepo,
+        {
+          prepareSeed: jest.fn(async (s: Record<string, unknown>) => s),
+          buildDossier: jest.fn(() => ({})),
+        } as never,
+        { findByInvestigationId: jest.fn(async () => null) } as never,
+        {} as never,
+        {} as never,
+        {} as never,
+        {} as never,
+        {} as never,
+        {} as never,
+        {} as never,
+      );
+
+      // 1. archiveInvestigation: deleted between controller pre-check and repository update.
+      invCol.findById.mockResolvedValueOnce({ ...baseInv }).mockResolvedValueOnce(null);
+      await expect(controller.archiveInvestigation(invId)).rejects.toBeInstanceOf(NotFoundException);
+
+      // 2. addEvidenceSeed: deleted immediately after controller pre-check.
+      invCol.findById.mockResolvedValueOnce({ ...baseInv }).mockResolvedValueOnce(null);
+      await expect(
+        controller.addEvidenceSeed(invId, { kind: 'note', value: 'seed-1' }),
+      ).rejects.toBeInstanceOf(NotFoundException);
+
+      // 3. addEvidenceSeed: CAS conflict on attempt 1, then deleted before retry attempt 2.
+      invCol.findById
+        .mockResolvedValueOnce({ ...baseInv })
+        .mockResolvedValueOnce({ ...baseInv })
+        .mockResolvedValueOnce(null);
+      invCol.updateMany.mockResolvedValueOnce(0);
+      await expect(
+        controller.addEvidenceSeed(invId, { kind: 'note', value: 'seed-2' }),
+      ).rejects.toBeInstanceOf(NotFoundException);
+
+      // 4. setLastScanId: missing investigation throws InvestigationNotFoundError.
+      invCol.findById.mockResolvedValueOnce(null);
+      await expect(invRepo.setLastScanId(invId, 'scan-1')).rejects.toBeInstanceOf(
+        InvestigationNotFoundError,
+      );
     });
   });
 });

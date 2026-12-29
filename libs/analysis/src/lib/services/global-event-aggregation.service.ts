@@ -2630,6 +2630,17 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
    */
   async ingestExternalEvents(
     events: GlobalEvent[],
+  ): Promise<{ accepted: number; deduplicated: number }> {
+    const { accepted, deduplicated } = await this.ingestExternalEventsDetailed(events);
+    return { accepted, deduplicated };
+  }
+
+  /**
+   * Detailed ingest entry point exposing per-event transient and permanent
+   * persistence failure IDs for sidecar push reconciliation.
+   */
+  async ingestExternalEventsDetailed(
+    events: GlobalEvent[],
   ): Promise<{
     accepted: number;
     deduplicated: number;
