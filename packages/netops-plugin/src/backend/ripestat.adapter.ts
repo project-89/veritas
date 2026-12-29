@@ -1708,6 +1708,8 @@ export class RipeStatSignalAdapter implements SignalAdapter {
   private readonly getWatchlist: () => string[];
   private readonly nowFn: () => number;
   private readonly pollBudgetMs: number;
+  private nextWatchlistCountry: string | null = null;
+  private nextWatchlistIndex = 0;
   private health: NetOpsAdapterHealth = { degraded: false, lastError: null, lastSuccessAt: null };
 
   constructor(options: RipeStatAdapterOptions = {}) {
@@ -1744,9 +1746,19 @@ export class RipeStatSignalAdapter implements SignalAdapter {
     }
     const { effectiveStartMs, startIso, endIso, cacheStart, cacheEnd, maxObservedMs } = window;
     const countries = this.getWatchlist().slice(0, MAX_WATCHLIST_COUNTRIES);
+    let startIdx = 0;
+    if (countries.length > 0) {
+      const savedIdx = this.nextWatchlistCountry
+        ? countries.indexOf(this.nextWatchlistCountry)
+        : -1;
+      startIdx = savedIdx >= 0 ? savedIdx : this.nextWatchlistIndex % countries.length;
+    }
+    const orderedCountries =
+      startIdx > 0 ? [...countries.slice(startIdx), ...countries.slice(0, startIdx)] : countries;
     const out: ExternalSignal[] = [];
     let succeeded = 0;
     let failed = 0;
+    let completedCount = 0;
     let lastError: unknown = null;
     let aborted = false;
     let budgetElapsed = false;
@@ -1763,7 +1775,8 @@ export class RipeStatSignalAdapter implements SignalAdapter {
     budgetTimer.unref?.();
 
     try {
-      for (const countryCode of countries) {
+      for (let i = 0; i < orderedCountries.length; i += 1) {
+        const countryCode = orderedCountries[i]!;
         if (params.signal?.aborted || pollController.signal.aborted) {
           aborted = true;
           break;
@@ -1797,6 +1810,7 @@ export class RipeStatSignalAdapter implements SignalAdapter {
             },
           });
           succeeded += 1;
+          completedCount = i + 1;
           const stats = payload.data?.stats;
           if (!Array.isArray(stats)) continue;
           const health = analyzeCountryRoutingHealth(countryCode, stats, {
@@ -1818,6 +1832,7 @@ export class RipeStatSignalAdapter implements SignalAdapter {
             break;
           }
           failed += 1;
+          completedCount = i + 1;
           if (!lastError || (err instanceof Error && err.name !== 'RateLimitCooldownError')) {
             lastError = err;
           }
@@ -1831,9 +1846,21 @@ export class RipeStatSignalAdapter implements SignalAdapter {
     }
 
     if (aborted) {
+      const skippedCountries = orderedCountries.slice(completedCount);
+      if (orderedCountries.length > 0) {
+        const nextCountry =
+          completedCount === 0 && orderedCountries.length > 1
+            ? orderedCountries[1]!
+            : (skippedCountries[0] ?? orderedCountries[0]!);
+        this.nextWatchlistCountry = nextCountry;
+        const nextIdx = countries.indexOf(nextCountry);
+        this.nextWatchlistIndex = nextIdx >= 0 ? nextIdx : 0;
+      }
+      const skippedSuffix =
+        skippedCountries.length > 0 ? ` (skipped: ${skippedCountries.join(', ')})` : '';
       const abortMessage = budgetElapsed
-        ? 'RIPEstat poll budget elapsed before completing watchlist'
-        : 'RIPEstat poll timed out or aborted';
+        ? `RIPEstat poll budget elapsed before completing watchlist${skippedSuffix}`
+        : `RIPEstat poll timed out or aborted${skippedSuffix}`;
       this.health = {
         degraded: true,
         lastError: abortMessage,
@@ -1847,6 +1874,9 @@ export class RipeStatSignalAdapter implements SignalAdapter {
       }
       throw new DOMException(abortMessage, 'TimeoutError');
     }
+
+    this.nextWatchlistCountry = null;
+    this.nextWatchlistIndex = 0;
 
     if (succeeded === 0 && failed > 0) {
       const errorMsg = lastError instanceof Error ? lastError.message : String(lastError);

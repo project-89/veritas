@@ -8,8 +8,9 @@ import {
   GlobalEventAggregationService,
   type EvidenceAdapter,
 } from '@veritas/analysis';
-import { BadRequestException } from '@nestjs/common';
+import { BadRequestException, PayloadTooLargeException } from '@nestjs/common';
 import {
+  DEFAULT_MAX_RECENT_HYDRATED_BYTES,
   EventMetadataTooDeepError,
   EventPayloadTooLargeError,
   FoldJournalRepository,
@@ -17,6 +18,7 @@ import {
   GlobalEventModel,
   GlobalEventRepository,
   IngestionService,
+  InvestigationController,
   InvestigationModel,
   InvestigationPayloadTooLargeError,
   InvestigationRepository,
@@ -88,6 +90,7 @@ import {
   CapabilitiesController,
 } from '../../src/app/controllers/capabilities.controller';
 import { EventsController } from '../../src/app/controllers/events.controller';
+import { GlobalExceptionFilter } from '../../src/filters/global-exception.filter';
 import {
   GENERATED_PLUGIN_CAPABILITY_PROVIDERS,
   GENERATED_PLUGIN_EVIDENCE_ADAPTERS,
@@ -7428,6 +7431,7 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
             const val = doc[k];
             if (cond && typeof cond === 'object') {
               const ops = cond as Record<string, unknown>;
+              if ('$in' in ops && Array.isArray(ops['$in']) && !ops['$in'].includes(val)) return false;
               if ('$gte' in ops) {
                 if (!(val instanceof Date) || val.getTime() < (ops['$gte'] as Date).getTime()) return false;
               }
@@ -7555,6 +7559,7 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
             const val = doc[k];
             if (cond && typeof cond === 'object') {
               const ops = cond as Record<string, unknown>;
+              if ('$in' in ops && Array.isArray(ops['$in']) && !ops['$in'].includes(val)) return false;
               if ('$gte' in ops) {
                 if (!(val instanceof Date) || val.getTime() < (ops['$gte'] as Date).getTime()) return false;
               }
@@ -8027,6 +8032,7 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
             const val = doc[k];
             if (cond && typeof cond === 'object') {
               const ops = cond as Record<string, unknown>;
+              if ('$in' in ops && Array.isArray(ops['$in']) && !ops['$in'].includes(val)) return false;
               if ('$gte' in ops) {
                 if (!(val instanceof Date) || val.getTime() < (ops['$gte'] as Date).getTime()) return false;
               }
@@ -12673,7 +12679,9 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         await repo1.onModuleInit();
         const origOutboxUpdate = outboxCol.updateMany.getMockImplementation()!;
         outboxCol.updateMany.mockResolvedValue(0);
-        await repo1.upsertEvent(mkEvent('cf-r58-staging', baseMs, { title: 'Live Committed Marker Lost' }));
+        await expect(
+          repo1.upsertEvent(mkEvent('cf-r58-staging', baseMs, { title: 'Live Committed Marker Lost' })),
+        ).rejects.toThrow(/Failed to promote outbox row/);
         expect(outboxRows[0]!['status']).toBe('staging');
         outboxCol.updateMany.mockImplementation(origOutboxUpdate);
 
@@ -13123,7 +13131,32 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
                 if (!opts?.projection) return { ...r };
                 const projected: Record<string, unknown> = { _id: r['_id'] };
                 for (const [pk, flag] of Object.entries(opts.projection)) {
-                  if (flag === 1 && pk in r) projected[pk] = r[pk];
+                  if (flag !== 1) continue;
+                  if (!pk.includes('.')) {
+                    if (pk in r) projected[pk] = r[pk];
+                    continue;
+                  }
+                  const parts = pk.split('.');
+                  let src: unknown = r;
+                  for (const part of parts) {
+                    if (src && typeof src === 'object') {
+                      src = (src as Record<string, unknown>)[part];
+                    } else {
+                      src = undefined;
+                      break;
+                    }
+                  }
+                  if (src !== undefined) {
+                    let dst: Record<string, unknown> = projected;
+                    for (let pi = 0; pi < parts.length - 1; pi += 1) {
+                      const part = parts[pi]!;
+                      if (!dst[part] || typeof dst[part] !== 'object' || Array.isArray(dst[part])) {
+                        dst[part] = {};
+                      }
+                      dst = dst[part] as Record<string, unknown>;
+                    }
+                    dst[parts[parts.length - 1]!] = src;
+                  }
                 }
                 return projected;
               });
@@ -13317,7 +13350,9 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         await repo.upsertEvent(mkEvent('cf-r59-race', baseMs, { title: 'A' }));
         const origUpd = outboxCol.updateMany.getMockImplementation()!;
         outboxCol.updateMany.mockResolvedValue(0);
-        await repo.upsertEvent(mkEvent('cf-r59-race', baseMs + 10_000, { title: 'B' }));
+        await expect(
+          repo.upsertEvent(mkEvent('cf-r59-race', baseMs + 10_000, { title: 'B' })),
+        ).rejects.toThrow(/Failed to promote outbox row/);
         outboxCol.updateMany.mockImplementation(origUpd);
         const staleSnapshotB = { ...(outboxRows.find((r) => r['seq'] === 2)!) };
         expect(staleSnapshotB['status']).toBe('staging');
@@ -13640,7 +13675,32 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
                 if (!opts?.projection) return { ...r };
                 const projected: Record<string, unknown> = { _id: r['_id'] };
                 for (const [pk, flag] of Object.entries(opts.projection)) {
-                  if (flag === 1 && pk in r) projected[pk] = r[pk];
+                  if (flag !== 1) continue;
+                  if (!pk.includes('.')) {
+                    if (pk in r) projected[pk] = r[pk];
+                    continue;
+                  }
+                  const parts = pk.split('.');
+                  let src: unknown = r;
+                  for (const part of parts) {
+                    if (src && typeof src === 'object') {
+                      src = (src as Record<string, unknown>)[part];
+                    } else {
+                      src = undefined;
+                      break;
+                    }
+                  }
+                  if (src !== undefined) {
+                    let dst: Record<string, unknown> = projected;
+                    for (let pi = 0; pi < parts.length - 1; pi += 1) {
+                      const part = parts[pi]!;
+                      if (!dst[part] || typeof dst[part] !== 'object' || Array.isArray(dst[part])) {
+                        dst[part] = {};
+                      }
+                      dst = dst[part] as Record<string, unknown>;
+                    }
+                    dst[parts[parts.length - 1]!] = src;
+                  }
                 }
                 return projected;
               });
@@ -14128,7 +14188,32 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
                 if (!opts?.projection) return { ...r };
                 const projected: Record<string, unknown> = { _id: r['_id'] };
                 for (const [pk, flag] of Object.entries(opts.projection)) {
-                  if (flag === 1 && pk in r) projected[pk] = r[pk];
+                  if (flag !== 1) continue;
+                  if (!pk.includes('.')) {
+                    if (pk in r) projected[pk] = r[pk];
+                    continue;
+                  }
+                  const parts = pk.split('.');
+                  let src: unknown = r;
+                  for (const part of parts) {
+                    if (src && typeof src === 'object') {
+                      src = (src as Record<string, unknown>)[part];
+                    } else {
+                      src = undefined;
+                      break;
+                    }
+                  }
+                  if (src !== undefined) {
+                    let dst: Record<string, unknown> = projected;
+                    for (let pi = 0; pi < parts.length - 1; pi += 1) {
+                      const part = parts[pi]!;
+                      if (!dst[part] || typeof dst[part] !== 'object' || Array.isArray(dst[part])) {
+                        dst[part] = {};
+                      }
+                      dst = dst[part] as Record<string, unknown>;
+                    }
+                    dst[parts[parts.length - 1]!] = src;
+                  }
                 }
                 return projected;
               });
@@ -16216,6 +16301,934 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
 
       ctrl.onModuleDestroy();
       await agg.onModuleDestroy();
+    });
+  });
+
+  describe('Round 64 targeted regressions', () => {
+    const makeR64MongoDb = () => {
+      const docs: Array<Record<string, unknown>> = [];
+      const closures: Array<Record<string, unknown>> = [];
+      const outboxRows: Array<Record<string, unknown>> = [];
+      const foldRows: Array<Record<string, unknown>> = [];
+      const foldCursors: Array<Record<string, unknown>> = [];
+      const investigations: Array<Record<string, unknown>> = [];
+      let nextId = 1;
+
+      const readDotPath = (row: Record<string, unknown>, path: string): unknown => {
+        const parts = path.split('.');
+        let cur: unknown = row;
+        for (let idx = 0; idx < parts.length; idx += 1) {
+          const p = parts[idx]!;
+          if (Array.isArray(cur)) {
+            const rest = parts.slice(idx).join('.');
+            return cur.map((el) =>
+              el && typeof el === 'object' ? readDotPath(el as Record<string, unknown>, rest) : undefined,
+            );
+          }
+          if (cur && typeof cur === 'object') {
+            cur = (cur as Record<string, unknown>)[p];
+          } else {
+            return undefined;
+          }
+        }
+        return cur;
+      };
+
+      const setDotPath = (target: Record<string, unknown>, path: string, value: unknown): void => {
+        const parts = path.split('.');
+        let cur: Record<string, unknown> = target;
+        for (let i = 0; i < parts.length - 1; i += 1) {
+          const p = parts[i]!;
+          if (!cur[p] || typeof cur[p] !== 'object' || Array.isArray(cur[p])) {
+            cur[p] = {};
+          }
+          cur = cur[p] as Record<string, unknown>;
+        }
+        cur[parts[parts.length - 1]!] = value;
+      };
+
+      const applyProjection = (
+        row: Record<string, unknown>,
+        projection: Record<string, 1>,
+      ): Record<string, unknown> => {
+        const out: Record<string, unknown> = {};
+        for (const [path, include] of Object.entries(projection)) {
+          if (include !== 1) continue;
+          const val = path.includes('.') ? readDotPath(row, path) : row[path];
+          if (val !== undefined) {
+            if (path.includes('.')) {
+              setDotPath(out, path, val);
+            } else {
+              out[path] = val;
+            }
+          }
+        }
+        return out;
+      };
+
+      const matchFilter = (row: Record<string, unknown>, filter: Record<string, unknown>): boolean => {
+        for (const [k, cond] of Object.entries(filter)) {
+          if (k === '$or' && Array.isArray(cond)) {
+            if (!cond.some((sub) => matchFilter(row, sub as Record<string, unknown>))) return false;
+            continue;
+          }
+          const val = k.includes('.') ? readDotPath(row, k) : row[k];
+          if (cond && typeof cond === 'object' && !(cond instanceof Date)) {
+            const c = cond as Record<string, unknown>;
+            if ('$size' in c) {
+              if (!Array.isArray(val) || val.length !== c['$size']) return false;
+            }
+            if ('$in' in c && Array.isArray(c['$in'])) {
+              const ok = c['$in'].some((item) =>
+                item === null ? val === null || val === undefined : val === item,
+              );
+              if (!ok) return false;
+            }
+            if ('$nin' in c && Array.isArray(c['$nin'])) {
+              const bad = c['$nin'].some((item) =>
+                item === null ? val === null || val === undefined : val === item,
+              );
+              if (bad) return false;
+            }
+            if ('$ne' in c) {
+              if (Array.isArray(val)) {
+                if (val.includes(c['$ne'])) return false;
+              } else if (val === c['$ne']) {
+                return false;
+              }
+            }
+            if ('$gt' in c) {
+              const cmp = c['$gt'];
+              const a = val instanceof Date ? val.getTime() : val;
+              const b = cmp instanceof Date ? cmp.getTime() : cmp;
+              if (!(typeof a === 'number' && typeof b === 'number' && a > b)) return false;
+            }
+            if ('$gte' in c) {
+              const cmp = c['$gte'];
+              const a = val instanceof Date ? val.getTime() : val;
+              const b = cmp instanceof Date ? cmp.getTime() : cmp;
+              if (!(typeof a === 'number' && typeof b === 'number' && a >= b)) return false;
+            }
+            if ('$lt' in c) {
+              const cmp = c['$lt'];
+              const a = val instanceof Date ? val.getTime() : val;
+              const b = cmp instanceof Date ? cmp.getTime() : cmp;
+              if (!(typeof a === 'number' && typeof b === 'number' && a < b)) return false;
+            }
+            if ('$lte' in c) {
+              const cmp = c['$lte'];
+              const a = val instanceof Date ? val.getTime() : val;
+              const b = cmp instanceof Date ? cmp.getTime() : cmp;
+              if (!(typeof a === 'number' && typeof b === 'number' && a <= b)) return false;
+            }
+            continue;
+          }
+          if (cond === null) {
+            if (val !== null && val !== undefined) return false;
+          } else if (cond instanceof Date) {
+            if (!(val instanceof Date) || val.getTime() !== cond.getTime()) return false;
+          } else if (val !== cond) {
+            return false;
+          }
+        }
+        return true;
+      };
+
+      const applyUpdate = (row: Record<string, unknown>, update: Record<string, unknown>): boolean => {
+        const hasOps = '$set' in update || '$push' in update || '$inc' in update;
+        if (!hasOps) {
+          let changed = false;
+          for (const [k, v] of Object.entries(update)) {
+            const prev = row[k];
+            const same =
+              prev instanceof Date && v instanceof Date ? prev.getTime() === v.getTime() : prev === v;
+            if (!same) changed = true;
+            row[k] = v;
+          }
+          return changed;
+        }
+        let changed = false;
+        if (update['$set'] && typeof update['$set'] === 'object') {
+          for (const [k, v] of Object.entries(update['$set'] as Record<string, unknown>)) {
+            row[k] = v;
+            changed = true;
+          }
+        }
+        if (update['$inc'] && typeof update['$inc'] === 'object') {
+          for (const [k, v] of Object.entries(update['$inc'] as Record<string, unknown>)) {
+            row[k] = (typeof row[k] === 'number' ? (row[k] as number) : 0) + Number(v);
+            changed = true;
+          }
+        }
+        if (update['$push'] && typeof update['$push'] === 'object') {
+          for (const [k, v] of Object.entries(update['$push'] as Record<string, unknown>)) {
+            const arr = Array.isArray(row[k]) ? [...(row[k] as unknown[])] : [];
+            arr.push(v);
+            row[k] = arr;
+            changed = true;
+          }
+        }
+        return changed;
+      };
+
+      const makeCol = (rows: Array<Record<string, unknown>>, uniqueField?: string) => ({
+        findOne: jest.fn(async (filter: Record<string, unknown>) => {
+          const hit = rows.find((r) => matchFilter(r, filter));
+          return hit ? { ...hit } : null;
+        }),
+        findById: jest.fn(async (id: string) => {
+          const hit = rows.find((r) => r['_id'] === id || r['id'] === id);
+          return hit ? { ...hit } : null;
+        }),
+        create: jest.fn(async (doc: Record<string, unknown>) => {
+          if (uniqueField && rows.some((r) => r[uniqueField] === doc[uniqueField])) {
+            throw Object.assign(new Error(`E11000 duplicate key on ${uniqueField}`), { code: 11000 });
+          }
+          const created = { _id: `r64-${nextId++}`, createdAt: new Date(), ...doc };
+          rows.push(created);
+          return { ...created };
+        }),
+        updateMany: jest.fn(async (filter: Record<string, unknown>, update: Record<string, unknown>) => {
+          let modified = 0;
+          for (const row of rows) {
+            if (!matchFilter(row, filter)) continue;
+            if (applyUpdate(row, update)) modified += 1;
+          }
+          return modified;
+        }),
+        updateById: jest.fn(async (id: string, update: Record<string, unknown>) => {
+          const hit = rows.find((r) => r['_id'] === id || r['id'] === id);
+          if (!hit) return null;
+          applyUpdate(hit, update);
+          return { ...hit };
+        }),
+        deleteMany: jest.fn(async (filter: Record<string, unknown>) => {
+          let deleted = 0;
+          for (let i = rows.length - 1; i >= 0; i -= 1) {
+            if (matchFilter(rows[i]!, filter)) {
+              rows.splice(i, 1);
+              deleted += 1;
+            }
+          }
+          return deleted;
+        }),
+        find: jest.fn(
+          async (
+            filter: Record<string, unknown> = {},
+            findOpts?: { sort?: Record<string, 1 | -1>; limit?: number; projection?: Record<string, 1> },
+          ) => {
+            let res = rows.filter((r) => matchFilter(r, filter));
+            if (findOpts?.sort) {
+              const entries = Object.entries(findOpts.sort);
+              res = [...res].sort((a, b) => {
+                for (const [f, dir] of entries) {
+                  const av = a[f] instanceof Date ? (a[f] as Date).getTime() : a[f];
+                  const bv = b[f] instanceof Date ? (b[f] as Date).getTime() : b[f];
+                  if (av !== bv) {
+                    if (av == null) return -1 * dir;
+                    if (bv == null) return 1 * dir;
+                    return (av < bv ? -1 : 1) * dir;
+                  }
+                }
+                return 0;
+              });
+            }
+            if (typeof findOpts?.limit === 'number') res = res.slice(0, findOpts.limit);
+            return res.map((r) =>
+              findOpts?.projection ? applyProjection(r, findOpts.projection) : { ...r },
+            );
+          },
+        ),
+        ensureIndexes: jest.fn(async () => undefined),
+      });
+
+      const eventCol = makeCol(docs, 'eventId');
+      const closureCol = makeCol(closures, 'eventId');
+      const outboxCol = makeCol(outboxRows, 'outboxKey');
+      const foldCol = makeCol(foldRows, 'eventId');
+      const foldCursorCol = makeCol(foldCursors, 'key');
+      const investigationCol = makeCol(investigations, '_id');
+      const noopCol = makeCol([]);
+
+      const dbService = {
+        registerModel: jest.fn(),
+        getRepository: jest.fn((name: string) => {
+          if (name === 'GlobalEvent') return eventCol;
+          if (name === 'GlobalEventClosure') return closureCol;
+          if (name === 'GlobalEventFoldOutbox') return outboxCol;
+          if (name === 'FoldJournal') return foldCol;
+          if (name === 'FoldJournalCursor') return foldCursorCol;
+          if (name === 'Investigation') return investigationCol;
+          return noopCol;
+        }),
+      };
+
+      return {
+        docs,
+        closures,
+        outboxRows,
+        foldRows,
+        foldCursors,
+        investigations,
+        eventCol,
+        closureCol,
+        outboxCol,
+        foldCol,
+        foldCursorCol,
+        investigationCol,
+        dbService,
+      };
+    };
+
+    const mkR64Event = (id: string, ingestedMs: number, overrides: Record<string, unknown> = {}) => {
+      const iso = new Date(ingestedMs).toISOString();
+      return {
+        id,
+        source: 'Cloudflare Radar',
+        category: 'network' as const,
+        severity: 'high' as const,
+        title: `Event ${id}`,
+        description: `Desc ${id}`,
+        timestamp: new Date(ingestedMs - 60_000).toISOString(),
+        location: { lat: 32, lng: 53, label: 'Iran', countryCode: 'IR', region: 'me' },
+        magnitude: 0.8,
+        metadata: { ongoing: true, endDate: null },
+        expiresAt: new Date(ingestedMs + 7 * 24 * 60 * 60 * 1000).toISOString(),
+        provenance: {
+          sourceTier: 'tier-1' as const,
+          observationType: 'sensor' as const,
+          observedAt: new Date(ingestedMs - 60_000).toISOString(),
+          ingestedAt: iso,
+          degradedMode: false,
+        },
+        ...overrides,
+      };
+    };
+
+    it('requires durable commitment before acking and preserves committed staging rows after live expiry', async () => {
+      const { docs, closures, outboxRows, outboxCol, dbService } = makeR64MongoDb();
+      const repo = new GlobalEventRepository(dbService as never);
+      await repo.onModuleInit();
+
+      const now = Date.now();
+      const origUpdateMany = outboxCol.updateMany.getMockImplementation()!;
+      outboxCol.updateMany.mockRejectedValueOnce(new Error('outbox promotion failed'));
+      await expect(repo.upsertEvent(mkR64Event('cf-r64-commit-fail', now))).rejects.toThrow(
+        /outbox promotion failed/,
+      );
+
+      outboxCol.updateMany.mockImplementation(origUpdateMany);
+      const retried = await repo.upsertEvent(mkR64Event('cf-r64-commit-fail', now + 1000));
+      expect(retried.accepted).toBe(true);
+      expect(
+        outboxRows.some(
+          (r) => r['outboxKey'] === 'cf-r64-commit-fail#1' && r['status'] === 'committed',
+        ),
+      ).toBe(true);
+
+      // Simulate live doc expiring via TTL while outbox row remained 'staging' after liveCommittedSeq was recorded.
+      const row = outboxRows.find((r) => r['outboxKey'] === 'cf-r64-commit-fail#1')!;
+      row['status'] = 'staging';
+      row['createdAt'] = new Date(now - 120_000);
+      const ledger = closures.find((c) => c['eventId'] === 'cf-r64-commit-fail')!;
+      ledger['liveCommittedSeq'] = 1;
+      docs.splice(
+        docs.findIndex((d) => d['eventId'] === 'cf-r64-commit-fail'),
+        1,
+      );
+      const rec = await repo.reconcileStagingOutboxRow('cf-r64-commit-fail', row as never, now);
+      expect(rec).toBe('committed');
+      expect(row['status']).toBe('committed');
+    });
+
+    it('enforces metadata-only provenance ordering across post-TTL replays and live watermark CAS', async () => {
+      const { docs, eventCol, dbService } = makeR64MongoDb();
+      const repo = new GlobalEventRepository(dbService as never);
+      await repo.onModuleInit();
+
+      const now = Date.now();
+      const mkMetaOnly = (ingestedMs: number, title: string, extraMeta: Record<string, unknown> = {}) => ({
+        id: 'cf-r64-meta-prov',
+        source: 'Cloudflare Radar',
+        category: 'network' as const,
+        severity: 'high' as const,
+        title,
+        description: title,
+        timestamp: new Date(now - 120_000).toISOString(),
+        location: { lat: 32, lng: 53, label: 'Iran', countryCode: 'IR' },
+        magnitude: 0.7,
+        metadata: {
+          ongoing: true,
+          endDate: null,
+          provenance: {
+            sourceTier: 'tier-1',
+            observationType: 'sensor',
+            observedAt: new Date(now - 120_000).toISOString(),
+            ingestedAt: new Date(ingestedMs).toISOString(),
+            degradedMode: false,
+          },
+          ...extraMeta,
+        },
+        expiresAt: new Date(now + 7 * 24 * 60 * 60 * 1000).toISOString(),
+      });
+
+      expect((await repo.upsertEvent(mkMetaOnly(now, 'Meta v1'))).accepted).toBe(true);
+      // Concurrent writer bumps metadata.provenance.ingestedAt between read and CAS updateMany -> CAS must reject stale write.
+      const origUpdateMany = eventCol.updateMany.getMockImplementation()!;
+      let injected = false;
+      eventCol.updateMany.mockImplementation(
+        async (filter: Record<string, unknown>, update: Record<string, unknown>) => {
+          if (!injected && 'metadata.provenance.ingestedAt' in filter) {
+            injected = true;
+            const live = docs.find((d) => d['eventId'] === 'cf-r64-meta-prov')!;
+            live['metadata'] = {
+              ...(live['metadata'] as Record<string, unknown>),
+              provenance: {
+                ...(((live['metadata'] as Record<string, unknown>)['provenance'] as Record<string, unknown>)),
+                ingestedAt: new Date(now + 60_000).toISOString(),
+              },
+            };
+          }
+          return origUpdateMany(filter, update);
+        },
+      );
+      expect((await repo.upsertEvent(mkMetaOnly(now + 10_000, 'Meta stale'))).accepted).toBe(false);
+
+      // Post-TTL stale replay with metadata-only provenance is also rejected by the durable ledger.
+      docs.splice(0, docs.length);
+      expect((await repo.upsertEvent(mkMetaOnly(now - 10_000, 'Meta post-TTL stale'))).accepted).toBe(
+        false,
+      );
+      expect(docs).toHaveLength(0);
+    });
+
+    it('hydrates only selected candidates under the aggregate byte budget using Phase 1 projections', async () => {
+      const { eventCol, dbService } = makeR64MongoDb();
+      const repo = new GlobalEventRepository(dbService as never);
+      await repo.onModuleInit();
+
+      const now = Date.now();
+      const bigBlob = 'z'.repeat(120 * 1024);
+      for (let i = 0; i < 6; i += 1) {
+        await repo.upsertEvent(
+          mkR64Event(`cf-r64-big-${i}`, now - i * 1000, {
+            title: `Shared Outage Title Alpha`,
+            description: `Big ${i}`,
+            timestamp: new Date(now - i * 60_000).toISOString(),
+            metadata: {
+              ongoing: i % 2 === 0,
+              endDate: i % 2 === 0 ? null : new Date(now - 10_000).toISOString(),
+              blob: bigBlob,
+            },
+          }),
+        );
+      }
+
+      eventCol.find.mockClear();
+      const budget = 300 * 1024;
+      const results = await repo.getRecentEvents({
+        limit: 6,
+        since: new Date(now - 24 * 60 * 60 * 1000).toISOString(),
+        maxHydratedBytes: budget,
+        selectCandidates: (cands) => cands.slice(0, 4),
+      });
+
+      const phase1Calls = eventCol.find.mock.calls.filter(
+        (c) => Boolean((c[1] as { projection?: unknown } | undefined)?.projection),
+      );
+      const phase2Calls = eventCol.find.mock.calls.filter(
+        (c) => Boolean((c[0] as { eventId?: { $in?: unknown } } | undefined)?.eventId?.$in),
+      );
+      expect(phase1Calls.length).toBe(3);
+      expect(phase2Calls.length).toBeGreaterThanOrEqual(1);
+      const hydratedIds = phase2Calls.flatMap(
+        (c) => ((c[0] as { eventId: { $in: string[] } }).eventId.$in),
+      );
+      expect(hydratedIds).not.toContain('cf-r64-big-4');
+      expect(hydratedIds).not.toContain('cf-r64-big-5');
+      const totalBytes = results.reduce(
+        (sum, ev) => sum + Buffer.byteLength(JSON.stringify(ev), 'utf8'),
+        0,
+      );
+      expect(totalBytes).toBeLessThanOrEqual(budget);
+      expect(results.length).toBeGreaterThanOrEqual(1);
+      expect(results.length).toBeLessThan(4);
+      expect(DEFAULT_MAX_RECENT_HYDRATED_BYTES).toBe(8 * 1024 * 1024);
+    });
+
+    it('accepts implicit A->B->A sidecar revisions across requests and within one batch while deduplicating consecutive replays', async () => {
+      const sidecar = new SidecarIngestService(undefined, undefined, [
+        {
+          nodeId: 'r64-aba',
+          name: 'ABA Node',
+          token: 'r64-aba-secret-token',
+          collectorType: 'mesh-gateway',
+          defaultPrivacyScope: 'local-only',
+        },
+      ]);
+      const baseTs = new Date(Date.now() - 120_000).toISOString();
+      const mkItem = (severity: 'low' | 'high', offsetMs: number, idempotencyKey?: string) => ({
+        id: 'evt-aba',
+        category: 'network' as const,
+        severity,
+        title: `State ${severity}`,
+        timestamp: baseTs,
+        location: { lat: 32, lng: 53, label: 'Iran', countryCode: 'IR' },
+        provenance: { ingestedAt: new Date(Date.parse(baseTs) + offsetMs).toISOString() },
+        ...(idempotencyKey ? { idempotencyKey } : {}),
+      });
+      const emit = async (evs: unknown[]) => ({ accepted: evs.length, deduplicated: 0 });
+
+      expect((await sidecar.ingestEvents('r64-aba', { events: [mkItem('low', 1000)] }, emit)).accepted).toBe(1);
+      expect((await sidecar.ingestEvents('r64-aba', { events: [mkItem('low', 1000)] }, emit)).deduplicated).toBe(1);
+      expect((await sidecar.ingestEvents('r64-aba', { events: [mkItem('high', 2000)] }, emit)).accepted).toBe(1);
+      expect((await sidecar.ingestEvents('r64-aba', { events: [mkItem('low', 1000)] }, emit)).accepted).toBe(1);
+
+      const emittedTitles: string[] = [];
+      const batchRes = await sidecar.ingestEvents(
+        'r64-aba',
+        {
+          events: [
+            mkItem('high', 3000),
+            mkItem('low', 4000),
+            mkItem('high', 3000),
+            mkItem('high', 3000, 'explicit-key-1'),
+            mkItem('high', 3000, 'explicit-key-1'),
+          ],
+        },
+        async (evs) => {
+          for (const e of evs) emittedTitles.push(e.title);
+          return { accepted: evs.length, deduplicated: 0 };
+        },
+      );
+      expect(batchRes.accepted).toBe(4);
+      expect(batchRes.deduplicated).toBe(1);
+      expect(emittedTitles).toEqual(['State high', 'State low', 'State high', 'State high']);
+    });
+
+    it('deduplicates already-persisted sidecar evidence seeds before preview sizing on near-ceiling investigations', async () => {
+      const { investigations, dbService } = makeR64MongoDb();
+      const invRepo = new InvestigationRepository(dbService as never);
+      await invRepo.onModuleInit();
+
+      const nodeCfg = [
+        {
+          nodeId: 'r64-seed-node',
+          name: 'Seed Node',
+          token: 'r64-seed-node-token',
+          collectorType: 'mesh-gateway',
+          defaultPrivacyScope: 'local-only' as const,
+        },
+      ];
+      const invId = 'inv-r64-near-cap';
+      investigations.push({
+        _id: invId,
+        id: invId,
+        query: 'near-cap',
+        name: 'Near Cap',
+        status: 'active',
+        settings: { platforms: [], timeRange: '7d', limit: 50 },
+        lastSnapshotId: null,
+        lastScanId: null,
+        linkedProjectDossierId: null,
+        evidenceSeeds: [],
+        sessionState: null,
+        __v: 0,
+        createdAt: new Date(),
+        updatedAt: new Date(),
+      });
+      const sidecar1 = new SidecarIngestService(
+        invRepo,
+        { prepareSeed: jest.fn(async (s: Record<string, unknown>) => s) } as never,
+        nodeCfg,
+      );
+      const payload = {
+        investigationId: invId,
+        seeds: [
+          {
+            kind: 'note' as const,
+            value: 'big-seed',
+            metadata: { pad: 'p'.repeat(200 * 1024) },
+            idempotencyKey: 'idem-near-cap',
+          },
+        ],
+      };
+      expect((await sidecar1.ingestEvidenceSeeds('r64-seed-node', payload)).accepted).toBe(1);
+      const doc = investigations[0]!;
+      const curSize = measurePersistedBsonBytes(doc)!;
+      doc['sessionState'] = {
+        filler: 'f'.repeat(Math.max(0, MAX_PERSISTED_INVESTIGATION_BYTES - curSize - 1024)),
+      };
+
+      const sidecar2 = new SidecarIngestService(
+        invRepo,
+        { prepareSeed: jest.fn(async (s: Record<string, unknown>) => s) } as never,
+        nodeCfg,
+      );
+      const retryRes = await sidecar2.ingestEvidenceSeeds('r64-seed-node', payload);
+      expect(retryRes.accepted).toBe(0);
+      expect(retryRes.deduplicated).toBe(1);
+    });
+
+    it('enforces default 12 MiB seed ceiling, allows small metadata updates on 13 MiB docs, and maps size errors to HTTP 413', async () => {
+      const { investigations, dbService } = makeR64MongoDb();
+      const invRepo = new InvestigationRepository(dbService as never);
+      await invRepo.onModuleInit();
+
+      const invId = 'inv-r64-over12';
+      investigations.push({
+        _id: invId,
+        id: invId,
+        query: 'over12',
+        name: 'Original Name',
+        status: 'active',
+        settings: { platforms: [], timeRange: '7d', limit: 50 },
+        lastSnapshotId: null,
+        lastScanId: null,
+        linkedProjectDossierId: null,
+        evidenceSeeds: [],
+        sessionState: { big: 'x'.repeat(13 * 1024 * 1024) },
+        __v: 0,
+        createdAt: new Date(),
+        updatedAt: new Date(),
+      });
+
+      const controller = new InvestigationController(
+        invRepo,
+        {
+          prepareSeed: jest.fn(async (s: Record<string, unknown>) => s),
+          buildDossier: jest.fn(() => ({})),
+        } as never,
+        {
+          findByInvestigationId: jest.fn(async () => null),
+          findAll: jest.fn(async () => []),
+          save: jest.fn(async () => ({ _id: 'dossier-1', id: 'dossier-1' })),
+        } as never,
+        { findByInvestigationId: jest.fn(async () => null) } as never,
+        {} as never,
+        {} as never,
+        {} as never,
+        {
+          extractAddressCandidates: jest.fn(() => []),
+          buildFromInvestigation: jest.fn(() => ({})),
+          compareAgainstMany: jest.fn(() => []),
+        } as never,
+        { buildSummary: jest.fn(async () => ({})) } as never,
+        {} as never,
+      );
+
+      // Rename, dossier link, and shrinking sessionState succeed on pre-existing 13 MiB investigation.
+      await expect(controller.renameInvestigation(invId, { name: 'Renamed' })).resolves.toEqual({
+        success: true,
+      });
+      expect(investigations[0]!['name']).toBe('Renamed');
+      await expect(controller.buildProjectDossier(invId)).resolves.toMatchObject({ success: true });
+      expect(investigations[0]!['linkedProjectDossierId']).toBe('dossier-1');
+
+      // Ordinary addEvidenceSeed enforces default 12 MiB ceiling and translates to PayloadTooLargeException (413).
+      await expect(
+        controller.addEvidenceSeed(invId, { kind: 'note', value: 'too-big-now' }),
+      ).rejects.toBeInstanceOf(PayloadTooLargeException);
+
+      // Growing sessionState throws 413, while shrinking sessionState succeeds.
+      await expect(
+        controller.saveSessionState(invId, {
+          sessionState: { big: 'x'.repeat(13 * 1024 * 1024 + 4096) },
+        }),
+      ).rejects.toBeInstanceOf(PayloadTooLargeException);
+      await expect(
+        controller.saveSessionState(invId, { sessionState: { big: 'small' } }),
+      ).resolves.toEqual({ success: true });
+
+      // GlobalExceptionFilter maps InvestigationPayloadTooLargeError to HTTP 413.
+      const filter = new GlobalExceptionFilter();
+      const statusSpy = jest.fn().mockReturnThis();
+      const jsonSpy = jest.fn();
+      filter.catch(new InvestigationPayloadTooLargeError(invId, 13_000_000, 12_000_000), {
+        switchToHttp: () => ({
+          getResponse: () => ({ status: statusSpy, json: jsonSpy }),
+          getRequest: () => ({ method: 'PATCH', url: '/investigations/test' }),
+        }),
+      } as never);
+      expect(statusSpy).toHaveBeenCalledWith(413);
+    });
+
+    it('fences expired Fold journal writer duplicate-key cleanup so successor epoch staging rows survive', async () => {
+      const { foldRows, foldCursors, foldCol, dbService } = makeR64MongoDb();
+      const writerA = new FoldJournalRepository(dbService as never);
+      const writerB = new FoldJournalRepository(dbService as never);
+      await writerA.onModuleInit();
+      await writerB.onModuleInit();
+
+      const now = Date.now();
+      const makeFoldEv = (id: string, title: string) => ({
+        specVersion: '0.7' as const,
+        id,
+        kind: 'x.veritas.global-event',
+        title,
+        at: { t: now, worldDate: '2026-12-28' },
+        author: { kind: 'ingest' as const, id: 'urn:veritas:test' },
+        capture: { scope: { workspace: 'veritas', space: 'global-events' } },
+        changes: [],
+      });
+
+      const origCreate = foldCol.create.getMockImplementation()!;
+      let pausedOnce = false;
+      foldCol.create.mockImplementation(async (doc: Record<string, unknown>) => {
+        if (!pausedOnce && doc['eventId'] === 'urn:veritas:r64-dup') {
+          pausedOnce = true;
+          // Expire Writer A's lease and let Writer B acquire epoch 2 and stage the same event.
+          const cursor = foldCursors.find((c) => c['key'] === 'tail')!;
+          cursor['lockExpiresAt'] = 0;
+          const bRes = await writerB.appendChecked([makeFoldEv('urn:veritas:r64-dup', 'Writer B')]);
+          expect(bRes).toEqual({ written: 1, duplicate: 0, failed: 0 });
+        }
+        return origCreate(doc);
+      });
+
+      const aRes = await writerA.appendChecked([makeFoldEv('urn:veritas:r64-dup', 'Writer A')]);
+      expect(aRes.written).toBe(0);
+      expect(foldRows.filter((r) => r['eventId'] === 'urn:veritas:r64-dup')).toHaveLength(1);
+      expect(
+        (foldRows[0]!['event'] as Record<string, unknown>)['title'],
+      ).toBe('Writer B');
+    });
+
+    it('preserves MicroCache in-flight fence across more than 500 intervening keys', async () => {
+      const { dbService } = makeR64MongoDb();
+      const repo = new GlobalEventRepository(dbService as never);
+      await repo.onModuleInit();
+      const agg = new GlobalEventAggregationService(
+        { get: jest.fn() } as unknown as ModuleRef,
+        repo as never,
+        undefined,
+        [],
+        undefined,
+        [],
+      );
+      const ctrl = new EventsController(agg, repo);
+      ctrl.onModuleInit();
+
+      let resolveOld!: (rows: unknown[]) => void;
+      const oldPromise = new Promise<unknown[]>((resolve) => {
+        resolveOld = resolve;
+      });
+      const oldEv = mkR64Event('cf-r64-cache-old', Date.now() - 5000, { title: 'Old' });
+      const newEv = mkR64Event('cf-r64-cache-new', Date.now(), { title: 'New' });
+      const repoSpy = jest.spyOn(repo, 'getRecentEvents').mockReturnValueOnce(oldPromise as never);
+
+      const reqOld = ctrl.getRecent('50', 'network');
+      await new Promise((r) => setImmediate(r));
+
+      // Create >500 distinct uncompleted cache keys while reqOld is in flight.
+      const pendingFillers: Array<Promise<unknown>> = [];
+      const fillerResolvers: Array<(rows: unknown[]) => void> = [];
+      for (let i = 0; i < 510; i += 1) {
+        let res!: (rows: unknown[]) => void;
+        const p = new Promise<unknown[]>((resolve) => {
+          res = resolve;
+        });
+        fillerResolvers.push(res);
+        repoSpy.mockReturnValueOnce(p as never);
+        pendingFillers.push(ctrl.getRecent('50', 'network', `r64-fill-${i}`));
+      }
+
+      // Newer fresh=1 request completes before reqOld.
+      repoSpy.mockResolvedValueOnce([newEv] as never);
+      const reqNew = await ctrl.getRecent('50', 'network', undefined, undefined, undefined, '1');
+      expect(reqNew[0]?.id).toBe('cf-r64-cache-new');
+
+      // Now reqOld resolves and must NOT overwrite reqNew's cached entry.
+      resolveOld([oldEv]);
+      await reqOld;
+      for (const r of fillerResolvers) r([]);
+      await Promise.all(pendingFillers);
+
+      const cachedAfter = await ctrl.getRecent('50', 'network');
+      expect(cachedAfter[0]?.id).toBe('cf-r64-cache-new');
+
+      ctrl.onModuleDestroy();
+      await agg.onModuleDestroy();
+    });
+
+    it('orders same-collector sidecar retries by clamped collector time and rejects post-TTL stale retries', async () => {
+      const { docs, dbService } = makeR64MongoDb();
+      const repo = new GlobalEventRepository(dbService as never);
+      await repo.onModuleInit();
+      const agg = new GlobalEventAggregationService(
+        { get: jest.fn() } as unknown as ModuleRef,
+        repo as never,
+        undefined,
+        [],
+        undefined,
+        [],
+      );
+      const sidecar = new SidecarIngestService(undefined, undefined, [
+        {
+          nodeId: 'r64-col',
+          name: 'Collector Node',
+          token: 'r64-col-token-value',
+          collectorType: 'mesh-gateway',
+          defaultPrivacyScope: 'local-only',
+        },
+      ]);
+
+      const now = Date.now();
+      const tStart = new Date(now - 300_000).toISOString();
+      const v1Payload = {
+        events: [
+          {
+            id: 'evt-retry',
+            category: 'network' as const,
+            severity: 'low' as const,
+            title: 'Retry v1 low',
+            timestamp: tStart,
+            location: { lat: 32, lng: 53, label: 'Iran', countryCode: 'IR' },
+            metadata: { ongoing: true, endDate: null },
+            provenance: { ingestedAt: new Date(now - 60_000).toISOString() },
+          },
+        ],
+      };
+      const v2Payload = {
+        events: [
+          {
+            id: 'evt-retry',
+            category: 'network' as const,
+            severity: 'critical' as const,
+            title: 'Retry v2 critical',
+            timestamp: tStart,
+            location: { lat: 32, lng: 53, label: 'Iran', countryCode: 'IR' },
+            metadata: { ongoing: true, endDate: null },
+            provenance: { ingestedAt: new Date(now - 30_000).toISOString() },
+          },
+        ],
+      };
+
+      const emit = async (evs: unknown[]) => agg.ingestExternalEvents(evs as never);
+      // 1. v1 fails persistence -> 503.
+      await expect(
+        sidecar.ingestEvents('r64-col', v1Payload, async () => ({
+          accepted: 0,
+          deduplicated: 0,
+          failedEventIds: ['sidecar:r64-col:evt-retry'],
+        })),
+      ).rejects.toThrow(/retry required/i);
+
+      // 2. v2 succeeds with critical severity.
+      expect((await sidecar.ingestEvents('r64-col', v2Payload, emit)).accepted).toBe(1);
+      expect(docs[0]?.['severity']).toBe('critical');
+
+      // 3. Delayed v1 retries and is acknowledged as deduplicated without downgrading v2.
+      const retryRes = await sidecar.ingestEvents('r64-col', v1Payload, emit);
+      expect(retryRes.accepted).toBe(0);
+      expect(retryRes.deduplicated).toBe(1);
+      expect(docs[0]?.['severity']).toBe('critical');
+
+      // 4. Even after live doc expires via TTL, stale v1 retry is rejected by durable ledger collector watermark.
+      docs.splice(0, docs.length);
+      const postTtlRetry = await sidecar.ingestEvents('r64-col', v1Payload, emit);
+      expect(postTtlRetry.accepted).toBe(0);
+      expect(postTtlRetry.deduplicated).toBe(1);
+      expect(docs).toHaveLength(0);
+
+      // 5. Far-future collector clock (2099) is clamped so a normal v2 update still succeeds.
+      await sidecar.ingestEvents(
+        'r64-col',
+        {
+          events: [
+            {
+              id: 'evt-future-col',
+              category: 'network' as const,
+              severity: 'low' as const,
+              title: 'Future collector',
+              timestamp: tStart,
+              location: { lat: 32, lng: 53, label: 'Iran', countryCode: 'IR' },
+              metadata: { ongoing: true, endDate: null },
+              provenance: { ingestedAt: '2099-01-01T00:00:00.000Z' },
+            },
+          ],
+        },
+        emit,
+      );
+      const afterFuture = await sidecar.ingestEvents(
+        'r64-col',
+        {
+          events: [
+            {
+              id: 'evt-future-col',
+              category: 'network' as const,
+              severity: 'critical' as const,
+              title: 'After future collector',
+              timestamp: tStart,
+              location: { lat: 32, lng: 53, label: 'Iran', countryCode: 'IR' },
+              metadata: { ongoing: true, endDate: null },
+              provenance: { ingestedAt: new Date(Date.now() + 2_000).toISOString() },
+            },
+          ],
+        },
+        emit,
+      );
+      expect(afterFuture.accepted).toBe(1);
+      expect(docs[0]?.['severity']).toBe('critical');
+      await agg.onModuleDestroy();
+    });
+
+    it('rotates RIPEstat watchlist round-robin across budget timeouts and names skipped countries in health', async () => {
+      const watchlist = [
+        'IR', 'UA', 'SD', 'MM', 'VE', 'SY', 'YE', 'RU', 'CN', 'CU', 'PK', 'IQ', 'BY', 'KP', 'TR',
+      ];
+      const fetched = new Set<string>();
+      const makeStats = () => [
+        { timeline: [{ starttime: '2026-12-21T00:00:00', endtime: '2026-12-21T00:00:00' }], v4_prefixes_ris: 5000, asns_ris: 400 },
+        { timeline: [{ starttime: '2026-12-28T00:00:00', endtime: '2026-12-28T00:00:00' }], v4_prefixes_ris: 5000, asns_ris: 400 },
+      ];
+      const adapter = new RipeStatSignalAdapter({
+        nowFn: fixedNowFn,
+        watchlist: () => watchlist,
+        pollBudgetMs: 90,
+        http: new NetOpsHttpClient({
+          nowFn: fixedNowFn,
+          rateLimiter: fastLimiter(),
+          fetchFn: jest.fn(async (url: string | URL | Request, init?: RequestInit) => {
+            const cc = new URL(String(url)).searchParams.get('resource')!;
+            await new Promise<void>((resolve, reject) => {
+              const t = setTimeout(resolve, 25);
+              init?.signal?.addEventListener(
+                'abort',
+                () => {
+                  clearTimeout(t);
+                  reject(new DOMException('budget', 'AbortError'));
+                },
+                { once: true },
+              );
+            });
+            fetched.add(cc);
+            return jsonResponse({ status: 'ok', status_code: 200, data: { resource: cc, stats: makeStats() } });
+          }) as unknown as typeof fetch,
+        }),
+      });
+
+      let sawSkippedMessage = false;
+      for (let poll = 0; poll < 8 && fetched.size < watchlist.length; poll += 1) {
+        try {
+          await adapter.fetchSignals({
+            keywords: [],
+            startDate: '2026-12-21T00:00:00Z',
+            endDate: '2026-12-28T00:00:00Z',
+          });
+        } catch {
+          // Expected only if 0 countries completed within a tight timer tick.
+        }
+        const errText = adapter.getHealth().lastError ?? '';
+        if (/budget elapsed/i.test(errText) && /skipped:\s*[A-Z]{2}/.test(errText)) {
+          sawSkippedMessage = true;
+        }
+      }
+      expect(sawSkippedMessage).toBe(true);
+      expect(fetched.size).toBe(watchlist.length);
+      for (const tailCc of ['PK', 'IQ', 'BY', 'KP', 'TR']) {
+        expect(fetched.has(tailCc)).toBe(true);
+      }
     });
   });
 });

@@ -6,6 +6,7 @@ import {
   HttpStatus,
   Logger,
 } from '@nestjs/common';
+import { InvestigationPayloadTooLargeError } from '@veritas/ingestion';
 import { Request, Response } from 'express';
 import {
   redactSensitiveQueryParams,
@@ -23,7 +24,11 @@ export class GlobalExceptionFilter implements ExceptionFilter {
     const request = ctx.getRequest<Request>();
 
     const status =
-      exception instanceof HttpException ? exception.getStatus() : HttpStatus.INTERNAL_SERVER_ERROR;
+      exception instanceof HttpException
+        ? exception.getStatus()
+        : exception instanceof InvestigationPayloadTooLargeError
+          ? HttpStatus.PAYLOAD_TOO_LARGE
+          : HttpStatus.INTERNAL_SERVER_ERROR;
 
     const rawMessage =
       exception instanceof HttpException

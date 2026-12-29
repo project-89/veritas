@@ -360,7 +360,9 @@ export class FoldJournalRepository implements OnModuleInit {
             await this.repo.deleteMany({
               eventId: lease.prevStagedEventId,
               published: false,
-              ...(lease.prevStagedEpoch != null ? { leaseEpoch: lease.prevStagedEpoch } : {}),
+              ...(lease.prevStagedEpoch != null
+                ? { leaseEpoch: lease.prevStagedEpoch }
+                : { $or: [{ leaseEpoch: { $lt: lease.epoch } }, { leaseEpoch: null }] }),
             } as Record<string, unknown>);
             const nextExp = Math.max(Date.now() + 5_000, currentLeaseExpiresAt + 1);
             const cleared = await cursorRepo.updateMany(
@@ -448,9 +450,25 @@ export class FoldJournalRepository implements OnModuleInit {
                 duplicate++;
                 continue;
               }
+              const dupFenceExp = Math.max(Date.now() + 5_000, currentLeaseExpiresAt + 1);
+              const stillOwnerOnDup = await cursorRepo.updateMany(
+                {
+                  key: 'tail',
+                  lockOwner: lease.token,
+                  lockEpoch: lease.epoch,
+                } as Partial<FoldJournalCursorDoc> & Record<string, unknown>,
+                { lockExpiresAt: dupFenceExp },
+              );
+              if (stillOwnerOnDup !== 1) {
+                throw new Error(
+                  'Fold journal publication lease lost on duplicate staging conflict',
+                );
+              }
+              currentLeaseExpiresAt = dupFenceExp;
               await this.repo.deleteMany({
                 eventId: event.id,
                 published: false,
+                $or: [{ leaseEpoch: { $lt: lease.epoch } }, { leaseEpoch: null }],
               } as Record<string, unknown>);
               throw new Error(`Cleared stale unpublished staging row for ${event.id}; retry required`);
             }

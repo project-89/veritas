@@ -97,14 +97,36 @@ function isValidEvent(value: unknown): value is GlobalEvent {
 
 function matchesScope(event: GlobalEvent, categoriesKey: string, regionsKey: string): boolean {
   if (categoriesKey) {
-    const allowedCats = categoriesKey.split(',');
-    if (!allowedCats.includes(event.category)) return false;
+    const allowedCats = categoriesKey
+      .split(',')
+      .map((c) => c.trim().toLowerCase())
+      .filter(Boolean);
+    if (allowedCats.length > 0 && !allowedCats.includes(event.category.toLowerCase())) {
+      return false;
+    }
   }
   if (regionsKey) {
-    const allowedRegions = regionsKey.split(',');
-    if (!event.location.region || !allowedRegions.includes(event.location.region)) return false;
+    const allowedRegions = regionsKey
+      .split(',')
+      .map((r) => r.trim().toLowerCase())
+      .filter(Boolean);
+    if (allowedRegions.length > 0) {
+      if (!event.location.region || !allowedRegions.includes(event.location.region.toLowerCase())) {
+        return false;
+      }
+    }
   }
   return true;
+}
+
+function filterEventsForScope(
+  list: GlobalEvent[],
+  categoriesKey: string,
+  regionsKey: string,
+): GlobalEvent[] {
+  return categoriesKey || regionsKey
+    ? list.filter((ev) => matchesScope(ev, categoriesKey, regionsKey))
+    : list;
 }
 
 function normalizeTitle(title: string): string {
@@ -674,14 +696,22 @@ export function useEventStream(options?: { categories?: string[]; regions?: stri
             const k = next.get(ev.id);
             return Boolean(k && k !== ev && !shouldAcceptEventRevision(k, ev, true));
           });
-        updateEventsState((prev) => (supersedesAny(prev) ? mergeEvents(prev, [], next) : prev));
+        updateEventsState((prev) =>
+          supersedesAny(prev)
+            ? filterEventsForScope(mergeEvents(prev, [], next), categoriesKey, regionsKey)
+            : prev,
+        );
         const cached = readRecentEventsCache(scopeKey);
         if (cached && supersedesAny(cached.events)) {
-          writeRecentEventsCache(scopeKey, mergeEvents(cached.events, [], next), cached.fetchedAt);
+          writeRecentEventsCache(
+            scopeKey,
+            filterEventsForScope(mergeEvents(cached.events, [], next), categoriesKey, regionsKey),
+            cached.fetchedAt,
+          );
         }
       }
     },
-    [scopeKey, updateEventsState],
+    [scopeKey, categoriesKey, regionsKey, updateEventsState],
   );
 
   useEffect(() => {
@@ -737,7 +767,8 @@ export function useEventStream(options?: { categories?: string[]; regions?: stri
       ).then((results) => {
         if (cancelled) return;
         const settledNow = Date.now();
-        const reconciledUpdates: GlobalEvent[] = [];
+        const allProbedRevisions: GlobalEvent[] = [];
+        const inScopeUpdates: GlobalEvent[] = [];
         const deletedSnapshots = new Map<string, ProbeTarget>();
         for (let i = 0; i < results.length; i += 1) {
           const r = results[i]!;
@@ -751,16 +782,21 @@ export function useEventStream(options?: { categories?: string[]; regions?: stri
             deletedSnapshots.set(snap.id, snap);
             backoffMap.delete(snap.id);
           } else if (isValidEvent(event)) {
-            reconciledUpdates.push(event);
-            if (readEventLifecycleState(event).isClosed) {
+            allProbedRevisions.push(event);
+            if (!matchesScope(event, categoriesKey, regionsKey)) {
               backoffMap.delete(snap.id);
             } else {
-              backoffMap.set(snap.id, settledNow + MISSING_ONGOING_PROBE_BACKOFF_MS);
+              inScopeUpdates.push(event);
+              if (readEventLifecycleState(event).isClosed) {
+                backoffMap.delete(snap.id);
+              } else {
+                backoffMap.set(snap.id, settledNow + MISSING_ONGOING_PROBE_BACKOFF_MS);
+              }
             }
           }
         }
-        if (reconciledUpdates.length === 0 && deletedSnapshots.size === 0) return;
-        recordRevisions(reconciledUpdates);
+        if (allProbedRevisions.length === 0 && deletedSnapshots.size === 0) return;
+        recordRevisions(allProbedRevisions);
         const updatedLedger = knownRevisionsRef.current;
         updateEventsState((prev) => {
           const filtered =
@@ -776,7 +812,11 @@ export function useEventStream(options?: { categories?: string[]; regions?: stri
                   );
                 })
               : prev;
-          const merged = mergeEvents(filtered, reconciledUpdates, updatedLedger);
+          const merged = filterEventsForScope(
+            mergeEvents(filtered, inScopeUpdates, updatedLedger),
+            categoriesKey,
+            regionsKey,
+          );
           const existingFetchedAt = readRecentEventsCache(scopeKey)?.fetchedAt ?? 0;
           writeRecentEventsCache(scopeKey, merged, existingFetchedAt);
           return merged;
@@ -797,11 +837,17 @@ export function useEventStream(options?: { categories?: string[]; regions?: stri
         return Boolean(k && k !== ev && !shouldAcceptEventRevision(k, ev, true));
       });
       if (superseded) {
-        const reconciled = mergeEvents(freshEvents, [], ledger);
+        const reconciled = filterEventsForScope(
+          mergeEvents(freshEvents, [], ledger),
+          categoriesKey,
+          regionsKey,
+        );
         const existingFetchedAt = readRecentEventsCache(scopeKey)?.fetchedAt ?? 0;
         writeRecentEventsCache(scopeKey, reconciled, existingFetchedAt);
       }
-      updateEventsState((prev) => mergeEvents(prev, freshEvents, ledger));
+      updateEventsState((prev) =>
+        filterEventsForScope(mergeEvents(prev, freshEvents, ledger), categoriesKey, regionsKey),
+      );
       reconcileMissingOngoing(prevSnapshot, observedRevisions);
     };
 
@@ -825,12 +871,20 @@ export function useEventStream(options?: { categories?: string[]; regions?: stri
           const k = nextLedger.get(ev.id);
           return Boolean(k && k !== ev && !shouldAcceptEventRevision(k, ev, true));
         });
-      updateEventsState((prev) => (supersedesAny(prev) ? mergeEvents(prev, [], nextLedger) : prev));
+      updateEventsState((prev) =>
+        supersedesAny(prev)
+          ? filterEventsForScope(mergeEvents(prev, [], nextLedger), categoriesKey, regionsKey)
+          : prev,
+      );
       const scopedCached = readRecentEventsCache(scopeKey);
       if (scopedCached && supersedesAny(scopedCached.events)) {
         writeRecentEventsCache(
           scopeKey,
-          mergeEvents(scopedCached.events, [], nextLedger),
+          filterEventsForScope(
+            mergeEvents(scopedCached.events, [], nextLedger),
+            categoriesKey,
+            regionsKey,
+          ),
           scopedCached.fetchedAt,
         );
       }

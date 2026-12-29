@@ -147,6 +147,18 @@ export class GlobalEventClosureSchema {
   @Prop({ type: Date, default: null })
   closedIngestedAt?: Date | null;
 
+  /** Sidecar collector node identity for same-collector revision ordering. */
+  @Prop({ type: String, default: null })
+  collectorNodeId?: string | null;
+
+  /** Clamped collector-side ordering watermark of the latest accepted observation. */
+  @Prop({ type: Date, default: null })
+  collectorOrderAt?: Date | null;
+
+  /** Clamped collector-side ordering watermark of the latest accepted closed observation. */
+  @Prop({ type: Date, default: null })
+  closedCollectorOrderAt?: Date | null;
+
   @Prop({ type: Date, default: null })
   closedAt?: Date | null;
 
@@ -209,6 +221,9 @@ export interface GlobalEventClosureDoc {
   endTimestamp?: Date | null;
   ingestedAt?: Date | null;
   closedIngestedAt?: Date | null;
+  collectorNodeId?: string | null;
+  collectorOrderAt?: Date | null;
+  closedCollectorOrderAt?: Date | null;
   closedAt?: Date | null;
   revisionSeq?: number;
   foldPublishedSeq?: number;

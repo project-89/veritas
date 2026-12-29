@@ -442,7 +442,7 @@ export interface EventRevisionLike {
   endTimestamp?: unknown;
   revisionSeq?: unknown;
   metadata?: unknown;
-  provenance?: { ingestedAt?: unknown } | null;
+  provenance?: { ingestedAt?: unknown; observedAt?: unknown } | null;
 }
 
 function readRevisionMeta(event: EventRevisionLike): Record<string, unknown> {
@@ -451,19 +451,62 @@ function readRevisionMeta(event: EventRevisionLike): Record<string, unknown> {
     : {};
 }
 
+function readMetadataProvenanceObj(metadata: unknown): Record<string, unknown> | undefined {
+  if (!metadata || typeof metadata !== 'object' || Array.isArray(metadata)) {
+    return undefined;
+  }
+  const mp = (metadata as Record<string, unknown>)['provenance'];
+  return mp && typeof mp === 'object' && !Array.isArray(mp)
+    ? (mp as Record<string, unknown>)
+    : undefined;
+}
+
+export function readMetadataProvenanceIngestedAt(metadata: unknown): unknown {
+  return readMetadataProvenanceObj(metadata)?.['ingestedAt'];
+}
+
 function parseRevisionMs(val: unknown): number {
   if (val instanceof Date) return val.getTime();
   if (typeof val === 'string') return Date.parse(val);
   return Number.NaN;
 }
 
-function readRevisionIngestedAtMs(event: EventRevisionLike): number {
+export function readRevisionIngestedAtMs(event: EventRevisionLike): number {
+  return parseRevisionMs(
+    event.provenance?.ingestedAt ?? readMetadataProvenanceIngestedAt(event.metadata),
+  );
+}
+
+export function readSidecarCollectorNodeId(event: EventRevisionLike): string | null {
   const meta = readRevisionMeta(event);
-  const metaProv =
-    meta['provenance'] && typeof meta['provenance'] === 'object' && !Array.isArray(meta['provenance'])
-      ? (meta['provenance'] as Record<string, unknown>)
-      : undefined;
-  return parseRevisionMs(event.provenance?.ingestedAt ?? metaProv?.['ingestedAt']);
+  const direct = meta['collectorNodeId'];
+  if (typeof direct === 'string' && direct.trim().length > 0) {
+    return direct.trim();
+  }
+  const sidecar = meta['sidecar'];
+  if (sidecar && typeof sidecar === 'object' && !Array.isArray(sidecar)) {
+    const nested = (sidecar as Record<string, unknown>)['collectorNodeId'];
+    if (typeof nested === 'string' && nested.trim().length > 0) {
+      return nested.trim();
+    }
+  }
+  return null;
+}
+
+export function readSidecarCollectorOrderMs(event: EventRevisionLike): number {
+  const meta = readRevisionMeta(event);
+  const metaProv = readMetadataProvenanceObj(meta);
+  const serverIngestedMs = readRevisionIngestedAtMs(event);
+  const refNowMs = Number.isFinite(serverIngestedMs) ? serverIngestedMs : Date.now();
+  const rawCollectorMs = parseRevisionMs(meta['collectorIngestedAt']);
+  if (Number.isFinite(rawCollectorMs)) {
+    return clampIngestedAtMs(rawCollectorMs, refNowMs);
+  }
+  const rawObservedMs = parseRevisionMs(event.provenance?.observedAt ?? metaProv?.['observedAt']);
+  if (Number.isFinite(rawObservedMs)) {
+    return clampIngestedAtMs(rawObservedMs, refNowMs);
+  }
+  return Number.NaN;
 }
 
 function parseStrictIsoMs(val: unknown): number {
@@ -550,6 +593,7 @@ export function isRevisionAwareEvent(event: {
   return (
     event.category === 'network' ||
     (event.provenance !== undefined && event.provenance !== null) ||
+    Boolean(readMetadataProvenanceObj(meta)) ||
     event.ongoing === true ||
     event.endTimestamp instanceof Date ||
     meta?.['ongoing'] !== undefined ||
@@ -610,9 +654,12 @@ export function shouldPreferCrossIdDuplicateEvent(
  * Rules:
  * 1. Closed is terminal vs any non-closed revision (ongoing or unknown) for the same event ID.
  * 2. When both sides refer to the same event ID (or lack IDs) and carry positive integer `revisionSeq`, compare sequence numbers.
- * 3. Never reject solely on `timestamp` (allows backward origin/start corrections).
- * 4. Compare `provenance.ingestedAt` when both sides carry finite timestamps.
- * 5. On tie or missing `ingestedAt`, return `preferCandidateOnTie`.
+ * 3. When both sides originate from the same sidecar collector node, compare
+ *    clamped collector ordering timestamps (`collectorIngestedAt`, falling back
+ *    to `observedAt`).
+ * 4. Never reject solely on `timestamp` (allows backward origin/start corrections).
+ * 5. Compare `provenance.ingestedAt` when both sides carry finite timestamps.
+ * 6. On tie or missing `ingestedAt`, return `preferCandidateOnTie`.
  */
 export function shouldAcceptEventRevision(
   current: EventRevisionLike,
@@ -636,6 +683,17 @@ export function shouldAcceptEventRevision(
     if (currSeq !== null && candSeq !== null) {
       if (candSeq < currSeq) return false;
       if (candSeq > currSeq) return true;
+    }
+  }
+
+  const currNodeId = readSidecarCollectorNodeId(current);
+  const candNodeId = readSidecarCollectorNodeId(candidate);
+  if (currNodeId !== null && currNodeId === candNodeId) {
+    const currCollectorMs = readSidecarCollectorOrderMs(current);
+    const candCollectorMs = readSidecarCollectorOrderMs(candidate);
+    if (Number.isFinite(currCollectorMs) && Number.isFinite(candCollectorMs)) {
+      if (candCollectorMs < currCollectorMs) return false;
+      if (candCollectorMs > currCollectorMs) return true;
     }
   }
 

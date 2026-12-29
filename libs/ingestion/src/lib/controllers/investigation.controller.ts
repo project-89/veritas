@@ -8,6 +8,7 @@ import {
   NotFoundException,
   Param,
   Patch,
+  PayloadTooLargeException,
   Post,
   Put,
   Query,
@@ -20,7 +21,10 @@ import {
 import { randomUUID } from 'crypto';
 import { AlertRepository } from '../repositories/alert.repository';
 import { AnalysisJobRepository } from '../repositories/analysis-job.repository';
-import { InvestigationRepository } from '../repositories/investigation.repository';
+import {
+  InvestigationPayloadTooLargeError,
+  InvestigationRepository,
+} from '../repositories/investigation.repository';
 import { MentalModelRepository } from '../repositories/mental-model.repository';
 import { ProjectDossierRepository } from '../repositories/project-dossier.repository';
 import { ScanJobRepository } from '../repositories/scan-job.repository';
@@ -202,7 +206,12 @@ export class InvestigationController {
       throw new NotFoundException(`Investigation not found: ${id}`);
     }
 
-    const updated = await this.investigationRepository.update(id, body);
+    let updated: Investigation;
+    try {
+      updated = await this.investigationRepository.update(id, body);
+    } catch (err) {
+      this.rethrowPayloadTooLarge(err);
+    }
     const projectDossier = await this.projectDossierRepository.findByInvestigationId(id);
     return this.withEvidenceDossier(updated, projectDossier);
   }
@@ -265,7 +274,11 @@ export class InvestigationController {
     if (!existing) {
       throw new NotFoundException(`Investigation not found: ${id}`);
     }
-    await this.investigationRepository.saveSessionState(id, body.sessionState);
+    try {
+      await this.investigationRepository.saveSessionState(id, body.sessionState);
+    } catch (err) {
+      this.rethrowPayloadTooLarge(err);
+    }
     return { success: true };
   }
 
@@ -281,7 +294,11 @@ export class InvestigationController {
     if (!existing) {
       throw new NotFoundException(`Investigation not found: ${id}`);
     }
-    await this.investigationRepository.update(id, { name: body.name });
+    try {
+      await this.investigationRepository.update(id, { name: body.name });
+    } catch (err) {
+      this.rethrowPayloadTooLarge(err);
+    }
     return { success: true };
   }
 
@@ -337,7 +354,12 @@ export class InvestigationController {
       updatedAt: now,
     } satisfies EvidenceSeed);
 
-    const investigation = await this.investigationRepository.addEvidenceSeed(id, seed);
+    let investigation: Investigation;
+    try {
+      investigation = await this.investigationRepository.addEvidenceSeed(id, seed);
+    } catch (err) {
+      this.rethrowPayloadTooLarge(err);
+    }
     const projectDossier = await this.projectDossierRepository.findByInvestigationId(id);
     return {
       success: true,
@@ -376,9 +398,13 @@ export class InvestigationController {
 
     let updatedInvestigation = investigation;
     if (investigation.linkedProjectDossierId !== projectDossierId) {
-      updatedInvestigation = await this.investigationRepository.update(id, {
-        linkedProjectDossierId: projectDossierId,
-      } as Partial<Investigation>);
+      try {
+        updatedInvestigation = await this.investigationRepository.update(id, {
+          linkedProjectDossierId: projectDossierId,
+        } as Partial<Investigation>);
+      } catch (err) {
+        this.rethrowPayloadTooLarge(err);
+      }
     }
 
     const dossierOverlaps = await this.getDossierOverlaps(projectDossier);
@@ -497,6 +523,13 @@ export class InvestigationController {
     }
 
     return snapshot;
+  }
+
+  private rethrowPayloadTooLarge(error: unknown): never {
+    if (error instanceof InvestigationPayloadTooLargeError) {
+      throw new PayloadTooLargeException(error.message);
+    }
+    throw error;
   }
 
   private withEvidenceDossier(

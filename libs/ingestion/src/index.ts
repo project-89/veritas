@@ -19,6 +19,7 @@ export {
 } from './lib/config/rss-feed-catalog';
 // Controllers
 export * from './lib/controllers/ingestion.controller';
+export { InvestigationController } from './lib/controllers/investigation.controller';
 // Main module
 export * from './lib/ingestion.module';
 // Interfaces
@@ -44,6 +45,7 @@ export { AnalysisJobRepository } from './lib/repositories/analysis-job.repositor
 export { EmbeddingCacheRepository, hashText } from './lib/repositories/embedding-cache.repository';
 export type { GlobalEventQueryOptions } from './lib/repositories/global-event.repository';
 export {
+  DEFAULT_MAX_RECENT_HYDRATED_BYTES,
   EventMetadataTooDeepError,
   EventPayloadTooLargeError,
   GlobalEventRepository,

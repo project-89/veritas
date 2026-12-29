@@ -36,7 +36,8 @@ const FEED_DEDUP_WINDOW_MS = 7 * 24 * 60 * 60 * 1000;
  */
 class MicroCache {
   private readonly entries = new Map<string, { value: unknown; expires: number }>();
-  private readonly keySeq = new Map<string, number>();
+  private readonly latestRequestToken = new Map<string, number>();
+  private nextRequestToken = 0;
   private readonly prefixGenerations = new Map<string, number>();
 
   private snapshotMatchingGenerations(key: string): Map<string, number> {
@@ -69,18 +70,22 @@ class MicroCache {
       if (hit && hit.expires > Date.now()) return hit.value as T;
     }
     const startGens = this.snapshotMatchingGenerations(key);
-    const seq = (this.keySeq.get(key) ?? 0) + 1;
-    this.keySeq.set(key, seq);
-    if (this.keySeq.size > 500) {
-      for (const k of this.keySeq.keys()) {
-        if (!this.entries.has(k) && k !== key) this.keySeq.delete(k);
+    const token = ++this.nextRequestToken;
+    this.latestRequestToken.set(key, token);
+    try {
+      const value = await compute();
+      if (
+        !this.hasMatchingPrefixInvalidated(key, startGens) &&
+        this.latestRequestToken.get(key) === token
+      ) {
+        this.set(key, value, ttlMs);
+      }
+      return value;
+    } finally {
+      if (this.latestRequestToken.get(key) === token) {
+        this.latestRequestToken.delete(key);
       }
     }
-    const value = await compute();
-    if (!this.hasMatchingPrefixInvalidated(key, startGens) && this.keySeq.get(key) === seq) {
-      this.set(key, value, ttlMs);
-    }
-    return value;
   }
 
   set(key: string, value: unknown, ttlMs: number): void {
@@ -99,11 +104,6 @@ class MicroCache {
     for (const k of this.entries.keys()) {
       if (k.startsWith(prefix)) {
         this.entries.delete(k);
-      }
-    }
-    for (const k of this.keySeq.keys()) {
-      if (k.startsWith(prefix)) {
-        this.keySeq.delete(k);
       }
     }
   }
@@ -197,7 +197,11 @@ export class EventsController implements OnModuleInit, OnModuleDestroy {
     @Query('since') since?: string,
     @Query('fresh') fresh?: string,
   ): Promise<GlobalEvent[]> {
-    const requested = Number(limit) || 200;
+    const parsedLimit = Number(limit);
+    const requested =
+      Number.isFinite(parsedLimit) && parsedLimit > 0
+        ? Math.min(Math.floor(parsedLimit), 500)
+        : 200;
     const bypass = fresh === '1' || fresh === 'true';
     const includeIntervalEnd = Boolean(since);
     const cacheKey = `recent:${requested}:${category ?? ''}:${region ?? ''}:${severity ?? ''}:${since ?? ''}`;
@@ -205,28 +209,33 @@ export class EventsController implements OnModuleInit, OnModuleDestroy {
       cacheKey,
       30_000,
       async () => {
-        // Over-fetch, then collapse cross-source duplicates of the same real-world
-        // event (multiple feeds mint distinct ids for one happening), so the caller
-        // still gets up to `requested` DISTINCT events instead of a wall of dupes.
+        let selectorRan = false;
+        const selectFeed = (items: GlobalEvent[], nowMs: number): GlobalEvent[] => {
+          const deduped = dedupeGlobalEvents(items, { windowMs: FEED_DEDUP_WINDOW_MS });
+          return selectBoundedEventsWithOngoingReserve(
+            deduped,
+            requested,
+            (ev) => isOngoingEventActive(ev, nowMs),
+            (ev) => resolveEventActivityMs(ev, includeIntervalEnd),
+          );
+        };
+        // Over-fetch projected candidates, collapse cross-source duplicates and rank
+        // before Phase 2 hydrates full metadata under the repository byte budget.
         const events = await this.eventRepo.getRecentEvents({
           limit: Math.min(requested * 4, 2000),
           category: category || undefined,
           region: region || undefined,
           severity: severity || undefined,
           since: since || undefined,
+          selectCandidates: (candidates, nowMs) => {
+            selectorRan = true;
+            return selectFeed(candidates, nowMs);
+          },
         });
-        // Collapse across the whole retention window the feed spans (~7d), not just
-        // the 12h ingestion window: the same place having the same kind of event
-        // (repeated GDACS/USGS earthquake reports, etc.) should appear once in the
-        // feed, even when the reports land days apart.
-        const deduped = dedupeGlobalEvents(events, { windowMs: FEED_DEDUP_WINDOW_MS });
-        const nowMs = Date.now();
-        return selectBoundedEventsWithOngoingReserve(
-          deduped,
-          requested,
-          (ev) => isOngoingEventActive(ev, nowMs),
-          (ev) => resolveEventActivityMs(ev, includeIntervalEnd),
-        );
+        if (selectorRan) {
+          return events;
+        }
+        return selectFeed(events, Date.now());
       },
       bypass,
     );
@@ -247,9 +256,17 @@ export class EventsController implements OnModuleInit, OnModuleDestroy {
     const windowMs = (Number(windowHours) || 48) * 60 * 60 * 1000;
     return this.cache.get(`divergence:${requested}:${windowMs}`, 120_000, async () => {
       const since = new Date(Date.now() - windowMs).toISOString();
-      const events = await this.eventRepo.getRecentEvents({ limit: 2000, since });
+      let selectorRan = false;
+      const events = await this.eventRepo.getRecentEvents({
+        limit: 2000,
+        since,
+        selectCandidates: (candidates) => {
+          selectorRan = true;
+          return candidates.filter((e) => e.source.startsWith('RSS:'));
+        },
+      });
       // News feeds only — signal sources (USGS, CoinGecko...) have no framing.
-      const newsEvents = events.filter((e) => e.source.startsWith('RSS:'));
+      const newsEvents = selectorRan ? events : events.filter((e) => e.source.startsWith('RSS:'));
 
       return clusterGlobalEvents(newsEvents, { windowMs })
         .filter((story) => story.perspectives.length >= 2 && story.events.length >= 2)

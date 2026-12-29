@@ -32,6 +32,13 @@ class MockEventSource {
     this.onerror?.(new Event('error'));
   }
 
+  emitEvent(data: unknown) {
+    const ev = { data: JSON.stringify(data) } as MessageEvent;
+    for (const cb of this.listeners.get('event') ?? []) {
+      cb(ev);
+    }
+  }
+
   close() {
     this.closed = true;
   }
@@ -471,5 +478,163 @@ describe('useEventStream reconnect & missed-closure reconciliation', () => {
       expect(remounted?.events.find((e) => e.id === 'overlap-rev-1')?.revisionSeq).toBe(2);
     });
     expect(recentSpy).toHaveBeenCalledTimes(2);
+  });
+
+  it('evicts scoped events moved out of category or region on reconnect probe without letting stale probes clobber newer SSE revisions', async () => {
+    const nowMs = Date.now();
+    const regionMoveV1 = makeOngoingEvent(
+      'scope-move-region',
+      {
+        revisionSeq: 1,
+        metadata: { ongoing: true, endDate: null },
+        provenance: {
+          sourceTier: 'tier-2',
+          observationType: 'sensor',
+          observedAt: new Date(nowMs - 3_600_000).toISOString(),
+          ingestedAt: new Date(nowMs - 60_000).toISOString(),
+          degradedMode: false,
+        },
+      },
+      'eu-scope-move',
+    );
+    const regionMoveV2OutOfScope = {
+      ...regionMoveV1,
+      revisionSeq: 2,
+      location: { ...regionMoveV1.location, region: 'asia' },
+      provenance: {
+        ...regionMoveV1.provenance!,
+        ingestedAt: new Date(nowMs).toISOString(),
+      },
+    };
+    const catMoveV1 = makeOngoingEvent(
+      'scope-move-cat',
+      {
+        revisionSeq: 1,
+        metadata: { ongoing: true, endDate: null },
+        provenance: {
+          sourceTier: 'tier-2',
+          observationType: 'sensor',
+          observedAt: new Date(nowMs - 3_600_000).toISOString(),
+          ingestedAt: new Date(nowMs - 60_000).toISOString(),
+          degradedMode: false,
+        },
+      },
+      'eu-scope-move',
+    );
+    const catMoveV2OutOfScope: GlobalEvent = {
+      ...catMoveV1,
+      revisionSeq: 2,
+      category: 'environmental',
+      provenance: {
+        ...catMoveV1.provenance!,
+        ingestedAt: new Date(nowMs).toISOString(),
+      },
+    };
+    const sseStayV1 = makeOngoingEvent(
+      'scope-stay-sse',
+      {
+        revisionSeq: 1,
+        metadata: { ongoing: true, endDate: null },
+        provenance: {
+          sourceTier: 'tier-2',
+          observationType: 'sensor',
+          observedAt: new Date(nowMs - 3_600_000).toISOString(),
+          ingestedAt: new Date(nowMs - 60_000).toISOString(),
+          degradedMode: false,
+        },
+      },
+      'eu-scope-move',
+    );
+    const sseStayV2OutOfScopeStale = {
+      ...sseStayV1,
+      revisionSeq: 2,
+      location: { ...sseStayV1.location, region: 'africa' },
+      provenance: {
+        ...sseStayV1.provenance!,
+        ingestedAt: new Date(nowMs - 10_000).toISOString(),
+      },
+    };
+    const sseStayV3InScope = {
+      ...sseStayV1,
+      revisionSeq: 3,
+      location: { ...sseStayV1.location, region: 'EU-SCOPE-MOVE' },
+      provenance: {
+        ...sseStayV1.provenance!,
+        ingestedAt: new Date(nowMs + 5_000).toISOString(),
+      },
+    };
+
+    jest
+      .spyOn(api, 'fetchRecentEventsApi')
+      .mockResolvedValueOnce([regionMoveV1, catMoveV1, sseStayV1])
+      .mockResolvedValueOnce([]);
+
+    let resolveStaleProbe!: (val: GlobalEvent) => void;
+    const staleProbePromise = new Promise<GlobalEvent>((resolve) => {
+      resolveStaleProbe = resolve;
+    });
+    jest.spyOn(api, 'fetchEventByIdApi').mockImplementation(async (id: string) => {
+      if (id === 'scope-move-region') return regionMoveV2OutOfScope;
+      if (id === 'scope-move-cat') return catMoveV2OutOfScope;
+      if (id === 'scope-stay-sse') return staleProbePromise;
+      return null;
+    });
+
+    let captured: ReturnType<typeof useEventStream> | undefined;
+    function Harness() {
+      captured = useEventStream({ categories: ['NETWORK'], regions: ['eu-scope-move'] });
+      return null;
+    }
+
+    const first = render(<Harness />);
+    const es = MockEventSource.instances[0]!;
+
+    await waitFor(() => {
+      expect(captured?.events.map((e) => e.id).sort()).toEqual([
+        'scope-move-cat',
+        'scope-move-region',
+        'scope-stay-sse',
+      ]);
+    });
+
+    // Reconnect triggers empty snapshot + missing-ongoing by-ID probes.
+    await act(async () => {
+      es.emitError();
+    });
+    await act(async () => {
+      es.emitOpen();
+    });
+
+    // Newer in-scope revision arrives over SSE (with uppercase region) before stale out-of-scope probe resolves.
+    await act(async () => {
+      es.emitEvent(sseStayV3InScope);
+    });
+    await act(async () => {
+      resolveStaleProbe(sseStayV2OutOfScopeStale);
+      await staleProbePromise;
+    });
+
+    await waitFor(() => {
+      expect(captured?.events.map((e) => e.id)).toEqual(['scope-stay-sse']);
+      expect(captured?.events[0]?.revisionSeq).toBe(3);
+      expect(captured?.knownRevisions.find((e) => e.id === 'scope-move-region')?.location.region).toBe(
+        'asia',
+      );
+      expect(captured?.knownRevisions.find((e) => e.id === 'scope-move-cat')?.category).toBe(
+        'environmental',
+      );
+      expect(captured?.knownRevisions.find((e) => e.id === 'scope-stay-sse')?.revisionSeq).toBe(3);
+    });
+
+    first.unmount();
+    let remounted: ReturnType<typeof useEventStream> | undefined;
+    function RemountHarness() {
+      remounted = useEventStream({ categories: ['NETWORK'], regions: ['eu-scope-move'] });
+      return null;
+    }
+    render(<RemountHarness />);
+    await waitFor(() => {
+      expect(remounted?.events.map((e) => e.id)).toEqual(['scope-stay-sse']);
+    });
   });
 });

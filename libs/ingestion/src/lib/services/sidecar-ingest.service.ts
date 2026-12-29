@@ -281,6 +281,10 @@ export class SidecarIngestService {
   private readonly logger = new Logger(SidecarIngestService.name);
   private readonly nodes = new Map<string, InternalSidecarNodeState>();
   private readonly replayKeys = new Map<string, number>();
+  private readonly latestImplicitEventContent = new Map<
+    string,
+    { contentHash: string; ts: number }
+  >();
 
   constructor(
     @Optional()
@@ -449,6 +453,20 @@ export class SidecarIngestService {
         if (removed >= overflow) break;
       }
     }
+    for (const [key, entry] of this.latestImplicitEventContent) {
+      if (entry.ts < cutoff) {
+        this.latestImplicitEventContent.delete(key);
+      }
+    }
+    if (this.latestImplicitEventContent.size > MAX_REPLAY_KEYS) {
+      const overflow = this.latestImplicitEventContent.size - MAX_REPLAY_KEYS;
+      let removed = 0;
+      for (const key of this.latestImplicitEventContent.keys()) {
+        this.latestImplicitEventContent.delete(key);
+        removed += 1;
+        if (removed >= overflow) break;
+      }
+    }
   }
 
   private stampSidecarMetadata(
@@ -504,37 +522,51 @@ export class SidecarIngestService {
     }
 
     const eventsToEmit: GlobalEvent[] = [];
-    const pendingItems: Array<{ eventId: string; itemKey: string }> = [];
-    const pendingItemKeySet = new Set<string>();
+    const pendingExplicitKeys: Array<{ eventId: string; itemKey: string }> = [];
+    const pendingExplicitKeySet = new Set<string>();
+    const pendingImplicitUpdates: Array<{
+      eventId: string;
+      implicitKey: string;
+      contentHash: string;
+    }> = [];
+    const batchLatestImplicitHash = new Map<string, string>();
     let replayDeduped = 0;
 
     for (const item of batch.events) {
-      const contentHash = item.idempotencyKey
-        ? null
-        : sha256Hex(
-            JSON.stringify({
-              id: item.id,
-              source: item.source ?? null,
-              category: item.category,
-              severity: item.severity,
-              title: item.title,
-              description: item.description ?? null,
-              timestamp: item.timestamp,
-              expiresAt: item.expiresAt ?? null,
-              magnitude: item.magnitude ?? null,
-              location: item.location,
-              privacyScope: item.privacyScope ?? null,
-              collectorGeo: item.collectorGeo ?? null,
-              provenance: item.provenance ?? null,
-              metadata: canonicalizeSubstantiveMetadata(item.metadata ?? {}),
-            }),
-          ).slice(0, 24);
-      const itemKey = item.idempotencyKey
-        ? `${node.nodeId}:event:${item.idempotencyKey}`
-        : `${node.nodeId}:event:${item.id}:${contentHash}`;
-      if (this.replayKeys.has(itemKey) || pendingItemKeySet.has(itemKey)) {
-        replayDeduped += 1;
-        continue;
+      const contentHash = sha256Hex(
+        JSON.stringify({
+          id: item.id,
+          source: item.source ?? null,
+          category: item.category,
+          severity: item.severity,
+          title: item.title,
+          description: item.description ?? null,
+          timestamp: item.timestamp,
+          expiresAt: item.expiresAt ?? null,
+          magnitude: item.magnitude ?? null,
+          location: item.location,
+          privacyScope: item.privacyScope ?? null,
+          collectorGeo: item.collectorGeo ?? null,
+          provenance: item.provenance ?? null,
+          metadata: canonicalizeSubstantiveMetadata(item.metadata ?? {}),
+        }),
+      ).slice(0, 24);
+      const implicitKey = `${node.nodeId}:event:${item.id}`;
+      let explicitItemKey: string | null = null;
+      if (item.idempotencyKey) {
+        explicitItemKey = `${node.nodeId}:event:${item.idempotencyKey}`;
+        if (this.replayKeys.has(explicitItemKey) || pendingExplicitKeySet.has(explicitItemKey)) {
+          replayDeduped += 1;
+          continue;
+        }
+      } else {
+        const prevHash = batchLatestImplicitHash.has(implicitKey)
+          ? batchLatestImplicitHash.get(implicitKey)
+          : this.latestImplicitEventContent.get(implicitKey)?.contentHash;
+        if (prevHash === contentHash) {
+          replayDeduped += 1;
+          continue;
+        }
       }
 
       const collectorGeo = item.collectorGeo ?? batch.collectorGeo ?? node.collectorGeo;
@@ -585,17 +617,19 @@ export class SidecarIngestService {
           canonicalTimestamp,
           this.stampSidecarMetadata(item.metadata, stamp, {
             sourceEventId: item.id,
-            ...(collectorIngestedAt && collectorIngestedAt !== nowIso
-              ? { collectorIngestedAt }
-              : {}),
+            ...(collectorIngestedAt ? { collectorIngestedAt } : {}),
           }),
           nowMs + MAX_INGESTED_AT_FUTURE_SKEW_MS,
         ),
         expiresAt: canonicalExpiresAt,
         provenance,
       });
-      pendingItems.push({ eventId: namespacedId, itemKey });
-      pendingItemKeySet.add(itemKey);
+      if (explicitItemKey) {
+        pendingExplicitKeys.push({ eventId: namespacedId, itemKey: explicitItemKey });
+        pendingExplicitKeySet.add(explicitItemKey);
+      }
+      batchLatestImplicitHash.set(implicitKey, contentHash);
+      pendingImplicitUpdates.push({ eventId: namespacedId, implicitKey, contentHash });
     }
 
     const emitResult =
@@ -612,9 +646,19 @@ export class SidecarIngestService {
       failedIdSet.size === 0 && emitResult.accepted + emitResult.deduplicated < eventsToEmit.length;
     if (failedIdSet.size > 0 || unaccountedFailure) {
       if (!unaccountedFailure) {
-        for (const pending of pendingItems) {
+        for (const pending of pendingExplicitKeys) {
           if (!failedIdSet.has(pending.eventId)) {
             this.replayKeys.set(pending.itemKey, nowMs);
+          }
+        }
+        if (emitResult.accepted > 0) {
+          for (const pending of pendingImplicitUpdates) {
+            if (!failedIdSet.has(pending.eventId)) {
+              this.latestImplicitEventContent.set(pending.implicitKey, {
+                contentHash: pending.contentHash,
+                ts: nowMs,
+              });
+            }
           }
         }
         node.eventsIngested += emitResult.accepted;
@@ -626,8 +670,16 @@ export class SidecarIngestService {
       );
     }
 
-    for (const pending of pendingItems) {
+    for (const pending of pendingExplicitKeys) {
       this.replayKeys.set(pending.itemKey, nowMs);
+    }
+    if (emitResult.accepted > 0) {
+      for (const pending of pendingImplicitUpdates) {
+        this.latestImplicitEventContent.set(pending.implicitKey, {
+          contentHash: pending.contentHash,
+          ts: nowMs,
+        });
+      }
     }
     if (batchKey) {
       this.replayKeys.set(batchKey, nowMs);
@@ -704,6 +756,16 @@ export class SidecarIngestService {
     const previewSeeds: unknown[] = Array.isArray(plainInv['evidenceSeeds'])
       ? [...(plainInv['evidenceSeeds'] as unknown[])]
       : [];
+    const persistedSeedIds = new Set<string>();
+    for (const existingSeed of previewSeeds) {
+      if (
+        existingSeed &&
+        typeof existingSeed === 'object' &&
+        typeof (existingSeed as { id?: unknown }).id === 'string'
+      ) {
+        persistedSeedIds.add((existingSeed as { id: string }).id);
+      }
+    }
 
     for (const item of batch.seeds) {
       const dedupSuffix =
@@ -745,6 +807,11 @@ export class SidecarIngestService {
 
       const seedHash = sha256Hex(itemKey);
       const seedId = `${seedHash.slice(0, 8)}-${seedHash.slice(8, 12)}-5${seedHash.slice(13, 16)}-8${seedHash.slice(17, 20)}-${seedHash.slice(20, 32)}`;
+      if (persistedSeedIds.has(seedId)) {
+        this.replayKeys.set(itemKey, nowMs);
+        deduplicated += 1;
+        continue;
+      }
       const prepared = await this.investigationEvidenceService.prepareSeed({
         id: seedId,
         kind: item.kind,
@@ -792,6 +859,7 @@ export class SidecarIngestService {
         throw err;
       }
       this.replayKeys.set(itemKey, nowMs);
+      persistedSeedIds.add(prepared.id);
       if (alreadyPersisted) {
         deduplicated += 1;
       } else {

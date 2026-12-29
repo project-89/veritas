@@ -87,6 +87,10 @@ export class GlobalEventSchema {
   @Prop({ type: Number, required: false })
   revisionSeq?: number;
 
+  /** Persisted BSON size estimate so projected candidate queries can budget hydration. */
+  @Prop({ type: Number, required: false })
+  payloadBytes?: number;
+
   @Prop({ type: GeoLocationEmbed, required: true })
   location!: GeoLocationEmbed;
 

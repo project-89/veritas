@@ -19,6 +19,7 @@ import {
   normalizeEventLifecycleMetadata,
   normalizeIsoTimestamp,
   PLUGIN_SIGNAL_ADAPTERS,
+  readRevisionIngestedAtMs,
   shouldAcceptEventRevision,
   validateTelemetryProvenance,
   type TelemetryProvenance,
@@ -552,6 +553,8 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
       'feedOwnership',
       'feedAudience',
       'provenance',
+      'collectorNodeId',
+      'collectorIngestedAt',
     ]) {
       if (k in event.metadata) slimMeta[k] = event.metadata[k];
     }
@@ -3322,14 +3325,7 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
   // ---------------------------------------------------------------------------
 
   private readEventIngestedAtMs(event: GlobalEvent): number {
-    const meta = event.metadata ?? {};
-    const metaProv =
-      meta['provenance'] && typeof meta['provenance'] === 'object'
-        ? (meta['provenance'] as { ingestedAt?: unknown })
-        : undefined;
-    const raw = event.provenance?.ingestedAt ?? metaProv?.ingestedAt;
-    if (typeof raw === 'string') return Date.parse(raw);
-    return Number.NaN;
+    return readRevisionIngestedAtMs(event);
   }
 
   private canonicalizeForFingerprint(value: unknown, depth = 0): unknown {
@@ -3425,18 +3421,17 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
       !Array.isArray(metadata['provenance'])
         ? (metadata['provenance'] as Record<string, unknown>)
         : undefined;
-    const rawProv =
-      event.provenance ?? (metaProvObj as { ingestedAt?: unknown } | undefined);
+    const rawIngestedVal = event.provenance?.ingestedAt ?? metaProvObj?.['ingestedAt'];
     const rawIngestedIso =
-      typeof rawProv?.ingestedAt === 'string'
-        ? normalizeIsoTimestamp(rawProv.ingestedAt)
-        : rawProv?.ingestedAt instanceof Date
-          ? normalizeIsoTimestamp(rawProv.ingestedAt)
+      typeof rawIngestedVal === 'string'
+        ? normalizeIsoTimestamp(rawIngestedVal)
+        : rawIngestedVal instanceof Date
+          ? normalizeIsoTimestamp(rawIngestedVal)
           : null;
     const rawIngestedMs = rawIngestedIso
       ? Date.parse(rawIngestedIso)
-      : typeof rawProv?.ingestedAt === 'string'
-        ? Date.parse(rawProv.ingestedAt)
+      : typeof rawIngestedVal === 'string'
+        ? Date.parse(rawIngestedVal)
         : Number.NaN;
     const clampedIngestedMs = clampIngestedAtMs(rawIngestedMs, nowMs);
     let provenance = event.provenance;
@@ -3452,7 +3447,7 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
       if (metaProvObj && 'ingestedAt' in metaProvObj && metaProvObj['ingestedAt'] !== undefined) {
         metadata = { ...metadata, provenance: { ...metaProvObj, ingestedAt: clampedIso } };
       }
-      if (event.provenance !== undefined) {
+      if (event.provenance !== undefined && event.provenance.ingestedAt !== undefined) {
         provenance = { ...event.provenance, ingestedAt: clampedIso };
       }
     }

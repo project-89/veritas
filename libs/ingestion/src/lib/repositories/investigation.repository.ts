@@ -12,6 +12,33 @@ import {
 } from '../schemas/investigation.schema';
 
 export const DEFAULT_MAX_PERSISTED_INVESTIGATION_BYTES = 12 * 1024 * 1024;
+const HARD_MAX_PERSISTED_INVESTIGATION_BYTES = 15 * 1024 * 1024;
+const MAX_SMALL_METADATA_PATCH_BYTES = 2048;
+const SMALL_METADATA_PATCH_KEYS = new Set([
+  'name',
+  'status',
+  'linkedProjectDossierId',
+  'lastScanId',
+  'lastSnapshotId',
+  'settings',
+]);
+
+function isBoundedSmallMetadataPatch(patch: Partial<Investigation>): boolean {
+  const keys = Object.keys(patch);
+  if (keys.length === 0) return false;
+  for (const key of keys) {
+    if (!SMALL_METADATA_PATCH_KEYS.has(key)) return false;
+  }
+  try {
+    const serialized = JSON.stringify(patch);
+    return (
+      typeof serialized === 'string' &&
+      Buffer.byteLength(serialized, 'utf8') <= MAX_SMALL_METADATA_PATCH_BYTES
+    );
+  } catch {
+    return false;
+  }
+}
 
 export class InvestigationPayloadTooLargeError extends Error {
   readonly isPermanentValidationError = true;
@@ -254,6 +281,7 @@ export class InvestigationRepository implements OnModuleInit {
     id: string,
     patch: Partial<Investigation>,
     maxPersistedBsonBytes?: number,
+    options?: { allowSmallMetadataOverSoftCap?: boolean },
   ): Promise<Investigation | null> {
     for (let attempt = 0; attempt < 8; attempt++) {
       const existing = await this.findById(id);
@@ -271,8 +299,9 @@ export class InvestigationRepository implements OnModuleInit {
       }
       const baseDoc = plain ?? (existing as unknown as Record<string, unknown>);
       if (maxPersistedBsonBytes !== undefined) {
+        const currentBytes = measurePersistedBsonBytes(baseDoc);
         const candidateBytes = measurePersistedBsonBytes({ ...baseDoc, ...patch });
-        if (candidateBytes === null) {
+        if (currentBytes === null || candidateBytes === null) {
           throw new InvestigationPayloadTooLargeError(
             id,
             -1,
@@ -281,11 +310,18 @@ export class InvestigationRepository implements OnModuleInit {
           );
         }
         if (candidateBytes > maxPersistedBsonBytes) {
-          throw new InvestigationPayloadTooLargeError(
-            id,
-            candidateBytes,
-            maxPersistedBsonBytes,
-          );
+          const isNonGrowing = candidateBytes <= currentBytes;
+          const isAllowedSmallMetadata =
+            options?.allowSmallMetadataOverSoftCap === true &&
+            isBoundedSmallMetadataPatch(patch) &&
+            candidateBytes <= HARD_MAX_PERSISTED_INVESTIGATION_BYTES;
+          if (!isNonGrowing && !isAllowedSmallMetadata) {
+            throw new InvestigationPayloadTooLargeError(
+              id,
+              candidateBytes,
+              maxPersistedBsonBytes,
+            );
+          }
         }
       }
       if (typeof this.investigationRepo.updateMany === 'function') {
@@ -347,6 +383,7 @@ export class InvestigationRepository implements OnModuleInit {
         id,
         data,
         options?.maxPersistedBsonBytes ?? DEFAULT_MAX_PERSISTED_INVESTIGATION_BYTES,
+        { allowSmallMetadataOverSoftCap: options?.maxPersistedBsonBytes === undefined },
       );
       if (!updated) {
         throw new Error(`Investigation not found: ${id}`);
@@ -374,6 +411,7 @@ export class InvestigationRepository implements OnModuleInit {
         id,
         { sessionState } as Partial<Investigation>,
         options?.maxPersistedBsonBytes ?? DEFAULT_MAX_PERSISTED_INVESTIGATION_BYTES,
+        { allowSmallMetadataOverSoftCap: options?.maxPersistedBsonBytes === undefined },
       );
     } catch (error: unknown) {
       if (error instanceof InvestigationPayloadTooLargeError) {
@@ -412,21 +450,23 @@ export class InvestigationRepository implements OnModuleInit {
     options?: { maxPersistedBsonBytes?: number; onAlreadyPresent?: () => void },
   ): Promise<Investigation> {
     this.ensureInitialized();
+    const hasExplicitMaxBytes = options?.maxPersistedBsonBytes !== undefined;
+    const maxBytes = options?.maxPersistedBsonBytes ?? DEFAULT_MAX_PERSISTED_INVESTIGATION_BYTES;
     for (let attempt = 0; attempt < 8; attempt++) {
       const investigation = await this.findById(id);
       if (!investigation) {
         throw new Error(`Investigation not found: ${id}`);
       }
       const plain = toPlainInvestigationDoc(investigation);
-      if (options?.maxPersistedBsonBytes !== undefined && !plain) {
+      if (!plain) {
         throw new InvestigationPayloadTooLargeError(
           id,
           -1,
-          options.maxPersistedBsonBytes,
+          maxBytes,
           'Unable to normalize persisted investigation document for BSON sizing',
         );
       }
-      const baseDoc = plain ?? (investigation as unknown as Record<string, unknown>);
+      const baseDoc = plain;
       const prevSeeds = Array.isArray(baseDoc['evidenceSeeds'])
         ? (baseDoc['evidenceSeeds'] as unknown[])
         : [];
@@ -440,26 +480,20 @@ export class InvestigationRepository implements OnModuleInit {
       }
       const nextSeeds = [...prevSeeds, seed];
 
-      if (options?.maxPersistedBsonBytes !== undefined) {
-        const candidateBytes = measurePersistedBsonBytes({
-          ...baseDoc,
-          evidenceSeeds: nextSeeds,
-        });
-        if (candidateBytes === null) {
-          throw new InvestigationPayloadTooLargeError(
-            id,
-            -1,
-            options.maxPersistedBsonBytes,
-            'Unable to measure persisted BSON size',
-          );
-        }
-        if (candidateBytes > options.maxPersistedBsonBytes) {
-          throw new InvestigationPayloadTooLargeError(
-            id,
-            candidateBytes,
-            options.maxPersistedBsonBytes,
-          );
-        }
+      const candidateBytes = measurePersistedBsonBytes({
+        ...baseDoc,
+        evidenceSeeds: nextSeeds,
+      });
+      if (candidateBytes === null) {
+        throw new InvestigationPayloadTooLargeError(
+          id,
+          -1,
+          maxBytes,
+          'Unable to measure persisted BSON size',
+        );
+      }
+      if (candidateBytes > maxBytes) {
+        throw new InvestigationPayloadTooLargeError(id, candidateBytes, maxBytes);
       }
 
       if (typeof this.investigationRepo.updateMany === 'function') {
@@ -483,7 +517,7 @@ export class InvestigationRepository implements OnModuleInit {
           } as unknown as Partial<Investigation>,
         );
         if (typeof modified !== 'number') {
-          if (options?.maxPersistedBsonBytes !== undefined) {
+          if (hasExplicitMaxBytes) {
             throw new Error(
               `Atomic updateMany is required for bounded seed append on investigation ${id}`,
             );
@@ -509,7 +543,7 @@ export class InvestigationRepository implements OnModuleInit {
         continue;
       }
 
-      if (options?.maxPersistedBsonBytes !== undefined) {
+      if (hasExplicitMaxBytes) {
         throw new Error(
           `Atomic updateMany is required for bounded seed append on investigation ${id}`,
         );
