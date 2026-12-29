@@ -301,6 +301,7 @@ export interface EventRevisionLike {
   timestamp?: unknown;
   ongoing?: unknown;
   endTimestamp?: unknown;
+  revisionSeq?: unknown;
   metadata?: unknown;
   provenance?: { ingestedAt?: unknown } | null;
 }
@@ -377,15 +378,21 @@ export function isRevisionAwareEvent(event: {
   );
 }
 
+function readRevisionSeq(event: EventRevisionLike): number | null {
+  const raw = event.revisionSeq;
+  return typeof raw === 'number' && Number.isInteger(raw) && raw >= 1 ? raw : null;
+}
+
 /**
  * Shared revision comparator used identically across DB upsert, aggregator,
  * SSE stream merge, and worldmap overlay reconciliation.
  *
  * Rules:
  * 1. Closed is terminal vs any non-closed revision (ongoing or unknown) for the same event ID.
- * 2. Never reject solely on `timestamp` (allows backward origin/start corrections).
- * 3. Compare `provenance.ingestedAt` when both sides carry finite timestamps.
- * 4. On tie or missing `ingestedAt`, return `preferCandidateOnTie`.
+ * 2. When both sides carry positive integer `revisionSeq`, compare sequence numbers.
+ * 3. Never reject solely on `timestamp` (allows backward origin/start corrections).
+ * 4. Compare `provenance.ingestedAt` when both sides carry finite timestamps.
+ * 5. On tie or missing `ingestedAt`, return `preferCandidateOnTie`.
  */
 export function shouldAcceptEventRevision(
   current: EventRevisionLike,
@@ -399,6 +406,13 @@ export function shouldAcceptEventRevision(
   }
   if (currState.isOngoing && candState.isClosed) {
     return true;
+  }
+
+  const currSeq = readRevisionSeq(current);
+  const candSeq = readRevisionSeq(candidate);
+  if (currSeq !== null && candSeq !== null) {
+    if (candSeq < currSeq) return false;
+    if (candSeq > currSeq) return true;
   }
 
   const currIngestedMs = readRevisionIngestedAtMs(current);

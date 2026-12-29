@@ -1688,4 +1688,115 @@ describe('VF-01 launch hygiene', () => {
     // Null selection stays null.
     expect(resolveLiveEventSelection(null, [updatedHigh], [evictedClosed])).toBeNull();
   });
+
+  it('keeps stream, base, and overlay consistent on equal-ingestedAt ties and evicts reclassified non-network events (R58)', () => {
+    const baseMs = Date.parse('2026-12-27T12:00:00.000Z');
+    const ingIso = new Date(baseMs).toISOString();
+    const baseCritical: GlobalEvent = {
+      id: 'net-r58-tie',
+      source: 'Cloudflare Radar',
+      category: 'network',
+      severity: 'critical',
+      title: 'Outage critical',
+      description: 'Initial',
+      timestamp: ingIso,
+      location: { lat: 35, lng: 51, label: 'Tehran' },
+      magnitude: 0.9,
+      metadata: { ongoing: true },
+      expiresAt: new Date(baseMs + 86_400_000).toISOString(),
+      provenance: {
+        sourceTier: 'tier-1',
+        observationType: 'sensor',
+        observedAt: ingIso,
+        ingestedAt: ingIso,
+        degradedMode: false,
+      },
+    };
+    const correctedLow: GlobalEvent = {
+      ...baseCritical,
+      severity: 'low',
+      title: 'Outage corrected low',
+    };
+    const layer: GlobeLayerDefinition = {
+      id: 'netops-outages',
+      pluginId: 'netops',
+      name: 'Network Outages',
+      description: 'Outages',
+      kind: 'points',
+      enabled: true,
+      accentColor: '#B388FF',
+      itemCount: 1,
+      capability: { status: 'available', source: 'Cloudflare Radar' },
+      points: [
+        {
+          id: baseCritical.id,
+          lat: 35,
+          lng: 51,
+          color: '#FF1744',
+          size: 1.4,
+          label: baseCritical.title,
+          data: baseCritical,
+        },
+      ],
+    };
+
+    // Legacy equal-ingestedAt tie without revisionSeq resolves consistently to `low` across stream/base/overlay.
+    const streamTie = mergeEvents([baseCritical], [correctedLow], []);
+    const baseTie = reconcileEventsWithPluginLayers([correctedLow], [layer]);
+    const overlayTie = reconcileEventBackedLayerWithEvents(layer, streamTie, []);
+    expect(streamTie[0]?.severity).toBe('low');
+    expect(baseTie[0]?.severity).toBe('low');
+    expect((overlayTie.points?.[0]?.data as GlobalEvent).severity).toBe('low');
+
+    // Authoritative revisionSeq breaks equal-ingestedAt ties in both directions.
+    const seq1 = { ...baseCritical, revisionSeq: 1 };
+    const seq2 = { ...correctedLow, revisionSeq: 2 };
+    const layerSeq2: GlobeLayerDefinition = {
+      ...layer,
+      points: [{ ...layer.points![0]!, data: seq2 }],
+    };
+    expect(reconcileEventsWithPluginLayers([seq1], [layerSeq2])[0]?.severity).toBe('low');
+    expect(
+      (
+        reconcileEventBackedLayerWithEvents(
+          { ...layer, points: [{ ...layer.points![0]!, data: seq1 }] },
+          [seq2],
+          [],
+        ).points?.[0]?.data as GlobalEvent
+      ).severity,
+    ).toBe('low');
+    expect(
+      (reconcileEventBackedLayerWithEvents(layerSeq2, [seq1], []).points?.[0]?.data as GlobalEvent)
+        .severity,
+    ).toBe('low');
+
+    // Category reclassification from `network` -> `geoint` evicts the point from netops-outages.
+    const reclassified: GlobalEvent = {
+      ...baseCritical,
+      category: 'geoint',
+      title: 'Reclassified as GEOINT',
+      provenance: {
+        ...baseCritical.provenance!,
+        ingestedAt: new Date(baseMs + 60_000).toISOString(),
+      },
+    };
+    const evictedLayer = reconcileEventBackedLayerWithEvents(layer, [reclassified], []);
+    expect(evictedLayer.points).toHaveLength(0);
+    expect(evictedLayer.itemCount).toBe(0);
+
+    // Defensive filter check rejects any point whose data.category is disabled even if `network` is enabled.
+    const mixedLayer: GlobeLayerDefinition = {
+      ...layer,
+      points: [{ ...layer.points![0]!, data: reclassified }],
+    };
+    const filteredMixed = applyFiltersToEventBackedLayer(mixedLayer, {
+      categories: new Set(['network']),
+      severities: new Set(['low', 'medium', 'high', 'critical']),
+      cutoffMs: baseMs - 60_000,
+      nowMs: baseMs + 120_000,
+      search: '',
+    });
+    expect(filteredMixed.points).toHaveLength(0);
+    expect(filteredMixed.itemCount).toBe(0);
+  });
 });

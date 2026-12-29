@@ -10816,5 +10816,83 @@ describe('ClaimVerificationService', () => {
         expect({ snip, ex, status: res.status }).toEqual({ snip, ex, status: 'verified' });
       }
     });
+
+    it('Case 71 (R58): enforces full SI unit case sensitivity, rejects truncated compound unit chains and spaced negative exponents, and accepts formatting equivalences', async () => {
+      const fetchSpy = jest.spyOn(globalThis, 'fetch');
+      mockEvidenceFetch(fetchSpy, [], []);
+
+      const makeSingleAdapter = (source: string, excerpt: string): EvidenceAdapter => ({
+        name: source,
+        sourceType: 'network',
+        claimDomains: ['network'],
+        canVerify: () => true,
+        fetchEvidence: async () => [
+          {
+            source,
+            sourceType: 'network',
+            excerpt,
+            stance: 'neutral',
+            credibilityScore: 0.9,
+            relevance: 0.9,
+            freshness: 1,
+            retrievedAt: '2026-01-01T00:00:00.000Z',
+            data: {},
+          },
+        ],
+      });
+
+      let pairIdx = 0;
+      const runGroundingPair = async (snippet: string, excerpt: string) => {
+        const svc = new ClaimVerificationService(makeConfigService('test-key'), undefined, undefined, [
+          makeSingleAdapter('Observer', snippet),
+        ]);
+        installMockLlm(svc, {
+          status: 'verified',
+          confidence: 0.9,
+          supporting: [{ source: 'Observer', excerpt, credibility: 'high' }],
+          contradicting: [],
+          reasoning: `Case 71 check ${pairIdx}`,
+          caveats: [],
+        });
+        return svc.verifySingleClaim(makeClaim({ claim: `Case 71 check ${++pairIdx}` }));
+      };
+
+      const rejectPairs: ReadonlyArray<[string, string]> = [
+        ['Pressure reached 25 MPa.', 'Pressure reached 25 mPa.'],
+        ['Mass measured at 25 Mg.', 'Mass measured at 25 mg.'],
+        ['Volume was 25 mL.', 'Volume was 25 ML.'],
+        ['Reading was 25 Pa.', 'Reading was 25 pA.'],
+        ['Area was 4 mm\u00b2.', 'Area was 4 Mm\u00b2.'],
+        ['Interval was 10 ms.', 'Interval was 10 Ms.'],
+        ['Conductance was 10 ms.', 'Conductance was 10 mS.'],
+        ['Torque was 10 Nm.', 'Torque was 10 nM.'],
+        ['Energy used was 5 kW\u00b7h.', '5 kW'],
+        ['Torque applied was 5 N\u00b7m.', '5 N'],
+        ['Torque applied was 5 N\u00b7m.', '5'],
+        ['Heat capacity was 5 J kg\u207b\u00b9 K\u207b\u00b9.', '5 J kg\u207b\u00b9'],
+        ['Heat capacity was 5 J kg\u207b\u00b9 K\u207b\u00b9.', '5 J'],
+        ['Heat capacity was 5 J kg\u207b\u00b9 K\u207b\u00b9.', '5'],
+        ['Rate was 10 s \u22121 during peak.', '10 s'],
+        ['Rate was 10 s \u22121 during peak.', '10'],
+      ];
+      for (const [snip, ex] of rejectPairs) {
+        const res = await runGroundingPair(snip, ex);
+        expect({ snip, ex, status: res.status }).toEqual({ snip, ex, status: 'unverified' });
+      }
+
+      const acceptPairs: ReadonlyArray<[string, string]> = [
+        ['Volume was 25 mL.', 'Volume was 25 ml.'],
+        ['Pressure reached 25 kPa.', 'Pressure reached 25 kpa.'],
+        ['Reading was 25 Pa.', 'Reading was 25 pa.'],
+        ['Load reached 10 kW.', 'Load reached 10 kw.'],
+        ['Energy used was 5 kW\u00b7h.', '5 kW\u00b7h'],
+        ['Heat capacity was 5 J kg\u207b\u00b9 K\u207b\u00b9.', '5 J kg^-1 K^-1'],
+        ['Rate was 10 s \u22121 during peak.', '10 s \u22121'],
+      ];
+      for (const [snip, ex] of acceptPairs) {
+        const res = await runGroundingPair(snip, ex);
+        expect({ snip, ex, status: res.status }).toEqual({ snip, ex, status: 'verified' });
+      }
+    });
   });
 });

@@ -72,6 +72,10 @@ export class MongoDBRepository<T> implements Repository<T> {
         query = query.sort(options.sort);
       }
 
+      if (options?.projection) {
+        query = query.select(options.projection);
+      }
+
       return await query.exec();
     } catch (error: unknown) {
       const err = error as Error;

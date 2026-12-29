@@ -108,6 +108,10 @@ export function applyFiltersToEventBackedLayer(
   const filteredPoints = rawPoints.filter((pt) => {
     if (!pt || typeof pt !== 'object') return false;
     const data = (pt.data && typeof pt.data === 'object' ? pt.data : {}) as EventLikeData;
+    const pointCategory = typeof data.category === 'string' ? data.category : 'network';
+    if (!filters.categories.has(pointCategory)) {
+      return false;
+    }
     if (typeof data.severity !== 'string' || !filters.severities.has(data.severity)) {
       return false;
     }
@@ -146,6 +150,7 @@ export function applyFiltersToEventBackedLayer(
 export function reconcileEventBackedLayerWithEvents<
   T extends EventRevisionLike & {
     id: string;
+    category?: string;
     title?: string;
     severity?: string;
     source?: string;
@@ -182,16 +187,27 @@ export function reconcileEventBackedLayerWithEvents<
   if (liveById.size === 0) return layer;
 
   let changed = false;
-  const nextPoints = layer.points.map((pt) => {
-    if (!pt || typeof pt !== 'object') return pt;
+  const nextPoints: typeof layer.points = [];
+  for (const pt of layer.points) {
+    if (!pt || typeof pt !== 'object') {
+      nextPoints.push(pt);
+      continue;
+    }
     const liveEv = liveById.get(pt.id);
-    if (!liveEv) return pt;
+    if (!liveEv) {
+      nextPoints.push(pt);
+      continue;
+    }
     const currentData =
       pt.data && typeof pt.data === 'object' ? (pt.data as EventLikeData) : undefined;
-    if (!currentData || !shouldAcceptEventRevision(currentData, liveEv, false)) {
-      return pt;
+    if (!currentData || currentData === liveEv || !shouldAcceptEventRevision(currentData, liveEv, true)) {
+      nextPoints.push(pt);
+      continue;
     }
     changed = true;
+    if (typeof liveEv.category === 'string' && liveEv.category !== 'network') {
+      continue;
+    }
     const sourceLower = typeof liveEv.source === 'string' ? liveEv.source.toLowerCase() : '';
     const nextColor =
       liveEv.severity === 'critical'
@@ -205,7 +221,7 @@ export function reconcileEventBackedLayerWithEvents<
           : pt.color;
     const nextSize =
       liveEv.severity === 'critical' ? 1.4 : liveEv.severity === 'high' ? 1.1 : 0.85;
-    return {
+    nextPoints.push({
       ...pt,
       lat:
         typeof liveEv.location?.lat === 'number' && Number.isFinite(liveEv.location.lat)
@@ -219,10 +235,10 @@ export function reconcileEventBackedLayerWithEvents<
       size: nextSize,
       label: typeof liveEv.title === 'string' && liveEv.title.trim() ? liveEv.title : pt.label,
       data: liveEv,
-    };
-  });
+    });
+  }
 
-  return changed ? { ...layer, points: nextPoints } : layer;
+  return changed ? { ...layer, points: nextPoints, itemCount: nextPoints.length } : layer;
 }
 
 /**

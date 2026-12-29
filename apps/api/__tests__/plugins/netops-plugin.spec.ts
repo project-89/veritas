@@ -9678,6 +9678,18 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
                 const b = cmp instanceof Date ? cmp.getTime() : cmp;
                 if (!(typeof a === 'number' && typeof b === 'number' ? a >= b : String(a ?? '') >= String(b ?? ''))) return false;
               }
+              if ('$lt' in c) {
+                const cmp = c['$lt'];
+                const a = val instanceof Date ? val.getTime() : val;
+                const b = cmp instanceof Date ? cmp.getTime() : cmp;
+                if (!(typeof a === 'number' && typeof b === 'number' ? a < b : String(a ?? '') < String(b ?? ''))) return false;
+              }
+              if ('$lte' in c) {
+                const cmp = c['$lte'];
+                const a = val instanceof Date ? val.getTime() : val;
+                const b = cmp instanceof Date ? cmp.getTime() : cmp;
+                if (!(typeof a === 'number' && typeof b === 'number' ? a <= b : String(a ?? '') <= String(b ?? ''))) return false;
+              }
               continue;
             }
             if (cond === null) {
@@ -9690,12 +9702,15 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
           }
           return true;
         };
-        const makeCol = (rows: Array<Record<string, unknown>>) => ({
+        const makeCol = (rows: Array<Record<string, unknown>>, uniqueField?: string) => ({
           findOne: jest.fn(async (filter: Record<string, unknown>) => {
             const hit = rows.find((r) => matchFilter(r, filter));
             return hit ? { ...hit } : null;
           }),
           create: jest.fn(async (doc: Record<string, unknown>) => {
+            if (uniqueField && doc[uniqueField] !== undefined && rows.some((r) => r[uniqueField] === doc[uniqueField])) {
+              throw Object.assign(new Error(`E11000 duplicate key on ${uniqueField}`), { code: 11000 });
+            }
             const created = { _id: `r52-${nextId++}`, ...doc };
             rows.push(created);
             return { ...created };
@@ -9744,8 +9759,10 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
             return res.map((r) => ({ ...r }));
           }),
         });
+        const outboxRows: Array<Record<string, unknown>> = [];
         const eventCol = makeCol(docs);
         const closureCol = makeCol(closures);
+        const outboxCol = makeCol(outboxRows, 'outboxKey');
         const foldCol = makeCol(foldRows);
         const foldCursorCol = makeCol(foldCursors);
         const noopCol = makeCol([]);
@@ -9754,12 +9771,13 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
           getRepository: jest.fn((name: string) => {
             if (name === 'GlobalEvent') return eventCol;
             if (name === 'GlobalEventClosure') return closureCol;
+            if (name === 'GlobalEventFoldOutbox') return outboxCol;
             if (name === 'FoldJournal') return foldCol;
             if (name === 'FoldJournalCursor') return foldCursorCol;
             return noopCol;
           }),
         };
-        return { docs, closures, foldRows, foldCursors, eventCol, closureCol, foldCol, foldCursorCol, dbService };
+        return { docs, closures, outboxRows, foldRows, foldCursors, eventCol, closureCol, outboxCol, foldCol, foldCursorCol, dbService };
       };
 
       const baseMs = Date.now();
@@ -10083,6 +10101,18 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
                 const b = cmp instanceof Date ? cmp.getTime() : cmp;
                 if (!(typeof a === 'number' && typeof b === 'number' ? a >= b : String(a ?? '') >= String(b ?? ''))) return false;
               }
+              if ('$lt' in c) {
+                const cmp = c['$lt'];
+                const a = val instanceof Date ? val.getTime() : val;
+                const b = cmp instanceof Date ? cmp.getTime() : cmp;
+                if (!(typeof a === 'number' && typeof b === 'number' ? a < b : String(a ?? '') < String(b ?? ''))) return false;
+              }
+              if ('$lte' in c) {
+                const cmp = c['$lte'];
+                const a = val instanceof Date ? val.getTime() : val;
+                const b = cmp instanceof Date ? cmp.getTime() : cmp;
+                if (!(typeof a === 'number' && typeof b === 'number' ? a <= b : String(a ?? '') <= String(b ?? ''))) return false;
+              }
               continue;
             }
             if (cond === null) {
@@ -10095,12 +10125,15 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
           }
           return true;
         };
-        const makeCol = (rows: Array<Record<string, unknown>>) => ({
+        const makeCol = (rows: Array<Record<string, unknown>>, uniqueField?: string) => ({
           findOne: jest.fn(async (filter: Record<string, unknown>) => {
             const hit = rows.find((r) => matchFilter(r, filter));
             return hit ? { ...hit } : null;
           }),
           create: jest.fn(async (doc: Record<string, unknown>) => {
+            if (uniqueField && doc[uniqueField] !== undefined && rows.some((r) => r[uniqueField] === doc[uniqueField])) {
+              throw Object.assign(new Error(`E11000 duplicate key on ${uniqueField}`), { code: 11000 });
+            }
             const created = { _id: `r53-${nextId++}`, ...doc };
             rows.push(created);
             return { ...created };
@@ -10149,8 +10182,10 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
             return res.map((r) => ({ ...r }));
           }),
         });
+        const outboxRows: Array<Record<string, unknown>> = [];
         const eventCol = makeCol(docs);
         const closureCol = makeCol(closures);
+        const outboxCol = makeCol(outboxRows, 'outboxKey');
         const foldCol = makeCol(foldRows);
         const foldCursorCol = makeCol(foldCursors);
         const noopCol = makeCol([]);
@@ -10159,12 +10194,13 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
           getRepository: jest.fn((name: string) => {
             if (name === 'GlobalEvent') return eventCol;
             if (name === 'GlobalEventClosure') return closureCol;
+            if (name === 'GlobalEventFoldOutbox') return outboxCol;
             if (name === 'FoldJournal') return foldCol;
             if (name === 'FoldJournalCursor') return foldCursorCol;
             return noopCol;
           }),
         };
-        return { docs, closures, foldRows, foldCursors, eventCol, closureCol, foldCol, foldCursorCol, dbService };
+        return { docs, closures, outboxRows, foldRows, foldCursors, eventCol, closureCol, outboxCol, foldCol, foldCursorCol, dbService };
       };
 
       const baseMs = Date.now();
@@ -10471,6 +10507,18 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
                 const b = cmp instanceof Date ? cmp.getTime() : cmp;
                 if (!(typeof a === 'number' && typeof b === 'number' ? a >= b : String(a ?? '') >= String(b ?? ''))) return false;
               }
+              if ('$lt' in c) {
+                const cmp = c['$lt'];
+                const a = val instanceof Date ? val.getTime() : val;
+                const b = cmp instanceof Date ? cmp.getTime() : cmp;
+                if (!(typeof a === 'number' && typeof b === 'number' ? a < b : String(a ?? '') < String(b ?? ''))) return false;
+              }
+              if ('$lte' in c) {
+                const cmp = c['$lte'];
+                const a = val instanceof Date ? val.getTime() : val;
+                const b = cmp instanceof Date ? cmp.getTime() : cmp;
+                if (!(typeof a === 'number' && typeof b === 'number' ? a <= b : String(a ?? '') <= String(b ?? ''))) return false;
+              }
               continue;
             }
             if (cond === null) {
@@ -10542,8 +10590,10 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
             return res.map((r) => ({ ...r }));
           }),
         });
+        const outboxRows: Array<Record<string, unknown>> = [];
         const eventCol = makeCol(docs, 'eventId');
         const closureCol = makeCol(closures, 'eventId');
+        const outboxCol = makeCol(outboxRows, 'outboxKey');
         const foldCol = makeCol(foldRows, 'eventId');
         const foldCursorCol = makeCol(foldCursors, 'key');
         const noopCol = makeCol([]);
@@ -10552,12 +10602,13 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
           getRepository: jest.fn((name: string) => {
             if (name === 'GlobalEvent') return eventCol;
             if (name === 'GlobalEventClosure') return closureCol;
+            if (name === 'GlobalEventFoldOutbox') return outboxCol;
             if (name === 'FoldJournal') return foldCol;
             if (name === 'FoldJournalCursor') return foldCursorCol;
             return noopCol;
           }),
         };
-        return { docs, closures, foldRows, foldCursors, eventCol, closureCol, foldCol, foldCursorCol, dbService };
+        return { docs, closures, outboxRows, foldRows, foldCursors, eventCol, closureCol, outboxCol, foldCol, foldCursorCol, dbService };
       };
 
       const baseMs = Date.now();
@@ -10906,6 +10957,18 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
                 const b = cmp instanceof Date ? cmp.getTime() : cmp;
                 if (!(typeof a === 'number' && typeof b === 'number' ? a >= b : String(a ?? '') >= String(b ?? ''))) return false;
               }
+              if ('$lt' in c) {
+                const cmp = c['$lt'];
+                const a = val instanceof Date ? val.getTime() : val;
+                const b = cmp instanceof Date ? cmp.getTime() : cmp;
+                if (!(typeof a === 'number' && typeof b === 'number' ? a < b : String(a ?? '') < String(b ?? ''))) return false;
+              }
+              if ('$lte' in c) {
+                const cmp = c['$lte'];
+                const a = val instanceof Date ? val.getTime() : val;
+                const b = cmp instanceof Date ? cmp.getTime() : cmp;
+                if (!(typeof a === 'number' && typeof b === 'number' ? a <= b : String(a ?? '') <= String(b ?? ''))) return false;
+              }
               continue;
             }
             if (cond === null) {
@@ -10977,8 +11040,10 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
             return res.map((r) => ({ ...r }));
           }),
         });
+        const outboxRows: Array<Record<string, unknown>> = [];
         const eventCol = makeCol(docs, 'eventId');
         const closureCol = makeCol(closures, 'eventId');
+        const outboxCol = makeCol(outboxRows, 'outboxKey');
         const foldCol = makeCol(foldRows, 'eventId');
         const foldCursorCol = makeCol(foldCursors, 'key');
         const noopCol = makeCol([]);
@@ -10987,12 +11052,13 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
           getRepository: jest.fn((name: string) => {
             if (name === 'GlobalEvent') return eventCol;
             if (name === 'GlobalEventClosure') return closureCol;
+            if (name === 'GlobalEventFoldOutbox') return outboxCol;
             if (name === 'FoldJournal') return foldCol;
             if (name === 'FoldJournalCursor') return foldCursorCol;
             return noopCol;
           }),
         };
-        return { docs, closures, foldRows, foldCursors, eventCol, closureCol, foldCol, foldCursorCol, dbService };
+        return { docs, closures, outboxRows, foldRows, foldCursors, eventCol, closureCol, outboxCol, foldCol, foldCursorCol, dbService };
       };
 
       const baseMs = Date.now();
@@ -11431,6 +11497,18 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
                 const b = cmp instanceof Date ? cmp.getTime() : cmp;
                 if (!(typeof a === 'number' && typeof b === 'number' ? a >= b : String(a ?? '') >= String(b ?? ''))) return false;
               }
+              if ('$lt' in c) {
+                const cmp = c['$lt'];
+                const a = val instanceof Date ? val.getTime() : val;
+                const b = cmp instanceof Date ? cmp.getTime() : cmp;
+                if (!(typeof a === 'number' && typeof b === 'number' ? a < b : String(a ?? '') < String(b ?? ''))) return false;
+              }
+              if ('$lte' in c) {
+                const cmp = c['$lte'];
+                const a = val instanceof Date ? val.getTime() : val;
+                const b = cmp instanceof Date ? cmp.getTime() : cmp;
+                if (!(typeof a === 'number' && typeof b === 'number' ? a <= b : String(a ?? '') <= String(b ?? ''))) return false;
+              }
               continue;
             }
             if (cond === null) {
@@ -11502,8 +11580,10 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
             return res.map((r) => ({ ...r }));
           }),
         });
+        const outboxRows: Array<Record<string, unknown>> = [];
         const eventCol = makeCol(docs, 'eventId');
         const closureCol = makeCol(closures, 'eventId');
+        const outboxCol = makeCol(outboxRows, 'outboxKey');
         const foldCol = makeCol(foldRows, 'eventId');
         const foldCursorCol = makeCol(foldCursors, 'key');
         const noopCol = makeCol([]);
@@ -11512,12 +11592,13 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
           getRepository: jest.fn((name: string) => {
             if (name === 'GlobalEvent') return eventCol;
             if (name === 'GlobalEventClosure') return closureCol;
+            if (name === 'GlobalEventFoldOutbox') return outboxCol;
             if (name === 'FoldJournal') return foldCol;
             if (name === 'FoldJournalCursor') return foldCursorCol;
             return noopCol;
           }),
         };
-        return { docs, closures, foldRows, foldCursors, eventCol, closureCol, foldCol, foldCursorCol, dbService };
+        return { docs, closures, outboxRows, foldRows, foldCursors, eventCol, closureCol, outboxCol, foldCol, foldCursorCol, dbService };
       };
 
       const baseMs = Date.now();
@@ -11639,7 +11720,7 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
 
       // 3. Codex P1-2 & Claude P2-2: Concurrent distinct updates X and Y allocate immutable seq 2 and seq 3 (no clobber).
       {
-        const { closures, closureCol, dbService } = makeFullDb();
+        const { closures, outboxRows, closureCol, dbService } = makeFullDb();
         const repoA = new GlobalEventRepository(dbService as never);
         const repoB = new GlobalEventRepository(dbService as never);
         await repoA.onModuleInit();
@@ -11661,8 +11742,7 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
           releaseX = r;
         });
         closureCol.updateMany.mockImplementation(async (filter: Record<string, unknown>, doc: Record<string, unknown>) => {
-          const snaps = doc['revisionSnapshots'] as Array<{ event: { title: string } }> | undefined;
-          if (!pausedFirst && snaps?.some((s) => s.event.title === 'Update X')) {
+          if (!pausedFirst && doc['revisionSeq'] === 2) {
             pausedFirst = true;
             hitX();
             await resumeX;
@@ -11682,7 +11762,9 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         expect(resX.accepted).toBe(true);
         const seqs = [resX.revisionSeq, resY.revisionSeq].sort((a, b) => (a ?? 0) - (b ?? 0));
         expect(seqs).toEqual([2, 3]);
-        const snaps = closures[0]!['revisionSnapshots'] as Array<{ seq: number; event: { title: string } }>;
+        const snaps = outboxRows
+          .filter((r) => r['eventId'] === 'cf-r56-imm')
+          .sort((a, b) => Number(a['seq']) - Number(b['seq'])) as Array<{ seq: number; event: { title: string } }>;
         expect(snaps.map((s) => [s.seq, s.event.title])).toEqual([
           [1, 'Init 1'],
           [2, 'Update Y'],
@@ -11696,7 +11778,7 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
       // (b) Pre-VF-07 live network event (no ledger) closes and publishes closure with 0 duplicate rev 1 rows.
       // (c) Provenance-free USGS event recovers failed Fold append AND publishes post-restart magnitude update.
       {
-        const { docs, closures, foldRows, foldCol, dbService } = makeFullDb();
+        const { docs, closures, outboxRows, foldRows, foldCol, dbService } = makeFullDb();
         const repo = new GlobalEventRepository(dbService as never);
         await repo.onModuleInit();
         const foldRepo = new FoldJournalRepository(dbService as never);
@@ -11723,7 +11805,7 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         ]);
         const rfLedger = closures.find((c) => c['eventId'] === 'rf-r56-5rev')!;
         expect(rfLedger['foldPublishedSeq']).toBe(5);
-        expect(rfLedger['revisionSnapshots']).toEqual([]);
+        expect(outboxRows.filter((r) => r['eventId'] === 'rf-r56-5rev')).toEqual([]);
 
         // (b) Pre-VF-07 live network event (live doc + rev 1 Fold row, NO closure ledger).
         const preEvent = mkEvent('net-pre-vf07', baseMs, { title: 'Legacy Open Outage', metadata: { ongoing: true } });
@@ -11797,9 +11879,9 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         await agg2.onModuleDestroy();
       }
 
-      // 5. Codex P1-4, Claude P2-1, Claude P2-3: 55 revisions during Fold outage + closure drain 1..56 and prune snapshots to [].
+      // 5. Codex P1-4, Claude P2-1, Claude P2-3: 55 revisions during Fold outage + closure drain 1..56 and prune outbox rows to [].
       {
-        const { closures, foldCol, dbService } = makeFullDb();
+        const { closures, outboxRows, foldCol, dbService } = makeFullDb();
         const repo = new GlobalEventRepository(dbService as never);
         await repo.onModuleInit();
         const foldRepo = new FoldJournalRepository(dbService as never);
@@ -11813,9 +11895,9 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
           ]);
         }
         expect(closures[0]!['foldPublishedSeq']).toBe(0);
-        expect((closures[0]!['revisionSnapshots'] as unknown[]).length).toBe(55);
+        expect(outboxRows.filter((r) => r['eventId'] === 'cf-r56-56')).toHaveLength(55);
 
-        // Recover Fold and close -> drains all 56 revisions in order and prunes revisionSnapshots to [].
+        // Recover Fold and close -> drains all 56 revisions in order and prunes outbox rows to [].
         foldCol.create.mockImplementation(origFoldCreate);
         await agg.ingestExternalEvents([
           mkEvent('cf-r56-56', baseMs + 60_000, { title: 'Rev 56 Closed', metadata: { ongoing: false, endDate: tEndIso } }),
@@ -11825,7 +11907,7 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         expect(drainedRows[0]!.eventId).toBe('urn:veritas:event:cf-r56-56');
         expect(drainedRows[55]!.eventId).toContain(':rev:56:');
         expect(closures[0]!['foldPublishedSeq']).toBe(56);
-        expect(closures[0]!['revisionSnapshots']).toEqual([]);
+        expect(outboxRows.filter((r) => r['eventId'] === 'cf-r56-56')).toEqual([]);
         await agg.onModuleDestroy();
       }
 
@@ -11929,6 +12011,18 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
                 const b = cmp instanceof Date ? cmp.getTime() : cmp;
                 if (!(typeof a === 'number' && typeof b === 'number' ? a >= b : String(a ?? '') >= String(b ?? ''))) return false;
               }
+              if ('$lt' in c) {
+                const cmp = c['$lt'];
+                const a = val instanceof Date ? val.getTime() : val;
+                const b = cmp instanceof Date ? cmp.getTime() : cmp;
+                if (!(typeof a === 'number' && typeof b === 'number' ? a < b : String(a ?? '') < String(b ?? ''))) return false;
+              }
+              if ('$lte' in c) {
+                const cmp = c['$lte'];
+                const a = val instanceof Date ? val.getTime() : val;
+                const b = cmp instanceof Date ? cmp.getTime() : cmp;
+                if (!(typeof a === 'number' && typeof b === 'number' ? a <= b : String(a ?? '') <= String(b ?? ''))) return false;
+              }
               continue;
             }
             if (cond === null) {
@@ -12000,8 +12094,10 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
             return res.map((r) => ({ ...r }));
           }),
         });
+        const outboxRows: Array<Record<string, unknown>> = [];
         const eventCol = makeCol(docs, 'eventId');
         const closureCol = makeCol(closures, 'eventId');
+        const outboxCol = makeCol(outboxRows, 'outboxKey');
         const foldCol = makeCol(foldRows, 'eventId');
         const foldCursorCol = makeCol(foldCursors, 'key');
         const noopCol = makeCol([]);
@@ -12010,12 +12106,13 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
           getRepository: jest.fn((name: string) => {
             if (name === 'GlobalEvent') return eventCol;
             if (name === 'GlobalEventClosure') return closureCol;
+            if (name === 'GlobalEventFoldOutbox') return outboxCol;
             if (name === 'FoldJournal') return foldCol;
             if (name === 'FoldJournalCursor') return foldCursorCol;
             return noopCol;
           }),
         };
-        return { docs, closures, foldRows, foldCursors, eventCol, closureCol, foldCol, foldCursorCol, dbService };
+        return { docs, closures, outboxRows, foldRows, foldCursors, eventCol, closureCol, outboxCol, foldCol, foldCursorCol, dbService };
       };
 
       const baseMs = Date.now();
@@ -12046,7 +12143,7 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
 
       // 1. Non-revision Branch A retry drains contiguously + non-contiguous markFoldPublished is ignored.
       {
-        const { closures, foldCol, dbService } = makeFullDb();
+        const { closures, outboxRows, foldCol, dbService } = makeFullDb();
         const repo = new GlobalEventRepository(dbService as never);
         await repo.onModuleInit();
         const foldRepo = new FoldJournalRepository(dbService as never);
@@ -12075,12 +12172,12 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         const ledger = closures.find((c) => c['eventId'] === 'usgs-r57-contig')!;
         expect(ledger['revisionSeq']).toBe(3);
         expect(ledger['foldPublishedSeq']).toBe(0);
-        expect((ledger['revisionSnapshots'] as unknown[]).length).toBe(3);
+        expect(outboxRows.filter((r) => r['eventId'] === 'usgs-r57-contig')).toHaveLength(3);
 
         // Non-contiguous markFoldPublished(id, 2) must be rejected without advancing or pruning.
         await repo.markFoldPublished('usgs-r57-contig', 2);
         expect(ledger['foldPublishedSeq']).toBe(0);
-        expect((ledger['revisionSnapshots'] as unknown[]).length).toBe(3);
+        expect(outboxRows.filter((r) => r['eventId'] === 'usgs-r57-contig')).toHaveLength(3);
 
         // Branch A retry on non-revision event must drain v1, v2, v3 contiguously (never skip to tip).
         const seenEntry = (agg as unknown as { seen: Map<string, { revisionSeq: number; foldPublishedSeq: number }> }).seen.get('usgs-r57-contig')!;
@@ -12095,14 +12192,13 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         ]);
         const ledgerAfter = closures.find((c) => c['eventId'] === 'usgs-r57-contig')!;
         expect(ledgerAfter['foldPublishedSeq']).toBe(3);
-        expect(ledgerAfter['revisionSnapshots']).toEqual([]);
-        expect(ledgerAfter['hasPendingFoldSnapshots']).toBe(false);
+        expect(outboxRows.filter((r) => r['eventId'] === 'usgs-r57-contig')).toEqual([]);
         await agg.onModuleDestroy();
       }
 
-      // 2. Post-TTL drainPendingFoldOutbox, head-of-line uncommitted-create isolation, FoldJournalRepository.tryInitialize() recovery, and >1,000 compaction without freezing live updates.
+      // 2. Post-TTL drainPendingFoldOutbox, staging reconciliation without starvation, FoldJournalRepository.tryInitialize() recovery, and >1,000 compaction without freezing live updates.
       {
-        const { docs, closures, eventCol, dbService } = makeFullDb();
+        const { docs, closures, outboxRows, eventCol, dbService } = makeFullDb();
         const repo = new GlobalEventRepository(dbService as never);
         await repo.onModuleInit();
 
@@ -12122,23 +12218,20 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         expect(foldRepo.enabled).toBe(false);
 
         const agg = new GlobalEventAggregationService({ get: jest.fn() } as unknown as ModuleRef, repo as never, foldRepo, [], undefined, []);
-        // Crash live-create BEFORE a committed event to verify uncommitted ledgers never cause head-of-line starvation.
+        // Crash live-create BEFORE a committed event to verify uncommitted staging rows never starve committed events.
         eventCol.create.mockRejectedValueOnce(new Error('live create crash'));
         await expect(
           repo.upsertEvent(mkEvent('cf-r57-uncommitted', baseMs - 10_000, { title: 'Uncommitted Rev 1' })),
         ).rejects.toThrow('live create crash');
-        const uncommittedLedger = closures.find((c) => c['eventId'] === 'cf-r57-uncommitted')!;
-        expect(uncommittedLedger['liveCommittedSeq']).toBe(0);
-        expect(uncommittedLedger['hasPendingFoldSnapshots']).toBe(false);
+        const uncommittedRow = outboxRows.find((r) => r['eventId'] === 'cf-r57-uncommitted')!;
+        expect(uncommittedRow['status']).toBe('staging');
 
         const closedEv = mkEvent('cf-r57-postttl', baseMs, {
           title: 'Closed Post TTL',
           metadata: { ongoing: false, endDate: tEndIso },
         });
         await agg.ingestExternalEvents([closedEv]);
-        // Even with limit=1, the uncommitted older ledger must not starve the committed event.
-        expect(await repo.listPendingFoldOutboxEventIds(1)).toEqual(['cf-r57-postttl']);
-        // Simulate 7-day TTL expiry deleting the live document while ledger persists.
+        // Simulate 7-day TTL expiry deleting the live document while ledger & committed outbox row persist.
         docs.length = 0;
         const lsAfterTtl = await repo.getLifecycleState('cf-r57-postttl');
         expect(lsAfterTtl?.liveMatchesLedger).toBe(false);
@@ -12149,6 +12242,7 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         expect(foldRepo.enabled).toBe(true);
         expect(sweepRes).toEqual({ drainedEvents: 1, publishedRevisions: 1 });
         expect(closures.find((c) => c['eventId'] === 'cf-r57-postttl')?.['foldPublishedSeq']).toBe(1);
+        expect(closures.find((c) => c['eventId'] === 'cf-r57-uncommitted')?.['foldPublishedSeq']).toBe(0);
         await agg.onModuleDestroy();
 
         // Compaction past 1,000 unpublished snapshots keeps live updates flowing and resumes cleanly.
@@ -12161,7 +12255,7 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         const compactLedger = closures.find((c) => c['eventId'] === 'cf-r57-compact')!;
         expect(compactLedger['revisionSeq']).toBe(1005);
         expect(compactLedger['outboxCompactedThroughSeq']).toBe(5);
-        expect((compactLedger['revisionSnapshots'] as unknown[]).length).toBe(1000);
+        expect(outboxRows.filter((r) => r['eventId'] === 'cf-r57-compact')).toHaveLength(1000);
         const liveTip = await repo.getEventById('cf-r57-compact');
         expect(liveTip?.title).toBe('Rev 1005');
 
@@ -12180,8 +12274,7 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         expect(emittedTitles[emittedTitles.length - 1]).toBe('Rev 1005');
         const compactLedgerAfter = closures.find((c) => c['eventId'] === 'cf-r57-compact')!;
         expect(compactLedgerAfter['foldPublishedSeq']).toBe(1005);
-        expect(compactLedgerAfter['revisionSnapshots']).toEqual([]);
-        expect(compactLedgerAfter['hasPendingFoldSnapshots']).toBe(false);
+        expect(outboxRows.filter((r) => r['eventId'] === 'cf-r57-compact')).toEqual([]);
         await aggCompact.onModuleDestroy();
       }
 
@@ -12317,6 +12410,483 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         );
         expect(r2.accepted).toBe(true);
         expect((await repo.getEventById('cf-r57-noend'))?.metadata['ongoing']).toBe(true);
+      }
+    });
+
+    it('handles R58 staging reconciliation recovery, fenced compaction ordering, abandoned failed revisions, BSON-bounded per-revision outbox, backoff fairness/error isolation, provenance-free USGS restart recovery, and post-TTL closure dedup bypass', async () => {
+      const bson = require('bson') as { serialize: (doc: Record<string, unknown>) => Uint8Array };
+      const makeFullDb = () => {
+        const docs: Array<Record<string, unknown>> = [];
+        const closures: Array<Record<string, unknown>> = [];
+        const outboxRows: Array<Record<string, unknown>> = [];
+        const foldRows: Array<Record<string, unknown>> = [];
+        const foldCursors: Array<Record<string, unknown>> = [];
+        let nextId = 1;
+        const matchFilter = (row: Record<string, unknown>, filter: Record<string, unknown>): boolean => {
+          for (const [k, cond] of Object.entries(filter)) {
+            if (k === '$or' && Array.isArray(cond)) {
+              if (!cond.some((sub) => matchFilter(row, sub as Record<string, unknown>))) return false;
+              continue;
+            }
+            const val = k.includes('.')
+              ? k.split('.').reduce<unknown>((acc, p) => (acc && typeof acc === 'object' ? (acc as Record<string, unknown>)[p] : undefined), row)
+              : row[k];
+            if (cond && typeof cond === 'object' && !(cond instanceof Date)) {
+              const c = cond as Record<string, unknown>;
+              if ('$in' in c && Array.isArray(c['$in'])) {
+                const ok = c['$in'].some((item) =>
+                  item === null ? val === null || val === undefined : val === item,
+                );
+                if (!ok) return false;
+              }
+              if ('$ne' in c && val === c['$ne']) return false;
+              if ('$gt' in c) {
+                const cmp = c['$gt'];
+                const a = val instanceof Date ? val.getTime() : val;
+                const b = cmp instanceof Date ? cmp.getTime() : cmp;
+                if (!(typeof a === 'number' && typeof b === 'number' ? a > b : String(a ?? '') > String(b ?? ''))) return false;
+              }
+              if ('$gte' in c) {
+                const cmp = c['$gte'];
+                const a = val instanceof Date ? val.getTime() : val;
+                const b = cmp instanceof Date ? cmp.getTime() : cmp;
+                if (!(typeof a === 'number' && typeof b === 'number' ? a >= b : String(a ?? '') >= String(b ?? ''))) return false;
+              }
+              if ('$lt' in c) {
+                const cmp = c['$lt'];
+                const a = val instanceof Date ? val.getTime() : val;
+                const b = cmp instanceof Date ? cmp.getTime() : cmp;
+                if (!(typeof a === 'number' && typeof b === 'number' ? a < b : String(a ?? '') < String(b ?? ''))) return false;
+              }
+              if ('$lte' in c) {
+                const cmp = c['$lte'];
+                const a = val instanceof Date ? val.getTime() : val;
+                const b = cmp instanceof Date ? cmp.getTime() : cmp;
+                if (!(typeof a === 'number' && typeof b === 'number' ? a <= b : String(a ?? '') <= String(b ?? ''))) return false;
+              }
+              continue;
+            }
+            if (cond === null) {
+              if (val !== null && val !== undefined) return false;
+            } else if (cond instanceof Date) {
+              if (!(val instanceof Date) || val.getTime() !== cond.getTime()) return false;
+            } else if (val !== cond) {
+              return false;
+            }
+          }
+          return true;
+        };
+        const makeCol = (rows: Array<Record<string, unknown>>, uniqueField?: string) => ({
+          findOne: jest.fn(async (filter: Record<string, unknown>) => {
+            const hit = rows.find((r) => matchFilter(r, filter));
+            return hit ? { ...hit } : null;
+          }),
+          create: jest.fn(async (doc: Record<string, unknown>) => {
+            if (uniqueField && rows.some((r) => r[uniqueField] === doc[uniqueField])) {
+              const err = new Error(`E11000 duplicate key on ${uniqueField}`) as Error & { code: number };
+              err.code = 11000;
+              throw err;
+            }
+            const created = { _id: `r58-${nextId++}`, createdAt: new Date(), ...doc };
+            rows.push(created);
+            return { ...created };
+          }),
+          createMany: jest.fn(async (items: Array<Record<string, unknown>>) => items),
+          updateById: jest.fn(async (id: string, doc: Record<string, unknown>) => {
+            const idx = rows.findIndex((r) => r['_id'] === id);
+            if (idx === -1) return null;
+            rows[idx] = { ...rows[idx], ...doc };
+            return { ...rows[idx]! };
+          }),
+          updateMany: jest.fn(async (filter: Record<string, unknown>, doc: Record<string, unknown>) => {
+            let modified = 0;
+            for (let i = 0; i < rows.length; i += 1) {
+              if (!matchFilter(rows[i]!, filter)) continue;
+              rows[i] = { ...rows[i], ...doc };
+              modified += 1;
+            }
+            return modified;
+          }),
+          deleteMany: jest.fn(async (filter: Record<string, unknown>) => {
+            let deleted = 0;
+            for (let i = rows.length - 1; i >= 0; i -= 1) {
+              if (!matchFilter(rows[i]!, filter)) continue;
+              rows.splice(i, 1);
+              deleted += 1;
+            }
+            return deleted;
+          }),
+          find: jest.fn(async (filter: Record<string, unknown>, opts?: { limit?: number; sort?: Record<string, number> }) => {
+            let res = rows.filter((r) => matchFilter(r, filter));
+            if (opts?.sort) {
+              const keys = Object.entries(opts.sort);
+              res = [...res].sort((a, b) => {
+                for (const [k, dir] of keys) {
+                  const av = a[k] instanceof Date ? (a[k] as Date).getTime() : a[k];
+                  const bv = b[k] instanceof Date ? (b[k] as Date).getTime() : b[k];
+                  if (av === bv) continue;
+                  const lt = typeof av === 'number' && typeof bv === 'number' ? av < bv : String(av ?? '') < String(bv ?? '');
+                  return (lt ? -1 : 1) * dir;
+                }
+                return 0;
+              });
+            }
+            if (typeof opts?.limit === 'number') res = res.slice(0, opts.limit);
+            return res.map((r) => ({ ...r }));
+          }),
+        });
+        const eventCol = makeCol(docs, 'eventId');
+        const closureCol = makeCol(closures, 'eventId');
+        const outboxCol = makeCol(outboxRows, 'outboxKey');
+        const foldCol = makeCol(foldRows, 'eventId');
+        const foldCursorCol = makeCol(foldCursors, 'key');
+        const noopCol = makeCol([]);
+        const dbService = {
+          registerModel: jest.fn(),
+          getRepository: jest.fn((name: string) => {
+            if (name === 'GlobalEvent') return eventCol;
+            if (name === 'GlobalEventClosure') return closureCol;
+            if (name === 'GlobalEventFoldOutbox') return outboxCol;
+            if (name === 'FoldJournal') return foldCol;
+            if (name === 'FoldJournalCursor') return foldCursorCol;
+            return noopCol;
+          }),
+        };
+        return { docs, closures, outboxRows, foldRows, foldCursors, eventCol, closureCol, outboxCol, foldCol, foldCursorCol, dbService };
+      };
+
+      const baseMs = Date.now();
+      const ttlIso = new Date(baseMs + 7 * 24 * 60 * 60 * 1000).toISOString();
+      const tStartIso = new Date(baseMs - 2 * 60 * 60 * 1000).toISOString();
+      const tEndIso = new Date(baseMs - 60 * 60 * 1000).toISOString();
+      const mkEvent = (id: string, ingMs: number, overrides: Record<string, unknown> = {}) => ({
+        id,
+        source: 'Cloudflare Radar',
+        category: 'network' as const,
+        severity: 'high' as const,
+        title: 'Outage IR',
+        description: 'Network outage in Iran',
+        timestamp: tStartIso,
+        location: { lat: 32, lng: 53, label: 'Iran', countryCode: 'IR' },
+        magnitude: 0.8,
+        expiresAt: ttlIso,
+        metadata: { ongoing: true },
+        provenance: {
+          sourceTier: 'tier-1' as const,
+          observationType: 'sensor' as const,
+          observedAt: tStartIso,
+          ingestedAt: new Date(ingMs).toISOString(),
+          degradedMode: false,
+        },
+        ...overrides,
+      });
+
+      // 1. Codex P1-1 & Claude P1: Failed post-create commit marker leaves staging row discoverable and recoverable on fresh restart.
+      {
+        const { outboxRows, outboxCol, foldCol, dbService } = makeFullDb();
+        const repo1 = new GlobalEventRepository(dbService as never);
+        await repo1.onModuleInit();
+        const origOutboxUpdate = outboxCol.updateMany.getMockImplementation()!;
+        outboxCol.updateMany.mockResolvedValue(0);
+        await repo1.upsertEvent(mkEvent('cf-r58-staging', baseMs, { title: 'Live Committed Marker Lost' }));
+        expect(outboxRows[0]!['status']).toBe('staging');
+        outboxCol.updateMany.mockImplementation(origOutboxUpdate);
+
+        // Fresh process discovers staging row, reconciles against live doc, promotes & publishes to Fold.
+        const repo2 = new GlobalEventRepository(dbService as never);
+        await repo2.onModuleInit();
+        const foldRepo2 = new FoldJournalRepository(dbService as never);
+        await foldRepo2.onModuleInit();
+        const agg2 = new GlobalEventAggregationService({ get: jest.fn() } as unknown as ModuleRef, repo2 as never, foldRepo2, [], undefined, []);
+        expect(await repo2.listPendingFoldOutboxEventIds()).toEqual(['cf-r58-staging']);
+        const sweep = await agg2.drainPendingFoldOutbox();
+        expect(sweep).toEqual({ drainedEvents: 1, publishedRevisions: 1 });
+        expect((await foldRepo2.read({ limit: 10 })).map((r) => (r.event as { title: string }).title)).toEqual([
+          'Live Committed Marker Lost',
+        ]);
+        expect(outboxRows).toEqual([]);
+        expect(foldCol.create).toHaveBeenCalledTimes(1);
+        await agg2.onModuleDestroy();
+      }
+
+      // 2. Codex P1-2: Concurrent compaction fences out paused Replica A at both pre-publish and pre-staging checkpoints so Fold never records [2, 3, 1].
+      {
+        const { outboxRows, foldCol, dbService } = makeFullDb();
+        const repoA = new GlobalEventRepository(dbService as never);
+        const repoB = new GlobalEventRepository(dbService as never);
+        await repoA.onModuleInit();
+        await repoB.onModuleInit();
+        const foldA = new FoldJournalRepository(dbService as never);
+        const foldB = new FoldJournalRepository(dbService as never);
+        await foldA.onModuleInit();
+        await foldB.onModuleInit();
+        for (let i = 1; i <= 1000; i += 1) {
+          await repoB.upsertEvent(mkEvent('cf-r58-fence', baseMs + i * 10, { title: `title ${i}` }));
+        }
+
+        // 2a. Pre-publish fence (Replica A still owns FoldJournalCursor while paused inside foldCol.create).
+        const origFoldCreate = foldCol.create.getMockImplementation()!;
+        let pausedRev1 = false;
+        let hitRev1!: () => void;
+        let releaseRev1!: () => void;
+        const rev1Paused = new Promise<void>((r) => {
+          hitRev1 = r;
+        });
+        const resumeRev1 = new Promise<void>((r) => {
+          releaseRev1 = r;
+        });
+        foldCol.create.mockImplementation(async (doc: Record<string, unknown>) => {
+          const ev = doc['event'] as { title?: string } | undefined;
+          if (!pausedRev1 && ev?.title === 'title 1') {
+            pausedRev1 = true;
+            hitRev1();
+            await resumeRev1;
+          }
+          return origFoldCreate(doc);
+        });
+
+        const aggA = new GlobalEventAggregationService({ get: jest.fn() } as unknown as ModuleRef, repoA as never, foldA, [], undefined, []);
+        const aggB = new GlobalEventAggregationService({ get: jest.fn() } as unknown as ModuleRef, repoB as never, foldB, [], undefined, []);
+        const drainA = aggA.drainPendingFoldOutbox();
+        await rev1Paused;
+
+        // Replica B writes rev 1001 -> compacts rev 1 and bumps drainLeaseEpoch without touching FoldJournalCursor.
+        await repoB.upsertEvent(mkEvent('cf-r58-fence', baseMs + 10_010, { title: 'title 1001' }));
+        releaseRev1();
+        await drainA;
+
+        await (aggB as unknown as { drainPendingFoldRevisions: (id: string, seq: number) => Promise<number> }).drainPendingFoldRevisions('cf-r58-fence', 3);
+        const titles = (await foldB.read({ limit: 20 })).map((r) => (r.event as { title: string }).title);
+        expect(titles).toEqual(['title 2', 'title 3']);
+        expect(outboxRows.find((r) => r['seq'] === 4)?.['attemptCount']).toBe(0);
+        await aggA.onModuleDestroy();
+        await aggB.onModuleDestroy();
+      }
+      {
+        const { outboxRows, dbService } = makeFullDb();
+        const repoA = new GlobalEventRepository(dbService as never);
+        const repoB = new GlobalEventRepository(dbService as never);
+        await repoA.onModuleInit();
+        await repoB.onModuleInit();
+        const foldA = new FoldJournalRepository(dbService as never);
+        const foldB = new FoldJournalRepository(dbService as never);
+        await foldA.onModuleInit();
+        await foldB.onModuleInit();
+        for (let i = 1; i <= 1000; i += 1) {
+          await repoB.upsertEvent(mkEvent('cf-r58-fence-pre', baseMs + i * 10, { title: `title ${i}` }));
+        }
+
+        // 2b. Pre-staging fence (Replica A pauses before foldA.appendChecked so Replica B publishes 2 & 3 first).
+        const origAppendChecked = foldA.appendChecked.bind(foldA);
+        let pausedPre = false;
+        let hitPre!: () => void;
+        let releasePre!: () => void;
+        const prePaused = new Promise<void>((r) => {
+          hitPre = r;
+        });
+        const resumePre = new Promise<void>((r) => {
+          releasePre = r;
+        });
+        jest.spyOn(foldA, 'appendChecked').mockImplementation(async (events, options) => {
+          if (!pausedPre && (events[0] as { title?: string } | undefined)?.title === 'title 1') {
+            pausedPre = true;
+            hitPre();
+            await resumePre;
+          }
+          return origAppendChecked(events, options);
+        });
+
+        const aggA = new GlobalEventAggregationService({ get: jest.fn() } as unknown as ModuleRef, repoA as never, foldA, [], undefined, []);
+        const aggB = new GlobalEventAggregationService({ get: jest.fn() } as unknown as ModuleRef, repoB as never, foldB, [], undefined, []);
+        const drainA = aggA.drainPendingFoldOutbox();
+        await prePaused;
+
+        await repoB.upsertEvent(mkEvent('cf-r58-fence-pre', baseMs + 10_010, { title: 'title 1001' }));
+        await (aggB as unknown as { drainPendingFoldRevisions: (id: string, seq: number) => Promise<number> }).drainPendingFoldRevisions('cf-r58-fence-pre', 3);
+        releasePre();
+        await drainA;
+
+        const titlesPre = (await foldB.read({ limit: 20 })).map((r) => (r.event as { title: string }).title);
+        expect(titlesPre).toEqual(['title 2', 'title 3']);
+        expect(outboxRows.find((r) => r['eventId'] === 'cf-r58-fence-pre' && r['seq'] === 4)?.['attemptCount']).toBe(0);
+        await aggA.onModuleDestroy();
+        await aggB.onModuleDestroy();
+      }
+
+      // 3. Codex P1-3: Failed intermediate live write B in A -> fail(B) -> C is abandoned and never published.
+      {
+        const { eventCol, dbService } = makeFullDb();
+        const repo = new GlobalEventRepository(dbService as never);
+        await repo.onModuleInit();
+        const foldRepo = new FoldJournalRepository(dbService as never);
+        await foldRepo.onModuleInit();
+        const agg = new GlobalEventAggregationService({ get: jest.fn() } as unknown as ModuleRef, repo as never, foldRepo, [], undefined, []);
+
+        await agg.ingestExternalEvents([mkEvent('cf-r58-abc', baseMs, { title: 'A' })]);
+        eventCol.updateMany.mockRejectedValueOnce(new Error('live write failed for B'));
+        const resB = await agg.ingestExternalEvents([mkEvent('cf-r58-abc', baseMs + 60_000, { title: 'B' })]);
+        expect(resB.failedEventIds).toEqual(['cf-r58-abc']);
+        await agg.ingestExternalEvents([mkEvent('cf-r58-abc', baseMs + 120_000, { title: 'C' })]);
+        await agg.drainPendingFoldOutbox();
+
+        const foldTitles = (await foldRepo.read({ limit: 20 }))
+          .filter((r) => r.eventId.includes('cf-r58-abc'))
+          .map((r) => (r.event as { title: string }).title);
+        expect(foldTitles).toEqual(['A', 'C']);
+        await agg.onModuleDestroy();
+      }
+
+      // 4. Codex P1-4 & Claude P2-2: 260 x 32 KiB revisions keep closure slim (< 2 KiB) and each outbox doc < 100 KiB under real BSON.
+      {
+        const { closures, outboxRows, dbService } = makeFullDb();
+        const repo = new GlobalEventRepository(dbService as never);
+        await repo.onModuleInit();
+        const bigBlob = 'x'.repeat(32 * 1024);
+        for (let i = 1; i <= 260; i += 1) {
+          await repo.upsertEvent(
+            mkEvent('cf-r58-bson', baseMs + i * 1000, {
+              title: `Big ${i}`,
+              metadata: { ongoing: true, blob: bigBlob },
+            }),
+          );
+        }
+        await repo.upsertEvent(
+          mkEvent('cf-r58-bson', baseMs + 300_000, {
+            title: 'Big Closed',
+            metadata: { ongoing: false, endDate: tEndIso, blob: bigBlob },
+          }),
+        );
+        const closureBytes = bson.serialize(closures[0]!).byteLength;
+        expect(closureBytes).toBeLessThan(2048);
+        for (const row of outboxRows) {
+          expect(bson.serialize(row).byteLength).toBeLessThan(100 * 1024);
+        }
+        expect(outboxRows).toHaveLength(261);
+      }
+
+      // 5. Codex P2-6, Claude P2-3 & P2-4: Backoff fairness across limit=2 + per-event exception isolation.
+      {
+        const { outboxRows, foldCol, dbService } = makeFullDb();
+        const repo = new GlobalEventRepository(dbService as never);
+        await repo.onModuleInit();
+        const foldRepo = new FoldJournalRepository(dbService as never);
+        await foldRepo.onModuleInit();
+        for (const id of ['cf-r58-fair-1', 'cf-r58-fair-2', 'cf-r58-fair-3']) {
+          await repo.upsertEvent(mkEvent(id, baseMs, { title: id }));
+        }
+        const origFoldCreate = foldCol.create.getMockImplementation()!;
+        foldCol.create.mockImplementation(async (doc: Record<string, unknown>) => {
+          const eid = String(doc['eventId'] ?? '');
+          if (eid.includes('cf-r58-fair-1') || eid.includes('cf-r58-fair-2')) {
+            throw new Error('poison event append failure');
+          }
+          return origFoldCreate(doc);
+        });
+        const agg = new GlobalEventAggregationService({ get: jest.fn() } as unknown as ModuleRef, repo as never, foldRepo, [], undefined, []);
+        await agg.drainPendingFoldOutbox(2);
+        const sweep2 = await agg.drainPendingFoldOutbox(2);
+        expect(sweep2).toEqual({ drainedEvents: 1, publishedRevisions: 1 });
+        expect((await foldRepo.read({ limit: 10 })).map((r) => (r.event as { title: string }).title)).toEqual([
+          'cf-r58-fair-3',
+        ]);
+
+        await repo.upsertEvent(mkEvent('cf-r58-iso-bad', baseMs + 1000, { title: 'iso-bad' }));
+        await repo.upsertEvent(mkEvent('cf-r58-iso-ok', baseMs + 2000, { title: 'iso-ok' }));
+        const origGetLs = repo.getLifecycleState.bind(repo);
+        jest.spyOn(repo, 'getLifecycleState').mockImplementation(async (id: string) => {
+          if (id === 'cf-r58-iso-bad') throw new Error('corrupt ledger read');
+          return origGetLs(id);
+        });
+        foldCol.create.mockImplementation(origFoldCreate);
+        const sweepIso = await agg.drainPendingFoldOutbox(10);
+        expect(sweepIso.drainedEvents).toBeGreaterThanOrEqual(1);
+        expect((await foldRepo.read({ limit: 20 })).some((r) => r.eventId.includes('cf-r58-iso-ok'))).toBe(true);
+        expect(Number(outboxRows.find((r) => r['eventId'] === 'cf-r58-iso-bad')?.['attemptCount'] ?? 0)).toBeGreaterThanOrEqual(1);
+        await agg.onModuleDestroy();
+      }
+
+      // 6. Codex P2-7: Provenance-free USGS first-revision recovers after restart without redelivery.
+      {
+        const { outboxRows, foldCol, dbService } = makeFullDb();
+        const repo1 = new GlobalEventRepository(dbService as never);
+        await repo1.onModuleInit();
+        const fold1 = new FoldJournalRepository(dbService as never);
+        await fold1.onModuleInit();
+        const origFoldCreate = foldCol.create.getMockImplementation()!;
+        foldCol.create.mockRejectedValueOnce(new Error('fold down on first usgs'));
+        const agg1 = new GlobalEventAggregationService({ get: jest.fn() } as unknown as ModuleRef, repo1 as never, fold1, [], undefined, []);
+        await agg1.ingestExternalEvents([
+          {
+            id: 'usgs-r58-restart',
+            source: 'USGS',
+            category: 'environmental',
+            severity: 'medium',
+            title: 'M5.2 Restart Recovery Quake',
+            description: 'USGS event without provenance',
+            timestamp: tStartIso,
+            location: { lat: 35, lng: 139, label: 'Tokyo' },
+            magnitude: 0.5,
+            metadata: {},
+            expiresAt: ttlIso,
+          },
+        ]);
+        await agg1.onModuleDestroy();
+        expect(outboxRows[0]!['attemptCount']).toBe(1);
+        outboxRows[0]!['nextAttemptAt'] = new Date(0);
+
+        foldCol.create.mockImplementation(origFoldCreate);
+        const repo2 = new GlobalEventRepository(dbService as never);
+        await repo2.onModuleInit();
+        const fold2 = new FoldJournalRepository(dbService as never);
+        await fold2.onModuleInit();
+        const agg2 = new GlobalEventAggregationService({ get: jest.fn() } as unknown as ModuleRef, repo2 as never, fold2, [], undefined, []);
+        const recovered = await agg2.drainPendingFoldOutbox();
+        expect(recovered).toEqual({ drainedEvents: 1, publishedRevisions: 1 });
+        expect((await fold2.read({ limit: 10 })).some((r) => r.eventId.includes('usgs-r58-restart'))).toBe(true);
+        await agg2.onModuleDestroy();
+      }
+
+      // 7. Claude P2-1: Post-TTL closure is NOT dropped as a cross-source content duplicate.
+      {
+        const { docs, closures, dbService } = makeFullDb();
+        const repo = new GlobalEventRepository(dbService as never);
+        await repo.onModuleInit();
+        const foldRepo = new FoldJournalRepository(dbService as never);
+        await foldRepo.onModuleInit();
+        const agg = new GlobalEventAggregationService({ get: jest.fn() } as unknown as ModuleRef, repo as never, foldRepo, [], undefined, []);
+
+        await agg.ingestExternalEvents([
+          mkEvent('net-r58-postttl-dedup', baseMs, {
+            title: 'Major internet outage affecting Iran routing',
+            location: { lat: 32, lng: 53, label: 'Iran', countryCode: 'IR' },
+            metadata: { ongoing: true },
+          }),
+        ]);
+        docs.length = 0;
+
+        await agg.ingestExternalEvents([
+          mkEvent('ioda-r58-similar', baseMs + 30_000, {
+            source: 'IODA',
+            title: 'Major internet outage affecting Iran routing',
+            location: { lat: 32, lng: 53, label: 'Iran', countryCode: 'IR' },
+            metadata: { ongoing: true },
+          }),
+        ]);
+
+        const closeRes = await agg.ingestExternalEvents([
+          mkEvent('net-r58-postttl-dedup', baseMs + 60_000, {
+            title: 'Major internet outage affecting Iran routing',
+            location: { lat: 32, lng: 53, label: 'Iran', countryCode: 'IR' },
+            metadata: { ongoing: false, endDate: tEndIso },
+          }),
+        ]);
+        expect(closeRes.accepted).toBe(1);
+        expect(closures.find((c) => c['eventId'] === 'net-r58-postttl-dedup')?.['closed']).toBe(true);
+        const dedupFold = (await foldRepo.read({ limit: 20 })).filter((r) =>
+          r.eventId.includes('net-r58-postttl-dedup'),
+        );
+        expect(dedupFold).toHaveLength(2);
+        await agg.onModuleDestroy();
       }
     });
   });

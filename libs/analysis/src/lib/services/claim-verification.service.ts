@@ -174,7 +174,7 @@ const IPV4_EXACT_RE = /^(?:\d{1,3}\.){3}\d{1,3}$/;
 const SLASH_RATE_DENOM_RE =
   /^(?:s|sec|secs|second|seconds|min|mins|minute|minutes|hr|hrs|hour|hours|day|days)$/i;
 const UNIT_EXP_BASE_SRC =
-  '(?:ns|us|\\u00b5s|\\u03bcs|ms|sec|secs|min|mins|hr|hrs|mm|cm|dm|km|nm|\\u00b5m|\\u03bcm|m|in|ft|yd|mi|mg|kg|g|lb|oz|hz|khz|mhz|ghz|thz|pa|kpa|mpa|gpa|n|kn|j|kj|mj|gj|w|kw|mw|gw|tw|v|mv|kv|a|ma|ka|k|c|f|mol|cd|rad|sr|bit|bits|byte|bytes|kb|mb|gb|tb|pb|kib|mib|gib|tib|s|h|d)';
+  '(?:ns|us|\\u00b5s|\\u03bcs|ms|sec|secs|second|seconds|min|mins|hr|hrs|mm|cm|dm|km|nm|\\u00b5m|\\u03bcm|m|in|ft|yd|mi|mg|kg|g|lb|oz|hz|khz|mhz|ghz|thz|pa|kpa|mpa|gpa|n|kn|mn|j|kj|mj|gj|w|kw|mw|gw|tw|v|mv|kv|a|ma|ka|k|c|f|mol|cd|rad|sr|bit|bits|byte|bytes|kb|mb|gb|tb|pb|kib|mib|gib|tib|ml|l|mt|uf|nf|pf|mh|mc|wb|gy|sv|bq|lm|lx|bar|mbar|ev|kev|mev|gev|ohm|\\u03a9|siemens|tesla|s|h|d|t)';
 const UNIT_EXP_BASE_RE = new RegExp(`^${UNIT_EXP_BASE_SRC}$`, 'iu');
 const UNIT_EXP_NORMALIZE_RE = new RegExp(
   `(?<!\\p{L})((?:[\\p{L}\\u00b5\\u03bc]+\\/)?${UNIT_EXP_BASE_SRC})([\\u2070\\u00b9\\u00b2\\u00b3\\u2074-\\u2079]+)(?![\\p{L}\\p{N}])`,
@@ -183,6 +183,7 @@ const UNIT_EXP_NORMALIZE_RE = new RegExp(
 const UNIT_WITH_EXP_TOKEN_RE = /^(?:[\p{L}\u00b5\u03bc]+\/)?([\p{L}\u00b5\u03bc]+)\^([+-]?\p{Nd}+)$/iu;
 const RECIPROCAL_UNIT_TOKEN_RE = /^[\p{L}\u00b5\u03bc]+\^-\p{Nd}+$/iu;
 const UNIT_PRODUCT_SEP_RE = /^[\t\p{Zs}]*[\u00b7\u22c5*]?[\t\p{Zs}]*$/u;
+const EXPLICIT_UNIT_PRODUCT_SEP_RE = /^[\t\p{Zs}]*[\u00b7\u22c5*][\t\p{Zs}]*$/u;
 const PER_RATE_TIME_UNIT_RE =
   /^(?:ns|us|\u00b5s|\u03bcs|ms|s|sec|secs|second|seconds|min|mins|minute|minutes|hr|hrs|hour|hours|h|d|day|days|wk|wks|week|weeks|mo|mos|month|months|yr|yrs|year|years)$/i;
 const RATIO_DENOM_COUNT_NOUN_RE =
@@ -203,6 +204,7 @@ type GroundingToken = {
   hasLeadingLineBullet: boolean;
   unitCaseKey: string | null;
   bareBNeutralized: boolean;
+  inNumericUnitChain?: boolean;
   prevNumSep: string;
 };
 
@@ -1088,38 +1090,175 @@ const NUMERIC_OR_CURRENCY_TOKEN_RE = new RegExp(
   'iu',
 );
 
-const canonicalSingleUnitCaseKey = (
-  rawSegment: string,
+const SI_EXACT_COLLISION_KEYS: ReadonlyMap<string, string> = new Map([
+  ['Pa', 'pascal'],
+  ['pa', 'pascal'],
+  ['pA', 'pico-ampere'],
+  ['PA', 'peta-ampere'],
+  ['Nm', 'newton-meter'],
+  ['nM', 'nano-molar'],
+  ['nm', 'nano-meter'],
+  ['NM', 'newton-mega'],
+  ['Ns', 'newton-second'],
+  ['ns', 'nano-second'],
+  ['nS', 'nano-siemens'],
+  ['NS', 'newton-siemens'],
+]);
+
+const SI_OPPOSITE_CASE_PREFIX_NAMES: ReadonlyMap<string, string> = new Map([
+  ['m', 'milli'],
+  ['M', 'mega'],
+  ['p', 'pico'],
+  ['P', 'peta'],
+  ['y', 'yocto'],
+  ['Y', 'yotta'],
+  ['z', 'zepto'],
+  ['Z', 'zetta'],
+  ['r', 'ronto'],
+  ['R', 'ronna'],
+  ['q', 'quecto'],
+  ['Q', 'quetta'],
+]);
+
+const SI_NON_AMBIGUOUS_PREFIX_RE = /^(?:da|k|G|T|d|c|n|u|\u00b5|\u03bc|f|a|E)$/;
+const SI_CASE_SENSITIVE_SINGLE_BASE = new Set(['s', 'S', 'm', 'M', 'g', 'G', 't', 'T', 'h', 'H']);
+const SI_KNOWN_BASE_LOWER_MAP: ReadonlyMap<string, string> = new Map([
+  ['l', 'liter'],
+  ['pa', 'pascal'],
+  ['w', 'watt'],
+  ['wh', 'watt-hour'],
+  ['hz', 'hertz'],
+  ['v', 'volt'],
+  ['a', 'ampere'],
+  ['j', 'joule'],
+  ['n', 'newton'],
+  ['f', 'farad'],
+  ['c', 'coulomb'],
+  ['k', 'kelvin'],
+  ['wb', 'weber'],
+  ['gy', 'gray'],
+  ['sv', 'sievert'],
+  ['bq', 'becquerel'],
+  ['lm', 'lumen'],
+  ['lx', 'lux'],
+  ['mol', 'mol'],
+  ['rad', 'rad'],
+  ['sr', 'sr'],
+  ['bar', 'bar'],
+  ['ev', 'ev'],
+  ['ohm', 'ohm'],
+  ['\u03a9', 'ohm'],
+  ['\u03c9', 'ohm'],
+  ['cd', 'candela'],
+  ['kat', 'katal'],
+]);
+
+const canonicalSingleAtomUnitCaseKey = (
+  unitPart: string,
+  attachedToNum: boolean,
   prevTokIsNumeric: boolean,
   allowBareBitByte: boolean,
 ): string | null => {
-  const attachedMatch =
-    /^[-+\u00b1\u2213]?(?:\p{Nd}+(?:,\p{Nd}{3})*(?:\.\p{Nd}+)?|\.\p{Nd}+)(?:(?:e|\^)[+-]?\p{Nd}+|x10\^[+-]?\p{Nd}+)?([\p{L}\u03a9/]+)$/u.exec(
-      rawSegment,
-    );
-  const attachedToNum = attachedMatch !== null;
-  const unitPart = attachedMatch ? attachedMatch[1]! : rawSegment;
-
   const rateMatch = /^([kKmMgGtTpP][iI]?)?([bB])([pP][sS]|\/[sS](?:[eE][cC](?:[oO][nN][dD])?)?)$/.exec(
     unitPart,
   );
   if (rateMatch) {
     return `${(rateMatch[1] ?? '').toLowerCase()}-${rateMatch[2] === 'B' ? 'byte' : 'bit'}-${rateMatch[3]!.toLowerCase()}`;
   }
-
-  if (attachedToNum || prevTokIsNumeric) {
-    const sizeMatch = /^([kKmMgGtTpP][iI]?)?([bB])$/.exec(unitPart);
-    if (sizeMatch && (sizeMatch[1] !== undefined || allowBareBitByte)) {
-      return `${(sizeMatch[1] ?? '').toLowerCase()}-${sizeMatch[2] === 'B' ? 'byte' : 'bit'}`;
+  if (!attachedToNum && !prevTokIsNumeric) {
+    return null;
+  }
+  const sizeMatch = /^([kKmMgGtTpP][iI]?)?([bB])$/.exec(unitPart);
+  if (sizeMatch && (sizeMatch[1] !== undefined || allowBareBitByte)) {
+    return `${(sizeMatch[1] ?? '').toLowerCase()}-${sizeMatch[2] === 'B' ? 'byte' : 'bit'}`;
+  }
+  const exactCollision = SI_EXACT_COLLISION_KEYS.get(unitPart);
+  if (exactCollision) {
+    return exactCollision;
+  }
+  if (unitPart.length === 1) {
+    if (unitPart === 'm' || unitPart === 'M') {
+      return allowBareBitByte ? (unitPart === 'm' ? 'bare-milli' : 'bare-mega') : null;
     }
-    const siMatch = /^([mM])(s|[wW]|[wW][hH]|[hH][zZ]|[vV]|[aA]|[jJ]|[oO][hH][mM]|\u03a9)$/.exec(
-      unitPart,
-    );
-    if (siMatch) {
-      return `${siMatch[1] === 'M' ? 'mega' : 'milli'}-${siMatch[2]!.toLowerCase()}`;
+    if (SI_CASE_SENSITIVE_SINGLE_BASE.has(unitPart)) {
+      return `base-${unitPart}`;
+    }
+    return null;
+  }
+  const prefix = unitPart[0]!;
+  const rest = unitPart.slice(1);
+  const oppPrefixName = SI_OPPOSITE_CASE_PREFIX_NAMES.get(prefix);
+  if (oppPrefixName) {
+    if (SI_CASE_SENSITIVE_SINGLE_BASE.has(rest)) {
+      return `${oppPrefixName}-${rest}`;
+    }
+    const baseKey = SI_KNOWN_BASE_LOWER_MAP.get(rest.toLowerCase());
+    if (baseKey) {
+      return `${oppPrefixName}-${baseKey}`;
+    }
+  }
+  if (rest.length === 1 && SI_CASE_SENSITIVE_SINGLE_BASE.has(rest)) {
+    const p2 = unitPart.slice(0, 2);
+    if (p2 === 'da' && unitPart.length === 3) {
+      return `da-${unitPart[2]!}`;
+    }
+    if (SI_NON_AMBIGUOUS_PREFIX_RE.test(prefix)) {
+      return `${prefix.toLowerCase()}-${rest}`;
     }
   }
   return null;
+};
+
+const canonicalSingleUnitCaseKey = (
+  rawSegment: string,
+  prevTokIsNumeric: boolean,
+  allowBareBitByte: boolean,
+): string | null => {
+  const attachedMatch =
+    /^[-+\u00b1\u2213]?(?:\p{Nd}+(?:,\p{Nd}{3})*(?:\.\p{Nd}+)?|\.\p{Nd}+)(?:(?:e|\^)[+-]?\p{Nd}+|x10\^[+-]?\p{Nd}+)?([\p{L}\u03a9\u00b5\u03bc/]+(?:\^[+-]?\p{Nd}+)?)$/u.exec(
+      rawSegment,
+    );
+  const attachedToNum = attachedMatch !== null;
+  const fullUnit = attachedMatch ? attachedMatch[1]! : rawSegment;
+
+  // Preserve full rate matches before splitting compound slash units.
+  const rateMatch = /^([kKmMgGtTpP][iI]?)?([bB])([pP][sS]|\/[sS](?:[eE][cC](?:[oO][nN][dD])?)?)$/.exec(
+    fullUnit,
+  );
+  if (rateMatch) {
+    return `${(rateMatch[1] ?? '').toLowerCase()}-${rateMatch[2] === 'B' ? 'byte' : 'bit'}-${rateMatch[3]!.toLowerCase()}`;
+  }
+
+  if (fullUnit.includes('/')) {
+    const slashParts = fullUnit.split('/');
+    const partKeys: string[] = [];
+    let anyCaseKey = false;
+    for (const part of slashParts) {
+      const expSplit = /^([\p{L}\u03a9\u00b5\u03bc]+)(\^[+-]?\p{Nd}+)?$/u.exec(part);
+      const atom = expSplit ? expSplit[1]! : part;
+      const exp = expSplit?.[2] ?? '';
+      const atomKey = canonicalSingleAtomUnitCaseKey(
+        atom,
+        attachedToNum,
+        prevTokIsNumeric,
+        allowBareBitByte,
+      );
+      if (atomKey !== null) anyCaseKey = true;
+      partKeys.push(`${atomKey ?? atom.toLowerCase()}${exp}`);
+    }
+    return anyCaseKey ? partKeys.join('/') : null;
+  }
+
+  const expSplit = /^([\p{L}\u03a9\u00b5\u03bc]+)(\^[+-]?\p{Nd}+)?$/u.exec(fullUnit);
+  const atom = expSplit ? expSplit[1]! : fullUnit;
+  const exp = expSplit?.[2] ?? '';
+  const atomKey = canonicalSingleAtomUnitCaseKey(
+    atom,
+    attachedToNum,
+    prevTokIsNumeric,
+    allowBareBitByte,
+  );
+  return atomKey !== null ? `${atomKey}${exp}` : null;
 };
 
 const canonicalUnitCaseKey = (
@@ -2857,6 +2996,7 @@ Rules:
       unitCaseKey: string | null;
       rawValue: string;
       bareBNeutralized: boolean;
+      inNumericUnitChain?: boolean;
       prevNumSep: string;
     }>;
   } {
@@ -2981,6 +3121,7 @@ Rules:
       hasLeadingLineBullet: boolean;
       unitCaseKey: string | null;
       bareBNeutralized: boolean;
+      inNumericUnitChain: boolean;
       prevNumSep: string;
     }> = [];
     GROUNDING_TOKEN_RE.lastIndex = 0;
@@ -3196,9 +3337,27 @@ Rules:
       const prevTok = tokens.length > 0 ? tokens[tokens.length - 1]! : null;
       const prevTokSameSentence = prevTok !== null && prevTok.sentenceIdx === sentenceIdx;
       const prevTokIsNumeric = prevTokSameSentence && /\p{Nd}$/u.test(prevTok.value);
+      const prevTokIsUnitSep =
+        prevTokSameSentence &&
+        (UNIT_PRODUCT_SEP_RE.test(rawBetween) || SPACED_SLASH_BETWEEN_RE.test(rawBetween));
+      const prevInNumericUnitChain =
+        prevTokIsNumeric || (prevTokIsUnitSep && Boolean(prevTok?.inNumericUnitChain));
       const prevTokParsed = prevTokSameSentence ? parseScalarRangeToken(prevTok.value) : null;
       const prevTokIsCurrency = Boolean(prevTokParsed?.dim.startsWith('currency:'));
-      const unitCaseKey = canonicalUnitCaseKey(rawValue, prevTokIsNumeric, !prevTokIsCurrency);
+      const unitCaseKey = canonicalUnitCaseKey(
+        rawValue,
+        prevInNumericUnitChain,
+        !prevTokIsCurrency,
+      );
+      const isUnitFactor =
+        unitCaseKey !== null ||
+        UNIT_EXP_BASE_RE.test(rawValue) ||
+        RANGE_UNIT_DIM_MAP.has(value) ||
+        UNIT_WITH_EXP_TOKEN_RE.test(rawValue);
+      const inNumericUnitChain =
+        !prevTokIsCurrency &&
+        isUnitFactor &&
+        (prevTokIsNumeric || (prevTokIsUnitSep && Boolean(prevTok?.inNumericUnitChain)));
       let prevNumSep = '';
       const isIpv4Dash =
         prevTokSameSentence &&
@@ -3252,6 +3411,7 @@ Rules:
         hasLeadingLineBullet,
         unitCaseKey,
         bareBNeutralized: false,
+        inNumericUnitChain,
         prevNumSep,
       });
       prevEnd = end;
@@ -3259,7 +3419,12 @@ Rules:
 
     for (let i = 0; i < tokens.length; i++) {
       const tok = tokens[i]!;
-      if (tok.unitCaseKey === '-byte' || tok.unitCaseKey === '-bit') {
+      if (
+        tok.unitCaseKey === '-byte' ||
+        tok.unitCaseKey === '-bit' ||
+        tok.unitCaseKey === 'bare-mega' ||
+        tok.unitCaseKey === 'bare-milli'
+      ) {
         const nextTok = i + 1 < tokens.length ? tokens[i + 1]! : null;
         if (
           nextTok &&
@@ -4448,47 +4613,102 @@ Rules:
       }
     }
 
+    const isKnownUnitToken = (tok: { rawValue: string; value: string }): boolean => {
+      const expMatch = UNIT_WITH_EXP_TOKEN_RE.exec(tok.rawValue);
+      if (expMatch) {
+        return UNIT_EXP_BASE_RE.test(expMatch[1]!) || expMatch[2]!.startsWith('-');
+      }
+      if (UNIT_EXP_BASE_RE.test(tok.rawValue) || RANGE_UNIT_DIM_MAP.has(tok.value)) {
+        return true;
+      }
+      const slashIdx = tok.value.indexOf('/');
+      if (slashIdx > 0) {
+        const lhs = tok.value.slice(0, slashIdx);
+        const rhs = tok.value.slice(slashIdx + 1);
+        return (
+          (UNIT_EXP_BASE_RE.test(lhs) || RANGE_UNIT_DIM_MAP.has(lhs)) &&
+          (UNIT_EXP_BASE_RE.test(rhs) || SLASH_RATE_DENOM_RE.test(rhs))
+        );
+      }
+      return false;
+    };
+
+    const hasPrecedingScalarThroughUnitChain = (idx: number): boolean => {
+      if (parseScalarRangeToken(snippetTokens[idx]!.rawValue) !== null) return true;
+      let curIdx = idx;
+      for (let steps = 0; steps < 6 && curIdx > 0; steps += 1) {
+        const cur = snippetTokens[curIdx]!;
+        const prev = snippetTokens[curIdx - 1]!;
+        if (prev.sentenceIdx !== endSent) return false;
+        const sep = snippetNormalized.slice(prev.end, cur.start);
+        if (!UNIT_PRODUCT_SEP_RE.test(sep) && !SPACED_SLASH_BETWEEN_RE.test(sep)) {
+          return false;
+        }
+        if (parseScalarRangeToken(prev.rawValue) !== null) {
+          return true;
+        }
+        if (
+          !isKnownUnitToken(prev) &&
+          !RATIO_DENOM_COUNT_NOUN_RE.test(prev.value) &&
+          !CURRENCY_RANGE_SCALE_TOKEN_RE.test(prev.value)
+        ) {
+          return false;
+        }
+        curIdx -= 1;
+      }
+      return false;
+    };
+
     const afterEndExpMatch = afterEnd ? UNIT_WITH_EXP_TOKEN_RE.exec(afterEnd.rawValue) : null;
     const afterEndIsExpUnit = Boolean(
       afterEndExpMatch &&
         (UNIT_EXP_BASE_RE.test(afterEndExpMatch[1]!) || afterEndExpMatch[2]!.startsWith('-')),
     );
+    const betweenEndAndAfter =
+      afterEnd && afterEnd.sentenceIdx === endSent
+        ? snippetNormalized.slice(endTok.end, afterEnd.start)
+        : '';
 
-    // Reject dropping slash-rate denominators (e.g. `2GB/s` -> `2GB`, `2 GB/s` -> `2 GB`,
-    // `100 packets/s` -> `100 packets`, `100 MB / s²` -> `100 MB`, `10 m / s²` -> `10 m`).
+    // Reject dropping slash-rate denominators, explicit product unit factors, reciprocal/exponent
+    // unit factors across multi-factor chains, and spaced negative integer exponents.
     if (
       afterEnd &&
       afterEnd.sentenceIdx === endSent &&
-      SPACED_SLASH_BETWEEN_RE.test(snippetNormalized.slice(endTok.end, afterEnd.start)) &&
-      (SLASH_RATE_DENOM_RE.test(afterEnd.value) || afterEndIsExpUnit)
+      hasPrecedingScalarThroughUnitChain(endIdx)
     ) {
-      const prevTok = endIdx > 0 ? snippetTokens[endIdx - 1] : undefined;
       if (
-        parseScalarRangeToken(endTok.rawValue) !== null ||
-        (prevTok &&
-          prevTok.sentenceIdx === endSent &&
-          parseScalarRangeToken(prevTok.rawValue) !== null)
+        SPACED_SLASH_BETWEEN_RE.test(betweenEndAndAfter) &&
+        (SLASH_RATE_DENOM_RE.test(afterEnd.value) || afterEndIsExpUnit)
       ) {
         return true;
       }
-    }
-
-    // Reject dropping trailing reciprocal/exponent unit factors (`100 MB s⁻¹` -> `100 MB`,
-    // `100 MB·s⁻¹` -> `100 MB`, `100 packets s⁻¹` -> `100 packets`, `10 kg·m²` -> `10 kg`, `10 s⁻¹` -> `10`).
-    if (
-      afterEnd &&
-      afterEnd.sentenceIdx === endSent &&
-      UNIT_PRODUCT_SEP_RE.test(snippetNormalized.slice(endTok.end, afterEnd.start)) &&
-      (RECIPROCAL_UNIT_TOKEN_RE.test(afterEnd.value) || afterEndIsExpUnit)
-    ) {
-      const prevTok = endIdx > 0 ? snippetTokens[endIdx - 1] : undefined;
       if (
-        parseScalarRangeToken(endTok.rawValue) !== null ||
-        (prevTok &&
-          prevTok.sentenceIdx === endSent &&
-          parseScalarRangeToken(prevTok.rawValue) !== null)
+        EXPLICIT_UNIT_PRODUCT_SEP_RE.test(betweenEndAndAfter) &&
+        isKnownUnitToken(afterEnd)
       ) {
         return true;
+      }
+      if (
+        UNIT_PRODUCT_SEP_RE.test(betweenEndAndAfter) &&
+        (RECIPROCAL_UNIT_TOKEN_RE.test(afterEnd.value) || afterEndIsExpUnit)
+      ) {
+        return true;
+      }
+      if (
+        wsBetween(endTok.end, afterEnd.start) &&
+        UNIT_EXP_BASE_RE.test(endTok.rawValue) &&
+        /^-[1-9]\d{0,1}$/.test(afterEnd.rawValue)
+      ) {
+        const afterEnd2IsUnit = Boolean(
+          afterEnd2 &&
+            afterEnd2.sentenceIdx === endSent &&
+            (isKnownUnitToken(afterEnd2) ||
+              ISO_CURRENCY_EXACT_RE.test(afterEnd2.value) ||
+              /^(?:%|percent|pct|\p{Sc})$/u.test(afterEnd2.value)),
+        );
+        if (!afterEnd2IsUnit) {
+          return true;
+        }
       }
     }
 
@@ -4723,6 +4943,24 @@ Rules:
             (UNIT_EXP_BASE_RE.test(expUnitMatch[1]!) || expUnitMatch[2]!.startsWith('-'))
           ) {
             return true;
+          }
+          if (isKnownUnitToken(next1) && next2 && next2.sentenceIdx === endSent) {
+            const sep12 = snippetNormalized.slice(next1.end, next2.start);
+            const next2ExpMatch = UNIT_WITH_EXP_TOKEN_RE.exec(next2.rawValue);
+            const next2IsExpUnit = Boolean(
+              next2ExpMatch &&
+                (UNIT_EXP_BASE_RE.test(next2ExpMatch[1]!) || next2ExpMatch[2]!.startsWith('-')),
+            );
+            if (
+              (EXPLICIT_UNIT_PRODUCT_SEP_RE.test(sep12) && isKnownUnitToken(next2)) ||
+              (UNIT_PRODUCT_SEP_RE.test(sep12) &&
+                (RECIPROCAL_UNIT_TOKEN_RE.test(next2.value) || next2IsExpUnit)) ||
+              (wsBetween(next1.end, next2.start) &&
+                UNIT_EXP_BASE_RE.test(next1.rawValue) &&
+                /^-[1-9]\d{0,1}$/.test(next2.rawValue))
+            ) {
+              return true;
+            }
           }
         }
       }
@@ -5284,7 +5522,10 @@ Rules:
       if (snipTok.unitCaseKey === citedTok.unitCaseKey) return true;
       if (
         snipTok.bareBNeutralized &&
-        (citedTok.unitCaseKey === '-byte' || citedTok.unitCaseKey === '-bit')
+        (citedTok.unitCaseKey === '-byte' ||
+          citedTok.unitCaseKey === '-bit' ||
+          citedTok.unitCaseKey === 'bare-mega' ||
+          citedTok.unitCaseKey === 'bare-milli')
       ) {
         return true;
       }

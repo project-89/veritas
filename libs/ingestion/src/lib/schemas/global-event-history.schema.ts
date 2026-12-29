@@ -169,6 +169,18 @@ export class GlobalEventClosureSchema {
   @Prop({ type: Number, default: 0 })
   outboxCompactedThroughSeq?: number;
 
+  /** Per-event distributed drain fence owner token. */
+  @Prop({ type: String, default: null })
+  drainLeaseOwner?: string | null;
+
+  /** Per-event distributed drain fence expiry epoch ms. */
+  @Prop({ type: Number, default: 0 })
+  drainLeaseExpiresAt?: number;
+
+  /** Monotonic fencing epoch incremented on drain lease takeover and compaction. */
+  @Prop({ type: Number, default: 0 })
+  drainLeaseEpoch?: number;
+
   /** Wall-clock timestamp when substantive content was created or changed (not bumped on watermark-only refresh). */
   @Prop({ type: Date, default: null })
   contentPersistedAt?: Date | null;
@@ -176,8 +188,8 @@ export class GlobalEventClosureSchema {
   @Prop({ type: String, default: null })
   contentFingerprint?: string | null;
 
-  /** Ordered durable outbox snapshots awaiting Fold publication; published snapshots (`seq <= foldPublishedSeq`) are pruned on acknowledgment. */
-  @Prop({ type: [Object], default: [] })
+  /** Legacy inline snapshots kept read-only for backward compatibility; new revisions write to GlobalEventFoldOutbox. */
+  @Prop({ type: [Object], default: undefined })
   revisionSnapshots?: GlobalEventRevisionSnapshot[];
 
   @Prop({ required: true })
@@ -199,9 +211,80 @@ export interface GlobalEventClosureDoc {
   liveCommittedSeq?: number;
   hasPendingFoldSnapshots?: boolean;
   outboxCompactedThroughSeq?: number;
+  drainLeaseOwner?: string | null;
+  drainLeaseExpiresAt?: number;
+  drainLeaseEpoch?: number;
   contentPersistedAt?: Date | null;
   contentFingerprint?: string | null;
   revisionSnapshots?: GlobalEventRevisionSnapshot[];
   source: string;
+  createdAt?: Date;
+}
+
+export type GlobalEventFoldOutboxStatus = 'staging' | 'committed' | 'abandoned';
+
+/**
+ * Dedicated per-revision durable Fold outbox so large metadata payloads never
+ * inflate the slim GlobalEventClosure ledger past MongoDB's 16 MiB limit and
+ * each revision tracks commitment and retry backoff independently.
+ */
+@Schema({
+  collection: 'global_event_fold_outbox',
+  timestamps: { createdAt: true, updatedAt: false },
+})
+export class GlobalEventFoldOutboxSchema {
+  @Prop({ required: true, unique: true, index: true })
+  outboxKey!: string;
+
+  @Prop({ required: true, index: true })
+  eventId!: string;
+
+  @Prop({ type: Number, required: true })
+  seq!: number;
+
+  /** Fixed-size 64-char SHA-256 hex digest of canonical substantive content. */
+  @Prop({ type: String, required: true })
+  fingerprint!: string;
+
+  @Prop({ type: Number, required: true })
+  emitTs!: number;
+
+  @Prop({ type: Object, required: true })
+  event!: Record<string, unknown>;
+
+  @Prop({
+    type: String,
+    required: true,
+    enum: ['staging', 'committed', 'abandoned'],
+    default: 'staging',
+    index: true,
+  })
+  status!: GlobalEventFoldOutboxStatus;
+
+  @Prop({ type: Number, default: 0 })
+  attemptCount?: number;
+
+  @Prop({ type: Date, default: () => new Date(), index: true })
+  nextAttemptAt?: Date;
+}
+
+export const GlobalEventFoldOutboxModel = SchemaFactory.createForClass(
+  GlobalEventFoldOutboxSchema,
+);
+GlobalEventFoldOutboxModel.index({ eventId: 1, seq: 1 }, { unique: true });
+GlobalEventFoldOutboxModel.index({ status: 1, nextAttemptAt: 1, seq: 1 });
+GlobalEventFoldOutboxModel.index({ eventId: 1, status: 1, seq: 1 });
+
+export interface GlobalEventFoldOutboxDoc {
+  _id?: string;
+  outboxKey: string;
+  eventId: string;
+  seq: number;
+  fingerprint: string;
+  emitTs: number;
+  event: Record<string, unknown>;
+  status: GlobalEventFoldOutboxStatus;
+  attemptCount?: number;
+  nextAttemptAt?: Date;
   createdAt?: Date;
 }

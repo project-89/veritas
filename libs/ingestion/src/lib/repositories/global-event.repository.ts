@@ -1,3 +1,4 @@
+import { createHash, randomUUID } from 'node:crypto';
 import { Injectable, Logger, OnModuleInit } from '@nestjs/common';
 import type { GlobalEvent } from '@veritas/analysis';
 import { DatabaseService, Repository } from '@veritas/database';
@@ -17,6 +18,8 @@ import {
   GlobalEventArchiveModel,
   type GlobalEventClosureDoc,
   GlobalEventClosureModel,
+  type GlobalEventFoldOutboxDoc,
+  GlobalEventFoldOutboxModel,
   type GlobalEventHistoryDoc,
   GlobalEventHistoryModel,
   type GlobalEventRevisionSnapshot,
@@ -286,8 +289,10 @@ export class GlobalEventRepository implements OnModuleInit {
   private historyRepo?: Repository<GlobalEventHistoryDoc>;
   private archiveRepo?: Repository<GlobalEventArchiveDoc>;
   private closureRepo?: Repository<GlobalEventClosureDoc>;
+  private outboxRepo?: Repository<GlobalEventFoldOutboxDoc>;
   private readonly writeLocks = new Map<string, Promise<void>>();
   private readonly localContentPersistedHrNs = new Map<string, bigint>();
+  private readonly instanceId = randomUUID();
   private initialized = false;
 
   constructor(private readonly databaseService: DatabaseService) {}
@@ -356,8 +361,9 @@ export class GlobalEventRepository implements OnModuleInit {
         this.databaseService.registerModel('GlobalEventHistory', GlobalEventHistoryModel);
         this.databaseService.registerModel('GlobalEventArchive', GlobalEventArchiveModel);
         this.databaseService.registerModel('GlobalEventClosure', GlobalEventClosureModel);
+        this.databaseService.registerModel('GlobalEventFoldOutbox', GlobalEventFoldOutboxModel);
       } catch {
-        this.logger.warn('GlobalEvent history/archive/closure models already registered');
+        this.logger.warn('GlobalEvent history/archive/closure/outbox models already registered');
       }
       this.historyRepo =
         this.databaseService.getRepository<GlobalEventHistoryDoc>('GlobalEventHistory');
@@ -365,10 +371,13 @@ export class GlobalEventRepository implements OnModuleInit {
         this.databaseService.getRepository<GlobalEventArchiveDoc>('GlobalEventArchive');
       this.closureRepo =
         this.databaseService.getRepository<GlobalEventClosureDoc>('GlobalEventClosure');
+      this.outboxRepo =
+        this.databaseService.getRepository<GlobalEventFoldOutboxDoc>('GlobalEventFoldOutbox');
       this.initialized = true;
       this.logger.log('GlobalEvent repository initialized');
     } catch (error: unknown) {
       this.closureRepo = undefined;
+      this.outboxRepo = undefined;
       this.initialized = false;
       const err = error as Error;
       this.logger.error(`Failed to initialize GlobalEvent repository: ${err.message}`, err.stack);
@@ -563,20 +572,51 @@ export class GlobalEventRepository implements OnModuleInit {
             const existingSeq = existing.revisionSeq ?? 1;
             const contentChanged = !this.hasSameSubstantiveContent(existing, doc);
             const docFp = this.computeSubstantiveFingerprint(doc);
+            const hasDurableLedger = Boolean(
+              this.closureRepo && typeof this.closureRepo.create === 'function',
+            );
             const isLifecycleRelevant =
               isLifecycleRelevantEvent ||
               contentChanged ||
               existingSeq > 1 ||
-              Boolean(existingLifecycle);
+              Boolean(existingLifecycle) ||
+              hasDurableLedger;
             let authoritativeSeq = contentChanged ? existingSeq + 1 : existingSeq;
             let effectiveContentChanged = contentChanged;
             const id =
               existing._id?.toString() ??
               ((existing as unknown as Record<string, unknown>)['id'] as string);
 
-            // Persist durable lifecycle ledger BEFORE updating the live document so failures stay retryable
-            // and concurrent stale writes cannot overwrite committed closures or collide on revisionSeq.
-            if (isLifecycleRelevant) {
+            // Promote any previously crashed staging row for the existing live revision BEFORE
+            // live can advance past `existingSeq`.
+            if (hasDurableLedger && existingLifecycle) {
+              if (contentChanged) {
+                await this.markRevisionLiveCommitted(canonicalEvent.id, existingSeq);
+                if (this.outboxRepo && typeof this.outboxRepo.findOne === 'function') {
+                  const priorRow = await this.outboxRepo.findOne({
+                    outboxKey: `${canonicalEvent.id}#${existingSeq}`,
+                  } as Partial<GlobalEventFoldOutboxDoc> & Record<string, unknown>);
+                  if (priorRow && priorRow.status === 'staging') {
+                    throw new Error(
+                      `Cannot advance live event ${canonicalEvent.id} past unpromoted staging revision ${existingSeq}`,
+                    );
+                  }
+                }
+              } else {
+                try {
+                  await this.markRevisionLiveCommitted(canonicalEvent.id, existingSeq);
+                } catch (err) {
+                  this.logger.warn(
+                    `Failed to promote prior live revision ${canonicalEvent.id}#${existingSeq}: ${err}`,
+                  );
+                }
+              }
+            }
+
+            // Persist durable lifecycle ledger + per-revision outbox staging row BEFORE updating
+            // the live document so failures stay retryable and concurrent stale writes cannot
+            // overwrite committed closures or collide on revisionSeq.
+            if (isLifecycleRelevant && hasDurableLedger) {
               const bootstrapExisting = !existingLifecycle
                 ? {
                     seq: existingSeq,
@@ -665,8 +705,20 @@ export class GlobalEventRepository implements OnModuleInit {
                   this.isDocEquivalent(latest, docToWrite)
                 ) {
                   if (isLifecycleRelevant) {
+                    const matchedSeq = latest.revisionSeq ?? 1;
                     try {
-                      await this.markLiveCommitted(canonicalEvent.id, latest.revisionSeq ?? 1);
+                      await this.markRevisionLiveCommitted(canonicalEvent.id, matchedSeq);
+                      if (matchedSeq > existingSeq + 1) {
+                        await this.abandonStagingRevisionsBetween(
+                          canonicalEvent.id,
+                          existingSeq,
+                          matchedSeq,
+                          Math.max(
+                            existingLifecycle?.foldPublishedSeq ?? 0,
+                            existingLifecycle?.outboxCompactedThroughSeq ?? 0,
+                          ),
+                        );
+                      }
                     } catch (err) {
                       this.logger.warn(
                         `Failed to mark live commit for ${canonicalEvent.id}: ${err}`,
@@ -688,7 +740,18 @@ export class GlobalEventRepository implements OnModuleInit {
 
             if (isLifecycleRelevant) {
               try {
-                await this.markLiveCommitted(canonicalEvent.id, authoritativeSeq);
+                await this.markRevisionLiveCommitted(canonicalEvent.id, authoritativeSeq);
+                if (authoritativeSeq > existingSeq + 1) {
+                  await this.abandonStagingRevisionsBetween(
+                    canonicalEvent.id,
+                    existingSeq,
+                    authoritativeSeq,
+                    Math.max(
+                      existingLifecycle?.foldPublishedSeq ?? 0,
+                      existingLifecycle?.outboxCompactedThroughSeq ?? 0,
+                    ),
+                  );
+                }
               } catch (err) {
                 this.logger.warn(`Failed to mark live commit for ${canonicalEvent.id}: ${err}`);
               }
@@ -766,7 +829,10 @@ export class GlobalEventRepository implements OnModuleInit {
             createSeq = createContentChanged ? prevSeq + 1 : prevSeq;
           }
 
-          if (isLifecycleRelevantEvent || Boolean(lifecycle)) {
+          const hasDurableLedgerCreate = Boolean(
+            this.closureRepo && typeof this.closureRepo.create === 'function',
+          );
+          if (hasDurableLedgerCreate) {
             const ledgerRes = await this.upsertLifecycleLedger(canonicalEvent, doc, {
               closed: ledgerClosed,
               contentFingerprint: docFp,
@@ -797,9 +863,9 @@ export class GlobalEventRepository implements OnModuleInit {
             throw createErr;
           }
 
-          if (isLifecycleRelevantEvent || Boolean(lifecycle)) {
+          if (hasDurableLedgerCreate) {
             try {
-              await this.markLiveCommitted(canonicalEvent.id, createSeq);
+              await this.markRevisionLiveCommitted(canonicalEvent.id, createSeq);
             } catch (err) {
               this.logger.warn(`Failed to mark live commit for ${canonicalEvent.id}: ${err}`);
             }
@@ -971,7 +1037,7 @@ export class GlobalEventRepository implements OnModuleInit {
     const lat = Number.isFinite(loc?.lat) ? loc!.lat.toFixed(4) : '0';
     const lng = Number.isFinite(loc?.lng) ? loc!.lng.toFixed(4) : '0';
     const mag = Number.isFinite(doc.magnitude) ? doc.magnitude!.toFixed(4) : '0';
-    return JSON.stringify({
+    const canonical = JSON.stringify({
       source: doc.source ?? '',
       category: doc.category ?? '',
       severity: doc.severity ?? '',
@@ -988,6 +1054,7 @@ export class GlobalEventRepository implements OnModuleInit {
       mag,
       metadata: this.canonicalizeMetadata(doc.metadata ?? {}) ?? {},
     });
+    return createHash('sha256').update(canonical).digest('hex');
   }
 
   private hasSameSubstantiveContent(
@@ -1024,6 +1091,236 @@ export class GlobalEventRepository implements OnModuleInit {
     } catch {
       return false;
     }
+  }
+
+  private async stageOutboxRow(
+    event: GlobalEvent,
+    doc: Partial<GlobalEventDoc>,
+    seq: number,
+    fingerprint: string,
+    ingestedMs: number | null,
+    status: 'staging' | 'committed' = 'staging',
+  ): Promise<void> {
+    if (!this.outboxRepo || typeof this.outboxRepo.create !== 'function') {
+      return;
+    }
+    const snap = this.buildRevisionSnapshot(event, doc, seq, fingerprint, ingestedMs);
+    const outboxKey = `${event.id}#${seq}`;
+    try {
+      await this.outboxRepo.create({
+        outboxKey,
+        eventId: event.id,
+        seq,
+        fingerprint: snap.fingerprint,
+        emitTs: snap.emitTs,
+        event: snap.event,
+        status,
+        attemptCount: 0,
+        nextAttemptAt: new Date(),
+      });
+    } catch (err) {
+      const errCode = (err as { code?: unknown } | null)?.code;
+      const isDuplicate = errCode === 11000 || /E11000|duplicate key/i.test(String(err));
+      if (!isDuplicate) {
+        throw err;
+      }
+    }
+  }
+
+  private async markRevisionLiveCommitted(eventId: string, revisionSeq: number): Promise<void> {
+    if (revisionSeq <= 0) return;
+    if (this.outboxRepo && typeof this.outboxRepo.updateMany === 'function') {
+      const outboxKey = `${eventId}#${revisionSeq}`;
+      const modified = await this.outboxRepo.updateMany(
+        { outboxKey, status: 'staging' } as Partial<GlobalEventFoldOutboxDoc> &
+          Record<string, unknown>,
+        { status: 'committed', nextAttemptAt: new Date() },
+      );
+      if (modified === 0 && typeof this.outboxRepo.findOne === 'function') {
+        const row = await this.outboxRepo.findOne({
+          outboxKey,
+        } as Partial<GlobalEventFoldOutboxDoc> & Record<string, unknown>);
+        if (row && row.status === 'staging') {
+          this.logger.warn(
+            `Failed to promote outbox row ${outboxKey} from staging to committed; sweep will reconcile`,
+          );
+        }
+      }
+    }
+    // Keep high-water field on slim ledger synced best-effort for legacy callers.
+    if (this.closureRepo && typeof this.closureRepo.findOne === 'function') {
+      for (let attempt = 0; attempt < 6; attempt++) {
+        const existing = await this.closureRepo.findOne({
+          eventId,
+        } as Partial<GlobalEventClosureDoc> & Record<string, unknown>);
+        if (!existing) return;
+        const prevCommitted = existing.liveCommittedSeq ?? 0;
+        if (prevCommitted >= revisionSeq) return;
+        if (typeof this.closureRepo.updateMany === 'function') {
+          const modified = await this.closureRepo.updateMany(
+            {
+              ...(existing._id !== undefined ? { _id: existing._id } : { eventId }),
+              liveCommittedSeq: prevCommitted === 0 ? { $in: [0, null] } : prevCommitted,
+            } as Partial<GlobalEventClosureDoc> & Record<string, unknown>,
+            { liveCommittedSeq: revisionSeq },
+          );
+          if (modified > 0) return;
+          continue;
+        }
+        const tombId =
+          existing._id?.toString() ??
+          ((existing as unknown as Record<string, unknown>)['id'] as string | undefined);
+        if (tombId && typeof this.closureRepo.updateById === 'function') {
+          await this.closureRepo.updateById(tombId, { liveCommittedSeq: revisionSeq });
+        }
+        return;
+      }
+      this.logger.warn(
+        `Exhausted CAS retries updating liveCommittedSeq for ${eventId}#${revisionSeq}; outbox staging reconciliation will recover`,
+      );
+    }
+  }
+
+  private async abandonStagingRevisionsBetween(
+    eventId: string,
+    fromSeqExclusive: number,
+    toSeqExclusive: number,
+    minExclusiveSeq = 0,
+  ): Promise<void> {
+    if (!this.outboxRepo || typeof this.outboxRepo.updateMany !== 'function') {
+      return;
+    }
+    const startSeq = Math.max(fromSeqExclusive, minExclusiveSeq) + 1;
+    for (let s = startSeq; s < toSeqExclusive; s += 1) {
+      const outboxKey = `${eventId}#${s}`;
+      const modified = await this.outboxRepo.updateMany(
+        { outboxKey, status: 'staging' } as Partial<GlobalEventFoldOutboxDoc> &
+          Record<string, unknown>,
+        { status: 'abandoned', nextAttemptAt: new Date() },
+      );
+      if (
+        modified === 0 &&
+        typeof this.outboxRepo.findOne === 'function' &&
+        typeof this.outboxRepo.create === 'function'
+      ) {
+        const existingRow = await this.outboxRepo.findOne({
+          outboxKey,
+        } as Partial<GlobalEventFoldOutboxDoc> & Record<string, unknown>);
+        if (!existingRow) {
+          try {
+            await this.outboxRepo.create({
+              outboxKey,
+              eventId,
+              seq: s,
+              fingerprint: '',
+              emitTs: Date.now(),
+              event: {},
+              status: 'abandoned',
+              attemptCount: 0,
+              nextAttemptAt: new Date(),
+            });
+          } catch (err) {
+            const errCode = (err as { code?: unknown } | null)?.code;
+            const isDuplicate = errCode === 11000 || /E11000|duplicate key/i.test(String(err));
+            if (!isDuplicate) {
+              throw err;
+            }
+          }
+        }
+      }
+    }
+  }
+
+  private async compactOutboxIfNeeded(eventId: string, maxKeep: number): Promise<void> {
+    if (
+      !this.outboxRepo ||
+      typeof this.outboxRepo.find !== 'function' ||
+      typeof this.outboxRepo.deleteMany !== 'function' ||
+      !this.closureRepo ||
+      typeof this.closureRepo.findOne !== 'function'
+    ) {
+      return;
+    }
+    const pendingRows = await this.outboxRepo.find(
+      {
+        eventId,
+        status: { $in: ['staging', 'committed'] },
+      } as unknown as Partial<GlobalEventFoldOutboxDoc> & Record<string, unknown>,
+      { sort: { seq: 1 }, limit: maxKeep + 500 },
+    );
+    if (pendingRows.length <= maxKeep) {
+      return;
+    }
+    const dropCount = pendingRows.length - maxKeep;
+    const dropped = pendingRows.slice(0, dropCount);
+    const maxDroppedSeq = dropped[dropped.length - 1]!.seq;
+
+    // FIRST advance outboxCompactedThroughSeq AND bump drainLeaseEpoch to fence out any active drainer.
+    let fenced = false;
+    for (let attempt = 0; attempt < 8; attempt++) {
+      const ledger = await this.closureRepo.findOne({
+        eventId,
+      } as Partial<GlobalEventClosureDoc> & Record<string, unknown>);
+      if (!ledger) return;
+      const prevCompacted = ledger.outboxCompactedThroughSeq ?? 0;
+      const prevEpoch = ledger.drainLeaseEpoch ?? 0;
+      const nextCompacted = Math.max(prevCompacted, maxDroppedSeq);
+      const nextEpoch = prevEpoch + 1;
+      if (typeof this.closureRepo.updateMany === 'function') {
+        const modified = await this.closureRepo.updateMany(
+          {
+            ...(ledger._id !== undefined ? { _id: ledger._id } : { eventId }),
+            outboxCompactedThroughSeq: prevCompacted === 0 ? { $in: [0, null] } : prevCompacted,
+            drainLeaseEpoch: prevEpoch === 0 ? { $in: [0, null] } : prevEpoch,
+          } as Partial<GlobalEventClosureDoc> & Record<string, unknown>,
+          {
+            outboxCompactedThroughSeq: nextCompacted,
+            drainLeaseEpoch: nextEpoch,
+            drainLeaseOwner: null,
+            drainLeaseExpiresAt: 0,
+          },
+        );
+        if (modified > 0) {
+          fenced = true;
+          break;
+        }
+        continue;
+      }
+      const tombId =
+        ledger._id?.toString() ??
+        ((ledger as unknown as Record<string, unknown>)['id'] as string | undefined);
+      if (tombId && typeof this.closureRepo.updateById === 'function') {
+        await this.closureRepo.updateById(tombId, {
+          outboxCompactedThroughSeq: nextCompacted,
+          drainLeaseEpoch: nextEpoch,
+          drainLeaseOwner: null,
+          drainLeaseExpiresAt: 0,
+        });
+        fenced = true;
+        break;
+      }
+      return;
+    }
+    if (!fenced) {
+      this.logger.warn(`Could not fence outbox compaction for ${eventId} through seq ${maxDroppedSeq}`);
+      return;
+    }
+    // THEN delete compacted rows (including any abandoned rows <= maxDroppedSeq).
+    const toDelete = await this.outboxRepo.find(
+      { eventId, seq: { $lte: maxDroppedSeq } } as unknown as Partial<GlobalEventFoldOutboxDoc> &
+        Record<string, unknown>,
+      { sort: { seq: 1 }, limit: dropCount + 100, projection: { outboxKey: 1 } },
+    );
+    for (const row of toDelete) {
+      if (row.outboxKey) {
+        await this.outboxRepo.deleteMany({
+          outboxKey: row.outboxKey,
+        } as Partial<GlobalEventFoldOutboxDoc> & Record<string, unknown>);
+      }
+    }
+    this.logger.error(
+      `Unpublished Fold revision outbox compacted ${dropCount} oldest snapshot(s) through seq ${maxDroppedSeq} for ${eventId} (queue cap ${maxKeep})`,
+    );
   }
 
   private async upsertLifecycleLedger(
@@ -1064,8 +1361,8 @@ export class GlobalEventRepository implements OnModuleInit {
         const now = new Date();
         let allocSeq = 1;
         let initialFoldPublishedSeq = 0;
-        let initialSnapshots: GlobalEventRevisionSnapshot[];
         let createdContentChanged = true;
+        let bootstrapPrevSeq: number | null = null;
         if (state.bootstrapExisting) {
           const prevSeq = Math.max(1, state.bootstrapExisting.seq);
           const prevClosed = readEventLifecycleState({
@@ -1080,36 +1377,9 @@ export class GlobalEventRepository implements OnModuleInit {
           allocSeq = sameAsExisting ? prevSeq : prevSeq + 1;
           createdContentChanged = !sameAsExisting;
           initialFoldPublishedSeq = Math.max(0, prevSeq - 1);
-          initialSnapshots = sameAsExisting
-            ? [
-                this.buildRevisionSnapshot(
-                  event,
-                  doc,
-                  allocSeq,
-                  state.contentFingerprint,
-                  ingestedMs,
-                ),
-              ]
-            : [
-                this.buildRevisionSnapshot(
-                  state.bootstrapExisting.event,
-                  state.bootstrapExisting.doc,
-                  prevSeq,
-                  state.bootstrapExisting.fingerprint,
-                  state.bootstrapExisting.ingestedMs,
-                ),
-                this.buildRevisionSnapshot(
-                  event,
-                  doc,
-                  allocSeq,
-                  state.contentFingerprint,
-                  ingestedMs,
-                ),
-              ];
-        } else {
-          initialSnapshots = [
-            this.buildRevisionSnapshot(event, doc, 1, state.contentFingerprint, ingestedMs),
-          ];
+          if (!sameAsExisting) {
+            bootstrapPrevSeq = prevSeq;
+          }
         }
         const initialLiveCommittedSeq = state.bootstrapExisting
           ? Math.max(1, state.bootstrapExisting.seq)
@@ -1124,19 +1394,35 @@ export class GlobalEventRepository implements OnModuleInit {
           revisionSeq: allocSeq,
           foldPublishedSeq: initialFoldPublishedSeq,
           liveCommittedSeq: initialLiveCommittedSeq,
-          hasPendingFoldSnapshots: this.hasDrainableFoldSnapshots(
-            initialSnapshots,
-            initialFoldPublishedSeq,
-            initialLiveCommittedSeq,
-          ),
+          hasPendingFoldSnapshots: false,
           outboxCompactedThroughSeq: 0,
+          drainLeaseOwner: null,
+          drainLeaseExpiresAt: 0,
+          drainLeaseEpoch: 0,
           contentPersistedAt: now,
           contentFingerprint: state.contentFingerprint,
-          revisionSnapshots: initialSnapshots,
           source: event.source,
         };
         try {
           await this.closureRepo.create(createPayload);
+          if (bootstrapPrevSeq !== null && state.bootstrapExisting) {
+            await this.stageOutboxRow(
+              state.bootstrapExisting.event,
+              state.bootstrapExisting.doc,
+              bootstrapPrevSeq,
+              state.bootstrapExisting.fingerprint,
+              state.bootstrapExisting.ingestedMs,
+              'committed',
+            );
+          }
+          await this.stageOutboxRow(
+            event,
+            doc,
+            allocSeq,
+            state.contentFingerprint,
+            ingestedMs,
+            'staging',
+          );
           return {
             accepted: true,
             ledger: createPayload as GlobalEventClosureDoc,
@@ -1171,6 +1457,7 @@ export class GlobalEventRepository implements OnModuleInit {
       }
 
       const prevFoldPublished = existing.foldPublishedSeq ?? 0;
+      const prevCompacted = existing.outboxCompactedThroughSeq ?? 0;
       const isClosed = existingClosed || state.closed;
       let nextIngested: Date | null;
       let nextClosedIngested: Date | null;
@@ -1179,7 +1466,6 @@ export class GlobalEventRepository implements OnModuleInit {
       const nextFp = state.contentFingerprint;
 
       if (!existingClosed && state.closed) {
-        // Delayed or normal closure stores its own watermark separately from older open refreshes.
         nextClosedIngested = ingestedDate;
         nextIngested = existing.ingestedAt ?? ingestedDate;
         nextEnd = doc.endTimestamp ?? existing.endTimestamp ?? null;
@@ -1196,62 +1482,20 @@ export class GlobalEventRepository implements OnModuleInit {
         nextClosedAt = null;
       }
 
-      const existingSnapshots = Array.isArray(existing.revisionSnapshots)
-        ? existing.revisionSnapshots
-        : [];
-      const unpublishedSnapshots = existingSnapshots.filter(
-        (s) => s && typeof s.seq === 'number' && s.seq > prevFoldPublished,
-      );
       const fpMatchesTip = existing.contentFingerprint
         ? existing.contentFingerprint === nextFp
-        : existingSnapshots.some((s) => s.seq === prevSeq && s.fingerprint === nextFp);
+        : false;
       const lifecycleClosedTransition = !existingClosed && isClosed;
       const substantiveChange = !fpMatchesTip || lifecycleClosedTransition;
-      // Allocate sequence numbers immutably from the latest ledger tip so concurrent distinct
-      // updates never overwrite an already-allocated snapshot sequence.
       const nextSeq = substantiveChange ? prevSeq + 1 : prevSeq;
       const nextContentPersistedAt =
         substantiveChange || !existing.contentPersistedAt
           ? new Date()
           : existing.contentPersistedAt;
+      const maxKeep = lifecycleClosedTransition
+        ? MAX_UNPUBLISHED_SNAPSHOTS + 1
+        : MAX_UNPUBLISHED_SNAPSHOTS;
 
-      const prevCompacted = existing.outboxCompactedThroughSeq ?? 0;
-      let nextCompactedThrough = prevCompacted;
-      let nextSnapshots: GlobalEventRevisionSnapshot[];
-      if (substantiveChange) {
-        const snapshot = this.buildRevisionSnapshot(event, doc, nextSeq, nextFp, ingestedMs);
-        const combined = [...unpublishedSnapshots, snapshot].sort((a, b) => a.seq - b.seq);
-        const maxKeep = lifecycleClosedTransition
-          ? MAX_UNPUBLISHED_SNAPSHOTS + 1
-          : MAX_UNPUBLISHED_SNAPSHOTS;
-        if (combined.length > maxKeep) {
-          const dropCount = combined.length - maxKeep;
-          const dropped = combined.slice(0, dropCount);
-          const maxDroppedSeq = dropped.reduce((max, s) => Math.max(max, s.seq), prevCompacted);
-          nextCompactedThrough = Math.max(prevCompacted, maxDroppedSeq);
-          nextSnapshots = combined.slice(dropCount);
-          this.logger.error(
-            `Unpublished Fold revision outbox compacted ${dropCount} oldest snapshot(s) through seq ${nextCompactedThrough} for ${event.id} (queue cap ${maxKeep})`,
-          );
-        } else {
-          nextSnapshots = combined;
-        }
-      } else if (
-        nextSeq <= prevFoldPublished ||
-        unpublishedSnapshots.some((s) => s.seq === nextSeq)
-      ) {
-        nextSnapshots = unpublishedSnapshots;
-      } else {
-        const snapshot = this.buildRevisionSnapshot(event, doc, nextSeq, nextFp, ingestedMs);
-        nextSnapshots = [...unpublishedSnapshots, snapshot].sort((a, b) => a.seq - b.seq);
-      }
-
-      const prevLiveCommitted = existing.liveCommittedSeq ?? 0;
-      const nextHasPending = this.hasDrainableFoldSnapshots(
-        nextSnapshots,
-        prevFoldPublished,
-        prevLiveCommitted,
-      );
       const unchanged =
         existingClosed === isClosed &&
         existing.closed === isClosed &&
@@ -1260,17 +1504,16 @@ export class GlobalEventRepository implements OnModuleInit {
         this.toComparableMs(existing.ingestedAt) === this.toComparableMs(nextIngested) &&
         this.toComparableMs(existing.closedIngestedAt) === this.toComparableMs(nextClosedIngested) &&
         existing.contentFingerprint === nextFp &&
-        existingSnapshots.length === nextSnapshots.length &&
-        (existing.hasPendingFoldSnapshots === true) === nextHasPending &&
-        prevCompacted === nextCompactedThrough &&
         Boolean(existing.contentPersistedAt);
       if (unchanged) {
+        if (nextSeq > Math.max(prevFoldPublished, prevCompacted)) {
+          await this.stageOutboxRow(event, doc, nextSeq, nextFp, ingestedMs, 'staging');
+        }
         return { accepted: true, ledger: existing, allocatedSeq: prevSeq, contentChanged: false };
       }
 
-      // Note: `foldPublishedSeq` and `liveCommittedSeq` are intentionally OMITTED from ledger
-      // updates so only `markFoldPublished` / `markLiveCommitted` own those fields, while
-      // condFilter guards against racing snapshot pruning.
+      // Slim ledger update: snapshots live in GlobalEventFoldOutbox, and foldPublishedSeq,
+      // liveCommittedSeq, outboxCompactedThroughSeq, and drainLease* are owned by dedicated CAS methods.
       const payload: Partial<GlobalEventClosureDoc> = {
         eventId: event.id,
         closed: isClosed,
@@ -1279,11 +1522,8 @@ export class GlobalEventRepository implements OnModuleInit {
         closedIngestedAt: nextClosedIngested,
         closedAt: nextClosedAt,
         revisionSeq: nextSeq,
-        hasPendingFoldSnapshots: nextHasPending,
-        outboxCompactedThroughSeq: nextCompactedThrough,
         contentPersistedAt: nextContentPersistedAt,
         contentFingerprint: nextFp,
-        revisionSnapshots: nextSnapshots,
         source: event.source,
       };
 
@@ -1292,8 +1532,6 @@ export class GlobalEventRepository implements OnModuleInit {
           ...(existing._id !== undefined ? { _id: existing._id } : { eventId: event.id }),
           closed: existing.closed === true ? true : { $ne: true },
           revisionSeq: prevSeq === 1 ? { $in: [1, null] } : prevSeq,
-          foldPublishedSeq: prevFoldPublished === 0 ? { $in: [0, null] } : prevFoldPublished,
-          liveCommittedSeq: prevLiveCommitted === 0 ? { $in: [0, null] } : prevLiveCommitted,
           ingestedAt:
             existing.ingestedAt !== undefined && existing.ingestedAt !== null
               ? existing.ingestedAt
@@ -1309,6 +1547,12 @@ export class GlobalEventRepository implements OnModuleInit {
           payload,
         );
         if (modified > 0) {
+          if (substantiveChange || nextSeq > Math.max(prevFoldPublished, prevCompacted)) {
+            await this.stageOutboxRow(event, doc, nextSeq, nextFp, ingestedMs, 'staging');
+          }
+          if (nextSeq - Math.max(prevFoldPublished, prevCompacted) > maxKeep) {
+            await this.compactOutboxIfNeeded(event.id, maxKeep);
+          }
           return {
             accepted: true,
             ledger: { ...existing, ...payload },
@@ -1325,6 +1569,12 @@ export class GlobalEventRepository implements OnModuleInit {
       if (tombId && typeof this.closureRepo.updateById === 'function') {
         await this.closureRepo.updateById(tombId, payload);
       }
+      if (substantiveChange || nextSeq > Math.max(prevFoldPublished, prevCompacted)) {
+        await this.stageOutboxRow(event, doc, nextSeq, nextFp, ingestedMs, 'staging');
+      }
+      if (nextSeq - Math.max(prevFoldPublished, prevCompacted) > maxKeep) {
+        await this.compactOutboxIfNeeded(event.id, maxKeep);
+      }
       return {
         accepted: true,
         ledger: { ...existing, ...payload },
@@ -1335,76 +1585,213 @@ export class GlobalEventRepository implements OnModuleInit {
     throw new Error(`Failed to CAS-update lifecycle ledger for ${event.id}`);
   }
 
-  private hasDrainableFoldSnapshots(
-    snapshots: GlobalEventRevisionSnapshot[],
-    foldPublishedSeq: number,
-    liveCommittedSeq: number,
-  ): boolean {
-    return snapshots.some(
-      (s) =>
-        s &&
-        typeof s.seq === 'number' &&
-        s.seq > foldPublishedSeq &&
-        s.seq <= liveCommittedSeq,
-    );
-  }
-
-  private async markLiveCommitted(eventId: string, revisionSeq: number): Promise<void> {
-    if (
-      !this.closureRepo ||
-      typeof this.closureRepo.findOne !== 'function' ||
-      revisionSeq <= 0
-    ) {
-      return;
+  async acquireFoldDrainLease(
+    eventId: string,
+    leaseMs = 5_000,
+  ): Promise<{ owner: string; epoch: number } | 'missing' | null> {
+    this.ensureInitialized();
+    if (!this.closureRepo || typeof this.closureRepo.findOne !== 'function') {
+      return 'missing';
     }
     for (let attempt = 0; attempt < 6; attempt++) {
-      const existing = await this.closureRepo.findOne({
+      const ledger = await this.closureRepo.findOne({
         eventId,
       } as Partial<GlobalEventClosureDoc> & Record<string, unknown>);
-      if (!existing) return;
-      const prevCommitted = existing.liveCommittedSeq ?? 0;
-      const prevPublished = existing.foldPublishedSeq ?? 0;
-      const prevRevSeq = existing.revisionSeq ?? 1;
-      const existingSnapshots = Array.isArray(existing.revisionSnapshots)
-        ? existing.revisionSnapshots
-        : [];
-      const nextCommitted = Math.max(prevCommitted, revisionSeq);
-      const nextHasPending = this.hasDrainableFoldSnapshots(
-        existingSnapshots,
-        prevPublished,
-        nextCommitted,
-      );
-      if (
-        prevCommitted >= revisionSeq &&
-        (existing.hasPendingFoldSnapshots === true) === nextHasPending
-      ) {
-        return;
+      if (!ledger) return 'missing';
+      const now = Date.now();
+      const expired = !ledger.drainLeaseOwner || (ledger.drainLeaseExpiresAt ?? 0) <= now;
+      if (!expired) {
+        return null;
       }
+      const owner = `${this.instanceId}:${now}:${Math.random().toString(36).slice(2, 8)}`;
+      const prevEpoch = ledger.drainLeaseEpoch ?? 0;
+      const nextEpoch = prevEpoch + 1;
+      const expiresAt = now + leaseMs;
       if (typeof this.closureRepo.updateMany === 'function') {
-        const condFilter: Record<string, unknown> = {
-          ...(existing._id !== undefined ? { _id: existing._id } : { eventId }),
-          liveCommittedSeq: prevCommitted === 0 ? { $in: [0, null] } : prevCommitted,
-          foldPublishedSeq: prevPublished === 0 ? { $in: [0, null] } : prevPublished,
-          revisionSeq: prevRevSeq === 1 ? { $in: [1, null] } : prevRevSeq,
-          contentFingerprint: existing.contentFingerprint ?? null,
-        };
         const modified = await this.closureRepo.updateMany(
-          condFilter as Partial<GlobalEventClosureDoc> & Record<string, unknown>,
-          { liveCommittedSeq: nextCommitted, hasPendingFoldSnapshots: nextHasPending },
+          {
+            ...(ledger._id !== undefined ? { _id: ledger._id } : { eventId }),
+            drainLeaseOwner: ledger.drainLeaseOwner ?? null,
+            drainLeaseExpiresAt:
+              typeof ledger.drainLeaseExpiresAt === 'number'
+                ? ledger.drainLeaseExpiresAt
+                : { $in: [0, null] },
+            drainLeaseEpoch: prevEpoch === 0 ? { $in: [0, null] } : prevEpoch,
+          } as Partial<GlobalEventClosureDoc> & Record<string, unknown>,
+          {
+            drainLeaseOwner: owner,
+            drainLeaseExpiresAt: expiresAt,
+            drainLeaseEpoch: nextEpoch,
+          },
         );
-        if (modified > 0) return;
+        if (modified > 0) {
+          return { owner, epoch: nextEpoch };
+        }
         continue;
       }
       const tombId =
-        existing._id?.toString() ??
-        ((existing as unknown as Record<string, unknown>)['id'] as string | undefined);
+        ledger._id?.toString() ??
+        ((ledger as unknown as Record<string, unknown>)['id'] as string | undefined);
       if (tombId && typeof this.closureRepo.updateById === 'function') {
         await this.closureRepo.updateById(tombId, {
-          liveCommittedSeq: nextCommitted,
-          hasPendingFoldSnapshots: nextHasPending,
+          drainLeaseOwner: owner,
+          drainLeaseExpiresAt: expiresAt,
+          drainLeaseEpoch: nextEpoch,
+        });
+        return { owner, epoch: nextEpoch };
+      }
+      return null;
+    }
+    return null;
+  }
+
+  async verifyFoldDrainLease(
+    eventId: string,
+    lease: { owner: string; epoch: number },
+    seq: number,
+    extendMs = 5_000,
+  ): Promise<boolean> {
+    this.ensureInitialized();
+    if (!this.closureRepo || typeof this.closureRepo.findOne !== 'function') {
+      return false;
+    }
+    const ledger = await this.closureRepo.findOne({
+      eventId,
+    } as Partial<GlobalEventClosureDoc> & Record<string, unknown>);
+    if (!ledger) return false;
+    const now = Date.now();
+    if (
+      ledger.drainLeaseOwner !== lease.owner ||
+      (ledger.drainLeaseEpoch ?? 0) !== lease.epoch ||
+      (ledger.drainLeaseExpiresAt ?? 0) <= now
+    ) {
+      return false;
+    }
+    if (
+      seq <= (ledger.foldPublishedSeq ?? 0) ||
+      seq <= (ledger.outboxCompactedThroughSeq ?? 0)
+    ) {
+      return false;
+    }
+    if (typeof this.closureRepo.updateMany === 'function') {
+      const modified = await this.closureRepo.updateMany(
+        {
+          ...(ledger._id !== undefined ? { _id: ledger._id } : { eventId }),
+          drainLeaseOwner: lease.owner,
+          drainLeaseEpoch: lease.epoch,
+        } as Partial<GlobalEventClosureDoc> & Record<string, unknown>,
+        { drainLeaseExpiresAt: now + extendMs },
+      );
+      return modified > 0;
+    }
+    return true;
+  }
+
+  async releaseFoldDrainLease(
+    eventId: string,
+    lease: { owner: string; epoch: number },
+  ): Promise<void> {
+    if (!this.closureRepo || typeof this.closureRepo.updateMany !== 'function') {
+      return;
+    }
+    await this.closureRepo.updateMany(
+      {
+        eventId,
+        drainLeaseOwner: lease.owner,
+        drainLeaseEpoch: lease.epoch,
+      } as Partial<GlobalEventClosureDoc> & Record<string, unknown>,
+      { drainLeaseOwner: null, drainLeaseExpiresAt: 0 },
+    );
+  }
+
+  async getPendingFoldOutboxRows(
+    eventId: string,
+    afterSeq: number,
+  ): Promise<GlobalEventFoldOutboxDoc[]> {
+    this.ensureInitialized();
+    if (this.outboxRepo && typeof this.outboxRepo.find === 'function') {
+      return this.outboxRepo.find(
+        { eventId, seq: { $gt: afterSeq } } as unknown as Partial<GlobalEventFoldOutboxDoc> &
+          Record<string, unknown>,
+        { sort: { seq: 1 }, limit: MAX_UNPUBLISHED_SNAPSHOTS + 5 },
+      );
+    }
+    return [];
+  }
+
+  async reconcileStagingOutboxRow(
+    eventId: string,
+    row: GlobalEventFoldOutboxDoc,
+    nowMs = Date.now(),
+  ): Promise<'committed' | 'abandoned' | 'in_flight'> {
+    this.ensureInitialized();
+    const live = await this.repo.findOne({ eventId } as Partial<GlobalEventDoc> &
+      Record<string, unknown>);
+    const createdMs = this.toComparableMs(row.createdAt) ?? row.emitTs ?? nowMs;
+    const isStale = nowMs - createdMs > 60_000;
+    const markStatus = async (status: 'committed' | 'abandoned') => {
+      if (this.outboxRepo && typeof this.outboxRepo.updateMany === 'function') {
+        await this.outboxRepo.updateMany(
+          { outboxKey: row.outboxKey, status: 'staging' } as Partial<GlobalEventFoldOutboxDoc> &
+            Record<string, unknown>,
+          { status, nextAttemptAt: new Date(nowMs) },
+        );
+      }
+    };
+    if (live) {
+      const liveSeq = live.revisionSeq ?? 1;
+      if (liveSeq === row.seq && this.computeSubstantiveFingerprint(live) === row.fingerprint) {
+        await markStatus('committed');
+        return 'committed';
+      }
+      if (liveSeq > row.seq) {
+        await markStatus('abandoned');
+        return 'abandoned';
+      }
+    }
+    if (isStale) {
+      await markStatus('abandoned');
+      return 'abandoned';
+    }
+    if (this.outboxRepo && typeof this.outboxRepo.updateMany === 'function') {
+      await this.outboxRepo.updateMany(
+        { outboxKey: row.outboxKey, status: 'staging' } as Partial<GlobalEventFoldOutboxDoc> &
+          Record<string, unknown>,
+        { nextAttemptAt: new Date(nowMs + 5_000) },
+      );
+    }
+    return 'in_flight';
+  }
+
+  async deferFoldOutboxRetry(eventId: string, seq?: number, delayMs?: number): Promise<void> {
+    if (!this.outboxRepo || typeof this.outboxRepo.find !== 'function') {
+      return;
+    }
+    const filter: Record<string, unknown> = {
+      eventId,
+      status: { $in: ['staging', 'committed'] },
+      ...(typeof seq === 'number' ? { seq: { $gte: seq } } : {}),
+    };
+    const rows = await this.outboxRepo.find(
+      filter as Partial<GlobalEventFoldOutboxDoc> & Record<string, unknown>,
+      { sort: { seq: 1 }, limit: MAX_UNPUBLISHED_SNAPSHOTS + 5 },
+    );
+    const now = Date.now();
+    for (const row of rows) {
+      const nextAttempts = (row.attemptCount ?? 0) + 1;
+      const backoff = delayMs ?? Math.min(300_000, 15_000 * 2 ** Math.min(nextAttempts, 5));
+      if (typeof this.outboxRepo.updateMany === 'function') {
+        await this.outboxRepo.updateMany(
+          { outboxKey: row.outboxKey } as Partial<GlobalEventFoldOutboxDoc> &
+            Record<string, unknown>,
+          { attemptCount: nextAttempts, nextAttemptAt: new Date(now + backoff) },
+        );
+      } else if (row._id && typeof this.outboxRepo.updateById === 'function') {
+        await this.outboxRepo.updateById(row._id, {
+          attemptCount: nextAttempts,
+          nextAttemptAt: new Date(now + backoff),
         });
       }
-      return;
     }
   }
 
@@ -1423,7 +1810,6 @@ export class GlobalEventRepository implements OnModuleInit {
       } as Partial<GlobalEventClosureDoc> & Record<string, unknown>);
       if (!existing) return;
       const prevPublished = existing.foldPublishedSeq ?? 0;
-      const prevLiveCommitted = existing.liveCommittedSeq ?? 0;
       const compactedThrough = existing.outboxCompactedThroughSeq ?? 0;
       const expectedNext = Math.max(prevPublished, compactedThrough) + 1;
       if (revisionSeq > expectedNext) {
@@ -1433,78 +1819,83 @@ export class GlobalEventRepository implements OnModuleInit {
         return;
       }
       const nextPublished = Math.max(prevPublished, revisionSeq);
-      const existingSnapshots = Array.isArray(existing.revisionSnapshots)
-        ? existing.revisionSnapshots
-        : [];
-      const remainingSnapshots = existingSnapshots.filter(
-        (s) => s && typeof s.seq === 'number' && s.seq > nextPublished,
-      );
-      const nextHasPending = this.hasDrainableFoldSnapshots(
-        remainingSnapshots,
-        nextPublished,
-        prevLiveCommitted,
-      );
+      let advanced = prevPublished >= revisionSeq;
+      if (!advanced) {
+        if (typeof this.closureRepo.updateMany === 'function') {
+          const prevRevSeq = existing.revisionSeq ?? 1;
+          const condFilter: Record<string, unknown> = {
+            ...(existing._id !== undefined ? { _id: existing._id } : { eventId }),
+            foldPublishedSeq: prevPublished === 0 ? { $in: [0, null] } : prevPublished,
+            revisionSeq: prevRevSeq === 1 ? { $in: [1, null] } : prevRevSeq,
+            contentFingerprint: existing.contentFingerprint ?? null,
+          };
+          const modified = await this.closureRepo.updateMany(
+            condFilter as Partial<GlobalEventClosureDoc> & Record<string, unknown>,
+            { foldPublishedSeq: nextPublished },
+          );
+          if (modified === 0) continue;
+          advanced = true;
+        } else {
+          const tombId =
+            existing._id?.toString() ??
+            ((existing as unknown as Record<string, unknown>)['id'] as string | undefined);
+          if (tombId && typeof this.closureRepo.updateById === 'function') {
+            await this.closureRepo.updateById(tombId, { foldPublishedSeq: nextPublished });
+          }
+          advanced = true;
+        }
+      }
       if (
-        prevPublished >= revisionSeq &&
-        remainingSnapshots.length === existingSnapshots.length &&
-        (existing.hasPendingFoldSnapshots === true) === nextHasPending
+        advanced &&
+        this.outboxRepo &&
+        typeof this.outboxRepo.deleteMany === 'function'
       ) {
-        return;
-      }
-      if (typeof this.closureRepo.updateMany === 'function') {
-        const prevRevSeq = existing.revisionSeq ?? 1;
-        const condFilter: Record<string, unknown> = {
-          ...(existing._id !== undefined ? { _id: existing._id } : { eventId }),
-          foldPublishedSeq: prevPublished === 0 ? { $in: [0, null] } : prevPublished,
-          liveCommittedSeq: prevLiveCommitted === 0 ? { $in: [0, null] } : prevLiveCommitted,
-          revisionSeq: prevRevSeq === 1 ? { $in: [1, null] } : prevRevSeq,
-          contentFingerprint: existing.contentFingerprint ?? null,
-        };
-        const modified = await this.closureRepo.updateMany(
-          condFilter as Partial<GlobalEventClosureDoc> & Record<string, unknown>,
-          {
-            foldPublishedSeq: nextPublished,
-            revisionSnapshots: remainingSnapshots,
-            hasPendingFoldSnapshots: nextHasPending,
-          },
-        );
-        if (modified > 0) return;
-        continue;
-      }
-      const tombId =
-        existing._id?.toString() ??
-        ((existing as unknown as Record<string, unknown>)['id'] as string | undefined);
-      if (tombId && typeof this.closureRepo.updateById === 'function') {
-        await this.closureRepo.updateById(tombId, {
-          foldPublishedSeq: nextPublished,
-          revisionSnapshots: remainingSnapshots,
-          hasPendingFoldSnapshots: nextHasPending,
-        });
+        await this.outboxRepo.deleteMany({
+          outboxKey: `${eventId}#${revisionSeq}`,
+        } as Partial<GlobalEventFoldOutboxDoc> & Record<string, unknown>);
+        if (typeof this.outboxRepo.find === 'function') {
+          const stale = await this.outboxRepo.find(
+            { eventId, seq: { $lte: nextPublished } } as unknown as Partial<GlobalEventFoldOutboxDoc> &
+              Record<string, unknown>,
+            { limit: 100, projection: { outboxKey: 1 } },
+          );
+          for (const row of stale) {
+            if (row.outboxKey) {
+              await this.outboxRepo.deleteMany({
+                outboxKey: row.outboxKey,
+              } as Partial<GlobalEventFoldOutboxDoc> & Record<string, unknown>);
+            }
+          }
+        }
       }
       return;
     }
   }
 
-  async listPendingFoldOutboxEventIds(limit = 50): Promise<string[]> {
+  async listPendingFoldOutboxEventIds(limit = 50, nowMs = Date.now()): Promise<string[]> {
     this.ensureInitialized();
-    if (!this.closureRepo || typeof this.closureRepo.find !== 'function') {
+    if (!this.outboxRepo || typeof this.outboxRepo.find !== 'function') {
       return [];
     }
     const safeLimit = Math.max(1, Math.min(500, Math.floor(limit)));
-    const rows = await this.closureRepo.find(
-      { hasPendingFoldSnapshots: true } as Partial<GlobalEventClosureDoc> &
-        Record<string, unknown>,
-      { limit: safeLimit, sort: { contentPersistedAt: 1 } },
+    const rows = await this.outboxRepo.find(
+      {
+        status: { $in: ['committed', 'staging'] },
+        $or: [{ nextAttemptAt: { $lte: new Date(nowMs) } }, { nextAttemptAt: null }],
+      } as unknown as Partial<GlobalEventFoldOutboxDoc> & Record<string, unknown>,
+      {
+        limit: safeLimit * 3,
+        sort: { nextAttemptAt: 1, seq: 1 },
+        projection: { eventId: 1 },
+      },
     );
+    const seen = new Set<string>();
     const ids: string[] = [];
     for (const r of rows) {
-      if (
-        r &&
-        typeof r.eventId === 'string' &&
-        (r.foldPublishedSeq ?? 0) < (r.revisionSeq ?? 1) &&
-        (r.liveCommittedSeq === undefined || (r.foldPublishedSeq ?? 0) < r.liveCommittedSeq)
-      ) {
+      if (r && typeof r.eventId === 'string' && !seen.has(r.eventId)) {
+        seen.add(r.eventId);
         ids.push(r.eventId);
+        if (ids.length >= safeLimit) break;
       }
     }
     return ids;
@@ -1566,11 +1957,30 @@ export class GlobalEventRepository implements OnModuleInit {
       ledger.liveCommittedSeq ?? 0,
       liveMatchesLedger ? (ledger.revisionSeq ?? 1) : live ? (live.revisionSeq ?? 1) : 0,
     );
+    const foldPublishedSeq = ledger.foldPublishedSeq ?? 0;
+    const outboxCompactedThroughSeq = ledger.outboxCompactedThroughSeq ?? 0;
+    let revisionSnapshots: GlobalEventRevisionSnapshot[] = Array.isArray(ledger.revisionSnapshots)
+      ? ledger.revisionSnapshots
+      : [];
+    if (this.outboxRepo && typeof this.outboxRepo.find === 'function') {
+      const pendingRows = await this.getPendingFoldOutboxRows(
+        eventId,
+        Math.max(foldPublishedSeq, outboxCompactedThroughSeq),
+      );
+      revisionSnapshots = pendingRows
+        .filter((r) => r.status !== 'abandoned')
+        .map((r) => ({
+          seq: r.seq,
+          fingerprint: r.fingerprint,
+          emitTs: r.emitTs,
+          event: r.event,
+        }));
+    }
     return {
       revisionSeq: ledger.revisionSeq ?? 1,
-      foldPublishedSeq: ledger.foldPublishedSeq ?? 0,
+      foldPublishedSeq,
       liveCommittedSeq,
-      outboxCompactedThroughSeq: ledger.outboxCompactedThroughSeq ?? 0,
+      outboxCompactedThroughSeq,
       closed: this.isLedgerClosed(ledger),
       contentFingerprint: ledger.contentFingerprint ?? undefined,
       contentPersistedAtMs:
@@ -1578,7 +1988,7 @@ export class GlobalEventRepository implements OnModuleInit {
       contentPersistedHrNs: this.localContentPersistedHrNs.get(eventId),
       liveMatchesLedger,
       liveEvent: live ? this.toGlobalEvent(live, Date.now(), true) : null,
-      revisionSnapshots: Array.isArray(ledger.revisionSnapshots) ? ledger.revisionSnapshots : [],
+      revisionSnapshots,
     };
   }
 
@@ -1842,6 +2252,9 @@ export class GlobalEventRepository implements OnModuleInit {
       magnitude: doc.magnitude,
       metadata,
       expiresAt: doc.expiresAt.toISOString(),
+      ...(typeof doc.revisionSeq === 'number' && Number.isFinite(doc.revisionSeq)
+        ? { revisionSeq: doc.revisionSeq }
+        : {}),
       ...(provenance ? { provenance } : {}),
     };
   }

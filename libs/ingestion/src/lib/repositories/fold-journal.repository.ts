@@ -262,6 +262,7 @@ export class FoldJournalRepository implements OnModuleInit {
    */
   async appendChecked(
     events: FoldEvent[],
+    options?: { assertFence?: () => Promise<boolean> },
   ): Promise<{ written: number; duplicate: number; failed: number }> {
     if (!this.initialized || events.length === 0) {
       return { written: 0, duplicate: 0, failed: 0 };
@@ -320,6 +321,9 @@ export class FoldJournalRepository implements OnModuleInit {
           if (existing.length > 0) {
             duplicate++;
             continue;
+          }
+          if (options?.assertFence && !(await options.assertFence())) {
+            throw new Error(`Fold journal fence rejected before staging ${event.id}`);
           }
 
           // Distributed fenced publication keeps cursor advancement and visibility strictly ordered
@@ -387,6 +391,17 @@ export class FoldJournalRepository implements OnModuleInit {
               } as Record<string, unknown>)
               .catch(() => 0);
             throw new Error('Fold journal publication lease lost before publish');
+          }
+
+          // Re-verify caller's per-event drain fence right before making the staged row visible.
+          if (options?.assertFence && !(await options.assertFence())) {
+            await this.repo.deleteMany({
+              eventId: event.id,
+              published: false,
+              leaseEpoch: lease.epoch,
+            } as Record<string, unknown>);
+            clearStagedOnRelease = true;
+            throw new Error(`Fold journal fence rejected before publish ${event.id}`);
           }
 
           // Publish staged row atomically only if this epoch still owns it.

@@ -55,6 +55,7 @@ export interface GlobalEvent {
   magnitude: number;
   metadata: Record<string, unknown>;
   expiresAt: string;
+  revisionSeq?: number;
   provenance?: TelemetryProvenance;
 }
 

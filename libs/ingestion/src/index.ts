@@ -97,7 +97,11 @@ export type { FoldCursor, FoldReadOptions } from './lib/repositories/fold-journa
 export {
   GlobalEventClosureModel,
   GlobalEventClosureSchema,
+  GlobalEventFoldOutboxModel,
+  GlobalEventFoldOutboxSchema,
   type GlobalEventClosureDoc,
+  type GlobalEventFoldOutboxDoc,
+  type GlobalEventFoldOutboxStatus,
 } from './lib/schemas/global-event-history.schema';
 export {
   FoldJournalCursorModel,

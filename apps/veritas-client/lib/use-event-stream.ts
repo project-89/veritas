@@ -75,6 +75,12 @@ function isValidEvent(value: unknown): value is GlobalEvent {
   if (meta.translated !== undefined && meta.translated !== null && typeof meta.translated !== 'boolean') {
     return false;
   }
+  if (
+    ev.revisionSeq !== undefined &&
+    (typeof ev.revisionSeq !== 'number' || !Number.isInteger(ev.revisionSeq) || ev.revisionSeq < 1)
+  ) {
+    return false;
+  }
   if (ev.provenance !== undefined && !validateTelemetryProvenance(ev.provenance).ok) {
     return false;
   }

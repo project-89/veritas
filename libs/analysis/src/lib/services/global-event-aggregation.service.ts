@@ -54,7 +54,10 @@ export interface FoldJournalSink {
   readonly enabled: boolean;
   tryInitialize?(): boolean;
   append(events: FoldEvent[]): Promise<number>;
-  appendChecked?(events: FoldEvent[]): Promise<{ written: number; duplicate: number; failed: number }>;
+  appendChecked?(
+    events: FoldEvent[],
+    options?: { assertFence?: () => Promise<boolean> },
+  ): Promise<{ written: number; duplicate: number; failed: number }>;
 }
 export const GLOBAL_EVENT_RSS_FEEDS = Symbol('GLOBAL_EVENT_RSS_FEEDS');
 export { PLUGIN_SIGNAL_ADAPTERS };
@@ -142,7 +145,55 @@ interface EventRepository {
     }>;
   } | null>;
   markFoldPublished?(eventId: string, revisionSeq: number): Promise<void>;
-  listPendingFoldOutboxEventIds?(limit?: number): Promise<string[]>;
+  listPendingFoldOutboxEventIds?(limit?: number, nowMs?: number): Promise<string[]>;
+  acquireFoldDrainLease?(
+    eventId: string,
+    leaseMs?: number,
+  ): Promise<{ owner: string; epoch: number } | 'missing' | null>;
+  verifyFoldDrainLease?(
+    eventId: string,
+    lease: { owner: string; epoch: number },
+    seq: number,
+    extendMs?: number,
+  ): Promise<boolean>;
+  releaseFoldDrainLease?(
+    eventId: string,
+    lease: { owner: string; epoch: number },
+  ): Promise<void>;
+  getPendingFoldOutboxRows?(
+    eventId: string,
+    afterSeq: number,
+  ): Promise<
+    Array<{
+      outboxKey: string;
+      eventId: string;
+      seq: number;
+      fingerprint: string;
+      emitTs: number;
+      event: Record<string, unknown>;
+      status: 'staging' | 'committed' | 'abandoned';
+      attemptCount?: number;
+      nextAttemptAt?: Date;
+      createdAt?: Date;
+    }>
+  >;
+  reconcileStagingOutboxRow?(
+    eventId: string,
+    row: {
+      outboxKey: string;
+      eventId: string;
+      seq: number;
+      fingerprint: string;
+      emitTs: number;
+      event: Record<string, unknown>;
+      status: 'staging' | 'committed' | 'abandoned';
+      attemptCount?: number;
+      nextAttemptAt?: Date;
+      createdAt?: Date;
+    },
+    nowMs?: number,
+  ): Promise<'committed' | 'abandoned' | 'in_flight'>;
+  deferFoldOutboxRetry?(eventId: string, seq?: number, delayMs?: number): Promise<void>;
 }
 
 const ONGOING_REFRESH_EMIT_INTERVAL_MS = 6 * 60 * 60 * 1000;
@@ -1666,10 +1717,15 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
     return Boolean(this.foldJournal.enabled);
   }
 
+  private withRevisionSeq(event: GlobalEvent, revisionSeq: number): GlobalEvent {
+    return typeof revisionSeq === 'number' && Number.isInteger(revisionSeq) && revisionSeq >= 1
+      ? { ...event, revisionSeq }
+      : event;
+  }
+
   /**
-   * Sweep durable outbox ledgers whose Fold watermark trails their committed live
-   * revision so interrupted or post-TTL publications recover independently of
-   * source retries and sidecar idempotency keys.
+   * Sweep durable outbox rows whose Fold publication is pending or whose live
+   * commit marker needs reconciliation, with per-event error isolation and backoff.
    */
   async drainPendingFoldOutbox(
     limit = 50,
@@ -1690,30 +1746,26 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
       const eventIds = await this.eventRepo.listPendingFoldOutboxEventIds(limit);
       for (const eventId of eventIds) {
         if (this.destroyed || !this.foldJournal?.enabled) break;
-        await this.withIngestLock(eventId, async () => {
-          if (this.destroyed || !this.foldJournal?.enabled) return;
-          const lifecycle =
-            typeof this.eventRepo?.getLifecycleState === 'function'
-              ? await this.eventRepo.getLifecycleState(eventId)
-              : null;
-          if (!lifecycle) return;
-          const committedSeq =
-            lifecycle.liveCommittedSeq ??
-            (lifecycle.liveMatchesLedger ? lifecycle.revisionSeq : 0);
-          const targetSeq = Math.min(lifecycle.revisionSeq, committedSeq);
-          const beforeSeq = lifecycle.foldPublishedSeq;
-          if (targetSeq <= beforeSeq) return;
-          const drained = await this.drainPendingFoldRevisions(eventId, targetSeq);
-          if (drained > beforeSeq) {
-            drainedEvents += 1;
-            const effectiveBefore = Math.max(beforeSeq, lifecycle.outboxCompactedThroughSeq ?? 0);
-            publishedRevisions += Math.max(0, drained - effectiveBefore);
-            const seenEntry = this.seen.get(eventId);
-            if (seenEntry && drained > seenEntry.foldPublishedSeq) {
-              seenEntry.foldPublishedSeq = drained;
+        try {
+          await this.withIngestLock(eventId, async () => {
+            if (this.destroyed || !this.foldJournal?.enabled) return;
+            const res = await this.drainPendingFoldRevisionsDetailed(
+              eventId,
+              Number.MAX_SAFE_INTEGER,
+            );
+            if (res.publishedCount > 0) {
+              drainedEvents += 1;
+              publishedRevisions += res.publishedCount;
             }
-          }
-        });
+            const seenEntry = this.seen.get(eventId);
+            if (seenEntry && res.highestSeq > seenEntry.foldPublishedSeq) {
+              seenEntry.foldPublishedSeq = res.highestSeq;
+            }
+          });
+        } catch (err) {
+          this.logger.warn(`Fold outbox drain failed for ${eventId}: ${err}`);
+          await this.eventRepo.deferFoldOutboxRetry?.(eventId).catch(() => undefined);
+        }
       }
     } catch (err) {
       this.logger.warn(`Fold outbox recovery sweep failed: ${err}`);
@@ -1734,77 +1786,175 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
       isRevision: boolean;
     },
   ): Promise<number> {
-    if (this.destroyed || !this.ensureFoldJournalInitialized()) return 0;
-    if (typeof this.eventRepo?.getLifecycleState === 'function') {
-      let lifecycle: Awaited<ReturnType<NonNullable<EventRepository['getLifecycleState']>>> = null;
+    const res = await this.drainPendingFoldRevisionsDetailed(eventId, upToSeq, fallback);
+    return res.highestSeq;
+  }
+
+  private async drainPendingFoldRevisionsDetailed(
+    eventId: string,
+    upToSeq: number,
+    fallback?: {
+      event: GlobalEvent;
+      seq: number;
+      fingerprint: string;
+      emitTs: number;
+      isRevision: boolean;
+    },
+  ): Promise<{ highestSeq: number; publishedCount: number }> {
+    if (this.destroyed || !this.ensureFoldJournalInitialized()) {
+      return { highestSeq: 0, publishedCount: 0 };
+    }
+    let lease: { owner: string; epoch: number } | null = null;
+    let leaseMissingLedger = false;
+    const useLease = typeof this.eventRepo?.acquireFoldDrainLease === 'function';
+    if (useLease) {
       try {
-        lifecycle = await this.eventRepo.getLifecycleState(eventId);
+        const acquired = await this.eventRepo!.acquireFoldDrainLease!(eventId);
+        if (acquired === 'missing') {
+          leaseMissingLedger = true;
+          lease = null;
+        } else {
+          lease = acquired;
+        }
       } catch (err) {
-        this.logger.warn(`Failed to read lifecycle state for Fold drain (${eventId}): ${err}`);
-        return -1;
+        this.logger.warn(`Failed to acquire Fold drain lease for ${eventId}: ${err}`);
+        await this.eventRepo?.deferFoldOutboxRetry?.(eventId).catch(() => undefined);
+        return { highestSeq: -1, publishedCount: 0 };
       }
-      if (lifecycle) {
-        const committedSeq =
-          lifecycle.liveCommittedSeq ?? (lifecycle.liveMatchesLedger ? lifecycle.revisionSeq : 0);
-        const targetSeq = Math.min(upToSeq, lifecycle.revisionSeq, committedSeq);
-        let publishedSeq = lifecycle.foldPublishedSeq;
-        if (targetSeq <= publishedSeq) {
-          return publishedSeq;
-        }
-        const compactedThrough = lifecycle.outboxCompactedThroughSeq ?? 0;
-        const startSeq =
-          compactedThrough > publishedSeq ? compactedThrough + 1 : publishedSeq + 1;
-        if (compactedThrough > publishedSeq) {
-          this.logger.warn(
-            `Fold outbox for ${eventId} compacted through seq ${compactedThrough}; resuming drain at seq ${startSeq}`,
-          );
-        }
-        const bySeq = new Map<number, (typeof lifecycle.revisionSnapshots)[number]>();
-        for (const snap of lifecycle.revisionSnapshots) {
-          if (snap && typeof snap.seq === 'number') {
-            bySeq.set(snap.seq, snap);
-          }
-        }
-        for (let seq = startSeq; seq <= targetSeq; seq += 1) {
-          const snap = bySeq.get(seq);
-          if (snap && snap.event && typeof snap.event === 'object') {
-            const snapEvent = snap.event as unknown as GlobalEvent;
-            const ok = await this.emitToFoldAndMark(
-              snapEvent,
-              seq,
-              this.eventUpdateFingerprint(snapEvent),
-              snap.emitTs,
-              seq > 1,
-            );
-            if (!ok) break;
-            publishedSeq = seq;
-          } else if (fallback && fallback.seq === seq) {
-            const ok = await this.emitToFoldAndMark(
-              fallback.event,
-              seq,
-              fallback.fingerprint,
-              fallback.emitTs,
-              fallback.isRevision,
-            );
-            if (!ok) break;
-            publishedSeq = seq;
-          } else {
-            // Stop at any missing snapshot gap so we never advance watermark past an unpublished revision.
-            break;
-          }
-        }
-        return publishedSeq;
+      if (!lease && !leaseMissingLedger) {
+        return { highestSeq: -1, publishedCount: 0 };
       }
     }
-    if (!fallback) return 0;
-    const ok = await this.emitToFoldAndMark(
-      fallback.event,
-      fallback.seq,
-      fallback.fingerprint,
-      fallback.emitTs,
-      fallback.isRevision,
-    );
-    return ok ? fallback.seq : 0;
+    try {
+      if (typeof this.eventRepo?.getLifecycleState === 'function') {
+        let lifecycle: Awaited<ReturnType<NonNullable<EventRepository['getLifecycleState']>>> = null;
+        try {
+          lifecycle = await this.eventRepo.getLifecycleState(eventId);
+        } catch (err) {
+          this.logger.warn(`Failed to read lifecycle state for Fold drain (${eventId}): ${err}`);
+          await this.eventRepo?.deferFoldOutboxRetry?.(eventId).catch(() => undefined);
+          return { highestSeq: -1, publishedCount: 0 };
+        }
+        if (lifecycle && leaseMissingLedger) {
+          return { highestSeq: -1, publishedCount: 0 };
+        }
+        if (lifecycle) {
+          let publishedSeq = lifecycle.foldPublishedSeq;
+          const targetSeq = Math.min(upToSeq, lifecycle.revisionSeq);
+          const compactedThrough = lifecycle.outboxCompactedThroughSeq ?? 0;
+          const startSeq =
+            compactedThrough > publishedSeq ? compactedThrough + 1 : publishedSeq + 1;
+          if (targetSeq < startSeq) {
+            return { highestSeq: publishedSeq, publishedCount: 0 };
+          }
+          if (compactedThrough > publishedSeq) {
+            this.logger.warn(
+              `Fold outbox for ${eventId} compacted through seq ${compactedThrough}; resuming drain at seq ${startSeq}`,
+            );
+          }
+
+          type OutboxLike = {
+            outboxKey?: string;
+            seq: number;
+            fingerprint: string;
+            emitTs: number;
+            event: Record<string, unknown>;
+            status?: 'staging' | 'committed' | 'abandoned';
+          };
+          let rows: OutboxLike[];
+          if (typeof this.eventRepo.getPendingFoldOutboxRows === 'function') {
+            rows = await this.eventRepo.getPendingFoldOutboxRows(
+              eventId,
+              Math.max(publishedSeq, compactedThrough),
+            );
+          } else {
+            rows = [...lifecycle.revisionSnapshots].sort((a, b) => a.seq - b.seq);
+          }
+          if (rows.length === 0 && fallback && fallback.seq >= startSeq && fallback.seq <= targetSeq) {
+            rows = [
+              {
+                seq: fallback.seq,
+                fingerprint: fallback.fingerprint,
+                emitTs: fallback.emitTs,
+                event: fallback.event as unknown as Record<string, unknown>,
+                status: 'committed',
+              },
+            ];
+          }
+
+          let publishedCount = 0;
+          let expectedNext = startSeq;
+          for (const row of rows) {
+            if (row.seq < expectedNext) continue;
+            if (row.seq > targetSeq) break;
+            if (row.seq > expectedNext) {
+              // Stop at an unexpected gap so we never advance watermark past an unpublished revision.
+              break;
+            }
+            let effectiveStatus: 'staging' | 'committed' | 'abandoned' | 'in_flight' =
+              row.status ?? 'committed';
+            if (effectiveStatus === 'staging') {
+              if (typeof this.eventRepo.reconcileStagingOutboxRow === 'function') {
+                effectiveStatus = await this.eventRepo.reconcileStagingOutboxRow(
+                  eventId,
+                  row as Parameters<NonNullable<EventRepository['reconcileStagingOutboxRow']>>[1],
+                );
+              } else {
+                effectiveStatus = lifecycle.liveMatchesLedger ? 'committed' : 'in_flight';
+              }
+              if (effectiveStatus === 'in_flight') {
+                break;
+              }
+            }
+            if (effectiveStatus === 'abandoned') {
+              if (typeof this.eventRepo.markFoldPublished === 'function') {
+                await this.eventRepo.markFoldPublished(eventId, row.seq);
+              }
+              publishedSeq = row.seq;
+              expectedNext = row.seq + 1;
+              continue;
+            }
+            const snapEvent = row.event as unknown as GlobalEvent;
+            const assertFence =
+              lease && typeof this.eventRepo.verifyFoldDrainLease === 'function'
+                ? () => this.eventRepo!.verifyFoldDrainLease!(eventId, lease!, row.seq)
+                : undefined;
+            const ok = await this.emitToFoldAndMark(
+              snapEvent,
+              row.seq,
+              this.eventUpdateFingerprint(snapEvent),
+              row.emitTs,
+              row.seq > 1,
+              assertFence,
+            );
+            if (!ok) {
+              const stillFenced = assertFence ? await assertFence().catch(() => false) : true;
+              if (stillFenced) {
+                await this.eventRepo.deferFoldOutboxRetry?.(eventId, row.seq).catch(() => undefined);
+              }
+              break;
+            }
+            publishedSeq = row.seq;
+            publishedCount += 1;
+            expectedNext = row.seq + 1;
+          }
+          return { highestSeq: publishedSeq, publishedCount };
+        }
+      }
+      if (!fallback) return { highestSeq: 0, publishedCount: 0 };
+      const ok = await this.emitToFoldAndMark(
+        fallback.event,
+        fallback.seq,
+        fallback.fingerprint,
+        fallback.emitTs,
+        fallback.isRevision,
+      );
+      return { highestSeq: ok ? fallback.seq : 0, publishedCount: ok ? 1 : 0 };
+    } finally {
+      if (lease && typeof this.eventRepo?.releaseFoldDrainLease === 'function') {
+        await this.eventRepo.releaseFoldDrainLease(eventId, lease).catch(() => undefined);
+      }
+    }
   }
 
   private async reconcileRejectedBranchB(
@@ -1881,6 +2031,7 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
     fingerprint: string,
     emitTs: number,
     isRevision: boolean,
+    assertFence?: () => Promise<boolean>,
   ): Promise<boolean> {
     if (!this.foldJournal?.enabled || this.destroyed) return false;
     try {
@@ -1893,9 +2044,15 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
         : globalEventToFold(event);
       let ok = true;
       if (typeof this.foldJournal.appendChecked === 'function') {
-        const res = await this.foldJournal.appendChecked([foldEv]);
+        const res = await this.foldJournal.appendChecked(
+          [foldEv],
+          assertFence ? { assertFence } : undefined,
+        );
         ok = res.failed === 0;
       } else {
+        if (assertFence && !(await assertFence())) {
+          return false;
+        }
         await this.foldJournal.append([foldEv]);
       }
       if (!ok) return false;
@@ -2094,7 +2251,7 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
                       prevSeen.persistedFingerprint = cf;
                       prevSeen.revisionSeq = res.revisionSeq ?? prevSeen.revisionSeq;
                       if (shouldReconcile && !this.destroyed) {
-                        this.subject.next(res.current);
+                        this.subject.next(this.withRevisionSeq(res.current, prevSeen.revisionSeq));
                         this.markLocallyBroadcast(normalizedEvent.id, prevSeen.revisionSeq);
                       }
                     }
@@ -2112,7 +2269,8 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
                   return;
                 }
               }
-              prevSeen.event = normalizedEvent;
+              const stampedEvent = this.withRevisionSeq(normalizedEvent, nextSeq);
+              prevSeen.event = stampedEvent;
               prevSeen.ts = nowWall;
               prevSeen.revisionSeq = nextSeq;
               if (remoteContentChanged) {
@@ -2121,7 +2279,7 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
                 prevSeen.persistedFingerprint = fingerprint;
                 prevSeen.lastEmittedAtMs = emitTs;
                 if (!this.destroyed) {
-                  this.subject.next(normalizedEvent);
+                  this.subject.next(stampedEvent);
                   this.markLocallyBroadcast(normalizedEvent.id, nextSeq);
                 }
                 accepted += 1;
@@ -2133,7 +2291,7 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
                     normalizedEvent.id,
                     nextSeq,
                     {
-                      event: normalizedEvent,
+                      event: stampedEvent,
                       seq: nextSeq,
                       fingerprint,
                       emitTs,
@@ -2148,11 +2306,11 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
               }
               if (
                 !this.destroyed &&
-                isOngoingEventActive(normalizedEvent, candIngestedMs) &&
+                isOngoingEventActive(stampedEvent, candIngestedMs) &&
                 candIngestedMs - prevSeen.lastEmittedAtMs >= ONGOING_REFRESH_EMIT_INTERVAL_MS
               ) {
                 prevSeen.lastEmittedAtMs = candIngestedMs;
-                this.subject.next(normalizedEvent);
+                this.subject.next(stampedEvent);
                 this.markLocallyBroadcast(normalizedEvent.id, nextSeq);
               }
             }
@@ -2203,6 +2361,7 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
           if (this.destroyed) return;
 
           const emitTs = Number.isFinite(candIngestedMs) ? candIngestedMs : Date.now();
+          const stampedEvent = this.withRevisionSeq(normalizedEvent, nextRevisionSeq);
           const entry = {
             ts: Date.now(),
             fingerprint,
@@ -2210,11 +2369,11 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
             lastEmittedAtMs: alreadyEmitted ? prevSeen.lastEmittedAtMs : emitTs,
             revisionSeq: nextRevisionSeq,
             foldPublishedSeq: alreadyEmitted ? prevSeen.foldPublishedSeq : 0,
-            event: normalizedEvent,
+            event: stampedEvent,
           };
           this.seen.set(normalizedEvent.id, entry);
           if (!alreadyEmitted) {
-            this.subject.next(normalizedEvent);
+            this.subject.next(stampedEvent);
             this.markLocallyBroadcast(normalizedEvent.id, nextRevisionSeq);
           }
           accepted += 1;
@@ -2324,7 +2483,7 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
                     isRevision: durableSeq > 1,
                   },
                 );
-                if (drained >= 0) foldPublished = drained;
+                if (drained > foldPublished) foldPublished = drained;
               }
               this.seen.set(normalizedEvent.id, {
                 ts: Date.now(),
@@ -2416,6 +2575,7 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
                 !this.destroyed &&
                 (remoteContentChanged ||
                   this.shouldBroadcastForReplica(normalizedEvent.id, refreshedSeq, lifecycle));
+              const stampedRefresh = this.withRevisionSeq(normalizedEvent, refreshedSeq);
               this.seen.set(normalizedEvent.id, {
                 ts: Date.now(),
                 fingerprint,
@@ -2428,10 +2588,10 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
                       : prevEmitMs,
                 revisionSeq: refreshedSeq,
                 foldPublishedSeq: foldPublished,
-                event: normalizedEvent,
+                event: stampedRefresh,
               });
               if (shouldEmitHeartbeat || shouldBroadcastReplica) {
-                this.subject.next(normalizedEvent);
+                this.subject.next(stampedRefresh);
                 this.markLocallyBroadcast(normalizedEvent.id, refreshedSeq);
               }
               if (remoteContentChanged) {
@@ -2443,6 +2603,19 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
             } else {
               isRevisionOfExisting = true;
               branchBRevisionSeq = durableSeq + 1;
+            }
+          } else if (!lookupFailed && typeof this.eventRepo?.getLifecycleState === 'function') {
+            // Live doc may have expired via TTL while the no-TTL ledger persists; never drop a
+            // post-TTL closure or revision as a cross-source content duplicate.
+            try {
+              const postTtlLifecycle = await this.eventRepo.getLifecycleState(normalizedEvent.id);
+              if (postTtlLifecycle) {
+                isRevisionOfExisting = true;
+                branchBRevisionSeq = postTtlLifecycle.revisionSeq + 1;
+              }
+            } catch (err) {
+              lookupFailed = true;
+              this.logger.warn(`getLifecycleState failed for ${normalizedEvent.id}: ${err}`);
             }
           }
         }
@@ -2489,6 +2662,7 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
         }
 
         const emitTs = Number.isFinite(candIngestedMs) ? candIngestedMs : Date.now();
+        const stampedEventB = this.withRevisionSeq(normalizedEvent, branchBRevisionSeq);
         const entryB = {
           ts: Date.now(),
           fingerprint,
@@ -2496,10 +2670,10 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
           lastEmittedAtMs: emitTs,
           revisionSeq: branchBRevisionSeq,
           foldPublishedSeq: 0,
-          event: normalizedEvent,
+          event: stampedEventB,
         };
         this.seen.set(normalizedEvent.id, entryB);
-        this.subject.next(normalizedEvent);
+        this.subject.next(stampedEventB);
         this.markLocallyBroadcast(normalizedEvent.id, branchBRevisionSeq);
         accepted += 1;
 
@@ -2510,14 +2684,14 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
             normalizedEvent.id,
             branchBRevisionSeq,
             {
-              event: normalizedEvent,
+              event: stampedEventB,
               seq: branchBRevisionSeq,
               fingerprint,
               emitTs,
               isRevision: isRevisionOfExisting || branchBRevisionSeq > 1,
             },
           );
-          if (drained >= 0) {
+          if (drained > entryB.foldPublishedSeq) {
             entryB.foldPublishedSeq = drained;
           }
         }

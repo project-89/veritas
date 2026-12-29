@@ -8,6 +8,8 @@ export interface FindOptions {
   limit?: number;
   /** Sort order for results */
   sort?: Record<string, 1 | -1>;
+  /** Optional field projection (1 to include, 0 to exclude). */
+  projection?: Record<string, 0 | 1>;
 }
 
 /**
