@@ -6186,9 +6186,10 @@ Rules:
       const sJsonSpans = getSnippetJsonSpans();
       if (cJsonSpans.length === 0 && sJsonSpans.length === 0) return true;
       const overlapping = sJsonSpans.filter((sp) => sp.end > snipStart && sp.start < snipEnd);
+      const getSnipIdx = (k: number): number =>
+        typeof matchedSnipIndices === 'number' ? matchedSnipIndices + k : matchedSnipIndices[k]!;
+      const matchedSourceSpans: NestedJsonSpan[] = [];
       if (cJsonSpans.length > 0) {
-        const getSnipIdx = (k: number): number =>
-          typeof matchedSnipIndices === 'number' ? matchedSnipIndices + k : matchedSnipIndices[k]!;
         const allSourceSpans: NestedJsonSpan[] = overlapping.flatMap((sj) => sj.nestedSpans);
         let prevMatchedSpanEnd = -1;
         for (const cj of cJsonSpans) {
@@ -6253,11 +6254,12 @@ Rules:
             }
           }
           if (!chosen) return false;
+          matchedSourceSpans.push(chosen);
           prevMatchedSpanEnd = chosen.end;
         }
         // Only short-circuit when every cited token lies inside verified JSON containers;
         // mixed container + partial property slices (e.g. `"active":"true","id":[1]`) must
-        // continue into full lexical type/case verification over the entire matched slice.
+        // continue into full lexical type/case verification over the remaining JSON fragments.
         const allTokensCovered = cTokensRef.every((tok) =>
           cJsonSpans.some((cj) => tok.start >= cj.start && tok.end <= cj.end),
         );
@@ -6267,54 +6269,150 @@ Rules:
       }
       if (overlapping.length === 0) return true;
       const rawTrimmed = cRawText.trim();
-      const outer = overlapping[0]!;
-      const cHasContainer = /[{}[\]]/.test(cRawText);
-      const sExpanded = expandJsonBoundaries(
-        snippetNormalized,
-        Math.max(outer.start, snipStart),
-        Math.min(outer.end, snipEnd),
-        outer.start,
-        outer.end,
-        cHasContainer,
-        /^[{[]/.test(rawTrimmed),
-        /[}\]]$/.test(rawTrimmed),
-      );
-      const sLex = lexJsonSlice(sExpanded);
-      if (!sLex) return true;
-      const isStructuredSlice = sLex.includes(':') || /[{}[\]"]/.test(cRawText);
-      if (!isStructuredSlice) return true;
-      let cLex: string[] | null = null;
-      let usedRawDirect = false;
-      if (cNormalized === citedNormalized) {
-        cLex = lexJsonSlice(rawTrimmed) ?? lexRelaxedJsonSlice(rawTrimmed);
-        if (cLex) usedRawDirect = true;
-      }
-      if (!cLex) {
-        const cExpanded = expandJsonBoundaries(
-          cNormalized,
-          citedStart,
-          citedEnd,
-          0,
-          cNormalized.length,
+      const rawQuotedSet = cRawText !== cNormalized ? new Set(extractRawQuotedStrings(cRawText)) : null;
+      for (const outer of overlapping) {
+        let firstOuterK = -1;
+        let lastOuterK = -1;
+        let allOuterTokensVerified = true;
+        for (let k = 0; k < cTokensRef.length; k++) {
+          const st = snippetTokens[getSnipIdx(k)]!;
+          if (st.end <= outer.start || st.start >= outer.end) continue;
+          if (firstOuterK === -1) firstOuterK = k;
+          lastOuterK = k;
+          const ct = cTokensRef[k]!;
+          const coveredInSource = matchedSourceSpans.some(
+            (ms) => st.start >= ms.start && st.end <= ms.end,
+          );
+          const coveredInCited = cJsonSpans.some(
+            (cj) => ct.start >= cj.start && ct.end <= cj.end,
+          );
+          if (!coveredInSource || !coveredInCited) {
+            allOuterTokensVerified = false;
+          }
+        }
+        if (firstOuterK === -1) {
+          if (matchedSourceSpans.some((ms) => ms.start <= outer.start && ms.end >= outer.end)) {
+            continue;
+          }
+          const sExpanded = expandJsonBoundaries(
+            snippetNormalized,
+            Math.max(outer.start, snipStart),
+            Math.min(outer.end, snipEnd),
+            outer.start,
+            outer.end,
+            /[{}[\]]/.test(cRawText),
+            /^[{[]/.test(rawTrimmed),
+            /[}\]]$/.test(rawTrimmed),
+          );
+          const sLex = lexJsonSlice(sExpanded);
+          if (!sLex) continue;
+          if (!(sLex.includes(':') || /[{}[\]"]/.test(cRawText))) continue;
+          let cLex: string[] | null = null;
+          let usedRawDirect = false;
+          if (cNormalized === citedNormalized) {
+            cLex = lexJsonSlice(rawTrimmed) ?? lexRelaxedJsonSlice(rawTrimmed);
+            if (cLex) usedRawDirect = true;
+          }
+          if (!cLex) {
+            const cExpanded = expandJsonBoundaries(
+              cNormalized,
+              citedStart,
+              citedEnd,
+              0,
+              cNormalized.length,
+              /[{}[\]]/.test(cRawText),
+              /^[{[]/.test(cNormalized.slice(citedStart, citedEnd).trim()),
+              /[}\]]$/.test(cNormalized.slice(citedStart, citedEnd).trim()),
+            );
+            cLex = lexJsonSlice(cExpanded) ?? lexRelaxedJsonSlice(cExpanded);
+            if (cLex && !usedRawDirect && rawQuotedSet) {
+              for (let i = 0; i < sLex.length; i++) {
+                const st = sLex[i]!;
+                if (st.startsWith('STR:') && sLex[i + 1] !== ':' && !rawQuotedSet.has(st.slice(4))) {
+                  return false;
+                }
+              }
+            }
+          }
+          if (!cLex || !jsonLexMatches(sLex, cLex)) return false;
+          continue;
+        }
+        if (allOuterTokensVerified) {
+          continue;
+        }
+        const wholeCitationInOuter = firstOuterK === 0 && lastOuterK === cTokensRef.length - 1;
+        let sSubStart = Math.max(outer.start, snippetTokens[getSnipIdx(firstOuterK)]!.start);
+        let sSubEnd = Math.min(outer.end, snippetTokens[getSnipIdx(lastOuterK)]!.end);
+        for (const ms of matchedSourceSpans) {
+          if (ms.start >= outer.start && ms.end <= outer.end && ms.end > sSubStart && ms.start < sSubEnd) {
+            if (ms.start < sSubStart) sSubStart = ms.start;
+            if (ms.end > sSubEnd) sSubEnd = ms.end;
+          }
+        }
+        let subStart = citedStart;
+        let subEnd = citedEnd;
+        let cLo = 0;
+        let cHi = cNormalized.length;
+        if (!wholeCitationInOuter) {
+          subStart = cTokensRef[firstOuterK]!.start;
+          subEnd = cTokensRef[lastOuterK]!.end;
+          for (const cj of cJsonSpans) {
+            if (cj.end > subStart && cj.start < subEnd) {
+              if (cj.start < subStart) subStart = cj.start;
+              if (cj.end > subEnd) subEnd = cj.end;
+            }
+          }
+          cLo = firstOuterK > 0 ? cTokensRef[firstOuterK - 1]!.end : 0;
+          cHi = lastOuterK + 1 < cTokensRef.length ? cTokensRef[lastOuterK + 1]!.start : cNormalized.length;
+        }
+        const cSliceText = wholeCitationInOuter ? cRawText : cNormalized.slice(cLo, cHi);
+        const cHasContainer = /[{}[\]]/.test(cSliceText);
+        const sExpanded = expandJsonBoundaries(
+          snippetNormalized,
+          wholeCitationInOuter ? Math.max(outer.start, snipStart) : sSubStart,
+          wholeCitationInOuter ? Math.min(outer.end, snipEnd) : sSubEnd,
+          outer.start,
+          outer.end,
           cHasContainer,
-          /^[{[]/.test(cNormalized.slice(citedStart, citedEnd).trim()),
-          /[}\]]$/.test(cNormalized.slice(citedStart, citedEnd).trim()),
+          wholeCitationInOuter ? /^[{[]/.test(rawTrimmed) : /^[{[]/.test(cNormalized.slice(subStart, subEnd).trim()),
+          wholeCitationInOuter ? /[}\]]$/.test(rawTrimmed) : /[}\]]$/.test(cNormalized.slice(subStart, subEnd).trim()),
         );
-        cLex = lexJsonSlice(cExpanded) ?? lexRelaxedJsonSlice(cExpanded);
-        if (cLex && !usedRawDirect && cRawText !== cNormalized) {
-          const rawQuotedSet = new Set(extractRawQuotedStrings(cRawText));
-          for (let i = 0; i < sLex.length; i++) {
-            const st = sLex[i]!;
-            if (st.startsWith('STR:') && sLex[i + 1] !== ':') {
-              if (!rawQuotedSet.has(st.slice(4))) {
-                return false;
+        const sLex = lexJsonSlice(sExpanded);
+        if (!sLex) continue;
+        const isStructuredSlice = sLex.includes(':') || /[{}[\]"]/.test(cSliceText);
+        if (!isStructuredSlice) continue;
+        let cLex: string[] | null = null;
+        let usedRawDirect = false;
+        if (wholeCitationInOuter && cNormalized === citedNormalized) {
+          cLex = lexJsonSlice(rawTrimmed) ?? lexRelaxedJsonSlice(rawTrimmed);
+          if (cLex) usedRawDirect = true;
+        }
+        if (!cLex) {
+          const cExpanded = expandJsonBoundaries(
+            cNormalized,
+            subStart,
+            subEnd,
+            cLo,
+            cHi,
+            cHasContainer,
+            /^[{[]/.test(cNormalized.slice(subStart, subEnd).trim()),
+            /[}\]]$/.test(cNormalized.slice(subStart, subEnd).trim()),
+          );
+          cLex = lexJsonSlice(cExpanded) ?? lexRelaxedJsonSlice(cExpanded);
+          if (cLex && !usedRawDirect && rawQuotedSet) {
+            for (let i = 0; i < sLex.length; i++) {
+              const st = sLex[i]!;
+              if (st.startsWith('STR:') && sLex[i + 1] !== ':') {
+                if (!rawQuotedSet.has(st.slice(4))) {
+                  return false;
+                }
               }
             }
           }
         }
+        if (!cLex || !jsonLexMatches(sLex, cLex)) return false;
       }
-      if (!cLex) return false;
-      return jsonLexMatches(sLex, cLex);
+      return true;
     };
 
     const runMatch = (

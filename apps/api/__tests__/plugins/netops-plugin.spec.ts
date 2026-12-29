@@ -22690,7 +22690,89 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
             if (!cond.some((sub) => matchFilter(row, sub as Record<string, unknown>))) return false;
             continue;
           }
-          if (k === '$expr') continue;
+          if (k === '$expr') {
+            const evalFilterExpr = (
+              expr: unknown,
+              vars: Record<string, unknown>,
+            ): unknown => {
+              if (typeof expr === 'string') {
+                if (expr.startsWith('$$')) {
+                  const parts = expr.slice(2).split('.');
+                  let cur: unknown = vars[parts[0]!];
+                  for (let i = 1; i < parts.length; i += 1) {
+                    cur =
+                      cur && typeof cur === 'object'
+                        ? (cur as Record<string, unknown>)[parts[i]!]
+                        : undefined;
+                  }
+                  return cur;
+                }
+                if (expr.startsWith('$')) {
+                  return expr.includes('.') ? readDotPath(row, expr.slice(1)) : row[expr.slice(1)];
+                }
+                return expr;
+              }
+              if (Array.isArray(expr)) return expr.map((item) => evalFilterExpr(item, vars));
+              if (expr === null || typeof expr !== 'object' || expr instanceof Date) return expr;
+              if ('_bsontype' in (expr as Record<string, unknown>)) return expr;
+              const op = expr as Record<string, unknown>;
+              if ('$literal' in op) return op['$literal'];
+              if ('$let' in op) {
+                const spec = op['$let'] as { vars: Record<string, unknown>; in: unknown };
+                const nextVars: Record<string, unknown> = { ...vars };
+                for (const [vk, vv] of Object.entries(spec.vars)) {
+                  nextVars[vk] = evalFilterExpr(vv, vars);
+                }
+                return evalFilterExpr(spec.in, nextVars);
+              }
+              if ('$and' in op) {
+                return (op['$and'] as unknown[])
+                  .map((sub) => Boolean(evalFilterExpr(sub, vars)))
+                  .every(Boolean);
+              }
+              if ('$or' in op) {
+                return (op['$or'] as unknown[])
+                  .map((sub) => Boolean(evalFilterExpr(sub, vars)))
+                  .some(Boolean);
+              }
+              if ('$type' in op) {
+                const v = evalFilterExpr(op['$type'], vars);
+                if (v === undefined) return 'missing';
+                if (v === null) return 'null';
+                if (Array.isArray(v)) return 'array';
+                if (v instanceof Date) return 'date';
+                if (typeof v === 'object' && '_bsontype' in (v as Record<string, unknown>)) {
+                  const bt = String((v as { _bsontype: unknown })._bsontype);
+                  if (bt === 'Decimal128') return 'decimal';
+                  if (bt === 'Long') return 'long';
+                  if (bt === 'Int32') return 'int';
+                  if (bt === 'Double') return 'double';
+                  if (bt === 'ObjectId') return 'objectId';
+                  return bt.toLowerCase();
+                }
+                if (typeof v === 'number') return 'double';
+                return typeof v;
+              }
+              if ('$in' in op) {
+                const [needle, arr] = op['$in'] as [unknown, unknown];
+                const nv = evalFilterExpr(needle, vars);
+                const av = evalFilterExpr(arr, vars);
+                return Array.isArray(av) && av.includes(nv);
+              }
+              if ('$eq' in op) {
+                const [a, b] = op['$eq'] as [unknown, unknown];
+                const av = evalFilterExpr(a, vars);
+                const bv = evalFilterExpr(b, vars);
+                if (typeof av === 'number' && typeof bv === 'number' && Number.isNaN(av) && Number.isNaN(bv)) {
+                  return true;
+                }
+                return av === bv;
+              }
+              return false;
+            };
+            if (!evalFilterExpr(cond, {})) return false;
+            continue;
+          }
           const val = k.includes('.') ? readDotPath(row, k) : row[k];
           if (cond && typeof cond === 'object' && !(cond instanceof Date) && !(cond instanceof mongoose.Types.ObjectId)) {
             const c = cond as Record<string, unknown>;
@@ -22897,16 +22979,19 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
                 if (key === '_id') continue;
                 if (key.includes('.')) {
                   const [head, ...rest] = key.split('.');
-                  if (head && rest.length === 1 && Array.isArray(plain[head])) {
-                    const leaf = rest[0]!;
+                  if (head && rest.length >= 1 && Array.isArray(plain[head])) {
+                    const subPath = rest.join('.');
                     const existingArr = Array.isArray(out[head])
                       ? (out[head] as Array<Record<string, unknown>>)
                       : (plain[head] as Array<Record<string, unknown>>).map(() => ({}));
                     const srcArr = plain[head] as Array<Record<string, unknown>>;
                     out[head] = srcArr.map((item, idx) => {
                       const target: Record<string, unknown> = { ...(existingArr[idx] ?? {}) };
-                      if (item && typeof item === 'object' && leaf in item) {
-                        target[leaf] = item[leaf];
+                      if (item && typeof item === 'object') {
+                        const val = readDotPath(item, subPath);
+                        if (val !== undefined) {
+                          setDotPath(target, subPath, val);
+                        }
                       }
                       return target;
                     });
@@ -24887,7 +24972,12 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
           outboxCompactedThroughSeq: 0,
           source: 'Cloudflare Radar',
           revisionSnapshots: [
-            { seq: 1, fingerprint: 'c'.repeat(64), emitTs: baseMs, event: { blob: 'x'.repeat(2048) } },
+            {
+              seq: 1,
+              fingerprint: 'c'.repeat(64),
+              emitTs: baseMs,
+              event: { id: `legacy-a-${padded}`, blob: 'x'.repeat(2048) },
+            },
           ],
         });
       }
@@ -24905,7 +24995,12 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         outboxCompactedThroughSeq: 0,
         source: 'Cloudflare Radar',
         revisionSnapshots: [
-          { seq: 1, fingerprint: 'd'.repeat(64), emitTs: baseMs, event: { title: 'Pending 1' } },
+          {
+            seq: 1,
+            fingerprint: 'd'.repeat(64),
+            emitTs: baseMs,
+            event: { id: 'legacy-z-pending-first', title: 'Pending 1' },
+          },
         ],
       });
 
@@ -24940,7 +25035,14 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
           liveCommittedSeq: 1,
           outboxCompactedThroughSeq: 0,
           source: 'Cloudflare Radar',
-          revisionSnapshots: [{ seq: 1, fingerprint: 'e'.repeat(64), emitTs: baseMs, event: {} }],
+          revisionSnapshots: [
+            {
+              seq: 1,
+              fingerprint: 'e'.repeat(64),
+              emitTs: baseMs,
+              event: { id: `legacy-b-${padded}` },
+            },
+          ],
         });
       }
       closures.push({
@@ -24956,7 +25058,14 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         liveCommittedSeq: 1,
         outboxCompactedThroughSeq: 0,
         source: 'Cloudflare Radar',
-        revisionSnapshots: [{ seq: 1, fingerprint: 'f'.repeat(64), emitTs: baseMs, event: {} }],
+        revisionSnapshots: [
+          {
+            seq: 1,
+            fingerprint: 'f'.repeat(64),
+            emitTs: baseMs,
+            event: { id: 'legacy-zz-beyond-20-pages' },
+          },
+        ],
       });
       const repoPaged = new GlobalEventRepository(dbService as never);
       await repoPaged.onModuleInit();
@@ -25414,24 +25523,46 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         if (Array.isArray(expr)) {
           return expr.map((item) => evalExpr(item, doc, vars));
         }
-        if (expr === null || typeof expr !== 'object' || expr instanceof Date) return expr;
+        if (expr === null || typeof expr !== 'object' || expr instanceof Date || '_bsontype' in (expr as Record<string, unknown>)) return expr;
         const opObj = expr as Record<string, unknown>;
         if ('$ifNull' in opObj) {
           const [a, b] = opObj['$ifNull'] as [unknown, unknown];
           const av = evalExpr(a, doc, vars);
           return av === null || av === undefined ? evalExpr(b, doc, vars) : av;
         }
-        if ('$eq' in opObj) {
-          const [a, b] = opObj['$eq'] as [unknown, unknown];
-          return evalExpr(a, doc, vars) === evalExpr(b, doc, vars);
-        }
-        if ('$ne' in opObj) {
-          const [a, b] = opObj['$ne'] as [unknown, unknown];
-          return evalExpr(a, doc, vars) !== evalExpr(b, doc, vars);
-        }
+        const isBsonWrapper = (v: unknown): v is { _bsontype: unknown; valueOf: () => unknown; toNumber?: () => number; toString: () => string } =>
+          Boolean(v && typeof v === 'object' && '_bsontype' in (v as Record<string, unknown>));
+        const bsonTypeName = (v: unknown): string => {
+          if (v === undefined) return 'missing';
+          if (v === null) return 'null';
+          if (Array.isArray(v)) return 'array';
+          if (v instanceof Date) return 'date';
+          if (isBsonWrapper(v)) {
+            const bt = String(v._bsontype);
+            if (bt === 'Decimal128') return 'decimal';
+            if (bt === 'Long') return 'long';
+            if (bt === 'Int32') return 'int';
+            if (bt === 'Double') return 'double';
+            if (bt === 'ObjectId') return 'objectId';
+            return bt.toLowerCase();
+          }
+          if (typeof v === 'object') return 'object';
+          if (typeof v === 'number') return 'double';
+          return typeof v;
+        };
+        const toNumericForAgg = (v: unknown): number | null => {
+          if (typeof v === 'number') return v;
+          if (isBsonWrapper(v)) {
+            const bt = String(v._bsontype);
+            if (bt === 'Int32' || bt === 'Double') return Number(v.valueOf());
+            if (bt === 'Long' && typeof v.toNumber === 'function') return v.toNumber();
+            if (bt === 'Decimal128') return Number(v.toString());
+          }
+          return null;
+        };
         const bsonTypeRank = (v: unknown): number => {
           if (v === undefined || v === null) return 1;
-          if (typeof v === 'number') return 2;
+          if (toNumericForAgg(v) !== null) return 2;
           if (typeof v === 'string') return 3;
           if (v instanceof Date) return 7;
           if (Array.isArray(v)) return 5;
@@ -25445,8 +25576,8 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
           if (ar !== br) return ar - br;
           if (ar === 1) return 0;
           if (ar === 2) {
-            const an = av as number;
-            const bn = bv as number;
+            const an = toNumericForAgg(av)!;
+            const bn = toNumericForAgg(bv)!;
             if (Number.isNaN(an) && Number.isNaN(bn)) return 0;
             if (Number.isNaN(an)) return -1;
             if (Number.isNaN(bn)) return 1;
@@ -25462,6 +25593,14 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
           }
           return av === bv ? 0 : av! < bv! ? -1 : 1;
         };
+        if ('$eq' in opObj) {
+          const [a, b] = opObj['$eq'] as [unknown, unknown];
+          return bsonCompare(evalExpr(a, doc, vars), evalExpr(b, doc, vars)) === 0;
+        }
+        if ('$ne' in opObj) {
+          const [a, b] = opObj['$ne'] as [unknown, unknown];
+          return bsonCompare(evalExpr(a, doc, vars), evalExpr(b, doc, vars)) !== 0;
+        }
         if ('$gt' in opObj) {
           const [a, b] = opObj['$gt'] as [unknown, unknown];
           return bsonCompare(evalExpr(a, doc, vars), evalExpr(b, doc, vars)) > 0;
@@ -25473,6 +25612,10 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         if ('$lt' in opObj) {
           const [a, b] = opObj['$lt'] as [unknown, unknown];
           return bsonCompare(evalExpr(a, doc, vars), evalExpr(b, doc, vars)) < 0;
+        }
+        if ('$lte' in opObj) {
+          const [a, b] = opObj['$lte'] as [unknown, unknown];
+          return bsonCompare(evalExpr(a, doc, vars), evalExpr(b, doc, vars)) <= 0;
         }
         if ('$not' in opObj) {
           const arg = opObj['$not'];
@@ -25490,7 +25633,8 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
           return Array.isArray(evalExpr(opObj['$isArray'], doc, vars));
         }
         if ('$isNumber' in opObj) {
-          return typeof evalExpr(opObj['$isNumber'], doc, vars) === 'number';
+          const t = bsonTypeName(evalExpr(opObj['$isNumber'], doc, vars));
+          return t === 'double' || t === 'int' || t === 'long' || t === 'decimal';
         }
         if ('$strLenCP' in opObj) {
           const v = evalExpr(opObj['$strLenCP'], doc, vars);
@@ -25549,14 +25693,7 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
           return arr.map((item) => evalExpr(spec.in, doc, { ...vars, [spec.as]: item }));
         }
         if ('$type' in opObj) {
-          const v = evalExpr(opObj['$type'], doc, vars);
-          if (v === undefined) return 'missing';
-          if (v === null) return 'null';
-          if (Array.isArray(v)) return 'array';
-          if (v instanceof Date) return 'date';
-          if (typeof v === 'object') return 'object';
-          if (typeof v === 'number') return 'double';
-          return typeof v;
+          return bsonTypeName(evalExpr(opObj['$type'], doc, vars));
         }
         if ('$size' in opObj) {
           const v = evalExpr(opObj['$size'], doc, vars);
@@ -25580,18 +25717,18 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
             ? evalExpr(tBranch, doc, vars)
             : evalExpr(fBranch, doc, vars);
         }
-        if ('$floor' in opObj) return Math.floor(evalExpr(opObj['$floor'], doc, vars) as number);
+        if ('$floor' in opObj) return Math.floor(toNumericForAgg(evalExpr(opObj['$floor'], doc, vars)) ?? Number.NaN);
         if ('$divide' in opObj) {
           const [a, b] = opObj['$divide'] as [unknown, unknown];
-          return (evalExpr(a, doc, vars) as number) / (evalExpr(b, doc, vars) as number);
+          return (toNumericForAgg(evalExpr(a, doc, vars)) ?? Number.NaN) / (toNumericForAgg(evalExpr(b, doc, vars)) ?? Number.NaN);
         }
         if ('$subtract' in opObj) {
           const [a, b] = opObj['$subtract'] as [unknown, unknown];
-          return (evalExpr(a, doc, vars) as number) - (evalExpr(b, doc, vars) as number);
+          return (toNumericForAgg(evalExpr(a, doc, vars)) ?? Number.NaN) - (toNumericForAgg(evalExpr(b, doc, vars)) ?? Number.NaN);
         }
         if ('$add' in opObj) {
           const [a, b] = opObj['$add'] as [unknown, unknown];
-          return (evalExpr(a, doc, vars) as number) + (evalExpr(b, doc, vars) as number);
+          return (toNumericForAgg(evalExpr(a, doc, vars)) ?? Number.NaN) + (toNumericForAgg(evalExpr(b, doc, vars)) ?? Number.NaN);
         }
         return undefined;
       };
@@ -26160,6 +26297,67 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         expect(noOutboxZones[0]?.recentSources).not.toContain('SourceZ');
       } finally {
         (repo as unknown as { outboxRepo?: unknown }).outboxRepo = prevOutboxRepo;
+      }
+
+      // Shared BSON numeric domain & cross-event snapshot identity parity in aggregateZoneActivity vs TS reads.
+      {
+        const { BSON } = mongoose.mongo;
+        const dec2 = BSON.Decimal128.fromString('2');
+        const long2 = BSON.Long.fromString('2');
+        const longUnsafe = BSON.Long.fromString('9007199254740992');
+        const int2 = new BSON.Int32(2);
+        docs.push(
+          mkZoneDoc('bson-dec2', 'SourceDec', nowMs - 25 * 60 * 1000, dec2 as unknown as number),
+          mkZoneDoc('bson-long2', 'SourceLongSafe', nowMs - 25 * 60 * 1000, long2 as unknown as number),
+          mkZoneDoc('bson-long-unsafe', 'SourceLongUnsafe', nowMs - 25 * 60 * 1000, longUnsafe as unknown as number),
+          mkZoneDoc('bson-int2', 'SourceIntSafe', nowMs - 25 * 60 * 1000, int2 as unknown as number),
+          mkZoneDoc('cross-event-snap-zone', 'SourceCrossSnap', nowMs - 25 * 60 * 1000, 2),
+        );
+        closures.push(
+          { _id: new mongoose.Types.ObjectId(), eventId: 'bson-dec2', revisionSeq: 2, liveCommittedSeq: 2, source: 'SourceDec' },
+          { _id: new mongoose.Types.ObjectId(), eventId: 'bson-long2', revisionSeq: 2, liveCommittedSeq: long2, source: 'SourceLongSafe' },
+          { _id: new mongoose.Types.ObjectId(), eventId: 'bson-long-unsafe', revisionSeq: longUnsafe, liveCommittedSeq: longUnsafe, source: 'SourceLongUnsafe' },
+          { _id: new mongoose.Types.ObjectId(), eventId: 'bson-int2', revisionSeq: 2, liveCommittedSeq: int2, source: 'SourceIntSafe' },
+          {
+            _id: new mongoose.Types.ObjectId(),
+            eventId: 'cross-event-snap-zone',
+            revisionSeq: 2,
+            liveCommittedSeq: 1,
+            foldPublishedSeq: 0,
+            lastAbandonedSeq: 0,
+            abandonedSeqs: [],
+            abandonedSeqsOverflowThroughSeq: 0,
+            revisionSnapshots: [
+              { seq: 2, fingerprint: 'a'.repeat(64), emitTs: nowMs - 25 * 60 * 1000, event: { id: 'other-event' } },
+            ],
+            source: 'SourceCrossSnap',
+          },
+        );
+        outboxRows.push({
+          _id: new mongoose.Types.ObjectId(),
+          outboxKey: 'cross-event-snap-zone#2',
+          eventId: 'cross-event-snap-zone',
+          seq: 2,
+          fingerprint: 'a'.repeat(64),
+          emitTs: nowMs - 25 * 60 * 1000,
+          event: { id: 'cross-event-snap-zone' },
+          payloadBytes: 64,
+          status: 'staging',
+          attemptCount: 0,
+          nextAttemptAt: new Date(nowMs),
+        });
+        const bsonZones = await repo.aggregateZoneActivity({ cellDeg: 6, sinceMs: 7 * dayMs, recentMs: dayMs });
+        expect(bsonZones).toHaveLength(1);
+        expect(bsonZones[0]?.recentSources).toContain('SourceLongSafe');
+        expect(bsonZones[0]?.recentSources).toContain('SourceIntSafe');
+        expect(bsonZones[0]?.recentSources).not.toContain('SourceDec');
+        expect(bsonZones[0]?.recentSources).not.toContain('SourceLongUnsafe');
+        expect(bsonZones[0]?.recentSources).not.toContain('SourceCrossSnap');
+        expect((await repo.getEventById('bson-long2'))?.id).toBe('bson-long2');
+        expect((await repo.getEventById('bson-int2'))?.id).toBe('bson-int2');
+        expect(await repo.getEventById('bson-dec2')).toBeNull();
+        expect(await repo.getEventById('bson-long-unsafe')).toBeNull();
+        expect(await repo.getEventById('cross-event-snap-zone')).toBeNull();
       }
     });
 
@@ -28502,6 +28700,431 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         { status: 1, nextAttemptAt: 1, seq: 1, eventId: 1 },
         expect.any(Object),
       ]);
+    });
+
+    it('rejects cross-event legacy snapshot and outbox payloads across recovery, visibility, and Fold drain', async () => {
+      const nowMs = Date.now();
+      const { docs, closures, outboxRows, dbService } = makeR72HydratedDb();
+      const evB = mkR72Event('event-B', nowMs - 60_000, { title: 'Innocent Event B' });
+      docs.push(
+        {
+          _id: 'doc-A',
+          eventId: 'event-A',
+          revisionSeq: 2,
+          source: 'Cloudflare Radar',
+          category: 'network',
+          severity: 'high',
+          title: 'Event A',
+          description: 'desc',
+          timestamp: new Date(nowMs - 60_000),
+          location: { lat: 32, lng: 53, label: 'Iran', countryCode: 'IR', region: 'me' },
+          magnitude: 0.8,
+          metadata: { ongoing: true, endDate: null },
+          expiresAt: new Date(nowMs + 86_400_000),
+        },
+        {
+          _id: 'doc-B',
+          eventId: 'event-B',
+          revisionSeq: 2,
+          source: 'Cloudflare Radar',
+          category: 'network',
+          severity: 'high',
+          title: 'Event B',
+          description: 'desc',
+          timestamp: new Date(nowMs - 60_000),
+          location: { lat: 32, lng: 53, label: 'Iran', countryCode: 'IR', region: 'me' },
+          magnitude: 0.8,
+          metadata: { ongoing: true, endDate: null },
+          expiresAt: new Date(nowMs + 86_400_000),
+        },
+      );
+      closures.push(
+        {
+          _id: new mongoose.Types.ObjectId(),
+          eventId: 'event-A',
+          revisionSeq: 2,
+          liveCommittedSeq: 1,
+          foldPublishedSeq: 0,
+          lastAbandonedSeq: 0,
+          abandonedSeqs: [],
+          abandonedSeqsOverflowThroughSeq: 0,
+          abandonedCount: 0,
+          outboxCompactedThroughSeq: 0,
+          source: 'Cloudflare Radar',
+          revisionSnapshots: [
+            {
+              seq: 2,
+              fingerprint: 'a'.repeat(64),
+              emitTs: nowMs - 60_000,
+              event: evB as unknown as Record<string, unknown>,
+            },
+          ],
+        },
+        {
+          _id: new mongoose.Types.ObjectId(),
+          eventId: 'event-B',
+          revisionSeq: 2,
+          liveCommittedSeq: 2,
+          foldPublishedSeq: 0,
+          lastAbandonedSeq: 0,
+          abandonedSeqs: [],
+          abandonedSeqsOverflowThroughSeq: 0,
+          abandonedCount: 0,
+          outboxCompactedThroughSeq: 0,
+          source: 'Cloudflare Radar',
+        },
+      );
+      const repo = new GlobalEventRepository(dbService as never);
+      await repo.onModuleInit();
+      const claimFn = (
+        repo as unknown as {
+          claimDurableAbandonment: (eventId: string, seq: number) => Promise<string>;
+        }
+      ).claimDurableAbandonment.bind(repo);
+
+      // Cross-event legacy snapshot on A referencing B must never migrate, establish commitment, or be discovered.
+      const docA = docs.shift()!;
+      const lcA = await repo.getLifecycleState('event-A');
+      expect(lcA?.revisionSnapshots).toEqual([]);
+      expect(outboxRows).toEqual([]);
+      expect(await repo.reconcileOutboxGap('event-A', 2, undefined, nowMs)).toBe('in_flight');
+      expect(outboxRows).toEqual([]);
+      docs.unshift(docA);
+      expect(await repo.getEventById('event-A')).toBeNull();
+      expect((await repo.getRecentEvents({ limit: 10 })).map((e) => e.id)).not.toContain('event-A');
+      expect(await repo.listPendingFoldOutboxEventIds(10, nowMs)).toEqual([]);
+      expect(await claimFn('event-A', 2)).toBe('claimed');
+
+      // Corrupted outbox row A#1 containing event-B payload must never emit B or advance B's watermark in single or batch drain.
+      const foldRepo = new FoldJournalRepository(dbService as never);
+      await foldRepo.onModuleInit();
+      const agg = new GlobalEventAggregationService(
+        { get: jest.fn() } as unknown as ModuleRef,
+        repo as never,
+        foldRepo,
+        [],
+        undefined,
+        [],
+      );
+      const markSpy = jest.spyOn(repo, 'markFoldPublished');
+      const appendSpy = jest.spyOn(foldRepo, 'appendChecked');
+      const batchAppendSpy = jest.spyOn(foldRepo, 'appendBatchChecked');
+      closures.push({
+        _id: new mongoose.Types.ObjectId(),
+        eventId: 'corrupt-A',
+        revisionSeq: 1,
+        liveCommittedSeq: 1,
+        foldPublishedSeq: 0,
+        lastAbandonedSeq: 0,
+        abandonedSeqs: [],
+        abandonedSeqsOverflowThroughSeq: 0,
+        abandonedCount: 0,
+        outboxCompactedThroughSeq: 0,
+        drainLeaseOwner: null,
+        drainLeaseExpiresAt: 0,
+        drainLeaseEpoch: 0,
+        source: 'Cloudflare Radar',
+      });
+      outboxRows.push({
+        _id: new mongoose.Types.ObjectId(),
+        outboxKey: 'corrupt-A#1',
+        eventId: 'corrupt-A',
+        seq: 1,
+        status: 'committed',
+        fingerprint: 'b'.repeat(64),
+        emitTs: nowMs - 60_000,
+        event: evB as unknown as Record<string, unknown>,
+        payloadBytes: 256,
+        attemptCount: 0,
+        nextAttemptAt: new Date(nowMs - 1000),
+      });
+
+      await (
+        agg as unknown as {
+          drainBatchFoldRevisions: (items: Array<Record<string, unknown>>) => Promise<void>;
+        }
+      ).drainBatchFoldRevisions([
+        {
+          eventId: 'corrupt-A',
+          upToSeq: 1,
+          createdFresh: true,
+          fallback: { event: evB, seq: 1, fingerprint: 'b'.repeat(64), emitTs: nowMs, isRevision: false },
+          entry: { foldPublishedSeq: 0 },
+        },
+      ]);
+      expect(appendSpy).not.toHaveBeenCalled();
+      expect(batchAppendSpy).not.toHaveBeenCalled();
+      expect(markSpy).not.toHaveBeenCalledWith('event-B', expect.anything(), expect.anything());
+      expect(markSpy).not.toHaveBeenCalledWith('event-B', expect.anything());
+      expect(closures.find((c) => c['eventId'] === 'event-B')?.['foldPublishedSeq']).toBe(0);
+      await agg.onModuleDestroy();
+    });
+
+    it('uses Mongoose-cast-safe $expr CAS filters in claimDurableAbandonment without casting malformed counters', async () => {
+      const ClosureModel =
+        mongoose.models['GlobalEventClosureCasProbe'] ??
+        mongoose.model('GlobalEventClosureCasProbe', GlobalEventClosureModel);
+      const makeRawCase = (eventId: string, liveCommittedSeq: unknown, abandonedCount: unknown) => {
+        const raw: Record<string, unknown> = {
+          _id: new mongoose.Types.ObjectId(),
+          eventId,
+          revisionSeq: 2,
+          liveCommittedSeq,
+          foldPublishedSeq: 0,
+          lastAbandonedSeq: 0,
+          abandonedSeqs: [],
+          abandonedSeqsOverflowThroughSeq: 0,
+          abandonedCount,
+          outboxCompactedThroughSeq: 0,
+          source: 'Cloudflare Radar',
+        };
+        const { closureCol, dbService } = makeR72HydratedDb();
+        let capturedFilter: Record<string, unknown> | undefined;
+        closureCol.findOne = jest.fn(async () => ({ ...raw })) as never;
+        closureCol.updateMany = jest.fn(
+          async (filter: Record<string, unknown>, update: Record<string, unknown>) => {
+            const q = ClosureModel.updateMany(filter, update);
+            q.cast(ClosureModel);
+            capturedFilter = q.getFilter() as Record<string, unknown>;
+            const fakeMatchCol = makeR72HydratedDb();
+            fakeMatchCol.closures.push(raw);
+            return fakeMatchCol.closureCol.updateMany(capturedFilter, update);
+          },
+        ) as never;
+        return { raw, dbService, getCapturedFilter: () => capturedFilter };
+      };
+
+      const caseStr99 = makeRawCase('cas-str-99', '99', 0);
+      const repoStr99 = new GlobalEventRepository(caseStr99.dbService as never);
+      await repoStr99.onModuleInit();
+      const claim99 = (repoStr99 as unknown as { claimDurableAbandonment: (e: string, s: number) => Promise<string> }).claimDurableAbandonment.bind(repoStr99);
+      expect(await claim99('cas-str-99', 2)).toBe('claimed');
+      expect(caseStr99.getCapturedFilter()?.['$expr']).toBeDefined();
+      expect(caseStr99.getCapturedFilter()?.['liveCommittedSeq']).toBeUndefined();
+
+      const caseBad = makeRawCase('cas-str-bad', 'bad', 'bad');
+      const repoBad = new GlobalEventRepository(caseBad.dbService as never);
+      await repoBad.onModuleInit();
+      const claimBad = (repoBad as unknown as { claimDurableAbandonment: (e: string, s: number) => Promise<string> }).claimDurableAbandonment.bind(repoBad);
+      expect(await claimBad('cas-str-bad', 2)).toBe('claimed');
+
+      // CAS must reject if the stored field changes from string "99" to numeric 2 before updateMany executes.
+      const { closureCol, dbService } = makeR72HydratedDb();
+      const concurrentRow: Record<string, unknown> = {
+        _id: new mongoose.Types.ObjectId(),
+        eventId: 'cas-race',
+        revisionSeq: 2,
+        liveCommittedSeq: '99',
+        foldPublishedSeq: 0,
+        lastAbandonedSeq: 0,
+        abandonedSeqs: [],
+        abandonedSeqsOverflowThroughSeq: 0,
+        abandonedCount: 0,
+        outboxCompactedThroughSeq: 0,
+        source: 'Cloudflare Radar',
+      };
+      let firstCall = true;
+      closureCol.findOne = jest.fn(async () => ({ ...concurrentRow })) as never;
+      closureCol.updateMany = jest.fn(async (filter: Record<string, unknown>, update: Record<string, unknown>) => {
+        const q = ClosureModel.updateMany(filter, update);
+        q.cast(ClosureModel);
+        if (firstCall) {
+          firstCall = false;
+          concurrentRow['liveCommittedSeq'] = 2;
+        }
+        const fakeCol = makeR72HydratedDb();
+        fakeCol.closures.push(concurrentRow);
+        return fakeCol.closureCol.updateMany(q.getFilter() as Record<string, unknown>, update);
+      }) as never;
+      const repoRace = new GlobalEventRepository(dbService as never);
+      await repoRace.onModuleInit();
+      const claimRace = (repoRace as unknown as { claimDurableAbandonment: (e: string, s: number) => Promise<string> }).claimDurableAbandonment.bind(repoRace);
+      expect(await claimRace('cas-race', 2)).toBe('committed');
+    });
+
+    it('keeps missing-liveCommittedSeq events hidden when outbox batch fails and fallback findOne returns null', async () => {
+      const nowMs = Date.now();
+      const { docs, closures, outboxCol, dbService } = makeR72HydratedDb();
+      docs.push({
+        _id: 'doc-missing-outbox-fb',
+        eventId: 'missing-outbox-fb',
+        revisionSeq: 1,
+        source: 'Cloudflare Radar',
+        category: 'network',
+        severity: 'high',
+        title: 'Missing Outbox',
+        description: 'desc',
+        timestamp: new Date(nowMs - 60_000),
+        location: { lat: 32, lng: 53, label: 'Iran', countryCode: 'IR', region: 'me' },
+        magnitude: 0.8,
+        metadata: { ongoing: true, endDate: null },
+        expiresAt: new Date(nowMs + 86_400_000),
+      });
+      closures.push({
+        _id: new mongoose.Types.ObjectId(),
+        eventId: 'missing-outbox-fb',
+        revisionSeq: 1,
+        foldPublishedSeq: 0,
+        lastAbandonedSeq: 0,
+        abandonedSeqs: [],
+        abandonedSeqsOverflowThroughSeq: 0,
+        source: 'Cloudflare Radar',
+      });
+      const repo = new GlobalEventRepository(dbService as never);
+      await repo.onModuleInit();
+      // Empty batch hides it.
+      expect((await repo.getRecentEvents({ limit: 10 })).map((e) => e.id)).not.toContain('missing-outbox-fb');
+      // Failed batch with findOne() === null must also hide it (matching getEventById).
+      outboxCol.find.mockImplementation(async () => undefined as unknown as Record<string, unknown>[]);
+      outboxCol.findOne.mockImplementation(async () => null);
+      expect((await repo.getRecentEvents({ limit: 10 })).map((e) => e.id)).not.toContain('missing-outbox-fb');
+      expect(await repo.getEventById('missing-outbox-fb')).toBeNull();
+    });
+
+    it('defers missing-ledger bootstrap when live revisionSeq is malformed', async () => {
+      const nowMs = Date.now();
+      for (const [suffix, badRev] of [
+        ['str', '2'],
+        ['nan', Number.NaN],
+        ['obj', { bad: 1 }],
+        ['zero', 0],
+      ] as const) {
+        const eventId = `bootstrap-bad-${suffix}`;
+        const { docs, closures, outboxRows, dbService } = makeR72HydratedDb();
+        docs.push({
+          _id: `doc-${eventId}`,
+          eventId,
+          revisionSeq: badRev,
+          source: 'Cloudflare Radar',
+          category: 'network',
+          severity: 'high',
+          title: eventId,
+          description: 'desc',
+          timestamp: new Date(nowMs - 60_000),
+          location: { lat: 32, lng: 53, label: 'Iran', countryCode: 'IR', region: 'me' },
+          magnitude: 0.8,
+          metadata: {},
+          expiresAt: new Date(nowMs + 86_400_000),
+        });
+        outboxRows.push({
+          _id: new mongoose.Types.ObjectId(),
+          outboxKey: `${eventId}#2`,
+          eventId,
+          seq: 2,
+          status: 'staging',
+          fingerprint: 'c'.repeat(64),
+          emitTs: nowMs - 60_000,
+          event: { id: eventId },
+          payloadBytes: 64,
+          attemptCount: 0,
+          nextAttemptAt: new Date(nowMs - 1000),
+        });
+        const repo = new GlobalEventRepository(dbService as never);
+        await repo.onModuleInit();
+        expect(await repo.repairOrDeferMissingLedgerOutbox(eventId, nowMs)).toBe('deferred');
+        expect(closures).toEqual([]);
+        expect(outboxRows[0]?.['status']).toBe('staging');
+      }
+    });
+
+    it('rejects BSON scalar objects as snapshot event payloads', async () => {
+      const nowMs = Date.now();
+      const { BSON } = mongoose.mongo;
+      const scalarEvents = [
+        ['date', new Date()],
+        ['oid', new mongoose.Types.ObjectId()],
+        ['dec', BSON.Decimal128.fromString('1')],
+      ] as const;
+      for (const [label, scalarVal] of scalarEvents) {
+        const eventId = `scalar-snap-${label}`;
+        const { docs, closures, outboxRows, dbService } = makeR72HydratedDb();
+        docs.push({
+          _id: `doc-${eventId}`,
+          eventId,
+          revisionSeq: 2,
+          source: 'Cloudflare Radar',
+          category: 'network',
+          severity: 'high',
+          title: eventId,
+          description: 'desc',
+          timestamp: new Date(nowMs - 60_000),
+          location: { lat: 32, lng: 53, label: 'Iran', countryCode: 'IR', region: 'me' },
+          magnitude: 0.8,
+          metadata: {},
+          expiresAt: new Date(nowMs + 86_400_000),
+        });
+        closures.push({
+          _id: new mongoose.Types.ObjectId(),
+          eventId,
+          revisionSeq: 2,
+          liveCommittedSeq: 1,
+          foldPublishedSeq: 0,
+          lastAbandonedSeq: 0,
+          abandonedSeqs: [],
+          abandonedSeqsOverflowThroughSeq: 0,
+          abandonedCount: 0,
+          outboxCompactedThroughSeq: 0,
+          source: 'Cloudflare Radar',
+          revisionSnapshots: [
+            { seq: 2, fingerprint: 'd'.repeat(64), emitTs: nowMs - 60_000, event: scalarVal },
+          ],
+        });
+        const repo = new GlobalEventRepository(dbService as never);
+        await repo.onModuleInit();
+        const claimFn = (repo as unknown as { claimDurableAbandonment: (e: string, s: number) => Promise<string> }).claimDurableAbandonment.bind(repo);
+        expect((await repo.getLifecycleState(eventId))?.revisionSnapshots).toEqual([]);
+        expect(outboxRows).toEqual([]);
+        const scalarLive = docs.pop()!;
+        expect(await repo.reconcileOutboxGap(eventId, 2, undefined, nowMs)).toBe('in_flight');
+        expect(outboxRows).toEqual([]);
+        docs.push(scalarLive);
+        expect(await repo.getEventById(eventId)).toBeNull();
+        expect((await repo.getRecentEvents({ limit: 10 })).map((e) => e.id)).not.toContain(eventId);
+        expect(await claimFn(eventId, 2)).toBe('claimed');
+      }
+    });
+
+    it('prevents sustained outbox traffic from starving legacy snapshot recovery', async () => {
+      const nowMs = Date.now();
+      const { closures, outboxRows, dbService } = makeR72HydratedDb();
+      for (let i = 0; i < 6; i += 1) {
+        outboxRows.push({
+          _id: new mongoose.Types.ObjectId(),
+          outboxKey: `hot-${i}#1`,
+          eventId: `hot-${i}`,
+          seq: 1,
+          status: 'committed',
+          nextAttemptAt: new Date(nowMs - 5000 + i * 100),
+        });
+      }
+      closures.push({
+        _id: new mongoose.Types.ObjectId(),
+        eventId: 'starved-legacy-ev',
+        revisionSeq: 1,
+        foldPublishedSeq: 0,
+        lastAbandonedSeq: 0,
+        abandonedSeqs: [],
+        abandonedSeqsOverflowThroughSeq: 0,
+        abandonedCount: 0,
+        liveCommittedSeq: 1,
+        outboxCompactedThroughSeq: 0,
+        source: 'Cloudflare Radar',
+        revisionSnapshots: [
+          {
+            seq: 1,
+            fingerprint: 'e'.repeat(64),
+            emitTs: nowMs - 60_000,
+            event: { id: 'starved-legacy-ev' },
+          },
+        ],
+      });
+      const repo = new GlobalEventRepository(dbService as never);
+      await repo.onModuleInit();
+      const discovered: string[] = [];
+      for (let sweep = 0; sweep < 5; sweep += 1) {
+        discovered.push(...(await repo.listPendingFoldOutboxEventIds(1, nowMs)));
+      }
+      expect(discovered).toContain('starved-legacy-ev');
     });
   });
 });

@@ -2520,8 +2520,19 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
                 expectedNext = row.seq + 1;
                 continue;
               }
-              const snapEvent = row.event as unknown as GlobalEvent;
+              const snapEvent = row.event;
+              if (!this.isPlainEventObject(snapEvent) || snapEvent.id !== eventId) {
+                this.logger.warn(
+                  `Refusing to emit mismatched or malformed outbox payload for ${eventId}#${row.seq}`,
+                );
+                await this.eventRepo
+                  .deferFoldOutboxRetry?.(eventId, row.seq, 5_000)
+                  .catch(() => undefined);
+                stopDrain = true;
+                break;
+              }
               const ok = await this.emitToFoldAndMark(
+                eventId,
                 snapEvent,
                 row.seq,
                 this.eventUpdateFingerprint(snapEvent),
@@ -2557,6 +2568,7 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
       }
       if (!fallback) return { highestSeq: 0, publishedCount: 0 };
       const ok = await this.emitToFoldAndMark(
+        eventId,
         fallback.event,
         fallback.seq,
         fallback.fingerprint,
@@ -2757,7 +2769,17 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
     }
   }
 
+  private isPlainEventObject(value: unknown): value is GlobalEvent {
+    if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+    if ('_bsontype' in (value as Record<string, unknown>)) return false;
+    const proto = Object.getPrototypeOf(value);
+    if (proto !== Object.prototype && proto !== null) return false;
+    const id = (value as Record<string, unknown>)['id'];
+    return typeof id === 'string' && id.length > 0;
+  }
+
   private async emitToFoldAndMark(
+    fencedEventId: string,
     event: GlobalEvent,
     revisionSeq: number,
     fingerprint: string,
@@ -2766,6 +2788,12 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
     assertFence?: () => Promise<boolean>,
   ): Promise<boolean> {
     if (!this.foldJournal?.enabled || this.destroyed) return false;
+    if (!this.isPlainEventObject(event) || event.id !== fencedEventId) {
+      this.logger.warn(
+        `Refusing to emit Fold event whose payload id does not match fenced event ${fencedEventId}`,
+      );
+      return false;
+    }
     try {
       const foldEv = isRevision
         ? globalEventToFold(event, {
@@ -2778,7 +2806,7 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
       if (typeof this.foldJournal.appendChecked === 'function') {
         const res = await this.foldJournal.appendChecked([foldEv], {
           ...(assertFence ? { assertFence } : {}),
-          drainEventId: event.id,
+          drainEventId: fencedEventId,
           drainSeq: revisionSeq,
         });
         ok = res.failed === 0;
@@ -2789,9 +2817,9 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
         await this.foldJournal.append([foldEv]);
       }
       if (!ok) return false;
-      return await this.markFoldRevisionPublished(event.id, revisionSeq);
+      return await this.markFoldRevisionPublished(fencedEventId, revisionSeq);
     } catch (err) {
-      this.logger.warn(`Fold emit failed for ${event.id}: ${err}`);
+      this.logger.warn(`Fold emit failed for ${fencedEventId}: ${err}`);
       return false;
     }
   }
@@ -2955,7 +2983,12 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
           const readyToAppend: typeof leased = [];
           for (const entry of leased) {
             const row = rowByKey.get(`${entry.item.eventId}#1`);
-            if (row && row.status === 'committed') {
+            if (
+              row &&
+              row.status === 'committed' &&
+              this.isPlainEventObject(row.event) &&
+              row.event.id === entry.item.eventId
+            ) {
               readyToAppend.push(entry);
             } else {
               if (typeof this.eventRepo?.releaseFoldDrainLease === 'function') {

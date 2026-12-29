@@ -11222,5 +11222,82 @@ describe('ClaimVerificationService', () => {
         expect({ snip, ex, status: res.status }).toEqual({ snip, ex, status: 'verified' });
       }
     });
+
+    it('accepts exact prose quotes containing small JSON-like tokens while still rejecting mutated partial slices', async () => {
+      const fetchSpy = jest.spyOn(globalThis, 'fetch');
+      mockEvidenceFetch(fetchSpy, [], []);
+
+      const makeSingleAdapter = (source: string, excerpt: string): EvidenceAdapter => ({
+        name: source,
+        sourceType: 'network',
+        claimDomains: ['network'],
+        canVerify: () => true,
+        fetchEvidence: async () => [
+          {
+            source,
+            sourceType: 'network',
+            excerpt,
+            stance: 'neutral',
+            credibilityScore: 0.9,
+            relevance: 0.9,
+            freshness: 1,
+            retrievedAt: '2026-01-01T00:00:00.000Z',
+            data: {},
+          },
+        ],
+      });
+
+      let idx = 0;
+      const runCase = async (
+        status: 'verified' | 'false',
+        snippet: string,
+        excerpt: string,
+      ) => {
+        const svc = new ClaimVerificationService(makeConfigService('test-key'), undefined, undefined, [
+          makeSingleAdapter('Observer', snippet),
+        ]);
+        const citations = [{ source: 'Observer', excerpt, credibility: 'high' as const }];
+        installMockLlm(svc, {
+          status,
+          confidence: 0.9,
+          supporting: status === 'verified' ? citations : [],
+          contradicting: status === 'false' ? citations : [],
+          reasoning: `Prose JSON check ${idx}`,
+          caveats: [],
+        });
+        return svc.verifySingleClaim(makeClaim({ claim: `Prose JSON check ${++idx}` }));
+      };
+
+      const selfMatches = [
+        'Best VPNs for Iran after the shutdown [2025]',
+        'Traffic dropped sharply on Monday [1] according to Cloudflare Radar.',
+        'acme/scan: Internet outage scanner [2024] — 1,234 stars, 56 forks',
+        'Payload {"asn":12880} was logged.',
+        'Empty list [] appeared in report.',
+      ];
+      for (const text of selfMatches) {
+        expect((await runCase('verified', text, text)).status).toBe('verified');
+        expect((await runCase('false', text, text)).status).toBe('false');
+      }
+
+      const rejectPairs: ReadonlyArray<[string, string]> = [
+        ['{"active":true,"id":[1]}', '"active":"true","id":[1]'],
+        ['{"asn":123,"prefixes":[3]}', '"asn":"123","prefixes":[3]'],
+        ['{"type":"A","id":{"a":1}}', '"type":"a","id":{"a":1}'],
+        ['Alert {"active":true,"id":[1]} logged', 'Alert "active":"true","id":[1] logged'],
+        ['Payload {"asn":12880} logged', 'Payload "asn":"12880" logged'],
+      ];
+      for (const [snip, ex] of rejectPairs) {
+        expect({ snip, ex, status: (await runCase('verified', snip, ex)).status }).toEqual({
+          snip,
+          ex,
+          status: 'unverified',
+        });
+      }
+
+      expect(
+        (await runCase('verified', 'Alert {"active":true,"id":[1]} logged', 'Alert "active":true,"id":[1] logged')).status,
+      ).toBe('verified');
+    });
   });
 });
