@@ -63,7 +63,10 @@ export interface Repository<T> {
    * @param filter Filter criteria
    * @returns The first matching entity or null if none found
    */
-  findOne(filter: FilterQuery<T>): Promise<T | null>;
+  findOne(
+    filter: FilterQuery<T>,
+    options?: Pick<FindOptions, 'lean' | 'projection'>,
+  ): Promise<T | null>;
 
   /**
    * Count entities matching the given filter

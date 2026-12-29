@@ -25455,12 +25455,40 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         }
         if ('$toString' in opObj) {
           const v = evalExpr(opObj['$toString'], doc, vars);
+          if (v !== null && v !== undefined && typeof v === 'object') {
+            throw new Error('MongoDB $toString cannot convert object/array');
+          }
           return v === null || v === undefined ? '' : String(v);
         }
+        if ('$convert' in opObj) {
+          const spec = opObj['$convert'] as {
+            input: unknown;
+            to: string;
+            onError?: unknown;
+            onNull?: unknown;
+          };
+          const v = evalExpr(spec.input, doc, vars);
+          if (v === null || v === undefined) {
+            return 'onNull' in spec ? evalExpr(spec.onNull, doc, vars) : null;
+          }
+          if (spec.to === 'string') {
+            if (typeof v === 'object') {
+              if ('onError' in spec) return evalExpr(spec.onError, doc, vars);
+              throw new Error('MongoDB $convert to string failed on object');
+            }
+            return String(v);
+          }
+          return 'onError' in spec ? evalExpr(spec.onError, doc, vars) : v;
+        }
         if ('$concat' in opObj) {
-          return (opObj['$concat'] as unknown[])
-            .map((part) => String(evalExpr(part, doc, vars) ?? ''))
-            .join('');
+          const parts = opObj['$concat'] as unknown[];
+          const resolved = parts.map((part) => evalExpr(part, doc, vars));
+          for (const item of resolved) {
+            if (typeof item !== 'string') {
+              throw new Error(`MongoDB $concat only supports strings, got ${item === null ? 'null' : typeof item}`);
+            }
+          }
+          return (resolved as string[]).join('');
         }
         if ('$map' in opObj) {
           const spec = opObj['$map'] as { input: unknown; as: string; in: unknown };
@@ -25789,6 +25817,29 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
 
       // Missing abandonedSeqs with overflowThrough=5, lastAbandonedSeq=9, liveCommittedSeq=8, liveSeq=7 must succeed under strict $size/$in and be excluded.
       docs.push(mkZoneDoc('abandoned-missing-arr', 'SourceE', nowMs - 1 * hourMs, 7));
+      // Malformed live docs (non-string eventId, object revisionSeq, revisionSeq=0) must not abort aggregation and must be excluded.
+      docs.push(
+        { ...mkZoneDoc('malformed-eid-num', 'SourceBadEidNum', nowMs - 1 * hourMs, 1), eventId: 12345 },
+        { ...mkZoneDoc('malformed-eid-obj', 'SourceBadEidObj', nowMs - 1 * hourMs, 1), eventId: { bad: 1 } },
+        { ...mkZoneDoc('malformed-rev-obj', 'SourceBadRevObj', nowMs - 1 * hourMs, 1), revisionSeq: { bad: 1 } },
+        mkZoneDoc('zero-rev-seq', 'SourceZeroRev', nowMs - 1 * hourMs, 0),
+      );
+      closures.push(
+        {
+          _id: new mongoose.Types.ObjectId(),
+          eventId: 'malformed-rev-obj',
+          revisionSeq: 1,
+          liveCommittedSeq: 1,
+          source: 'SourceBadRevObj',
+        },
+        {
+          _id: new mongoose.Types.ObjectId(),
+          eventId: 'zero-rev-seq',
+          revisionSeq: 1,
+          liveCommittedSeq: 1,
+          source: 'SourceZeroRev',
+        },
+      );
       closures.push({
         _id: new mongoose.Types.ObjectId(),
         eventId: 'abandoned-missing-arr',
@@ -27552,6 +27603,265 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         },
       );
       expect(await repo.listPendingFoldOutboxEventIds(20, nowMs)).toEqual([]);
+    });
+
+    it('uses lean schema-faithful closure reads across visibility paths for malformed revisionSnapshots and missing liveCommittedSeq', async () => {
+      const ClosureModel =
+        mongoose.models['GlobalEventClosureLeanProbe'] ??
+        mongoose.model('GlobalEventClosureLeanProbe', GlobalEventClosureModel);
+      const nowMs = Date.now();
+      const rawClosures: Array<Record<string, unknown>> = [
+        {
+          _id: new mongoose.Types.ObjectId(),
+          eventId: 'cf-malformed-snap-lean',
+          revisionSeq: 2,
+          liveCommittedSeq: 1,
+          foldPublishedSeq: 0,
+          revisionSnapshots: { seq: 2 },
+          source: 'Cloudflare Radar',
+        },
+        {
+          _id: new mongoose.Types.ObjectId(),
+          eventId: 'cf-missing-committed-legacy',
+          revisionSeq: 1,
+          foldPublishedSeq: 0,
+          source: 'Cloudflare Radar',
+        },
+      ];
+      const hydratedMissingCommitted = ClosureModel.hydrate({ ...rawClosures[1] });
+      expect(hydratedMissingCommitted.get('liveCommittedSeq')).toBeUndefined();
+      // Confirm Mongoose hydration would still coerce malformed object revisionSnapshots into an array if lean were omitted.
+      const hydratedBadSnap = ClosureModel.hydrate({ ...rawClosures[0] });
+      expect(Array.isArray(hydratedBadSnap.get('revisionSnapshots'))).toBe(true);
+
+      const { docs, outboxRows, closureCol, dbService } = makeR72HydratedDb();
+      docs.push(
+        {
+          _id: 'doc-malformed-snap',
+          eventId: 'cf-malformed-snap-lean',
+          revisionSeq: 2,
+          source: 'Cloudflare Radar',
+          category: 'network',
+          severity: 'high',
+          title: 'Malformed Snap Rev 2',
+          description: 'staging',
+          timestamp: new Date(nowMs - 60_000),
+          location: { lat: 32, lng: 53, label: 'Iran', countryCode: 'IR', region: 'me' },
+          magnitude: 0.8,
+          metadata: { ongoing: true, endDate: null },
+          expiresAt: new Date(nowMs + 86_400_000),
+        },
+        {
+          _id: 'doc-missing-committed',
+          eventId: 'cf-missing-committed-legacy',
+          revisionSeq: 1,
+          source: 'Cloudflare Radar',
+          category: 'network',
+          severity: 'high',
+          title: 'Legacy No Committed Seq',
+          description: 'legacy',
+          timestamp: new Date(nowMs - 60_000),
+          location: { lat: 32, lng: 53, label: 'Iran', countryCode: 'IR', region: 'me' },
+          magnitude: 0.8,
+          metadata: { ongoing: true, endDate: null },
+          expiresAt: new Date(nowMs + 86_400_000),
+        },
+      );
+      outboxRows.push({
+        _id: new mongoose.Types.ObjectId(),
+        outboxKey: 'cf-malformed-snap-lean#2',
+        eventId: 'cf-malformed-snap-lean',
+        seq: 2,
+        status: 'staging',
+        fingerprint: 'a'.repeat(64),
+        emitTs: nowMs - 60_000,
+        event: { id: 'cf-malformed-snap-lean' },
+        payloadBytes: 64,
+        attemptCount: 0,
+        nextAttemptAt: new Date(nowMs),
+      });
+
+      const closureFindOne = jest.fn(
+        async (filter: Record<string, unknown>, opts?: { lean?: boolean }) => {
+          const hit = rawClosures.find((c) => c['eventId'] === filter['eventId']);
+          if (!hit) return null;
+          return opts?.lean ? { ...hit } : ClosureModel.hydrate({ ...hit });
+        },
+      );
+      const closureFind = jest.fn(
+        async (filter: Record<string, unknown>, opts?: { lean?: boolean }) => {
+          const ids = (filter['eventId'] as { $in?: string[] } | undefined)?.$in;
+          const hits = ids ? rawClosures.filter((c) => ids.includes(String(c['eventId']))) : rawClosures;
+          return hits.map((h) => (opts?.lean ? { ...h } : ClosureModel.hydrate({ ...h })));
+        },
+      );
+      closureCol.findOne = closureFindOne as never;
+      closureCol.find = closureFind as never;
+
+      const repo = new GlobalEventRepository(dbService as never);
+      await repo.onModuleInit();
+
+      expect(await repo.getEventById('cf-malformed-snap-lean')).toBeNull();
+      const recent = await repo.getRecentEvents({ limit: 10 });
+      expect(recent.map((e) => e.id)).not.toContain('cf-malformed-snap-lean');
+      const lc = await repo.getLifecycleState('cf-malformed-snap-lean', { includeSnapshots: false });
+      expect(lc?.liveMatchesLedger).toBe(false);
+      expect(closureFindOne).toHaveBeenCalledWith({ eventId: 'cf-malformed-snap-lean' }, { lean: true });
+      expect(closureFind).toHaveBeenCalledWith(
+        expect.any(Object),
+        expect.objectContaining({ lean: true }),
+      );
+
+      // Absent-outbox legacy ledger with missing liveCommittedSeq stays visible on both getEventById and getRecentEvents.
+      (repo as unknown as { outboxRepo?: unknown }).outboxRepo = undefined;
+      expect((await repo.getEventById('cf-missing-committed-legacy'))?.id).toBe(
+        'cf-missing-committed-legacy',
+      );
+      const legacyRecent = await repo.getRecentEvents({ limit: 10 });
+      expect(legacyRecent.map((e) => e.id)).toContain('cf-missing-committed-legacy');
+    });
+
+    it('revalidates drain lease before deferFoldOutboxRetry across all four failed abandonment mark paths', async () => {
+      const nowMs = Date.now();
+      const mkRow = (eventId: string, seq: number, status: 'committed' | 'abandoned') => ({
+        _id: new mongoose.Types.ObjectId(),
+        outboxKey: `${eventId}#${seq}`,
+        eventId,
+        seq,
+        fingerprint: String(seq).repeat(64).slice(0, 64),
+        emitTs: nowMs - 5000 + seq * 100,
+        event: {
+          id: eventId,
+          source: 'Cloudflare Radar',
+          category: 'network',
+          severity: 'high',
+          title: `${eventId} rev ${seq}`,
+          description: `desc ${seq}`,
+          timestamp: new Date(nowMs - 5000 + seq * 100).toISOString(),
+          location: { lat: 32, lng: 53, label: 'Iran', countryCode: 'IR', region: 'me' },
+          magnitude: 0.8,
+          metadata: { ongoing: true, endDate: null },
+        },
+        payloadBytes: 256,
+        status,
+        attemptCount: 0,
+        nextAttemptAt: new Date(nowMs - 1000),
+        createdAt: new Date(nowMs - 5000),
+      });
+      const mkLedger = (eventId: string, revisionSeq: number) => ({
+        _id: new mongoose.Types.ObjectId(),
+        eventId,
+        closed: false,
+        revisionSeq,
+        liveCommittedSeq: revisionSeq,
+        foldPublishedSeq: 0,
+        lastAbandonedSeq: 0,
+        abandonedSeqs: [],
+        abandonedSeqsOverflowThroughSeq: 0,
+        abandonedCount: 0,
+        outboxCompactedThroughSeq: 0,
+        drainLeaseOwner: null,
+        drainLeaseExpiresAt: 0,
+        drainLeaseEpoch: 0,
+        source: 'Cloudflare Radar',
+      });
+
+      for (const mode of [
+        'idx_gap_abandoned',
+        'idx_row_abandoned',
+        'full_gap_abandoned',
+        'full_row_abandoned',
+      ] as const) {
+        const { closures, outboxRows, dbService } = makeR72HydratedDb();
+        const repo = new GlobalEventRepository(dbService as never);
+        await repo.onModuleInit();
+        const foldRepo = new FoldJournalRepository(dbService as never);
+        await foldRepo.onModuleInit();
+        const agg = new GlobalEventAggregationService(
+          { get: jest.fn() } as unknown as ModuleRef,
+          repo as never,
+          foldRepo,
+          [],
+          undefined,
+          [],
+        );
+
+        const eid = `cf-abandon-lease-lost-${mode}`;
+        closures.push(mkLedger(eid, 2));
+        if (mode === 'full_gap_abandoned' || mode === 'full_row_abandoned') {
+          (repo as unknown as { getPendingFoldOutboxIndex?: unknown }).getPendingFoldOutboxIndex =
+            undefined;
+        }
+        if (mode === 'idx_gap_abandoned' || mode === 'full_gap_abandoned') {
+          jest.spyOn(repo, 'reconcileOutboxGap').mockResolvedValue('repaired_abandoned');
+          outboxRows.push(mkRow(eid, 2, 'committed'));
+        } else {
+          outboxRows.push(mkRow(eid, 1, 'abandoned'), mkRow(eid, 2, 'committed'));
+        }
+
+        const verifySpy = jest.spyOn(repo, 'verifyFoldDrainLease');
+        const deferSpy = jest.spyOn(repo, 'deferFoldOutboxRetry');
+        jest.spyOn(repo, 'markFoldPublished').mockImplementation(async () => {
+          // Simulate Worker B taking over the lease while Worker A's abandonment mark fails.
+          verifySpy.mockResolvedValue(false);
+          return false;
+        });
+
+        const res = await (
+          agg as unknown as {
+            drainPendingFoldRevisionsDetailed: (
+              eventId: string,
+              targetSeq: number,
+            ) => Promise<{ highestSeq: number; publishedCount: number }>;
+          }
+        ).drainPendingFoldRevisionsDetailed(eid, 2);
+        expect(res.highestSeq).toBe(0);
+        expect(res.publishedCount).toBe(0);
+        expect(deferSpy).not.toHaveBeenCalled();
+        await agg.onModuleDestroy();
+      }
+    });
+
+    it('fails closed in listPendingFoldOutboxEventIds when batched find or aggregate returns non-array', async () => {
+      const nowMs = Date.now();
+      const { outboxRows, outboxCol, dbService } = makeR72HydratedDb();
+      outboxRows.push(
+        {
+          _id: new mongoose.Types.ObjectId(),
+          outboxKey: 'indet#1',
+          eventId: 'indet',
+          seq: 1,
+          status: 'committed',
+          nextAttemptAt: new Date(nowMs + 300_000),
+        },
+        {
+          _id: new mongoose.Types.ObjectId(),
+          outboxKey: 'indet#2',
+          eventId: 'indet',
+          seq: 2,
+          status: 'committed',
+          nextAttemptAt: new Date(nowMs - 5_000),
+        },
+      );
+
+      // 1. Non-array result from batched earlier-row find routes to individual fallback (which also fails closed on undefined).
+      const origFind = outboxCol.find.getMockImplementation()!;
+      outboxCol.find.mockImplementation(
+        async (filter?: Record<string, unknown>, opts?: { limit?: number }) => {
+          if (opts?.limit === 200 || opts?.limit === 1) {
+            return undefined as unknown as Record<string, unknown>[];
+          }
+          return origFind(filter, opts);
+        },
+      );
+      const repo = new GlobalEventRepository(dbService as never);
+      await repo.onModuleInit();
+      expect(await repo.listPendingFoldOutboxEventIds(10, nowMs)).toEqual([]);
+
+      // 2. Non-array result from grouped aggregate fails closed directly.
+      outboxCol.find.mockImplementation(origFind);
+      (outboxCol as unknown as { aggregate: jest.Mock }).aggregate = jest.fn(async () => undefined);
+      expect(await repo.listPendingFoldOutboxEventIds(10, nowMs)).toEqual([]);
     });
   });
 });

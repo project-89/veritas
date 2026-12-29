@@ -111,9 +111,19 @@ export class MongoDBRepository<T> implements Repository<T> {
   /**
    * Find a single entity matching the given filter
    */
-  async findOne(filter: FilterQuery<T>): Promise<T | null> {
+  async findOne(
+    filter: FilterQuery<T>,
+    options?: Pick<FindOptions, 'lean' | 'projection'>,
+  ): Promise<T | null> {
     try {
-      return await this.model.findOne(filter).exec();
+      let query = this.model.findOne(filter);
+      if (options?.projection) {
+        query = query.select(options.projection);
+      }
+      if (options?.lean) {
+        return (await query.lean().exec()) as T | null;
+      }
+      return await query.exec();
     } catch (error: unknown) {
       const err = error as Error;
       this.logger.error(`Error finding document: ${err.message}`, err.stack);

@@ -194,7 +194,7 @@ export class GlobalEventClosureSchema {
   abandonedCount?: number;
 
   /** Highest revisionSeq durably committed to the live `globalevents` collection. */
-  @Prop({ type: Number, default: 0 })
+  @Prop({ type: Number })
   liveCommittedSeq?: number;
 
   /** Indexed marker for durable unpublished Fold outbox snapshots awaiting drain. */

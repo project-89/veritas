@@ -2232,9 +2232,14 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
                             abandoned: true,
                           }))
                         ) {
-                          await this.eventRepo
-                            .deferFoldOutboxRetry?.(eventId, expectedNext, 5_000)
-                            .catch(() => undefined);
+                          const stillFenced = assertGapFence
+                            ? await assertGapFence().catch(() => false)
+                            : true;
+                          if (stillFenced) {
+                            await this.eventRepo
+                              .deferFoldOutboxRetry?.(eventId, expectedNext, 5_000)
+                              .catch(() => undefined);
+                          }
                           stopDrain = true;
                           break;
                         }
@@ -2281,9 +2286,14 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
                       abandoned: true,
                     }))
                   ) {
-                    await this.eventRepo
-                      .deferFoldOutboxRetry?.(eventId, idxRow.seq, 5_000)
-                      .catch(() => undefined);
+                    const stillFenced = assertAbandonFence
+                      ? await assertAbandonFence().catch(() => false)
+                      : true;
+                    if (stillFenced) {
+                      await this.eventRepo
+                        .deferFoldOutboxRetry?.(eventId, idxRow.seq, 5_000)
+                        .catch(() => undefined);
+                    }
                     stopDrain = true;
                     break;
                   }
@@ -2432,9 +2442,14 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
                         abandoned: true,
                       }))
                     ) {
-                      await this.eventRepo
-                        .deferFoldOutboxRetry?.(eventId, expectedNext, 5_000)
-                        .catch(() => undefined);
+                      const stillFenced = assertGapFence
+                        ? await assertGapFence().catch(() => false)
+                        : true;
+                      if (stillFenced) {
+                        await this.eventRepo
+                          .deferFoldOutboxRetry?.(eventId, expectedNext, 5_000)
+                          .catch(() => undefined);
+                      }
                       stopDrain = true;
                       break;
                     }
@@ -2489,9 +2504,14 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
                     abandoned: true,
                   }))
                 ) {
-                  await this.eventRepo
-                    .deferFoldOutboxRetry?.(eventId, row.seq, 5_000)
-                    .catch(() => undefined);
+                  const stillFenced = assertFence
+                    ? await assertFence().catch(() => false)
+                    : true;
+                  if (stillFenced) {
+                    await this.eventRepo
+                      .deferFoldOutboxRetry?.(eventId, row.seq, 5_000)
+                      .catch(() => undefined);
+                  }
                   stopDrain = true;
                   break;
                 }
