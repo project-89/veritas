@@ -25,6 +25,10 @@ import {
   type TelemetryProvenance,
 } from '@veritas/shared/types';
 import {
+  type FoldJournalEntry,
+  FoldJournalModel,
+} from '../schemas/fold-journal.schema';
+import {
   type GlobalEventArchiveDoc,
   GlobalEventArchiveModel,
   type GlobalEventClosureDoc,
@@ -41,6 +45,21 @@ import { GlobalEventModel } from '../schemas/global-event.schema';
 // Stored document shape (what Mongo actually holds)
 // ---------------------------------------------------------------------------
 
+interface CandidateMetaDoc {
+  hasExactCoordinates?: boolean;
+  mag?: number;
+  earthquakeLike?: boolean;
+  sourceEventId?: string;
+  asn?: string;
+  iodaDatasource?: string;
+  feedOwnership?: string;
+  feedAudience?: string;
+  collectorNodeId?: string;
+  collectorIngestedAt?: Date;
+  metaProvenanceIngestedAt?: Date;
+  metaProvenanceObservedAt?: Date;
+}
+
 interface GlobalEventDoc {
   _id: string;
   eventId: string;
@@ -55,6 +74,7 @@ interface GlobalEventDoc {
   ongoingUntil?: Date | null;
   revisionSeq?: number;
   payloadBytes?: number;
+  candidateMeta?: CandidateMetaDoc;
   location: {
     lat: number;
     lng: number;
@@ -107,6 +127,146 @@ function bucketTimestamp(timestamp: Date): string {
   return String(Math.floor(time / bucketMs));
 }
 
+function boundCandidateString(raw: unknown, maxLen: number): string | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  return trimmed.length > maxLen ? trimmed.slice(0, maxLen) : trimmed;
+}
+
+function boundCandidateSourceEventId(raw: unknown): string | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  if (trimmed.length <= 256) return trimmed;
+  return `${trimmed.slice(0, 180)}#${createHash('sha256').update(trimmed).digest('hex').slice(0, 16)}`;
+}
+
+function parseCandidateDate(val: unknown): Date | undefined {
+  if (val instanceof Date) {
+    return Number.isFinite(val.getTime()) ? val : undefined;
+  }
+  if (typeof val === 'string') {
+    const ms = Date.parse(val);
+    return Number.isFinite(ms) ? new Date(ms) : undefined;
+  }
+  return undefined;
+}
+
+function buildBoundedCandidateMeta(
+  category: string,
+  metadata: Record<string, unknown>,
+  title: string,
+  description: string,
+  locationLabel: string,
+): CandidateMetaDoc {
+  const out: CandidateMetaDoc = {};
+  const coords = metadata['coordinates'] as { latitude?: unknown; longitude?: unknown } | undefined;
+  if (
+    coords &&
+    typeof coords === 'object' &&
+    typeof coords.latitude === 'number' &&
+    Number.isFinite(coords.latitude) &&
+    typeof coords.longitude === 'number' &&
+    Number.isFinite(coords.longitude)
+  ) {
+    out.hasExactCoordinates = true;
+  } else {
+    out.hasExactCoordinates = false;
+  }
+  const rawMag = metadata['mag'];
+  if (typeof rawMag === 'number' && Number.isFinite(rawMag)) {
+    out.mag = rawMag;
+  }
+  if (category === 'environmental') {
+    const metadataType = normalizeText(typeof metadata['type'] === 'string' ? metadata['type'] : '');
+    const text = `${normalizeText(title)} ${normalizeText(description)} ${normalizeText(locationLabel)}`;
+    out.earthquakeLike =
+      metadataType.includes('earthquake') || text.includes('earthquake') || text.includes(' seismic ');
+  }
+  const sourceEventId = boundCandidateSourceEventId(metadata['sourceEventId']);
+  if (sourceEventId !== undefined) out.sourceEventId = sourceEventId;
+  const rawAsn = metadata['asn'];
+  if (typeof rawAsn === 'string' || typeof rawAsn === 'number') {
+    const asn = String(rawAsn).trim().slice(0, 64);
+    if (asn) out.asn = asn;
+  }
+  const rawDatasource = boundCandidateString(metadata['iodaDatasource'], 64);
+  if (rawDatasource !== undefined) out.iodaDatasource = rawDatasource.toLowerCase();
+  const feedOwnership = boundCandidateString(metadata['feedOwnership'], 64);
+  if (feedOwnership !== undefined) out.feedOwnership = feedOwnership;
+  const feedAudience = boundCandidateString(metadata['feedAudience'], 64);
+  if (feedAudience !== undefined) out.feedAudience = feedAudience;
+  const collectorNodeId = boundCandidateString(readSidecarCollectorNodeId({ metadata }), 128);
+  if (collectorNodeId !== undefined) out.collectorNodeId = collectorNodeId;
+  const collectorIngestedAt = parseCandidateDate(metadata['collectorIngestedAt']);
+  if (collectorIngestedAt) out.collectorIngestedAt = collectorIngestedAt;
+  const metaProv =
+    metadata['provenance'] &&
+    typeof metadata['provenance'] === 'object' &&
+    !Array.isArray(metadata['provenance'])
+      ? (metadata['provenance'] as Record<string, unknown>)
+      : undefined;
+  const metaProvIngested = parseCandidateDate(metaProv?.['ingestedAt']);
+  if (metaProvIngested) out.metaProvenanceIngestedAt = metaProvIngested;
+  const metaProvObserved = parseCandidateDate(metaProv?.['observedAt']);
+  if (metaProvObserved) out.metaProvenanceObservedAt = metaProvObserved;
+  return out;
+}
+
+function buildCandidateMetadataView(doc: GlobalEventDoc): Record<string, unknown> {
+  const meta: Record<string, unknown> = {};
+  if (typeof doc.ongoing === 'boolean') {
+    meta['ongoing'] = doc.ongoing;
+  }
+  if (doc.endTimestamp instanceof Date && Number.isFinite(doc.endTimestamp.getTime())) {
+    meta['endDate'] = doc.endTimestamp.toISOString();
+  }
+  const cm = doc.candidateMeta;
+  if (cm && typeof cm === 'object') {
+    if (cm.hasExactCoordinates === true) {
+      meta['coordinates'] = { latitude: doc.location.lat, longitude: doc.location.lng };
+    }
+    if (typeof cm.mag === 'number' && Number.isFinite(cm.mag)) {
+      meta['mag'] = cm.mag;
+    }
+    if (cm.earthquakeLike === true) {
+      meta['type'] = 'earthquake';
+    }
+    if (typeof cm.sourceEventId === 'string' && cm.sourceEventId) {
+      meta['sourceEventId'] = cm.sourceEventId;
+    }
+    if (typeof cm.asn === 'string' && cm.asn) {
+      meta['asn'] = cm.asn;
+    }
+    if (typeof cm.iodaDatasource === 'string' && cm.iodaDatasource) {
+      meta['iodaDatasource'] = cm.iodaDatasource;
+    }
+    if (typeof cm.feedOwnership === 'string' && cm.feedOwnership) {
+      meta['feedOwnership'] = cm.feedOwnership;
+    }
+    if (typeof cm.feedAudience === 'string' && cm.feedAudience) {
+      meta['feedAudience'] = cm.feedAudience;
+    }
+    if (typeof cm.collectorNodeId === 'string' && cm.collectorNodeId) {
+      meta['collectorNodeId'] = cm.collectorNodeId;
+    }
+    const collectorIngestedAt = parseCandidateDate(cm.collectorIngestedAt);
+    if (collectorIngestedAt) {
+      meta['collectorIngestedAt'] = collectorIngestedAt.toISOString();
+    }
+    const metaProvIngested = parseCandidateDate(cm.metaProvenanceIngestedAt);
+    const metaProvObserved = parseCandidateDate(cm.metaProvenanceObservedAt);
+    if (metaProvIngested || metaProvObserved) {
+      meta['provenance'] = {
+        ...(metaProvIngested ? { ingestedAt: metaProvIngested.toISOString() } : {}),
+        ...(metaProvObserved ? { observedAt: metaProvObserved.toISOString() } : {}),
+      };
+    }
+  }
+  return meta;
+}
+
 function eventSignature(doc: GlobalEventDoc): string {
   const base = [
     doc.source,
@@ -117,12 +277,22 @@ function eventSignature(doc: GlobalEventDoc): string {
     bucketTimestamp(doc.timestamp),
   ].join('|');
   if (doc.category === 'network') {
-    return `${base}${buildNetworkEventSignatureSuffix(doc.eventId, doc.metadata ?? {})}`;
+    const netMeta = doc.candidateMeta
+      ? {
+          sourceEventId: doc.candidateMeta.sourceEventId,
+          asn: doc.candidateMeta.asn,
+          iodaDatasource: doc.candidateMeta.iodaDatasource,
+        }
+      : (doc.metadata ?? {});
+    return `${base}${buildNetworkEventSignatureSuffix(doc.eventId, netMeta)}`;
   }
   return base;
 }
 
 function hasExactCoordinates(doc: GlobalEventDoc): boolean {
+  if (typeof doc.candidateMeta?.hasExactCoordinates === 'boolean') {
+    return doc.candidateMeta.hasExactCoordinates;
+  }
   const coords = (doc.metadata ?? {})['coordinates'] as
     | { latitude?: number; longitude?: number }
     | undefined;
@@ -149,16 +319,22 @@ function sourcePriority(source: string): number {
 }
 
 function earthquakeMagnitude(doc: GlobalEventDoc): number | null {
+  if (typeof doc.candidateMeta?.mag === 'number' && Number.isFinite(doc.candidateMeta.mag)) {
+    return doc.candidateMeta.mag;
+  }
   const raw = (doc.metadata ?? {})['mag'];
   return typeof raw === 'number' && Number.isFinite(raw) ? raw : null;
 }
 
 function isEarthquakeLike(doc: GlobalEventDoc): boolean {
   if (doc.category !== 'environmental') return false;
+  if (typeof doc.candidateMeta?.earthquakeLike === 'boolean') {
+    return doc.candidateMeta.earthquakeLike;
+  }
 
   const meta = doc.metadata ?? {};
   const metadataType = normalizeText(typeof meta['type'] === 'string' ? meta['type'] : '');
-  const text = `${normalizeText(doc.title)} ${normalizeText(doc.description)} ${normalizeText(doc.location.label)}`;
+  const text = `${normalizeText(doc.title)} ${normalizeText(doc.description ?? '')} ${normalizeText(doc.location.label)}`;
   return (
     metadataType.includes('earthquake') || text.includes('earthquake') || text.includes(' seismic ')
   );
@@ -303,7 +479,6 @@ const RECENT_CANDIDATE_PROJECTION: Record<string, 1> = {
   category: 1,
   severity: 1,
   title: 1,
-  description: 1,
   timestamp: 1,
   endTimestamp: 1,
   ongoing: 1,
@@ -312,24 +487,14 @@ const RECENT_CANDIDATE_PROJECTION: Record<string, 1> = {
   location: 1,
   magnitude: 1,
   expiresAt: 1,
-  provenance: 1,
+  'provenance.sourceTier': 1,
+  'provenance.observationType': 1,
+  'provenance.observedAt': 1,
+  'provenance.ingestedAt': 1,
+  'provenance.degradedMode': 1,
+  'provenance.privacyScope': 1,
   payloadBytes: 1,
-  'metadata.coordinates': 1,
-  'metadata.mag': 1,
-  'metadata.type': 1,
-  'metadata.ongoing': 1,
-  'metadata.endDate': 1,
-  'metadata.ongoingStale': 1,
-  'metadata.ongoingUntil': 1,
-  'metadata.sourceEventId': 1,
-  'metadata.asn': 1,
-  'metadata.iodaDatasource': 1,
-  'metadata.provenance': 1,
-  'metadata.collectorNodeId': 1,
-  'metadata.collectorIngestedAt': 1,
-  'metadata.sidecar.collectorNodeId': 1,
-  'metadata.feedOwnership': 1,
-  'metadata.feedAudience': 1,
+  candidateMeta: 1,
 };
 
 export class EventPayloadTooLargeError extends Error {
@@ -386,6 +551,7 @@ export class GlobalEventRepository implements OnModuleInit {
   private archiveRepo?: Repository<GlobalEventArchiveDoc>;
   private closureRepo?: Repository<GlobalEventClosureDoc>;
   private outboxRepo?: Repository<GlobalEventFoldOutboxDoc>;
+  private foldJournalRepo?: Repository<FoldJournalEntry>;
   private readonly writeLocks = new Map<string, Promise<void>>();
   private readonly localContentPersistedHrNs = new Map<string, bigint>();
   private readonly instanceId = randomUUID();
@@ -441,6 +607,9 @@ export class GlobalEventRepository implements OnModuleInit {
     const ledgerClosed = this.isLedgerClosed(ledger);
     if (ledgerClosed && !candClosed) {
       return true;
+    }
+    if (!ledgerClosed && candClosed) {
+      return false;
     }
     if (
       ledger.collectorNodeId &&
@@ -535,6 +704,17 @@ export class GlobalEventRepository implements OnModuleInit {
           this.databaseService.getRepository<GlobalEventClosureDoc>('GlobalEventClosure');
         this.outboxRepo =
           this.databaseService.getRepository<GlobalEventFoldOutboxDoc>('GlobalEventFoldOutbox');
+        try {
+          this.databaseService.registerModel('FoldJournal', FoldJournalModel);
+        } catch {
+          this.logger.debug('FoldJournal model already registered');
+        }
+        try {
+          this.foldJournalRepo =
+            this.databaseService.getRepository<FoldJournalEntry>('FoldJournal');
+        } catch {
+          this.foldJournalRepo = undefined;
+        }
         await Promise.all([
           this.ensureRepoIndexes(this.repo),
           this.ensureRepoIndexes(this.historyRepo),
@@ -1665,8 +1845,14 @@ export class GlobalEventRepository implements OnModuleInit {
     const dropped = pendingRows.slice(0, dropCount);
     const maxDroppedSeq = dropped[dropped.length - 1]!.seq;
 
-    // FIRST advance outboxCompactedThroughSeq AND bump drainLeaseEpoch to fence out any active drainer.
+    // FIRST advance outboxCompactedThroughSeq, bump drainLeaseEpoch, and hold a temporary compaction
+    // drain lease so active drainers cannot publish staged Fold rows for the compacted range.
+    const compactionOwner = `compact:${this.instanceId}:${Date.now()}:${Math.random().toString(36).slice(2, 8)}`;
+    const compactionExpiresAt = Date.now() + 5_000;
     let fenced = false;
+    let fencedEpoch = 0;
+    let fencedLedgerId: unknown;
+    let fencedTombId: string | undefined;
     for (let attempt = 0; attempt < 8; attempt++) {
       const ledger = await this.closureRepo.findOne({
         eventId,
@@ -1686,12 +1872,14 @@ export class GlobalEventRepository implements OnModuleInit {
           {
             outboxCompactedThroughSeq: nextCompacted,
             drainLeaseEpoch: nextEpoch,
-            drainLeaseOwner: null,
-            drainLeaseExpiresAt: 0,
+            drainLeaseOwner: compactionOwner,
+            drainLeaseExpiresAt: compactionExpiresAt,
           },
         );
         if (modified > 0) {
           fenced = true;
+          fencedEpoch = nextEpoch;
+          fencedLedgerId = ledger._id;
           break;
         }
         continue;
@@ -1703,10 +1891,12 @@ export class GlobalEventRepository implements OnModuleInit {
         await this.closureRepo.updateById(tombId, {
           outboxCompactedThroughSeq: nextCompacted,
           drainLeaseEpoch: nextEpoch,
-          drainLeaseOwner: null,
-          drainLeaseExpiresAt: 0,
+          drainLeaseOwner: compactionOwner,
+          drainLeaseExpiresAt: compactionExpiresAt,
         });
         fenced = true;
+        fencedEpoch = nextEpoch;
+        fencedTombId = tombId;
         break;
       }
       return;
@@ -1715,22 +1905,60 @@ export class GlobalEventRepository implements OnModuleInit {
       this.logger.warn(`Could not fence outbox compaction for ${eventId} through seq ${maxDroppedSeq}`);
       return;
     }
-    // THEN delete compacted rows (including any abandoned rows <= maxDroppedSeq).
-    const toDelete = await this.outboxRepo.find(
-      { eventId, seq: { $lte: maxDroppedSeq } } as unknown as Partial<GlobalEventFoldOutboxDoc> &
-        Record<string, unknown>,
-      { sort: { seq: 1 }, limit: dropCount + 100, projection: { outboxKey: 1 } },
-    );
-    for (const row of toDelete) {
-      if (row.outboxKey) {
-        await this.outboxRepo.deleteMany({
-          outboxKey: row.outboxKey,
-        } as Partial<GlobalEventFoldOutboxDoc> & Record<string, unknown>);
+    try {
+      // Purge any unpublished staged Fold journal rows for the compacted range before deleting outbox rows.
+      if (this.foldJournalRepo && typeof this.foldJournalRepo.deleteMany === 'function') {
+        try {
+          await this.foldJournalRepo.deleteMany({
+            drainEventId: eventId,
+            published: false,
+            drainSeq: { $lte: maxDroppedSeq },
+          } as Record<string, unknown>);
+        } catch (err) {
+          this.logger.warn(
+            `Failed to purge staged Fold rows during outbox compaction for ${eventId}: ${err}`,
+          );
+        }
+      }
+      // THEN delete compacted rows (including any abandoned rows <= maxDroppedSeq).
+      const toDelete = await this.outboxRepo.find(
+        { eventId, seq: { $lte: maxDroppedSeq } } as unknown as Partial<GlobalEventFoldOutboxDoc> &
+          Record<string, unknown>,
+        { sort: { seq: 1 }, limit: dropCount + 100, projection: { outboxKey: 1 } },
+      );
+      for (const row of toDelete) {
+        if (row.outboxKey) {
+          await this.outboxRepo.deleteMany({
+            outboxKey: row.outboxKey,
+          } as Partial<GlobalEventFoldOutboxDoc> & Record<string, unknown>);
+        }
+      }
+      this.logger.error(
+        `Unpublished Fold revision outbox compacted ${dropCount} oldest snapshot(s) through seq ${maxDroppedSeq} for ${eventId} (queue cap ${maxKeep})`,
+      );
+    } finally {
+      try {
+        if (typeof this.closureRepo.updateMany === 'function') {
+          await this.closureRepo.updateMany(
+            {
+              ...(fencedLedgerId !== undefined ? { _id: fencedLedgerId } : { eventId }),
+              drainLeaseOwner: compactionOwner,
+              drainLeaseEpoch: fencedEpoch,
+            } as Partial<GlobalEventClosureDoc> & Record<string, unknown>,
+            { drainLeaseOwner: null, drainLeaseExpiresAt: 0 },
+          );
+        } else if (fencedTombId && typeof this.closureRepo.updateById === 'function') {
+          await this.closureRepo.updateById(fencedTombId, {
+            drainLeaseOwner: null,
+            drainLeaseExpiresAt: 0,
+          });
+        }
+      } catch (releaseErr) {
+        this.logger.warn(
+          `Failed to release compaction drain lease for ${eventId}: ${releaseErr}`,
+        );
       }
     }
-    this.logger.error(
-      `Unpublished Fold revision outbox compacted ${dropCount} oldest snapshot(s) through seq ${maxDroppedSeq} for ${eventId} (queue cap ${maxKeep})`,
-    );
   }
 
   private async upsertLifecycleLedger(
@@ -3005,14 +3233,25 @@ export class GlobalEventRepository implements OnModuleInit {
         ongoingUntil = null;
       }
     }
+    const resolvedTitle = event.title?.trim() || `${event.source} event`;
+    const resolvedDescription =
+      event.description?.trim() || `${event.source}: ${event.title?.trim() || 'Untitled event'}`;
+    const resolvedLabel =
+      event.location.label?.trim() || event.location.region?.trim() || 'Unknown';
+    const candidateMeta = buildBoundedCandidateMeta(
+      event.category,
+      metadata,
+      resolvedTitle,
+      resolvedDescription,
+      resolvedLabel,
+    );
     return {
       eventId: event.id,
       source: event.source,
       category: event.category,
       severity: event.severity,
-      title: event.title?.trim() || `${event.source} event`,
-      description:
-        event.description?.trim() || `${event.source}: ${event.title?.trim() || 'Untitled event'}`,
+      title: resolvedTitle,
+      description: resolvedDescription,
       timestamp: new Date(event.timestamp),
       ongoing,
       endTimestamp,
@@ -3021,10 +3260,11 @@ export class GlobalEventRepository implements OnModuleInit {
         ...event.location,
         lat: canonicalFiniteNumber(event.location.lat),
         lng: canonicalFiniteNumber(event.location.lng),
-        label: event.location.label?.trim() || event.location.region?.trim() || 'Unknown',
+        label: resolvedLabel,
       },
       magnitude: canonicalFiniteNumber(event.magnitude),
       metadata,
+      candidateMeta,
       expiresAt: expiresAtDate,
       ...(storedProvenance !== undefined ? { provenance: storedProvenance } : {}),
     };
@@ -3051,7 +3291,11 @@ export class GlobalEventRepository implements OnModuleInit {
       if (options?.region) {
         baseFilter['location.region'] = options.region;
       }
-      const requestedLimit = options?.limit ?? 200;
+      const rawLimit = options?.limit;
+      const requestedLimit =
+        typeof rawLimit === 'number' && Number.isFinite(rawLimit) && rawLimit > 0
+          ? Math.max(1, Math.min(Math.floor(rawLimit), 2000))
+          : 200;
       const parsedNow = options?.now ? Date.parse(options.now) : Number.NaN;
       const nowMs = Number.isFinite(parsedNow) ? parsedNow : Date.now();
       const nowDate = new Date(nowMs);
@@ -3127,12 +3371,14 @@ export class GlobalEventRepository implements OnModuleInit {
         (d) => resolveEventActivityMs(d, Boolean(sinceDate)),
       );
       const projectedBytesById = new Map<string, number>();
+      const candidateDocById = new Map<string, GlobalEventDoc>();
       for (const d of boundedDocs) {
+        candidateDocById.set(d.eventId, d);
         if (typeof d.payloadBytes === 'number' && Number.isFinite(d.payloadBytes) && d.payloadBytes > 0) {
           projectedBytesById.set(d.eventId, d.payloadBytes);
         }
       }
-      const projectedEvents = boundedDocs.map((d) => this.toGlobalEvent(d, nowMs));
+      const projectedEvents = boundedDocs.map((d) => this.toGlobalEvent(d, nowMs, false, true));
       const selected = options?.selectCandidates
         ? options.selectCandidates(projectedEvents, nowMs)
         : projectedEvents;
@@ -3140,12 +3386,73 @@ export class GlobalEventRepository implements OnModuleInit {
         return selected;
       }
 
+      const selectedSnapshotById = new Map<
+        string,
+        {
+          revisionSeq: number | undefined;
+          source: string;
+          category: string;
+          severity: string;
+          title: string;
+          timestampMs: number;
+          ongoing: boolean | undefined;
+          endTimestampMs: number | null;
+        }
+      >();
+      for (const cand of selected) {
+        const d = candidateDocById.get(cand.id);
+        if (!d) continue;
+        selectedSnapshotById.set(cand.id, {
+          revisionSeq: d.revisionSeq,
+          source: d.source,
+          category: d.category,
+          severity: d.severity,
+          title: d.title,
+          timestampMs:
+            d.timestamp instanceof Date && Number.isFinite(d.timestamp.getTime())
+              ? d.timestamp.getTime()
+              : Number.NaN,
+          ongoing: d.ongoing,
+          endTimestampMs:
+            d.endTimestamp instanceof Date && Number.isFinite(d.endTimestamp.getTime())
+              ? d.endTimestamp.getTime()
+              : null,
+        });
+      }
+
+      const matchesRecentQueryFilter = (fd: GlobalEventDoc): boolean => {
+        if (options?.category && fd.category !== options.category) return false;
+        if (options?.severity && fd.severity !== options.severity) return false;
+        if (options?.region && fd.location?.region !== options.region) return false;
+        if (sinceDate) {
+          const sinceMs = sinceDate.getTime();
+          const hasRecentStart =
+            fd.timestamp instanceof Date &&
+            Number.isFinite(fd.timestamp.getTime()) &&
+            fd.timestamp.getTime() >= sinceMs;
+          const hasActiveOngoing =
+            fd.ongoing === true &&
+            fd.ongoingUntil instanceof Date &&
+            Number.isFinite(fd.ongoingUntil.getTime()) &&
+            fd.ongoingUntil.getTime() > activeOngoingCutoff.getTime();
+          const hasRecentEnd =
+            fd.endTimestamp instanceof Date &&
+            Number.isFinite(fd.endTimestamp.getTime()) &&
+            fd.endTimestamp.getTime() >= sinceMs;
+          if (!hasRecentStart && !hasActiveOngoing && !hasRecentEnd) {
+            return false;
+          }
+        }
+        return true;
+      };
+
       const maxHydratedBytes = options?.maxHydratedBytes ?? DEFAULT_MAX_RECENT_HYDRATED_BYTES;
       const maxChunkPlannedBytes = Math.min(maxHydratedBytes, 4 * 1024 * 1024);
       const hydrated: GlobalEvent[] = [];
       let totalBytes = 0;
       let cursor = 0;
       let budgetExhausted = false;
+      let anyDrifted = false;
 
       while (cursor < selected.length && !budgetExhausted) {
         const chunkIds: string[] = [];
@@ -3184,7 +3491,7 @@ export class GlobalEventRepository implements OnModuleInit {
         }
         if (chunkIds.length === 0) break;
         const fullDocs = await this.repo.find(
-          { eventId: { $in: chunkIds } } as unknown as Partial<GlobalEventDoc> &
+          { ...filter, eventId: { $in: chunkIds } } as unknown as Partial<GlobalEventDoc> &
             Record<string, unknown>,
           { limit: chunkIds.length },
         );
@@ -3197,6 +3504,33 @@ export class GlobalEventRepository implements OnModuleInit {
         for (const id of chunkIds) {
           const fd = fullById.get(id);
           if (!fd) continue;
+          if (!matchesRecentQueryFilter(fd)) {
+            anyDrifted = true;
+            continue;
+          }
+          const snap = selectedSnapshotById.get(id);
+          if (snap) {
+            const fdEndMs =
+              fd.endTimestamp instanceof Date && Number.isFinite(fd.endTimestamp.getTime())
+                ? fd.endTimestamp.getTime()
+                : null;
+            const fdTsMs =
+              fd.timestamp instanceof Date && Number.isFinite(fd.timestamp.getTime())
+                ? fd.timestamp.getTime()
+                : Number.NaN;
+            if (
+              fd.revisionSeq !== snap.revisionSeq ||
+              fd.source !== snap.source ||
+              fd.category !== snap.category ||
+              fd.severity !== snap.severity ||
+              fd.title !== snap.title ||
+              fdTsMs !== snap.timestampMs ||
+              fd.ongoing !== snap.ongoing ||
+              fdEndMs !== snap.endTimestampMs
+            ) {
+              anyDrifted = true;
+            }
+          }
           const ev = this.toGlobalEvent(fd, nowMs);
           let evBytes = 0;
           try {
@@ -3211,6 +3545,9 @@ export class GlobalEventRepository implements OnModuleInit {
           hydrated.push(ev);
           totalBytes += evBytes;
         }
+      }
+      if (anyDrifted && options?.selectCandidates) {
+        return options.selectCandidates(hydrated, nowMs);
       }
       return hydrated;
     } catch (error: unknown) {
@@ -3247,6 +3584,7 @@ export class GlobalEventRepository implements OnModuleInit {
     doc: GlobalEventDoc,
     nowMs = Date.now(),
     rawLifecycle = false,
+    isProjectedCandidate = false,
   ): GlobalEvent {
     const rawProv = doc.provenance;
     const provenance: TelemetryProvenance | undefined =
@@ -3266,7 +3604,10 @@ export class GlobalEventRepository implements OnModuleInit {
           }
         : undefined;
 
-    let metadata = doc.metadata ?? {};
+    let metadata =
+      isProjectedCandidate && (!doc.metadata || Object.keys(doc.metadata).length === 0)
+        ? buildCandidateMetadataView(doc)
+        : (doc.metadata ?? {});
     if (
       !rawLifecycle &&
       doc.ongoing === true &&
@@ -3295,7 +3636,7 @@ export class GlobalEventRepository implements OnModuleInit {
       category: doc.category as GlobalEvent['category'],
       severity: doc.severity as GlobalEvent['severity'],
       title: doc.title,
-      description: doc.description,
+      description: doc.description ?? '',
       timestamp: doc.timestamp.toISOString(),
       location: doc.location,
       magnitude: doc.magnitude,
@@ -3311,6 +3652,15 @@ export class GlobalEventRepository implements OnModuleInit {
   private dedupeDocs(docs: GlobalEventDoc[]): GlobalEventDoc[] {
     const byId = new Map<string, GlobalEventDoc>();
     const signatureToId = new Map<string, string>();
+    const toRevisionView = (d: GlobalEventDoc): GlobalEventDoc => {
+      if (
+        (!d.metadata || Object.keys(d.metadata).length === 0) &&
+        (d.candidateMeta || typeof d.ongoing === 'boolean' || d.endTimestamp instanceof Date)
+      ) {
+        return { ...d, metadata: buildCandidateMetadataView(d) };
+      }
+      return d;
+    };
 
     for (const doc of docs) {
       const signature = eventSignature(doc);
@@ -3318,7 +3668,10 @@ export class GlobalEventRepository implements OnModuleInit {
 
       if (existingBySignatureId && existingBySignatureId !== doc.eventId) {
         const current = byId.get(existingBySignatureId);
-        if (!current || shouldPreferCrossIdDuplicateEvent(current, doc)) {
+        if (
+          !current ||
+          shouldPreferCrossIdDuplicateEvent(toRevisionView(current), toRevisionView(doc))
+        ) {
           if (current) byId.delete(existingBySignatureId);
           byId.set(doc.eventId, doc);
           signatureToId.set(signature, doc.eventId);
@@ -3327,7 +3680,10 @@ export class GlobalEventRepository implements OnModuleInit {
       }
 
       const existingById = byId.get(doc.eventId);
-      if (!existingById || shouldAcceptEventRevision(existingById, doc, true)) {
+      if (
+        !existingById ||
+        shouldAcceptEventRevision(toRevisionView(existingById), toRevisionView(doc), true)
+      ) {
         byId.set(doc.eventId, doc);
         signatureToId.set(signature, doc.eventId);
       }

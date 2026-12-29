@@ -24,6 +24,45 @@ class GeoLocationEmbed {
   region?: string;
 }
 
+@Schema({ _id: false })
+class CandidateMetaEmbed {
+  @Prop({ type: Boolean, required: false })
+  hasExactCoordinates?: boolean;
+
+  @Prop({ type: Number, required: false })
+  mag?: number;
+
+  @Prop({ type: Boolean, required: false })
+  earthquakeLike?: boolean;
+
+  @Prop({ type: String, required: false })
+  sourceEventId?: string;
+
+  @Prop({ type: String, required: false })
+  asn?: string;
+
+  @Prop({ type: String, required: false })
+  iodaDatasource?: string;
+
+  @Prop({ type: String, required: false })
+  feedOwnership?: string;
+
+  @Prop({ type: String, required: false })
+  feedAudience?: string;
+
+  @Prop({ type: String, required: false })
+  collectorNodeId?: string;
+
+  @Prop({ type: Date, required: false })
+  collectorIngestedAt?: Date;
+
+  @Prop({ type: Date, required: false })
+  metaProvenanceIngestedAt?: Date;
+
+  @Prop({ type: Date, required: false })
+  metaProvenanceObservedAt?: Date;
+}
+
 // ---------------------------------------------------------------------------
 // GlobalEvent — real-time events ingested from external signal adapters
 // ---------------------------------------------------------------------------
@@ -90,6 +129,10 @@ export class GlobalEventSchema {
   /** Persisted BSON size estimate so projected candidate queries can budget hydration. */
   @Prop({ type: Number, required: false })
   payloadBytes?: number;
+
+  /** Bounded scalar summary fields used by Phase 1 candidate projection without reading arbitrary metadata. */
+  @Prop({ type: CandidateMetaEmbed, required: false })
+  candidateMeta?: CandidateMetaEmbed;
 
   @Prop({ type: GeoLocationEmbed, required: true })
   location!: GeoLocationEmbed;

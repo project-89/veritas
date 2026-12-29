@@ -59,12 +59,22 @@ export class FoldJournalSchema {
   /** Monotonic lease fencing epoch that staged this row. */
   @Prop({ type: Number, default: null })
   leaseEpoch?: number | null;
+
+  /** Source event id associated with a drained revision snapshot so compaction can purge unpublished staged rows. */
+  @Prop({ type: String, default: null })
+  drainEventId?: string | null;
+
+  /** Source revision sequence associated with a drained revision snapshot. */
+  @Prop({ type: Number, default: null })
+  drainSeq?: number | null;
 }
 
 export const FoldJournalModel = SchemaFactory.createForClass(FoldJournalSchema);
 
 // Cursor index: readers page by (t, eventId) ascending.
 FoldJournalModel.index({ t: 1, eventId: 1 });
+// Compaction fence index: purge unpublished staged rows for a compacted source event range.
+FoldJournalModel.index({ drainEventId: 1, published: 1, drainSeq: 1 });
 
 export interface FoldJournalEntry {
   _id: string;
@@ -77,6 +87,8 @@ export interface FoldJournalEntry {
   event: Record<string, unknown>;
   published?: boolean;
   leaseEpoch?: number | null;
+  drainEventId?: string | null;
+  drainSeq?: number | null;
   createdAt: Date;
 }
 

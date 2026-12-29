@@ -632,45 +632,74 @@ export class InfraPivotEvidenceAdapter implements EvidenceAdapter {
     let lastError: string | null = null;
     let lastErrorIsCooldown = false;
 
-    const collect = async (label: string, fn: () => Promise<PivotOutcome>) => {
-      if (params.signal?.aborted) return;
-      attempted += 1;
+    const tasks: Array<{ label: string; fn: () => Promise<PivotOutcome> }> = [
+      ...targets.domains.slice(0, 2).map((domain) => ({
+        label: `domain:${domain}`,
+        fn: () => this.pivotDomain(domain, retrievedAt, params.signal),
+      })),
+      ...targets.ips.slice(0, 2).map((ip) => ({
+        label: `ip:${ip}`,
+        fn: () => this.pivotIp(ip, retrievedAt, params.signal),
+      })),
+      ...targets.asns.slice(0, 2).map((asn) => ({
+        label: `asn:${asn}`,
+        fn: () => this.pivotAsn(asn, retrievedAt, params.signal),
+      })),
+    ];
+
+    const runTask = async (task: {
+      label: string;
+      fn: () => Promise<PivotOutcome>;
+    }): Promise<{
+      attempted: boolean;
+      evidence: EvidenceSource[];
+      degraded: boolean;
+      error: string | null;
+      isCooldown: boolean;
+    }> => {
+      if (params.signal?.aborted) {
+        return { attempted: false, evidence: [], degraded: false, error: null, isCooldown: false };
+      }
       try {
-        const res = await fn();
-        if (res.degraded) {
-          anyDegraded = true;
-          if (res.error && (!lastError || (lastErrorIsCooldown && !res.isCooldown))) {
-            lastError = res.error;
-            lastErrorIsCooldown = Boolean(res.isCooldown);
-          }
-        }
-        if (res.evidence.length > 0) {
-          out.push(...res.evidence);
-        }
+        const res = await task.fn();
+        return {
+          attempted: true,
+          evidence: res.evidence,
+          degraded: res.degraded,
+          error: res.degraded ? (res.error ?? null) : null,
+          isCooldown: Boolean(res.isCooldown),
+        };
       } catch (err) {
         if (!isAbortError(err)) {
-          anyDegraded = true;
           const msg = err instanceof Error ? err.message : String(err);
           const cooldown = err instanceof Error && err.name === 'RateLimitCooldownError';
-          if (!lastError || (lastErrorIsCooldown && !cooldown)) {
-            lastError = msg;
-            lastErrorIsCooldown = cooldown;
-          }
-          this.logger.warn(`InfraPivot failed for ${label}: ${msg}`);
+          this.logger.warn(`InfraPivot failed for ${task.label}: ${msg}`);
+          return {
+            attempted: true,
+            evidence: [],
+            degraded: true,
+            error: msg,
+            isCooldown: cooldown,
+          };
         }
+        return { attempted: true, evidence: [], degraded: false, error: null, isCooldown: false };
       }
     };
 
-    for (const domain of targets.domains.slice(0, 2)) {
-      await collect(`domain:${domain}`, () => this.pivotDomain(domain, retrievedAt, params.signal));
-    }
-
-    for (const ip of targets.ips.slice(0, 2)) {
-      await collect(`ip:${ip}`, () => this.pivotIp(ip, retrievedAt, params.signal));
-    }
-
-    for (const asn of targets.asns.slice(0, 2)) {
-      await collect(`asn:${asn}`, () => this.pivotAsn(asn, retrievedAt, params.signal));
+    const settled = await Promise.all(tasks.map((task) => runTask(task)));
+    for (const res of settled) {
+      if (!res.attempted) continue;
+      attempted += 1;
+      if (res.degraded) {
+        anyDegraded = true;
+        if (res.error && (!lastError || (lastErrorIsCooldown && !res.isCooldown))) {
+          lastError = res.error;
+          lastErrorIsCooldown = res.isCooldown;
+        }
+      }
+      if (res.evidence.length > 0) {
+        out.push(...res.evidence);
+      }
     }
 
     if (params.signal?.aborted) {
@@ -709,7 +738,7 @@ export class InfraPivotEvidenceAdapter implements EvidenceAdapter {
         cacheKey: `crtsh:domain:${domain}`,
         cacheTtlMs: PIVOT_CACHE_TTL_MS,
         maxBytes: CRTSH_MAX_BYTES,
-        timeoutMs: 12_000,
+        timeoutMs: 5_000,
         signal,
         validate: (p) => {
           if (!Array.isArray(p)) {

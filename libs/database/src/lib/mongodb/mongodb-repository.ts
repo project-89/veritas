@@ -60,12 +60,16 @@ export class MongoDBRepository<T> implements Repository<T> {
     try {
       let query = this.model.find(filter);
 
-      if (options?.skip) {
-        query = query.skip(options.skip);
+      if (typeof options?.skip === 'number' && Number.isFinite(options.skip) && options.skip > 0) {
+        query = query.skip(Math.floor(options.skip));
       }
 
-      if (options?.limit) {
-        query = query.limit(options.limit);
+      if (typeof options?.limit === 'number' && Number.isFinite(options.limit)) {
+        const safeLimit = Math.floor(options.limit);
+        if (safeLimit <= 0) {
+          return [];
+        }
+        query = query.limit(safeLimit);
       }
 
       if (options?.sort) {

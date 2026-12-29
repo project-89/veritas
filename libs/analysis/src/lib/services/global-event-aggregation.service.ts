@@ -62,7 +62,11 @@ export interface FoldJournalSink {
   append(events: FoldEvent[]): Promise<number>;
   appendChecked?(
     events: FoldEvent[],
-    options?: { assertFence?: () => Promise<boolean> },
+    options?: {
+      assertFence?: () => Promise<boolean>;
+      drainEventId?: string;
+      drainSeq?: number;
+    },
   ): Promise<{ written: number; duplicate: number; failed: number }>;
 }
 export const GLOBAL_EVENT_RSS_FEEDS = Symbol('GLOBAL_EVENT_RSS_FEEDS');
@@ -2510,10 +2514,11 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
         : globalEventToFold(event);
       let ok = true;
       if (typeof this.foldJournal.appendChecked === 'function') {
-        const res = await this.foldJournal.appendChecked(
-          [foldEv],
-          assertFence ? { assertFence } : undefined,
-        );
+        const res = await this.foldJournal.appendChecked([foldEv], {
+          ...(assertFence ? { assertFence } : {}),
+          drainEventId: event.id,
+          drainSeq: revisionSeq,
+        });
         ok = res.failed === 0;
       } else {
         if (assertFence && !(await assertFence())) {

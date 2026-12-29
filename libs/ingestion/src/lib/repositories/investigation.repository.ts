@@ -283,6 +283,13 @@ export class InvestigationRepository implements OnModuleInit {
     maxPersistedBsonBytes?: number,
     options?: { allowSmallMetadataOverSoftCap?: boolean },
   ): Promise<Investigation | null> {
+    const sanitizedPatch = { ...(patch as Record<string, unknown>) };
+    delete sanitizedPatch['__v'];
+    delete sanitizedPatch['_id'];
+    delete sanitizedPatch['id'];
+    delete sanitizedPatch['updatedAt'];
+    delete sanitizedPatch['createdAt'];
+    const cleanPatch = sanitizedPatch as Partial<Investigation>;
     for (let attempt = 0; attempt < 8; attempt++) {
       const existing = await this.findById(id);
       if (!existing) {
@@ -300,7 +307,7 @@ export class InvestigationRepository implements OnModuleInit {
       const baseDoc = plain ?? (existing as unknown as Record<string, unknown>);
       if (maxPersistedBsonBytes !== undefined) {
         const currentBytes = measurePersistedBsonBytes(baseDoc);
-        const candidateBytes = measurePersistedBsonBytes({ ...baseDoc, ...patch });
+        const candidateBytes = measurePersistedBsonBytes({ ...baseDoc, ...cleanPatch });
         if (currentBytes === null || candidateBytes === null) {
           throw new InvestigationPayloadTooLargeError(
             id,
@@ -313,7 +320,7 @@ export class InvestigationRepository implements OnModuleInit {
           const isNonGrowing = candidateBytes <= currentBytes;
           const isAllowedSmallMetadata =
             options?.allowSmallMetadataOverSoftCap === true &&
-            isBoundedSmallMetadataPatch(patch) &&
+            isBoundedSmallMetadataPatch(cleanPatch) &&
             candidateBytes <= HARD_MAX_PERSISTED_INVESTIGATION_BYTES;
           if (!isNonGrowing && !isAllowedSmallMetadata) {
             throw new InvestigationPayloadTooLargeError(
@@ -337,12 +344,12 @@ export class InvestigationRepository implements OnModuleInit {
         const modified = await this.investigationRepo.updateMany(
           condFilter as Record<string, unknown>,
           {
-            $set: { ...patch, updatedAt: nextUpdatedAt },
+            $set: { ...cleanPatch, updatedAt: nextUpdatedAt },
             $inc: { __v: 1 },
           } as unknown as Partial<Investigation>,
         );
         if (typeof modified !== 'number') {
-          return this.investigationRepo.updateById(id, patch);
+          return this.investigationRepo.updateById(id, cleanPatch);
         }
         if (modified === 1) {
           try {
@@ -355,14 +362,14 @@ export class InvestigationRepository implements OnModuleInit {
           }
           return {
             ...baseDoc,
-            ...patch,
+            ...cleanPatch,
             __v: typeof rawVersion === 'number' ? rawVersion + 1 : 1,
             updatedAt: nextUpdatedAt,
           } as unknown as Investigation;
         }
         continue;
       }
-      return this.investigationRepo.updateById(id, patch);
+      return this.investigationRepo.updateById(id, cleanPatch);
     }
     throw new Error(
       `Concurrent modification conflict updating investigation ${id}; retry required`,
@@ -502,19 +509,38 @@ export class InvestigationRepository implements OnModuleInit {
         const nextUpdatedAt = new Date(
           Math.max(Date.now(), (prevUpdatedAt ? prevUpdatedAt.getTime() : 0) + 1),
         );
-        const condFilter: Record<string, unknown> = {
-          _id: baseDoc['_id'] ?? id,
-          __v: typeof rawVersion === 'number' ? rawVersion : null,
-          evidenceSeeds: { $size: prevSeeds.length },
-          'evidenceSeeds.id': { $ne: seed.id },
-        };
+        const condFilter: Record<string, unknown> =
+          prevSeeds.length === 0
+            ? {
+                _id: baseDoc['_id'] ?? id,
+                __v: typeof rawVersion === 'number' ? rawVersion : null,
+                $or: [
+                  { evidenceSeeds: { $size: 0 } },
+                  { evidenceSeeds: { $exists: false } },
+                  { evidenceSeeds: null },
+                ],
+                'evidenceSeeds.id': { $ne: seed.id },
+              }
+            : {
+                _id: baseDoc['_id'] ?? id,
+                __v: typeof rawVersion === 'number' ? rawVersion : null,
+                evidenceSeeds: { $size: prevSeeds.length },
+                'evidenceSeeds.id': { $ne: seed.id },
+              };
+        const updateDoc =
+          prevSeeds.length === 0
+            ? {
+                $set: { evidenceSeeds: [seed], updatedAt: nextUpdatedAt },
+                $inc: { __v: 1 },
+              }
+            : {
+                $push: { evidenceSeeds: seed },
+                $inc: { __v: 1 },
+                $set: { updatedAt: nextUpdatedAt },
+              };
         const modified = await this.investigationRepo.updateMany(
           condFilter as Record<string, unknown>,
-          {
-            $push: { evidenceSeeds: seed },
-            $inc: { __v: 1 },
-            $set: { updatedAt: nextUpdatedAt },
-          } as unknown as Partial<Investigation>,
+          updateDoc as unknown as Partial<Investigation>,
         );
         if (typeof modified !== 'number') {
           if (hasExplicitMaxBytes) {

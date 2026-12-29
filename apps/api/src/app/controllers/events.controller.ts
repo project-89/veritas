@@ -200,7 +200,7 @@ export class EventsController implements OnModuleInit, OnModuleDestroy {
     const parsedLimit = Number(limit);
     const requested =
       Number.isFinite(parsedLimit) && parsedLimit > 0
-        ? Math.min(Math.floor(parsedLimit), 500)
+        ? Math.max(1, Math.min(Math.floor(parsedLimit), 500))
         : 200;
     const bypass = fresh === '1' || fresh === 'true';
     const includeIntervalEnd = Boolean(since);
@@ -252,8 +252,19 @@ export class EventsController implements OnModuleInit, OnModuleDestroy {
     @Query('limit') limit?: string,
     @Query('windowHours') windowHours?: string,
   ): Promise<StoryCluster[]> {
-    const requested = Math.min(Number(limit) || 20, 50);
-    const windowMs = (Number(windowHours) || 48) * 60 * 60 * 1000;
+    const parsedLimit = Number(limit);
+    const requested =
+      Number.isFinite(parsedLimit) && parsedLimit > 0
+        ? Math.max(1, Math.min(Math.floor(parsedLimit), 50))
+        : 20;
+    const parsedWindowHours = Number(windowHours);
+    const windowMs =
+      (Number.isFinite(parsedWindowHours) && parsedWindowHours > 0
+        ? Math.min(parsedWindowHours, 24 * 30)
+        : 48) *
+      60 *
+      60 *
+      1000;
     return this.cache.get(`divergence:${requested}:${windowMs}`, 120_000, async () => {
       const since = new Date(Date.now() - windowMs).toISOString();
       let selectorRan = false;

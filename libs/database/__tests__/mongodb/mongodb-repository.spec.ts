@@ -134,6 +134,20 @@ describe('MongoDBRepository', () => {
       expect(queryMock.sort).toHaveBeenCalledWith({ value: -1 });
     });
 
+    it('should return empty array without executing query for non-positive or sub-1 fractional limits', async () => {
+      for (const badLimit of [0, 0.5, -1]) {
+        const queryMock = createQueryMock(testEntities);
+        mockModel.find.mockReturnValue(queryMock);
+
+        const result = await repository.find({}, { limit: badLimit });
+
+        expect(result).toEqual([]);
+        expect(queryMock.limit).not.toHaveBeenCalled();
+        expect(queryMock.exec).not.toHaveBeenCalled();
+        jest.clearAllMocks();
+      }
+    });
+
     it('should throw and log error on failure', async () => {
       const error = new Error('Find failed');
       const queryMock = createQueryMock();

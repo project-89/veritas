@@ -615,19 +615,44 @@ export function recordKnownEventRevisions(
   if (!changed) {
     return ledger instanceof Map ? ledger : next;
   }
+  const isClosed = (v: GlobalEvent): boolean =>
+    v.metadata?.['ongoing'] === false || typeof v.metadata?.['endDate'] === 'string';
+  const maxActiveReserve = maxSize <= 1 ? 0 : Math.max(1, Math.floor(maxSize * 0.25));
+  const maxClosed = Math.max(0, maxSize - maxActiveReserve);
+  let closedCount = 0;
+  for (const v of next.values()) {
+    if (isClosed(v)) closedCount += 1;
+  }
   while (next.size > maxSize) {
     let evictKey: string | undefined;
-    for (const [k, v] of next) {
-      if (v.metadata?.['ongoing'] !== false && typeof v.metadata?.['endDate'] !== 'string') {
-        evictKey = k;
-        break;
+    let evictWasClosed = false;
+    if (closedCount > maxClosed) {
+      for (const [k, v] of next) {
+        if (isClosed(v)) {
+          evictKey = k;
+          evictWasClosed = true;
+          break;
+        }
+      }
+    } else {
+      for (const [k, v] of next) {
+        if (!isClosed(v)) {
+          evictKey = k;
+          evictWasClosed = false;
+          break;
+        }
       }
     }
     if (evictKey === undefined) {
       evictKey = next.keys().next().value;
+      if (evictKey !== undefined) {
+        const entry = next.get(evictKey);
+        evictWasClosed = entry ? isClosed(entry) : false;
+      }
     }
     if (evictKey === undefined) break;
     next.delete(evictKey);
+    if (evictWasClosed) closedCount -= 1;
   }
   return next;
 }

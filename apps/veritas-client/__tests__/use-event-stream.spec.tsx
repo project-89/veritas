@@ -1,7 +1,7 @@
 import { act, render, waitFor } from '@testing-library/react';
 import * as api from '../lib/api';
 import type { GlobalEvent } from '../lib/global-event.types';
-import { useEventStream } from '../lib/use-event-stream';
+import { recordKnownEventRevisions, useEventStream } from '../lib/use-event-stream';
 
 class MockEventSource {
   static CLOSED = 2;
@@ -636,5 +636,62 @@ describe('useEventStream reconnect & missed-closure reconciliation', () => {
     await waitFor(() => {
       expect(remounted?.events.map((e) => e.id)).toEqual(['scope-stay-sse']);
     });
+  });
+
+  it('reserves active revision capacity when the ledger is saturated with closures', () => {
+    const nowMs = Date.now();
+    const closures: GlobalEvent[] = Array.from({ length: 1000 }, (_, i) =>
+      makeOngoingEvent(`closed-${i}`, {
+        revisionSeq: 2,
+        metadata: {
+          ongoing: false,
+          endDate: new Date(nowMs - (2000 - i) * 1000).toISOString(),
+        },
+        provenance: {
+          sourceTier: 'tier-2',
+          observationType: 'sensor',
+          observedAt: new Date(nowMs - 3600_000).toISOString(),
+          ingestedAt: new Date(nowMs - (2000 - i) * 1000).toISOString(),
+          degradedMode: false,
+        },
+      }),
+    );
+
+    const saturated = recordKnownEventRevisions(new Map(), closures, 1000);
+    expect(saturated.size).toBe(1000);
+
+    const freshOngoingRev2 = makeOngoingEvent('active-new', {
+      revisionSeq: 2,
+      title: 'Fresh ongoing outage rev 2',
+      metadata: { ongoing: true, endDate: null },
+      provenance: {
+        sourceTier: 'tier-2',
+        observationType: 'sensor',
+        observedAt: new Date(nowMs - 10_000).toISOString(),
+        ingestedAt: new Date(nowMs).toISOString(),
+        degradedMode: false,
+      },
+    });
+    const afterOngoing = recordKnownEventRevisions(saturated, [freshOngoingRev2], 1000);
+    expect(afterOngoing.size).toBe(1000);
+    expect(afterOngoing.get('active-new')?.revisionSeq).toBe(2);
+    expect(afterOngoing.has('closed-0')).toBe(false);
+
+    // Replaying stale rev 1 for the active outage must be ignored while rev 2 stays recorded.
+    const staleRev1 = makeOngoingEvent('active-new', {
+      revisionSeq: 1,
+      title: 'Stale ongoing outage rev 1',
+      metadata: { ongoing: true, endDate: null },
+      provenance: {
+        sourceTier: 'tier-2',
+        observationType: 'sensor',
+        observedAt: new Date(nowMs - 20_000).toISOString(),
+        ingestedAt: new Date(nowMs - 15_000).toISOString(),
+        degradedMode: false,
+      },
+    });
+    const afterStale = recordKnownEventRevisions(afterOngoing, [staleRev1], 1000);
+    expect(afterStale.get('active-new')?.revisionSeq).toBe(2);
+    expect(afterStale.get('active-new')?.title).toBe('Fresh ongoing outage rev 2');
   });
 });

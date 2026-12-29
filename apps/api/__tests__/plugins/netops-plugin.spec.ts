@@ -15785,8 +15785,11 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         [],
       );
       const t0 = Date.now() - 20_000;
-      const initialEv = mkR63Event('cf-r63-wm-abandon', t0);
-      const watermarkRetryEv = mkR63Event('cf-r63-wm-abandon', t0 + 10_000);
+      const sharedStartIso = new Date(t0 - 2 * 60 * 60 * 1000).toISOString();
+      const initialEv = mkR63Event('cf-r63-wm-abandon', t0, { timestamp: sharedStartIso });
+      const watermarkRetryEv = mkR63Event('cf-r63-wm-abandon', t0 + 10_000, {
+        timestamp: sharedStartIso,
+      });
 
       eventCol.create.mockRejectedValueOnce(new Error('initial create failed'));
       await expect(repo.upsertEvent(initialEv)).rejects.toThrow('initial create failed');
@@ -16132,7 +16135,10 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
       const origUpdateMany = investigationCol.updateMany.getMockImplementation()!;
       investigationCol.updateMany.mockImplementation(
         async (filter: Record<string, unknown>, update: Record<string, unknown>) => {
-          if (!delayedOnce && '$push' in update) {
+          const isSeedWrite =
+            '$push' in update ||
+            Array.isArray((update['$set'] as Record<string, unknown> | undefined)?.['evidenceSeeds']);
+          if (!delayedOnce && isSeedWrite) {
             delayedOnce = true;
             await invRepo.saveSessionState(
               'inv-r63-ver',
@@ -17229,6 +17235,853 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
       for (const tailCc of ['PK', 'IQ', 'BY', 'KP', 'TR']) {
         expect(fetched.has(tailCc)).toBe(true);
       }
+    });
+  });
+
+  describe('Round 65 targeted regressions', () => {
+    const makeR65MongoDb = () => {
+      const docs: Array<Record<string, unknown>> = [];
+      const closures: Array<Record<string, unknown>> = [];
+      const outboxRows: Array<Record<string, unknown>> = [];
+      const foldRows: Array<Record<string, unknown>> = [];
+      const foldCursors: Array<Record<string, unknown>> = [];
+      const investigations: Array<Record<string, unknown>> = [];
+      let nextId = 1;
+
+      const hasDotPath = (obj: Record<string, unknown>, path: string): boolean => {
+        const parts = path.split('.');
+        let cur: unknown = obj;
+        for (const p of parts) {
+          if (cur && typeof cur === 'object' && p in (cur as Record<string, unknown>)) {
+            cur = (cur as Record<string, unknown>)[p];
+          } else {
+            return false;
+          }
+        }
+        return true;
+      };
+
+      const readDotPath = (obj: Record<string, unknown>, path: string): unknown => {
+        const parts = path.split('.');
+        let cur: unknown = obj;
+        for (const p of parts) {
+          if (Array.isArray(cur)) {
+            return cur
+              .map((item) =>
+                item && typeof item === 'object' ? (item as Record<string, unknown>)[p] : undefined,
+              )
+              .filter((v) => v !== undefined);
+          }
+          if (cur && typeof cur === 'object' && p in (cur as Record<string, unknown>)) {
+            cur = (cur as Record<string, unknown>)[p];
+          } else {
+            return undefined;
+          }
+        }
+        return cur;
+      };
+
+      const setDotPath = (target: Record<string, unknown>, path: string, value: unknown): void => {
+        const parts = path.split('.');
+        let cur: Record<string, unknown> = target;
+        for (let i = 0; i < parts.length - 1; i += 1) {
+          const p = parts[i]!;
+          if (!cur[p] || typeof cur[p] !== 'object' || Array.isArray(cur[p])) {
+            cur[p] = {};
+          }
+          cur = cur[p] as Record<string, unknown>;
+        }
+        cur[parts[parts.length - 1]!] = value;
+      };
+
+      const applyProjection = (
+        row: Record<string, unknown>,
+        projection: Record<string, 1>,
+      ): Record<string, unknown> => {
+        const out: Record<string, unknown> = {};
+        for (const [path, include] of Object.entries(projection)) {
+          if (include !== 1) continue;
+          const val = path.includes('.') ? readDotPath(row, path) : row[path];
+          if (val !== undefined) {
+            if (path.includes('.')) {
+              setDotPath(out, path, val);
+            } else {
+              out[path] = val;
+            }
+          }
+        }
+        return out;
+      };
+
+      const matchFilter = (row: Record<string, unknown>, filter: Record<string, unknown>): boolean => {
+        for (const [k, cond] of Object.entries(filter)) {
+          if (k === '$or' && Array.isArray(cond)) {
+            if (!cond.some((sub) => matchFilter(row, sub as Record<string, unknown>))) return false;
+            continue;
+          }
+          const exists = k.includes('.') ? hasDotPath(row, k) : k in row;
+          const val = k.includes('.') ? readDotPath(row, k) : row[k];
+          if (cond && typeof cond === 'object' && !(cond instanceof Date)) {
+            const c = cond as Record<string, unknown>;
+            if ('$exists' in c) {
+              if (Boolean(c['$exists']) !== exists) return false;
+            }
+            if ('$size' in c) {
+              if (!Array.isArray(val) || val.length !== c['$size']) return false;
+            }
+            if ('$in' in c && Array.isArray(c['$in'])) {
+              const ok = c['$in'].some((item) =>
+                item === null ? val === null || val === undefined : val === item,
+              );
+              if (!ok) return false;
+            }
+            if ('$nin' in c && Array.isArray(c['$nin'])) {
+              const bad = c['$nin'].some((item) =>
+                item === null ? val === null || val === undefined : val === item,
+              );
+              if (bad) return false;
+            }
+            if ('$ne' in c) {
+              if (Array.isArray(val)) {
+                if (val.includes(c['$ne'])) return false;
+              } else if (val === c['$ne']) {
+                return false;
+              }
+            }
+            if ('$gt' in c) {
+              const cmp = c['$gt'];
+              const a = val instanceof Date ? val.getTime() : val;
+              const b = cmp instanceof Date ? cmp.getTime() : cmp;
+              if (!(typeof a === 'number' && typeof b === 'number' && a > b)) return false;
+            }
+            if ('$gte' in c) {
+              const cmp = c['$gte'];
+              const a = val instanceof Date ? val.getTime() : val;
+              const b = cmp instanceof Date ? cmp.getTime() : cmp;
+              if (!(typeof a === 'number' && typeof b === 'number' && a >= b)) return false;
+            }
+            if ('$lt' in c) {
+              const cmp = c['$lt'];
+              const a = val instanceof Date ? val.getTime() : val;
+              const b = cmp instanceof Date ? cmp.getTime() : cmp;
+              if (!(typeof a === 'number' && typeof b === 'number' && a < b)) return false;
+            }
+            if ('$lte' in c) {
+              const cmp = c['$lte'];
+              const a = val instanceof Date ? val.getTime() : val;
+              const b = cmp instanceof Date ? cmp.getTime() : cmp;
+              if (!(typeof a === 'number' && typeof b === 'number' && a <= b)) return false;
+            }
+            continue;
+          }
+          if (cond === null) {
+            if (val !== null && val !== undefined) return false;
+          } else if (cond instanceof Date) {
+            if (!(val instanceof Date) || val.getTime() !== cond.getTime()) return false;
+          } else if (val !== cond) {
+            return false;
+          }
+        }
+        return true;
+      };
+
+      const applyUpdate = (row: Record<string, unknown>, update: Record<string, unknown>): boolean => {
+        const hasOps = '$set' in update || '$push' in update || '$inc' in update;
+        if (!hasOps) {
+          let changed = false;
+          for (const [k, v] of Object.entries(update)) {
+            const prev = row[k];
+            const same =
+              prev instanceof Date && v instanceof Date ? prev.getTime() === v.getTime() : prev === v;
+            if (!same) changed = true;
+            row[k] = v;
+          }
+          return changed;
+        }
+        const setObj = update['$set'] as Record<string, unknown> | undefined;
+        const incObj = update['$inc'] as Record<string, unknown> | undefined;
+        if (setObj && incObj) {
+          for (const key of Object.keys(setObj)) {
+            if (key in incObj) {
+              throw new Error(`Updating the path '${key}' would create a conflict at '${key}'`);
+            }
+          }
+        }
+        let changed = false;
+        if (setObj && typeof setObj === 'object') {
+          for (const [k, v] of Object.entries(setObj)) {
+            row[k] = v;
+            changed = true;
+          }
+        }
+        if (incObj && typeof incObj === 'object') {
+          for (const [k, v] of Object.entries(incObj)) {
+            row[k] = (typeof row[k] === 'number' ? (row[k] as number) : 0) + Number(v);
+            changed = true;
+          }
+        }
+        if (update['$push'] && typeof update['$push'] === 'object') {
+          for (const [k, v] of Object.entries(update['$push'] as Record<string, unknown>)) {
+            if (k in row && row[k] !== undefined && !Array.isArray(row[k])) {
+              throw new Error(`The field '${k}' must be an array but is of type ${typeof row[k]}`);
+            }
+            const arr = Array.isArray(row[k]) ? [...(row[k] as unknown[])] : [];
+            arr.push(v);
+            row[k] = arr;
+            changed = true;
+          }
+        }
+        return changed;
+      };
+
+      const makeCol = (rows: Array<Record<string, unknown>>, uniqueField?: string) => ({
+        findOne: jest.fn(async (filter: Record<string, unknown>) => {
+          const hit = rows.find((r) => matchFilter(r, filter));
+          return hit ? { ...hit } : null;
+        }),
+        findById: jest.fn(async (id: string) => {
+          const hit = rows.find((r) => r['_id'] === id || r['id'] === id);
+          return hit ? { ...hit } : null;
+        }),
+        create: jest.fn(async (doc: Record<string, unknown>) => {
+          if (uniqueField && rows.some((r) => r[uniqueField] === doc[uniqueField])) {
+            throw Object.assign(new Error(`E11000 duplicate key on ${uniqueField}`), { code: 11000 });
+          }
+          const created = { _id: `r65-${nextId++}`, createdAt: new Date(), ...doc };
+          rows.push(created);
+          return { ...created };
+        }),
+        updateMany: jest.fn(async (filter: Record<string, unknown>, update: Record<string, unknown>) => {
+          let modified = 0;
+          for (const row of rows) {
+            if (!matchFilter(row, filter)) continue;
+            if (applyUpdate(row, update)) modified += 1;
+          }
+          return modified;
+        }),
+        updateById: jest.fn(async (id: string, update: Record<string, unknown>) => {
+          const hit = rows.find((r) => r['_id'] === id || r['id'] === id);
+          if (!hit) return null;
+          applyUpdate(hit, update);
+          return { ...hit };
+        }),
+        deleteMany: jest.fn(async (filter: Record<string, unknown>) => {
+          let deleted = 0;
+          for (let i = rows.length - 1; i >= 0; i -= 1) {
+            if (matchFilter(rows[i]!, filter)) {
+              rows.splice(i, 1);
+              deleted += 1;
+            }
+          }
+          return deleted;
+        }),
+        find: jest.fn(
+          async (
+            filter: Record<string, unknown> = {},
+            findOpts?: { sort?: Record<string, 1 | -1>; limit?: number; projection?: Record<string, 1> },
+          ) => {
+            let res = rows.filter((r) => matchFilter(r, filter));
+            if (findOpts?.sort) {
+              const entries = Object.entries(findOpts.sort);
+              res = [...res].sort((a, b) => {
+                for (const [f, dir] of entries) {
+                  const av = a[f] instanceof Date ? (a[f] as Date).getTime() : a[f];
+                  const bv = b[f] instanceof Date ? (b[f] as Date).getTime() : b[f];
+                  if (av !== bv) {
+                    if (av == null) return -1 * dir;
+                    if (bv == null) return 1 * dir;
+                    return (av < bv ? -1 : 1) * dir;
+                  }
+                }
+                return 0;
+              });
+            }
+            if (typeof findOpts?.limit === 'number' && findOpts.limit > 0) {
+              res = res.slice(0, findOpts.limit);
+            }
+            return res.map((r) =>
+              findOpts?.projection ? applyProjection(r, findOpts.projection) : { ...r },
+            );
+          },
+        ),
+        ensureIndexes: jest.fn(async () => undefined),
+      });
+
+      const eventCol = makeCol(docs, 'eventId');
+      const closureCol = makeCol(closures, 'eventId');
+      const outboxCol = makeCol(outboxRows, 'outboxKey');
+      const foldCol = makeCol(foldRows, 'eventId');
+      const foldCursorCol = makeCol(foldCursors, 'key');
+      const investigationCol = makeCol(investigations, '_id');
+      const noopCol = makeCol([]);
+
+      const dbService = {
+        registerModel: jest.fn(),
+        getRepository: jest.fn((name: string) => {
+          if (name === 'GlobalEvent') return eventCol;
+          if (name === 'GlobalEventClosure') return closureCol;
+          if (name === 'GlobalEventFoldOutbox') return outboxCol;
+          if (name === 'FoldJournal') return foldCol;
+          if (name === 'FoldJournalCursor') return foldCursorCol;
+          if (name === 'Investigation') return investigationCol;
+          return noopCol;
+        }),
+      };
+
+      return {
+        docs,
+        closures,
+        outboxRows,
+        foldRows,
+        foldCursors,
+        investigations,
+        eventCol,
+        closureCol,
+        outboxCol,
+        foldCol,
+        foldCursorCol,
+        investigationCol,
+        dbService,
+      };
+    };
+
+    const mkR65Event = (id: string, ingestedMs: number, overrides: Record<string, unknown> = {}) => {
+      const iso = new Date(ingestedMs).toISOString();
+      return {
+        id,
+        source: 'Cloudflare Radar',
+        category: 'network' as const,
+        severity: 'high' as const,
+        title: `Event ${id}`,
+        description: `Desc ${id}`,
+        timestamp: new Date(ingestedMs - 60_000).toISOString(),
+        location: { lat: 32, lng: 53, label: 'Iran', countryCode: 'IR', region: 'me' },
+        magnitude: 0.8,
+        metadata: { ongoing: true, endDate: null },
+        expiresAt: new Date(ingestedMs + 7 * 24 * 60 * 60 * 1000).toISOString(),
+        provenance: {
+          sourceTier: 'tier-1' as const,
+          observationType: 'sensor' as const,
+          observedAt: new Date(ingestedMs - 60_000).toISOString(),
+          ingestedAt: iso,
+          degradedMode: false,
+        },
+        ...overrides,
+      };
+    };
+
+    it('accepts delayed sidecar closure despite newer open-state collector watermark both live and post-TTL', async () => {
+      const now = Date.now();
+      const tStart = new Date(now - 30 * 60_000).toISOString();
+      const tOpenColMs = now - 5 * 60_000;
+      const tCloseColMs = now - 10 * 60_000;
+      const tEndIso = new Date(now - 10 * 60_000).toISOString();
+
+      for (const expireLive of [false, true]) {
+        const { docs, closures, dbService } = makeR65MongoDb();
+        const repo = new GlobalEventRepository(dbService as never);
+        await repo.onModuleInit();
+        const eventId = `sidecar:node-r65:delayed-${expireLive ? 'ttl' : 'live'}`;
+        await repo.upsertEvent(
+          mkR65Event(eventId, now - 60_000, {
+            timestamp: tStart,
+            metadata: {
+              ongoing: true,
+              endDate: null,
+              collectorNodeId: 'node-r65',
+              collectorIngestedAt: new Date(tOpenColMs).toISOString(),
+            },
+          }),
+        );
+        if (expireLive) {
+          docs.splice(0, docs.length);
+        }
+        const closeRes = await repo.upsertEvent(
+          mkR65Event(eventId, now, {
+            timestamp: tStart,
+            metadata: {
+              ongoing: false,
+              endDate: tEndIso,
+              collectorNodeId: 'node-r65',
+              collectorIngestedAt: new Date(tCloseColMs).toISOString(),
+            },
+          }),
+        );
+        expect(closeRes.accepted).toBe(true);
+        const ledger = closures.find((c) => c['eventId'] === eventId)!;
+        expect(ledger['closed']).toBe(true);
+        expect((ledger['closedCollectorOrderAt'] as Date).getTime()).toBe(tCloseColMs);
+      }
+    });
+
+    it('clamps fractional, zero, and negative limits in EventsController and GlobalEventRepository', async () => {
+      const { eventCol, dbService } = makeR65MongoDb();
+      const repo = new GlobalEventRepository(dbService as never);
+      await repo.onModuleInit();
+      const now = Date.now();
+      for (let i = 0; i < 4; i += 1) {
+        await repo.upsertEvent(
+          mkR65Event(`cf-r65-lim-${i}`, now - i * 1000, {
+            source: i % 2 === 0 ? 'RSS:A' : 'RSS:B',
+            metadata: { ongoing: false, endDate: null, feedOwnership: i % 2 === 0 ? 'independent' : 'public-broadcaster' },
+          }),
+        );
+      }
+      const agg = new GlobalEventAggregationService(
+        { get: jest.fn() } as unknown as ModuleRef,
+        repo as never,
+        undefined,
+        [],
+        undefined,
+        [],
+      );
+      const ctrl = new EventsController(agg, repo);
+
+      eventCol.find.mockClear();
+      const fracRepo = await repo.getRecentEvents({ limit: 0.5 });
+      expect(fracRepo).toHaveLength(1);
+      const firstPhase1Limit = (eventCol.find.mock.calls[0]?.[1] as { limit?: number } | undefined)?.limit;
+      expect(firstPhase1Limit).toBe(1);
+
+      const spy = jest.spyOn(repo, 'getRecentEvents');
+      await ctrl.getRecent('0.5', undefined, undefined, undefined, undefined, '1');
+      expect(spy).toHaveBeenLastCalledWith(expect.objectContaining({ limit: 4 }));
+      await ctrl.getRecent('0', undefined, undefined, undefined, undefined, '1');
+      expect(spy).toHaveBeenLastCalledWith(expect.objectContaining({ limit: 800 }));
+
+      await ctrl.getDivergence('0.5');
+      expect(spy).toHaveBeenLastCalledWith(expect.objectContaining({ limit: 2000 }));
+      await ctrl.getDivergence('-3');
+      expect(spy).toHaveBeenLastCalledWith(expect.objectContaining({ limit: 2000 }));
+
+      await agg.onModuleDestroy();
+    });
+
+    it('uses bounded scalar candidateMeta in Phase 1 projection without projecting metadata, description, or rawRef', async () => {
+      const { eventCol, dbService } = makeR65MongoDb();
+      const repo = new GlobalEventRepository(dbService as never);
+      await repo.onModuleInit();
+
+      const now = Date.now();
+      const huge = 'x'.repeat(200 * 1024);
+      for (let i = 0; i < 4; i += 1) {
+        await repo.upsertEvent(
+          mkR65Event(`cf-r65-proj-${i}`, now - i * 1000, {
+            title: `Outage Proj ${i}`,
+            description: huge,
+            provenance: {
+              sourceTier: 'tier-1',
+              observationType: 'sensor',
+              observedAt: new Date(now - 60_000).toISOString(),
+              ingestedAt: new Date(now - i * 1000).toISOString(),
+              degradedMode: false,
+              rawRef: huge,
+            },
+            metadata: {
+              ongoing: true,
+              endDate: null,
+              provenance: { ingestedAt: new Date(now - i * 1000).toISOString(), blob: huge },
+              coordinates: { latitude: 32, longitude: 53, blob: huge },
+              type: huge,
+              sourceEventId: `src-${i}-${huge}`,
+              asn: `AS${1000 + i}-${huge}`,
+              feedOwnership: huge,
+            },
+          }),
+        );
+      }
+
+      eventCol.find.mockClear();
+      const budget = 1_500_000;
+      const results = await repo.getRecentEvents({ limit: 4, maxHydratedBytes: budget });
+
+      const phase1Calls = eventCol.find.mock.calls.filter(
+        (c) => Boolean((c[1] as { projection?: unknown } | undefined)?.projection),
+      );
+      expect(phase1Calls.length).toBeGreaterThanOrEqual(1);
+      for (const call of phase1Calls) {
+        const proj = (call[1] as { projection: Record<string, 1> }).projection;
+        const projKeys = Object.keys(proj);
+        expect(projKeys.some((k) => k === 'metadata' || k.startsWith('metadata.'))).toBe(false);
+        expect(proj['description']).toBeUndefined();
+        expect(proj['provenance.rawRef']).toBeUndefined();
+        expect(proj['candidateMeta']).toBe(1);
+        const rawProjected = await eventCol.find.mock.results[eventCol.find.mock.calls.indexOf(call)]?.value;
+        for (const pDoc of rawProjected as Array<Record<string, unknown>>) {
+          expect(Buffer.byteLength(JSON.stringify(pDoc), 'utf8')).toBeLessThan(4096);
+        }
+      }
+      expect(results.length).toBeGreaterThanOrEqual(1);
+      expect(results[0]?.metadata?.['sourceEventId']).toBeDefined();
+      expect(results[0]?.metadata?.['asn']).toBeDefined();
+    });
+
+    it('reapplies filters and re-runs selectCandidates when a document mutates between Phase 1 and Phase 2', async () => {
+      const { docs, eventCol, dbService } = makeR65MongoDb();
+      const repo = new GlobalEventRepository(dbService as never);
+      await repo.onModuleInit();
+
+      const now = Date.now();
+      await repo.upsertEvent(
+        mkR65Event('cf-r65-sev-drift', now - 1000, {
+          severity: 'critical',
+          title: 'Sev Drift Event',
+        }),
+      );
+      await repo.upsertEvent(
+        mkR65Event('cf-r65-src-drift', now - 500, {
+          source: 'RSS:Reuters',
+          severity: 'critical',
+          title: 'Source Drift Event',
+        }),
+      );
+
+      const origFind = eventCol.find.getMockImplementation()!;
+      let mutatedSev = false;
+      eventCol.find.mockImplementation(async (filter: Record<string, unknown> = {}, opts?: { sort?: Record<string, 1 | -1>; limit?: number; projection?: Record<string, 1> }) => {
+        if (!mutatedSev && (filter['eventId'] as { $in?: string[] } | undefined)?.$in) {
+          mutatedSev = true;
+          const sevDoc = docs.find((d) => d['eventId'] === 'cf-r65-sev-drift');
+          if (sevDoc) sevDoc['severity'] = 'low';
+        }
+        return origFind(filter, opts);
+      });
+      const sevResults = await repo.getRecentEvents({
+        severity: 'critical',
+        since: new Date(now - 3600_000).toISOString(),
+      });
+      expect(sevResults.map((e) => e.id)).toEqual(['cf-r65-src-drift']);
+
+      let mutatedSrc = false;
+      eventCol.find.mockImplementation(async (filter: Record<string, unknown> = {}, opts?: { sort?: Record<string, 1 | -1>; limit?: number; projection?: Record<string, 1> }) => {
+        if (!mutatedSrc && (filter['eventId'] as { $in?: string[] } | undefined)?.$in) {
+          mutatedSrc = true;
+          const srcDoc = docs.find((d) => d['eventId'] === 'cf-r65-src-drift');
+          if (srcDoc) srcDoc['source'] = 'USGS';
+        }
+        return origFind(filter, opts);
+      });
+      const rssResults = await repo.getRecentEvents({
+        since: new Date(now - 3600_000).toISOString(),
+        selectCandidates: (cands) => cands.filter((c) => c.source.startsWith('RSS:')),
+      });
+      expect(rssResults).toEqual([]);
+    });
+
+    it('purges unpublished staged Fold rows during outbox compaction when a drainer pauses after assertFence', async () => {
+      const { foldCol, dbService } = makeR65MongoDb();
+      const repoA = new GlobalEventRepository(dbService as never);
+      const repoB = new GlobalEventRepository(dbService as never);
+      await repoA.onModuleInit();
+      await repoB.onModuleInit();
+      const foldA = new FoldJournalRepository(dbService as never);
+      const foldB = new FoldJournalRepository(dbService as never);
+      await foldA.onModuleInit();
+      await foldB.onModuleInit();
+
+      const baseMs = Date.now() - 60_000;
+      for (let i = 1; i <= 1000; i += 1) {
+        await repoB.upsertEvent(mkR65Event('cf-r65-fence', baseMs + i * 10, { title: `title ${i}` }));
+      }
+
+      const origFoldUpdateMany = foldCol.updateMany.getMockImplementation()!;
+      let paused = false;
+      let hitPublish!: () => void;
+      let releasePublish!: () => void;
+      const publishPaused = new Promise<void>((resolve) => {
+        hitPublish = resolve;
+      });
+      const resumePublish = new Promise<void>((resolve) => {
+        releasePublish = resolve;
+      });
+
+      foldCol.updateMany.mockImplementation(
+        async (filter: Record<string, unknown>, update: Record<string, unknown>) => {
+          if (!paused && update['published'] === true && filter['published'] === false) {
+            paused = true;
+            hitPublish();
+            await resumePublish;
+          }
+          return origFoldUpdateMany(filter, update);
+        },
+      );
+
+      const aggA = new GlobalEventAggregationService(
+        { get: jest.fn() } as unknown as ModuleRef,
+        repoA as never,
+        foldA,
+        [],
+        undefined,
+        [],
+      );
+      const aggB = new GlobalEventAggregationService(
+        { get: jest.fn() } as unknown as ModuleRef,
+        repoB as never,
+        foldB,
+        [],
+        undefined,
+        [],
+      );
+
+      const drainA = aggA.drainPendingFoldOutbox();
+      await publishPaused;
+
+      // Replica B compacts rev 1 while Replica A is paused between assertFence and published=true.
+      await repoB.upsertEvent(mkR65Event('cf-r65-fence', baseMs + 10_010, { title: 'title 1001' }));
+      releasePublish();
+      await drainA;
+
+      await (aggB as unknown as { drainPendingFoldRevisions: (id: string, seq: number) => Promise<number> }).drainPendingFoldRevisions('cf-r65-fence', 3);
+      const titles = (await foldB.read({ limit: 20 })).map((r) => (r.event as { title: string }).title);
+      expect(titles).toEqual(['title 2', 'title 3']);
+      await aggA.onModuleDestroy();
+      await aggB.onModuleDestroy();
+    });
+
+    it('prevents concurrent sidecar batches finishing out of order from regressing implicit replay state', async () => {
+      const sidecar = new SidecarIngestService(undefined, undefined, [
+        {
+          nodeId: 'r65-race-col',
+          name: 'Race Node',
+          token: 'r65-race-token-value',
+          collectorType: 'mesh-gateway',
+          defaultPrivacyScope: 'local-only',
+        },
+      ]);
+
+      const now = Date.now();
+      const mkPayload = (id: string, title: string) => ({
+        id,
+        category: 'network' as const,
+        severity: 'high' as const,
+        title,
+        timestamp: new Date(now - 60_000).toISOString(),
+        location: { lat: 32, lng: 53, label: 'Iran', countryCode: 'IR' },
+        metadata: { ongoing: true, endDate: null },
+      });
+
+      let releaseA!: () => void;
+      const batchAGate = new Promise<void>((resolve) => {
+        releaseA = resolve;
+      });
+      let batchAStarted!: () => void;
+      const batchAInFlight = new Promise<void>((resolve) => {
+        batchAStarted = resolve;
+      });
+
+      const batchA = sidecar.ingestEvents(
+        'r65-race-col',
+        { events: [mkPayload('evt-x', 'State A'), mkPayload('evt-y', 'Slow Y')] },
+        async () => {
+          batchAStarted();
+          await batchAGate;
+          return { accepted: 2, deduplicated: 0 };
+        },
+      );
+      await batchAInFlight;
+
+      const batchB = await sidecar.ingestEvents(
+        'r65-race-col',
+        { events: [mkPayload('evt-x', 'State B')] },
+        async () => ({ accepted: 1, deduplicated: 0 }),
+      );
+      expect(batchB.accepted).toBe(1);
+
+      releaseA();
+      expect((await batchA).accepted).toBe(2);
+
+      // Returning to State A after State B must still be accepted, then consecutive State A deduplicates.
+      const batchC = await sidecar.ingestEvents(
+        'r65-race-col',
+        { events: [mkPayload('evt-x', 'State A')] },
+        async () => ({ accepted: 1, deduplicated: 0 }),
+      );
+      expect(batchC).toEqual(expect.objectContaining({ accepted: 1, deduplicated: 0 }));
+
+      const batchD = await sidecar.ingestEvents(
+        'r65-race-col',
+        { events: [mkPayload('evt-x', 'State A')] },
+        async () => ({ accepted: 1, deduplicated: 0 }),
+      );
+      expect(batchD).toEqual(expect.objectContaining({ accepted: 0, deduplicated: 1 }));
+    });
+
+    it('appends the first seed to legacy investigations missing or null evidenceSeeds and strips __v on updates', async () => {
+      const { investigations, investigationCol, dbService } = makeR65MongoDb();
+      const repo = new InvestigationRepository(dbService as never);
+      repo.onModuleInit();
+
+      // Raw doc physically missing evidenceSeeds (findById simulates Mongoose hydrating []).
+      investigations.push({
+        _id: 'inv-missing',
+        query: 'missing seeds',
+        name: 'Missing',
+        status: 'active',
+        __v: 0,
+        updatedAt: new Date(),
+      });
+      investigations.push({
+        _id: 'inv-null',
+        query: 'null seeds',
+        name: 'Null',
+        status: 'active',
+        evidenceSeeds: null,
+        __v: 0,
+        updatedAt: new Date(),
+      });
+
+      const origFindById = investigationCol.findById.getMockImplementation()!;
+      investigationCol.findById.mockImplementation(async (id: string) => {
+        const doc = await origFindById(id);
+        if (!doc) return null;
+        if (id === 'inv-missing' && !('evidenceSeeds' in doc)) {
+          return { ...doc, evidenceSeeds: [] };
+        }
+        return doc;
+      });
+
+      const seed1 = {
+        id: 'seed-1',
+        kind: 'domain' as const,
+        value: 'example.com',
+        label: 'example.com',
+        status: 'pending' as const,
+        notes: null,
+        metadata: {},
+        extractedEntities: [],
+        createdAt: new Date(),
+        updatedAt: new Date(),
+      };
+      const seed2 = { ...seed1, id: 'seed-2', value: 'example.org', label: 'example.org' };
+
+      const afterMissing1 = await repo.addEvidenceSeed('inv-missing', seed1);
+      expect(afterMissing1.evidenceSeeds?.map((s) => s.id)).toEqual(['seed-1']);
+      const afterMissing2 = await repo.addEvidenceSeed('inv-missing', seed2);
+      expect(afterMissing2.evidenceSeeds?.map((s) => s.id)).toEqual(['seed-1', 'seed-2']);
+
+      const afterNull1 = await repo.addEvidenceSeed('inv-null', seed1);
+      expect(afterNull1.evidenceSeeds?.map((s) => s.id)).toEqual(['seed-1']);
+      const afterNull2 = await repo.addEvidenceSeed('inv-null', seed2);
+      expect(afterNull2.evidenceSeeds?.map((s) => s.id)).toEqual(['seed-1', 'seed-2']);
+
+      // Direct repository update strips __v/_id/id/createdAt so $set never conflicts with $inc: { __v: 1 }.
+      const directUpd = await repo.update('inv-missing', {
+        name: 'Renamed',
+        __v: 99,
+        _id: 'forged-id',
+      } as never);
+      expect(directUpd.name).toBe('Renamed');
+      const updateCalls = investigationCol.updateMany.mock.calls;
+      const lastCallUpdate = updateCalls[updateCalls.length - 1]?.[1] as {
+        $set: Record<string, unknown>;
+        $inc: Record<string, unknown>;
+      };
+      expect(lastCallUpdate.$set['__v']).toBeUndefined();
+      expect(lastCallUpdate.$set['_id']).toBeUndefined();
+      expect(lastCallUpdate.$inc['__v']).toBe(1);
+
+      const updateSpy = jest.spyOn(repo, 'update');
+      const controller = new InvestigationController(
+        repo as never,
+        { buildDossier: jest.fn(() => ({})) } as never,
+        { findByInvestigationId: jest.fn(async () => null), findAll: jest.fn(async () => []) } as never,
+        { findByInvestigationId: jest.fn(async () => null) } as never,
+        {} as never,
+        {} as never,
+        {} as never,
+        { compareAgainstMany: jest.fn(() => []) } as never,
+        {} as never,
+        {} as never,
+      );
+      await controller.updateInvestigation('inv-missing', {
+        name: 'Controller Rename',
+        __v: 42,
+        _id: 'evil',
+        evidenceSeeds: [],
+      } as never);
+      expect(updateSpy).toHaveBeenCalledWith('inv-missing', { name: 'Controller Rename' });
+    });
+
+    it('runs InfraPivot domain, IP, and ASN lookups concurrently with a 5s crt.sh timeout', async () => {
+      const http = new NetOpsHttpClient({
+        nowFn: fixedNowFn,
+        rateLimiter: fastLimiter(),
+        fetchFn: jest.fn(async () => jsonResponse({})) as unknown as typeof fetch,
+      });
+
+      let crtTimeoutMs: number | undefined;
+      let releaseCrt!: () => void;
+      const crtGate = new Promise<void>((resolve) => {
+        releaseCrt = resolve;
+      });
+      const completedPlatforms: string[] = [];
+
+      const getJsonSpy = jest.spyOn(http, 'getJson').mockImplementation(async (opts) => {
+        if (opts.platform === 'crtsh') {
+          crtTimeoutMs = opts.timeoutMs;
+          await crtGate;
+          throw new DOMException('aborted', 'AbortError');
+        }
+        if (opts.url.includes('network-info')) {
+          completedPlatforms.push('ip-ripe');
+          return {
+            status: 'ok',
+            status_code: 200,
+            data: { prefix: '8.8.8.0/24', asns: ['64512'] },
+          } as never;
+        }
+        if (opts.url.includes('/ip/')) {
+          completedPlatforms.push('ip-rdap');
+          return {
+            objectClassName: 'ip network',
+            handle: 'NET-8-8-8-0-1',
+            startAddress: '8.8.8.0',
+            endAddress: '8.8.8.255',
+            name: 'TEST-NET-PUBLIC',
+          } as never;
+        }
+        if (opts.url.includes('as-overview')) {
+          completedPlatforms.push('asn-ripe');
+          return {
+            status: 'ok',
+            status_code: 200,
+            data: { resource: '64512', holder: 'TEST-AS' },
+          } as never;
+        }
+        if (opts.url.includes('/autnum/')) {
+          completedPlatforms.push('asn-rdap');
+          return {
+            objectClassName: 'autnum',
+            startAutnum: 64512,
+            endAutnum: 64512,
+            name: 'TEST-AS',
+          } as never;
+        }
+        return {
+          objectClassName: 'domain',
+          ldhName: 'example.com',
+        } as never;
+      });
+
+      const adapter = new InfraPivotEvidenceAdapter({ http, nowFn: fixedNowFn });
+      const fetchPromise = adapter.fetchEvidence({
+        claim: 'example.com resolves to 8.8.8.8 on AS64512',
+        entities: ['example.com', '8.8.8.8', 'AS64512'],
+      });
+
+      // Wait until IP and ASN lookups complete while crt.sh is still blocked.
+      for (let i = 0; i < 40 && completedPlatforms.length < 4; i += 1) {
+        await new Promise((r) => setTimeout(r, 5));
+      }
+      expect(completedPlatforms.sort()).toEqual(['asn-rdap', 'asn-ripe', 'ip-rdap', 'ip-ripe']);
+      expect(crtTimeoutMs).toBe(5_000);
+
+      releaseCrt();
+      const evidence = await fetchPromise;
+      expect(evidence.some((e) => e.source.includes('8.8.8.8'))).toBe(true);
+      expect(evidence.some((e) => e.source.includes('AS64512'))).toBe(true);
+      expect(evidence.some((e) => e.source.includes('example.com'))).toBe(true);
+      getJsonSpy.mockRestore();
     });
   });
 });

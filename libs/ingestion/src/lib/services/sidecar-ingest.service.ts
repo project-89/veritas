@@ -283,8 +283,9 @@ export class SidecarIngestService {
   private readonly replayKeys = new Map<string, number>();
   private readonly latestImplicitEventContent = new Map<
     string,
-    { contentHash: string; ts: number }
+    { contentHash: string; ts: number; seq: number; collectorIngestedAtMs?: number }
   >();
+  private implicitSeqCounter = 0;
 
   constructor(
     @Optional()
@@ -469,6 +470,35 @@ export class SidecarIngestService {
     }
   }
 
+  private recordLatestImplicitEventContent(
+    implicitKey: string,
+    contentHash: string,
+    ts: number,
+    seq: number,
+    collectorIngestedAtMs?: number,
+  ): void {
+    const existing = this.latestImplicitEventContent.get(implicitKey);
+    if (existing) {
+      if (
+        existing.collectorIngestedAtMs !== undefined &&
+        collectorIngestedAtMs !== undefined &&
+        existing.collectorIngestedAtMs !== collectorIngestedAtMs
+      ) {
+        if (collectorIngestedAtMs < existing.collectorIngestedAtMs) {
+          return;
+        }
+      } else if (existing.seq > seq) {
+        return;
+      }
+    }
+    this.latestImplicitEventContent.set(implicitKey, {
+      contentHash,
+      ts,
+      seq,
+      ...(collectorIngestedAtMs !== undefined ? { collectorIngestedAtMs } : {}),
+    });
+  }
+
   private stampSidecarMetadata(
     incoming: Record<string, unknown> | undefined,
     stamp: SidecarCollectorProvenance,
@@ -528,6 +558,8 @@ export class SidecarIngestService {
       eventId: string;
       implicitKey: string;
       contentHash: string;
+      seq: number;
+      collectorIngestedAtMs?: number;
     }> = [];
     const batchLatestImplicitHash = new Map<string, string>();
     let replayDeduped = 0;
@@ -629,7 +661,14 @@ export class SidecarIngestService {
         pendingExplicitKeySet.add(explicitItemKey);
       }
       batchLatestImplicitHash.set(implicitKey, contentHash);
-      pendingImplicitUpdates.push({ eventId: namespacedId, implicitKey, contentHash });
+      const parsedCollectorMs = collectorIngestedAt ? Date.parse(collectorIngestedAt) : Number.NaN;
+      pendingImplicitUpdates.push({
+        eventId: namespacedId,
+        implicitKey,
+        contentHash,
+        seq: ++this.implicitSeqCounter,
+        ...(Number.isFinite(parsedCollectorMs) ? { collectorIngestedAtMs: parsedCollectorMs } : {}),
+      });
     }
 
     const emitResult =
@@ -654,10 +693,13 @@ export class SidecarIngestService {
         if (emitResult.accepted > 0) {
           for (const pending of pendingImplicitUpdates) {
             if (!failedIdSet.has(pending.eventId)) {
-              this.latestImplicitEventContent.set(pending.implicitKey, {
-                contentHash: pending.contentHash,
-                ts: nowMs,
-              });
+              this.recordLatestImplicitEventContent(
+                pending.implicitKey,
+                pending.contentHash,
+                nowMs,
+                pending.seq,
+                pending.collectorIngestedAtMs,
+              );
             }
           }
         }
@@ -675,10 +717,13 @@ export class SidecarIngestService {
     }
     if (emitResult.accepted > 0) {
       for (const pending of pendingImplicitUpdates) {
-        this.latestImplicitEventContent.set(pending.implicitKey, {
-          contentHash: pending.contentHash,
-          ts: nowMs,
-        });
+        this.recordLatestImplicitEventContent(
+          pending.implicitKey,
+          pending.contentHash,
+          nowMs,
+          pending.seq,
+          pending.collectorIngestedAtMs,
+        );
       }
     }
     if (batchKey) {

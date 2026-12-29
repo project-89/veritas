@@ -324,7 +324,11 @@ export class FoldJournalRepository implements OnModuleInit {
    */
   async appendChecked(
     events: FoldEvent[],
-    options?: { assertFence?: () => Promise<boolean> },
+    options?: {
+      assertFence?: () => Promise<boolean>;
+      drainEventId?: string;
+      drainSeq?: number;
+    },
   ): Promise<{ written: number; duplicate: number; failed: number }> {
     if ((!this.initialized || !this.indexesReady) && this.initPromise) {
       await this.initPromise;
@@ -438,6 +442,8 @@ export class FoldJournalRepository implements OnModuleInit {
               event: event as unknown as Record<string, unknown>,
               published: false,
               leaseEpoch: lease.epoch,
+              drainEventId: options?.drainEventId ?? null,
+              drainSeq: typeof options?.drainSeq === 'number' ? options.drainSeq : null,
             });
           } catch (createErr) {
             if (this.isDuplicateKeyError(createErr)) {

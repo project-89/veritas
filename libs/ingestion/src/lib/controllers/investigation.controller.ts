@@ -206,9 +206,16 @@ export class InvestigationController {
       throw new NotFoundException(`Investigation not found: ${id}`);
     }
 
+    const patch: Partial<Pick<Investigation, 'name' | 'status' | 'settings'>> = {};
+    if (body && typeof body === 'object') {
+      if (body.name !== undefined) patch.name = body.name;
+      if (body.status !== undefined) patch.status = body.status;
+      if (body.settings !== undefined) patch.settings = body.settings;
+    }
+
     let updated: Investigation;
     try {
-      updated = await this.investigationRepository.update(id, body);
+      updated = await this.investigationRepository.update(id, patch);
     } catch (err) {
       this.rethrowPayloadTooLarge(err);
     }
