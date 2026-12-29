@@ -240,6 +240,27 @@ GlobalEventClosureModel.index(
     partialFilterExpression: { 'revisionSnapshots.seq': { $gt: 0 } },
   },
 );
+GlobalEventClosureModel.index(
+  { lastAbandonedSeq: 1, eventId: 1 },
+  {
+    name: 'abandoned_ledgers_last_seq_idx',
+    partialFilterExpression: { lastAbandonedSeq: { $gt: 0 } },
+  },
+);
+GlobalEventClosureModel.index(
+  { abandonedSeqsOverflowThroughSeq: 1, eventId: 1 },
+  {
+    name: 'abandoned_ledgers_overflow_idx',
+    partialFilterExpression: { abandonedSeqsOverflowThroughSeq: { $gt: 0 } },
+  },
+);
+GlobalEventClosureModel.index(
+  { abandonedSeqs: 1, eventId: 1 },
+  {
+    name: 'abandoned_ledgers_seqs_idx',
+    partialFilterExpression: { abandonedSeqs: { $gt: 0 } },
+  },
+);
 
 export interface GlobalEventClosureDoc {
   _id?: string;

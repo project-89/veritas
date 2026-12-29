@@ -350,6 +350,7 @@ export function analyzeCountryRoutingHealth(
       baselineV4: number;
       baselineAsns: number;
     };
+    detectProlongedOutage?: boolean;
   } = {},
 ): CountryRoutingHealth | null {
   const prefixThreshold = options.prefixDropThresholdPct ?? DEFAULT_PREFIX_DROP_THRESHOLD_PCT;
@@ -1509,27 +1510,10 @@ export function analyzeCountryRoutingHealth(
   const totalSamples = activeSegments.reduce((sum, item) => sum + item.sampleCount, 0);
   if (totalSamples < 2) return null;
 
-  if (activeSegments.length === 1) {
-    const only = activeSegments[0]!;
-    return {
-      countryCode: centroid.code,
-      countryName: centroid.name,
-      sampleCount: 1,
-      latestObservedAt: new Date(only.observedEndMs).toISOString(),
-      latestV4Prefixes: only.v4,
-      baselineV4Prefixes: only.v4,
-      prefixDropPct: 0,
-      latestAsns: only.asns,
-      baselineAsns: only.asns,
-      asnDropPct: 0,
-      isAnomaly: false,
-    };
-  }
-
   const latestItem = activeSegments[activeSegments.length - 1]!;
   const latestObservedAt = new Date(latestItem.observedEndMs).toISOString();
   const buildBaselineEntries = (pick: (item: GridSegment) => number) => {
-    if (totalSamples < 4) {
+    if (totalSamples < 4 || activeSegments.length === 1) {
       return activeSegments.map((item) => ({ value: pick(item), weight: item.sampleCount }));
     }
     const entries = activeSegments
@@ -1541,19 +1525,163 @@ export function analyzeCountryRoutingHealth(
     }
     return entries;
   };
-  const baselineV4Prefixes = weightedMedian(buildBaselineEntries((item) => item.v4));
-  const baselineAsns = weightedMedian(buildBaselineEntries((item) => item.asns));
+  const rollingBaselineV4 = weightedMedian(buildBaselineEntries((item) => item.v4));
+  const rollingBaselineAsns = weightedMedian(buildBaselineEntries((item) => item.asns));
 
   const latestV4Prefixes = latestItem.v4;
   const latestAsns = latestItem.asns;
-  const prefixDropPct = pctDrop(latestV4Prefixes, baselineV4Prefixes);
-  const asnDropPct = pctDrop(latestAsns, baselineAsns);
-  const isAnomaly = prefixDropPct >= prefixThreshold || asnDropPct >= asnThreshold;
+  const prefixExit = prefixThreshold * 0.6;
+  const asnExit = asnThreshold * 0.6;
+  let baselineV4Prefixes = rollingBaselineV4;
+  let baselineAsns = rollingBaselineAsns;
+  let prefixDropPct = pctDrop(latestV4Prefixes, baselineV4Prefixes);
+  let asnDropPct = pctDrop(latestAsns, baselineAsns);
+  let isAnomaly = prefixDropPct >= prefixThreshold || asnDropPct >= asnThreshold;
   let anomalyStartedAt: string | undefined;
   let priorAnchorContinuous = false;
-  if (isAnomaly) {
-    const prefixExit = prefixThreshold * 0.6;
-    const asnExit = asnThreshold * 0.6;
+
+  const prior = options.priorAnomaly;
+  const firstSeg = activeSegments[0];
+  if (prior && firstSeg) {
+    const overlapsPrior =
+      firstSeg.startMs <= prior.lastObservedMs && latestItem.observedEndMs >= prior.anchorMs;
+    if (overlapsPrior) {
+      const refV4 = Math.max(rollingBaselineV4, prior.baselineV4);
+      const refAsns = Math.max(rollingBaselineAsns, prior.baselineAsns);
+      const hasInterveningHealthy = activeSegments.slice(0, -1).some(
+        (seg) =>
+          seg.observedEndMs >= prior.anchorMs &&
+          pctDrop(seg.v4, refV4) < prefixExit &&
+          pctDrop(seg.asns, refAsns) < asnExit,
+      );
+      const latestStillDepressed =
+        pctDrop(latestV4Prefixes, refV4) >= prefixExit ||
+        pctDrop(latestAsns, refAsns) >= asnExit;
+      if (!hasInterveningHealthy && latestStillDepressed) {
+        baselineV4Prefixes = refV4;
+        baselineAsns = refAsns;
+        prefixDropPct = pctDrop(latestV4Prefixes, baselineV4Prefixes);
+        asnDropPct = pctDrop(latestAsns, baselineAsns);
+        isAnomaly = true;
+        priorAnchorContinuous = true;
+        anomalyStartedAt = new Date(prior.anchorMs).toISOString();
+      }
+    }
+  }
+
+  const windowSpanMs = firstSeg ? latestItem.observedEndMs - firstSeg.startMs : 0;
+  if (
+    options.detectProlongedOutage === true &&
+    !priorAnchorContinuous &&
+    !isAnomaly &&
+    totalSamples >= 8 &&
+    activeSegments.length >= 2 &&
+    windowSpanMs >= 48 * 60 * 60 * 1000
+  ) {
+    const minPreWeight = Math.max(2, Math.ceil(totalSamples * 0.15));
+    const prefixWeights: number[] = new Array(activeSegments.length + 1).fill(0);
+    for (let i = 0; i < activeSegments.length; i += 1) {
+      prefixWeights[i + 1] = prefixWeights[i]! + activeSegments[i]!.sampleCount;
+    }
+    let candidateSplits: number[] = [];
+    if (activeSegments.length <= 256) {
+      for (let i = 1; i < activeSegments.length; i += 1) {
+        if (prefixWeights[i]! >= minPreWeight) {
+          candidateSplits.push(i);
+        }
+      }
+    } else {
+      for (let i = 1; i < activeSegments.length; i += 1) {
+        const prev = activeSegments[i - 1]!;
+        const curr = activeSegments[i]!;
+        if (prefixWeights[i]! >= minPreWeight && (curr.v4 < prev.v4 || curr.asns < prev.asns)) {
+          candidateSplits.push(i);
+        }
+      }
+      if (candidateSplits.length > 128) {
+        const sampled: number[] = [];
+        const step = (candidateSplits.length - 1) / 127;
+        for (let k = 0; k < 128; k += 1) {
+          sampled.push(candidateSplits[Math.round(k * step)]!);
+        }
+        candidateSplits = Array.from(new Set(sampled));
+      }
+    }
+    for (const splitIdx of candidateSplits) {
+      const preWeight = prefixWeights[splitIdx]!;
+      const preSegments = activeSegments.slice(0, splitIdx);
+      const preV4 = weightedMedian(
+        preSegments.map((s) => ({ value: s.v4, weight: s.sampleCount })),
+      );
+      const preAsns = weightedMedian(
+        preSegments.map((s) => ({ value: s.asns, weight: s.sampleCount })),
+      );
+      if (
+        pctDrop(latestV4Prefixes, preV4) < prefixThreshold &&
+        pctDrop(latestAsns, preAsns) < asnThreshold
+      ) {
+        continue;
+      }
+      const targetInitWeight = Math.max(2, Math.min(preWeight, Math.ceil(preWeight * 0.5)));
+      const initSegments: Array<{ value: number; weight: number }> = [];
+      const initAsnSegments: Array<{ value: number; weight: number }> = [];
+      let accumWeight = 0;
+      for (const s of preSegments) {
+        const takeWeight = Math.min(s.sampleCount, targetInitWeight - accumWeight);
+        if (takeWeight <= 0) break;
+        initSegments.push({ value: s.v4, weight: takeWeight });
+        initAsnSegments.push({ value: s.asns, weight: takeWeight });
+        accumWeight += takeWeight;
+        if (accumWeight >= targetInitWeight) break;
+      }
+      const initV4 = weightedMedian(initSegments);
+      const initAsns = weightedMedian(initAsnSegments);
+      if (
+        pctDrop(latestV4Prefixes, initV4) < prefixThreshold &&
+        pctDrop(latestAsns, initAsns) < asnThreshold
+      ) {
+        continue;
+      }
+      const prevSeg = activeSegments[splitIdx - 1]!;
+      if (
+        pctDrop(prevSeg.v4, preV4) >= prefixThreshold ||
+        pctDrop(prevSeg.asns, preAsns) >= asnThreshold
+      ) {
+        continue;
+      }
+      const onsetSeg = activeSegments[splitIdx]!;
+      const preSpanMs = onsetSeg.startMs - firstSeg!.startMs;
+      const outageSpanMs = latestItem.observedEndMs - onsetSeg.startMs;
+      if (preSpanMs < 18 * 60 * 60 * 1000 || outageSpanMs < 24 * 60 * 60 * 1000) {
+        continue;
+      }
+      if (
+        pctDrop(onsetSeg.v4, preV4) < prefixThreshold &&
+        pctDrop(onsetSeg.asns, preAsns) < asnThreshold
+      ) {
+        continue;
+      }
+      let allDepressed = true;
+      for (let j = splitIdx; j < activeSegments.length; j += 1) {
+        const seg = activeSegments[j]!;
+        if (pctDrop(seg.v4, preV4) < prefixExit && pctDrop(seg.asns, preAsns) < asnExit) {
+          allDepressed = false;
+          break;
+        }
+      }
+      if (allDepressed) {
+        baselineV4Prefixes = preV4;
+        baselineAsns = preAsns;
+        prefixDropPct = pctDrop(latestV4Prefixes, baselineV4Prefixes);
+        asnDropPct = pctDrop(latestAsns, baselineAsns);
+        isAnomaly = true;
+        anomalyStartedAt = new Date(onsetSeg.startMs).toISOString();
+        break;
+      }
+    }
+  }
+
+  if (isAnomaly && !anomalyStartedAt) {
     let earliestTriggerIdx = activeSegments.length - 1;
     let scanIdx = activeSegments.length - 1;
     while (scanIdx > 0) {
@@ -1589,26 +1717,6 @@ export function analyzeCountryRoutingHealth(
       }
     }
     anomalyStartedAt = new Date(activeSegments[earliestTriggerIdx]!.startMs).toISOString();
-    const prior = options.priorAnomaly;
-    const firstSeg = activeSegments[0];
-    if (prior && firstSeg) {
-      const windowStartMs = firstSeg.startMs;
-      const latestMs = latestItem.observedEndMs;
-      const overlapsPrior =
-        windowStartMs <= prior.lastObservedMs && latestMs >= prior.anchorMs;
-      const refV4 = Math.max(baselineV4Prefixes, prior.baselineV4);
-      const refAsns = Math.max(baselineAsns, prior.baselineAsns);
-      const hasInterveningHealthy = activeSegments.slice(0, -1).some(
-        (seg) =>
-          seg.observedEndMs >= prior.anchorMs &&
-          pctDrop(seg.v4, refV4) < prefixExit &&
-          pctDrop(seg.asns, refAsns) < asnExit,
-      );
-      if (overlapsPrior && !hasInterveningHealthy) {
-        priorAnchorContinuous = true;
-        anomalyStartedAt = new Date(prior.anchorMs).toISOString();
-      }
-    }
   }
 
   return {
@@ -1720,6 +1828,7 @@ function resolveRipeStatCountryWindow(
   rawStart: string | undefined,
   rawEnd: string | undefined,
   nowMs: number,
+  defaultWindowDays = 7,
 ): ResolvedRipeStatWindow | null {
   const parsedStart = rawStart ? Date.parse(rawStart) : Number.NaN;
   const parsedEnd = rawEnd ? Date.parse(rawEnd) : Number.NaN;
@@ -1734,7 +1843,7 @@ function resolveRipeStatCountryWindow(
   const effectiveEndMs = hasExplicitEnd ? parsedEnd : nowMs;
   const effectiveStartMs = hasExplicitStart
     ? parsedStart
-    : effectiveEndMs - 7 * 24 * 60 * 60 * 1000;
+    : effectiveEndMs - defaultWindowDays * 24 * 60 * 60 * 1000;
   const startIso = new Date(effectiveStartMs).toISOString().slice(0, 19);
   const endIso = hasExplicitEnd ? new Date(effectiveEndMs).toISOString().slice(0, 19) : null;
   const cacheStart = hasExplicitStart ? startIso : startIso.slice(0, 13);
@@ -1877,6 +1986,7 @@ export class RipeStatSignalAdapter implements SignalAdapter {
             maxObservedMs,
             maxFutureMs: nowMs + 5 * 60 * 1000,
             resolution: payload.data?.resolution,
+            detectProlongedOutage: true,
             ...(prior && maxObservedMs >= prior.anchorMs ? { priorAnomaly: prior } : {}),
           });
           if (health?.isAnomaly) {
@@ -2321,7 +2431,7 @@ export class RipeStatEvidenceAdapter implements EvidenceAdapter {
     retrievedAt: string,
     signal?: AbortSignal,
   ): Promise<LookupOutcome> {
-    const window = resolveRipeStatCountryWindow(timeRange?.start, timeRange?.end, nowMs);
+    const window = resolveRipeStatCountryWindow(timeRange?.start, timeRange?.end, nowMs, 14);
     if (!window) {
       return { evidence: null, degraded: false, error: null };
     }
@@ -2365,6 +2475,7 @@ export class RipeStatEvidenceAdapter implements EvidenceAdapter {
         maxObservedMs,
         maxFutureMs: nowMs + 5 * 60 * 1000,
         resolution: payload.data?.resolution,
+        detectProlongedOutage: true,
       });
       if (!health) {
         return { evidence: null, degraded: false, error: null };

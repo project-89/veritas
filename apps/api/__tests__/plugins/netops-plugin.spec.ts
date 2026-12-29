@@ -25452,25 +25452,70 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         return undefined;
       };
 
+      const matchStageDoc = (doc: Record<string, unknown>, cond: Record<string, unknown>): boolean => {
+        for (const [k, raw] of Object.entries(cond)) {
+          if (k === '$or' && Array.isArray(raw)) {
+            if (!raw.some((sub) => matchStageDoc(doc, sub as Record<string, unknown>))) return false;
+            continue;
+          }
+          if (k === '$nor' && Array.isArray(raw)) {
+            if (raw.some((sub) => matchStageDoc(doc, sub as Record<string, unknown>))) return false;
+            continue;
+          }
+          if (k === '$expr') {
+            if (!evalExpr(raw, doc, {})) return false;
+            continue;
+          }
+          const val = k.includes('.')
+            ? k.split('.').reduce<unknown>((acc, part) => (acc && typeof acc === 'object' ? (acc as Record<string, unknown>)[part] : undefined), doc)
+            : doc[k];
+          if (raw === null) {
+            if (val !== null && val !== undefined) return false;
+            continue;
+          }
+          if (raw instanceof Date) {
+            if (!(val instanceof Date) || val.getTime() !== raw.getTime()) return false;
+            continue;
+          }
+          if (raw && typeof raw === 'object' && !Array.isArray(raw) && !(raw instanceof RegExp)) {
+            const ops = raw as Record<string, unknown>;
+            if ('$exists' in ops && Boolean(val !== undefined) !== Boolean(ops['$exists'])) return false;
+            if ('$in' in ops && Array.isArray(ops['$in'])) {
+              if (!ops['$in'].some((item) => (item === null ? val === null || val === undefined : val === item))) return false;
+            }
+            if ('$nin' in ops && Array.isArray(ops['$nin'])) {
+              if (ops['$nin'].some((item) => (item === null ? val === null || val === undefined : val === item))) return false;
+            }
+            if ('$ne' in ops && val === ops['$ne']) return false;
+            if ('$not' in ops && ops['$not'] instanceof RegExp) {
+              if (typeof val === 'string' && ops['$not'].test(val)) return false;
+            }
+            if ('$gte' in ops) {
+              const av = val instanceof Date ? val.getTime() : val;
+              const bv = ops['$gte'] instanceof Date ? (ops['$gte'] as Date).getTime() : ops['$gte'];
+              if (typeof av !== 'number' || typeof bv !== 'number' || av < bv) return false;
+            }
+            if ('$lte' in ops) {
+              const av = val instanceof Date ? val.getTime() : val;
+              const bv = ops['$lte'] instanceof Date ? (ops['$lte'] as Date).getTime() : ops['$lte'];
+              if (typeof av !== 'number' || typeof bv !== 'number' || av > bv) return false;
+            }
+            continue;
+          }
+          if (val !== raw) return false;
+        }
+        return true;
+      };
+
+      const capturedPipelines: Array<Array<Record<string, unknown>>> = [];
       (eventCol as unknown as { aggregate: jest.Mock }).aggregate = jest.fn(
         async (pipeline: Array<Record<string, unknown>>) => {
+          capturedPipelines.push(pipeline);
           let current: Array<Record<string, unknown>> = docs.map((d) => ({ ...d }));
           for (const stage of pipeline) {
             if ('$match' in stage) {
               const cond = stage['$match'] as Record<string, unknown>;
-              current = current.filter((d) => {
-                if ('timestamp' in cond) {
-                  const ts = d['timestamp'] instanceof Date ? (d['timestamp'] as Date).getTime() : 0;
-                  const bound = (cond['timestamp'] as { $gte: Date }).$gte.getTime();
-                  if (ts < bound) return false;
-                }
-                if ('_abandonedLedger.0' in cond) {
-                  const arr = d['_abandonedLedger'] as unknown[] | undefined;
-                  if (arr && arr.length > 0) return false;
-                }
-                if ('$expr' in cond && !evalExpr(cond['$expr'], d, {})) return false;
-                return true;
-              });
+              current = current.filter((d) => matchStageDoc(d, cond));
             } else if ('$lookup' in stage) {
               const spec = stage['$lookup'] as {
                 from: string;
@@ -25528,7 +25573,7 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         },
       );
 
-      const mkZoneDoc = (eventId: string, source: string, tsMs: number, revisionSeq = 1) => ({
+      const mkZoneDoc = (eventId: string, source: string, tsMs: number, revisionSeq?: number) => ({
         _id: `z-${eventId}`,
         eventId,
         source,
@@ -25540,30 +25585,42 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         location: { lat: 32, lng: 53, label: 'Tehran', countryCode: 'IR', region: 'me' },
         magnitude: 0.8,
         metadata: {},
-        revisionSeq,
+        ...(revisionSeq !== undefined ? { revisionSeq } : {}),
         expiresAt: new Date(nowMs + 7 * dayMs),
       });
 
+      const repo = new GlobalEventRepository(dbService as never);
+      await repo.onModuleInit();
+
+      // Fast path: with 0 abandoned ledgers, run the exact 3-stage pipeline with ZERO $lookup and ZERO $nor.
+      docs.push(mkZoneDoc('valid-recent-1', 'SourceA', nowMs - 2 * hourMs, 1));
+      await repo.aggregateZoneActivity({ cellDeg: 6, sinceMs: 7 * dayMs, recentMs: dayMs });
+      expect(capturedPipelines[0]).toHaveLength(3);
+      expect(capturedPipelines[0]!.some((s) => '$lookup' in s)).toBe(false);
+      expect(JSON.stringify(capturedPipelines[0])).not.toContain('$nor');
+
       // Keep Source A count = 3 (2 rev-1 + 1 committed rev-3 with rev-2 abandoned) so abandoned Source B alone would trigger surge.
       docs.push(
-        mkZoneDoc('valid-recent-1', 'SourceA', nowMs - 2 * hourMs, 1),
         mkZoneDoc('valid-recent-2', 'SourceA', nowMs - 3 * hourMs, 1),
         mkZoneDoc('valid-recent-rev3', 'SourceA', nowMs - 4 * hourMs, 3),
         mkZoneDoc('abandoned-recent-srcb', 'SourceB', nowMs - 1 * hourMs, 2),
         mkZoneDoc('abandoned-overflow-recent', 'SourceC', nowMs - 1 * hourMs, 2),
         mkZoneDoc('valid-prior', 'SourceA', nowMs - 3 * dayMs, 1),
-        mkZoneDoc('abandoned-prior-oldest', 'SourceA', nowMs - 5 * dayMs, 1),
+        mkZoneDoc('abandoned-prior-oldest', 'SourceA', nowMs - 5 * dayMs),
+        mkZoneDoc('abandoned-legacy-seq1', 'SourceD', nowMs - 1 * hourMs),
       );
       closures.push(
         { _id: new mongoose.Types.ObjectId(), eventId: 'valid-recent-rev3', revisionSeq: 3, liveCommittedSeq: 3, abandonedSeqs: [2], lastAbandonedSeq: 2, abandonedSeqsOverflowThroughSeq: 0, source: 'SourceA' },
         { _id: new mongoose.Types.ObjectId(), eventId: 'abandoned-recent-srcb', revisionSeq: 2, liveCommittedSeq: 1, abandonedSeqs: [2], lastAbandonedSeq: 2, abandonedSeqsOverflowThroughSeq: 0, source: 'SourceB' },
         { _id: new mongoose.Types.ObjectId(), eventId: 'abandoned-overflow-recent', revisionSeq: 2, liveCommittedSeq: 1, abandonedSeqs: [5], lastAbandonedSeq: 5, abandonedSeqsOverflowThroughSeq: 3, source: 'SourceC' },
         { _id: new mongoose.Types.ObjectId(), eventId: 'abandoned-prior-oldest', revisionSeq: 1, liveCommittedSeq: 0, abandonedSeqs: [1], lastAbandonedSeq: 1, abandonedSeqsOverflowThroughSeq: 0, source: 'SourceA' },
+        { _id: new mongoose.Types.ObjectId(), eventId: 'abandoned-legacy-seq1', revisionSeq: 1, liveCommittedSeq: 0, lastAbandonedSeq: 1, source: 'SourceD' },
       );
 
-      const repo = new GlobalEventRepository(dbService as never);
-      await repo.onModuleInit();
+      capturedPipelines.length = 0;
       const zones = await repo.aggregateZoneActivity({ cellDeg: 6, sinceMs: 7 * dayMs, recentMs: dayMs });
+      expect(capturedPipelines[0]!.some((s) => '$lookup' in s)).toBe(false);
+      expect(JSON.stringify(capturedPipelines[0])).toContain('$nor');
       expect(zones).toHaveLength(1);
       expect(zones[0]?.recent).toBe(3);
       expect(zones[0]?.prior).toBe(1);
@@ -25579,6 +25636,613 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
       const surges = await controller2.getSurgeZones();
       expect(surges).toHaveLength(1);
       expect(surges[0]?.recent24h).toBe(4);
+
+      // Overflow fallback: >500 abandoned ledgers cleanly fall back to $lookup for exact exclusion.
+      for (let i = 0; i < 501; i += 1) {
+        closures.push({
+          _id: new mongoose.Types.ObjectId(),
+          eventId: `overflow-ledger-${i}`,
+          revisionSeq: 1,
+          liveCommittedSeq: 0,
+          abandonedSeqs: [1],
+          lastAbandonedSeq: 1,
+          abandonedSeqsOverflowThroughSeq: 0,
+          source: 'SourceOverflow',
+        });
+      }
+      capturedPipelines.length = 0;
+      const overflowZones = await repo.aggregateZoneActivity({ cellDeg: 6, sinceMs: 7 * dayMs, recentMs: dayMs });
+      expect(capturedPipelines[0]!.some((s) => '$lookup' in s)).toBe(true);
+      expect(overflowZones).toHaveLength(1);
+      expect(overflowZones[0]?.recent).toBe(4);
+      expect(overflowZones[0]?.prior).toBe(1);
+    });
+
+    it('never exposes or broadcasts uncommitted live rev 2 before claimDurableLiveCommit completes', async () => {
+      const baseMs = Date.now() - 180_000;
+      const startIso = new Date(baseMs - 60_000).toISOString();
+      const { docs, closures, outboxRows, eventCol, dbService } = makeR72HydratedDb();
+      const repoA = new GlobalEventRepository(dbService as never);
+      const repoB = new GlobalEventRepository(dbService as never);
+      const repoCold = new GlobalEventRepository(dbService as never);
+      await repoA.onModuleInit();
+      await repoB.onModuleInit();
+      await repoCold.onModuleInit();
+      const foldRepo = new FoldJournalRepository(dbService as never);
+      await foldRepo.onModuleInit();
+      const warmAgg = new GlobalEventAggregationService(
+        { get: jest.fn() } as unknown as ModuleRef,
+        repoA as never,
+        foldRepo,
+        [],
+        undefined,
+        [],
+      );
+      const coldAgg = new GlobalEventAggregationService(
+        { get: jest.fn() } as unknown as ModuleRef,
+        repoCold as never,
+        foldRepo,
+        [],
+        undefined,
+        [],
+      );
+
+      const eventId = 'cf-r77-uncommitted-rev2';
+      const rev1Event = mkR72Event(eventId, baseMs, {
+        title: 'Committed Rev 1',
+        timestamp: startIso,
+        metadata: { ongoing: true, endDate: null },
+      });
+      await warmAgg.ingestExternalEventsDetailed([rev1Event]);
+      await warmAgg.drainPendingFoldOutbox();
+      const committedRev1Doc = { ...docs[0]! };
+
+      const rev2Event = mkR72Event(eventId, baseMs + 20_000, {
+        title: 'Uncommitted Rev 2',
+        timestamp: startIso,
+        metadata: { ongoing: true, endDate: null },
+      });
+      // Pause Writer B right after writing live doc rev 2, before liveCommittedSeq advances past 1.
+      const origEventUpdateMany = eventCol.updateMany.getMockImplementation()!;
+      eventCol.updateMany.mockImplementationOnce(async (filter: Record<string, unknown>, update: Record<string, unknown>) => {
+        await origEventUpdateMany(filter, update);
+        throw new Error('pause before claimDurableLiveCommit');
+      });
+      await expect(repoB.upsertEvent(rev2Event)).rejects.toThrow(/pause before claimDurableLiveCommit/);
+      eventCol.updateMany.mockImplementation(origEventUpdateMany);
+
+      expect(docs[0]!['revisionSeq']).toBe(2);
+      expect(closures[0]!['liveCommittedSeq']).toBe(1);
+      const stagingRow = outboxRows.find((r) => r['outboxKey'] === `${eventId}#2`)!;
+      expect(stagingRow['status']).toBe('staging');
+
+      const ls = await repoA.getLifecycleState(eventId);
+      expect(ls?.liveMatchesLedger).toBe(false);
+      expect(ls?.liveCommittedSeq).toBe(1);
+      expect(ls?.liveEvent).toBeNull();
+
+      const warmEmitted: Array<{ title: string; revisionSeq?: number }> = [];
+      const coldEmitted: Array<{ title: string; revisionSeq?: number }> = [];
+      const warmSub = warmAgg.events$.subscribe((ev) => {
+        if (ev.id === eventId) warmEmitted.push({ title: ev.title, revisionSeq: ev.revisionSeq });
+      });
+      const coldSub = coldAgg.events$.subscribe((ev) => {
+        if (ev.id === eventId) coldEmitted.push({ title: ev.title, revisionSeq: ev.revisionSeq });
+      });
+
+      const staleObs = mkR72Event(eventId, baseMs + 5_000, {
+        title: 'Committed Rev 1',
+        timestamp: startIso,
+        metadata: { ongoing: true, endDate: null },
+      });
+      const directRes = await repoA.upsertEvent(staleObs);
+      expect(directRes.accepted).toBe(false);
+      expect(directRes.current).toBeUndefined();
+
+      // Warm replica via real upsertEvent and via forced res.current (exercises reconcileRejectedBranchA directly).
+      await warmAgg.ingestExternalEventsDetailed([staleObs]);
+      const origWarmUpsert = repoA.upsertEvent.bind(repoA);
+      jest.spyOn(repoA, 'upsertEvent').mockResolvedValueOnce({
+        accepted: false,
+        current: { ...rev2Event, revisionSeq: 2 },
+        revisionSeq: 2,
+        contentChanged: false,
+      });
+      await warmAgg.ingestExternalEventsDetailed([
+        mkR72Event(eventId, baseMs + 6_000, {
+          title: 'Committed Rev 1',
+          timestamp: startIso,
+          metadata: { ongoing: true, endDate: null },
+        }),
+      ]);
+      jest.spyOn(repoA, 'upsertEvent').mockImplementation(origWarmUpsert);
+
+      // Cold replica exercising Branch B / reconcileRejectedBranchB.
+      const origColdUpsert = repoCold.upsertEvent.bind(repoCold);
+      jest.spyOn(repoCold, 'upsertEvent').mockResolvedValueOnce({
+        accepted: false,
+        current: { ...rev2Event, revisionSeq: 2 },
+        revisionSeq: 2,
+        contentChanged: false,
+      });
+      await coldAgg.ingestExternalEventsDetailed([staleObs]);
+      jest.spyOn(repoCold, 'upsertEvent').mockImplementation(origColdUpsert);
+
+      expect(warmEmitted).toEqual([]);
+      expect(coldEmitted).toEqual([]);
+      const warmSeen = (
+        warmAgg as unknown as { seen: Map<string, { revisionSeq: number; event: { title: string } }> }
+      ).seen.get(eventId);
+      expect(warmSeen?.revisionSeq).toBe(1);
+      expect(warmSeen?.event.title).toBe('Committed Rev 1');
+
+      // Simulate recovery winning the stale-read abandonment race against uncommitted rev 2.
+      stagingRow['createdAt'] = new Date(Date.now() - 120_000);
+      stagingRow['emitTs'] = Date.now() - 120_000;
+      eventCol.findOne.mockResolvedValueOnce(committedRev1Doc as never);
+      const recOutcome = await repoA.reconcileStagingOutboxRow(eventId, { ...stagingRow } as never, Date.now());
+      expect(recOutcome).toBe('abandoned');
+      expect(closures[0]!['abandonedSeqs']).toContain(2);
+      expect(closures[0]!['liveCommittedSeq']).toBe(1);
+      expect(warmEmitted).toEqual([]);
+      expect(coldEmitted).toEqual([]);
+
+      warmSub.unsubscribe();
+      coldSub.unsubscribe();
+      await warmAgg.onModuleDestroy();
+      await coldAgg.onModuleDestroy();
+    });
+
+    it('respects head-of-line retry backoff during outbox discovery and drain while draining ready prefixes', async () => {
+      const nowMs = Date.now();
+      const { closures, outboxRows, dbService } = makeR72HydratedDb();
+      const repo = new GlobalEventRepository(dbService as never);
+      await repo.onModuleInit();
+      const foldRepo = new FoldJournalRepository(dbService as never);
+      await foldRepo.onModuleInit();
+      const agg = new GlobalEventAggregationService(
+        { get: jest.fn() } as unknown as ModuleRef,
+        repo as never,
+        foldRepo,
+        [],
+        undefined,
+        [],
+      );
+
+      const mkObsEvent = (id: string, title: string) =>
+        mkR72Event(id, nowMs - 10_000, {
+          title,
+          metadata: { ongoing: true, endDate: null },
+        });
+      const mkOutboxRow = (eventId: string, seq: number, title: string, nextAttemptAt: Date) => ({
+        _id: new mongoose.Types.ObjectId(),
+        outboxKey: `${eventId}#${seq}`,
+        eventId,
+        seq,
+        fingerprint: String(seq).repeat(64).slice(0, 64),
+        emitTs: nowMs - 20_000 + seq * 1000,
+        event: mkObsEvent(eventId, title),
+        payloadBytes: 128,
+        status: 'committed',
+        attemptCount: 0,
+        nextAttemptAt,
+        createdAt: new Date(nowMs - 20_000 + seq * 1000),
+      });
+
+      const mkClosure = (eventId: string, revSeq: number) => ({
+        _id: new mongoose.Types.ObjectId(),
+        eventId,
+        closed: false,
+        revisionSeq: revSeq,
+        foldPublishedSeq: 0,
+        liveCommittedSeq: revSeq,
+        lastAbandonedSeq: 0,
+        abandonedSeqs: [],
+        abandonedSeqsOverflowThroughSeq: 0,
+        abandonedCount: 0,
+        outboxCompactedThroughSeq: 0,
+        drainLeaseOwner: null,
+        drainLeaseExpiresAt: 0,
+        drainLeaseEpoch: 0,
+        source: 'Cloudflare Radar',
+      });
+
+      // evt-blocked: rev 1 deferred +300s, rev 2 due now.
+      closures.push(mkClosure('evt-blocked', 2), mkClosure('evt-ready', 1), mkClosure('evt-prefix', 2));
+      outboxRows.push(
+        mkOutboxRow('evt-blocked', 1, 'Blocked Rev 1', new Date(nowMs + 300_000)),
+        mkOutboxRow('evt-blocked', 2, 'Blocked Rev 2', new Date(nowMs - 1_000)),
+        mkOutboxRow('evt-ready', 1, 'Ready Rev 1', new Date(nowMs - 500)),
+        mkOutboxRow('evt-prefix', 1, 'Prefix Rev 1', new Date(nowMs - 400)),
+        mkOutboxRow('evt-prefix', 2, 'Prefix Rev 2', new Date(nowMs + 300_000)),
+      );
+
+      // With limit=1, discovery must skip evt-blocked and select evt-ready.
+      expect(await repo.listPendingFoldOutboxEventIds(1, nowMs)).toEqual(['evt-ready']);
+
+      // Even if discovery returns evt-blocked directly, drainPendingFoldOutbox must not call Fold early.
+      const appendSpy = jest.spyOn(foldRepo, 'appendChecked');
+      const origList = repo.listPendingFoldOutboxEventIds.bind(repo);
+      jest.spyOn(repo, 'listPendingFoldOutboxEventIds').mockResolvedValueOnce(['evt-blocked']);
+      const blockedDrain = await agg.drainPendingFoldOutbox(5);
+      expect(blockedDrain.publishedRevisions).toBe(0);
+      expect(appendSpy).not.toHaveBeenCalled();
+
+      // Ready-prefix drain publishes evt-prefix#1 and stops before deferred evt-prefix#2.
+      jest.spyOn(repo, 'listPendingFoldOutboxEventIds').mockResolvedValueOnce(['evt-prefix']);
+      const prefixDrain = await agg.drainPendingFoldOutbox(5);
+      expect(prefixDrain.publishedRevisions).toBe(1);
+      expect(outboxRows.some((r) => r['outboxKey'] === 'evt-prefix#1')).toBe(false);
+      expect(outboxRows.some((r) => r['outboxKey'] === 'evt-prefix#2')).toBe(true);
+      expect((closures.find((c) => c['eventId'] === 'evt-prefix')!['foldPublishedSeq'])).toBe(1);
+
+      // Once evt-blocked#1 passes its backoff window, discovery finds it and drains both revisions in order.
+      const blockedRev1 = outboxRows.find((r) => r['outboxKey'] === 'evt-blocked#1')!;
+      blockedRev1['nextAttemptAt'] = new Date(nowMs - 2_000);
+      jest.spyOn(repo, 'listPendingFoldOutboxEventIds').mockImplementation(origList);
+      expect(await repo.listPendingFoldOutboxEventIds(10, nowMs)).toContain('evt-blocked');
+      appendSpy.mockClear();
+      const recovered = await agg.drainPendingFoldOutbox(10);
+      expect(recovered.publishedRevisions).toBe(3); // evt-ready#1, evt-blocked#1, evt-blocked#2
+      const blockedCalls = appendSpy.mock.calls.filter(
+        (c) => (c[1] as { drainEventId?: string } | undefined)?.drainEventId === 'evt-blocked',
+      );
+      expect(blockedCalls.map((c) => (c[1] as { drainSeq?: number }).drainSeq)).toEqual([1, 2]);
+
+      await agg.onModuleDestroy();
+    });
+
+    it('keeps sustained RIPEstat outages active past median crossover and detects prolonged outages statelessly', async () => {
+      const startMs = Date.parse('2026-12-01T00:00:00.000Z');
+      const stepMs = 6 * 60 * 60 * 1000;
+      const makePoint = (idx: number, v4: number, asns: number) => ({
+        timeline: [{ starttime: new Date(startMs + idx * stepMs).toISOString(), endtime: new Date(startMs + (idx + 1) * stepMs).toISOString() }],
+        v4_prefixes_ris: v4,
+        asns_ris: asns,
+      });
+
+      // Stateful RipeStatSignalAdapter: 28 healthy 6h samples, then sustained outage past sample 32 (>84h), deepening drop, and Day-8 single-span outage.
+      const allPoints: Array<ReturnType<typeof makePoint>> = [];
+      for (let i = 0; i < 28; i += 1) allPoints.push(makePoint(i, 5000, 350));
+      for (let i = 28; i <= 42; i += 1) {
+        allPoints.push(makePoint(i, i >= 33 ? 1200 : 2000, i >= 33 ? 90 : 150));
+      }
+      let currentEndIdx = 28;
+      let currentMode: 'series' | 'single-span' | 'recovered' = 'series';
+      const sigAdapter = new RipeStatSignalAdapter({
+        watchlist: () => ['IR'],
+        nowFn: () => startMs + (currentEndIdx + 1) * stepMs + 1000,
+        http: new NetOpsHttpClient({
+          rateLimiter: fastLimiter(),
+          nowFn: () => startMs + (currentEndIdx + 1) * stepMs + 1000,
+          fetchFn: jest.fn(async () => {
+            if (currentMode === 'single-span') {
+              return jsonResponse({
+                status: 'ok',
+                status_code: 200,
+                data: {
+                  resource: 'IR',
+                  stats: [
+                    {
+                      timeline: [
+                        {
+                          starttime: new Date(startMs + 28 * stepMs).toISOString(),
+                          endtime: new Date(startMs + 48 * stepMs).toISOString(),
+                        },
+                      ],
+                      v4_prefixes_ris: 1200,
+                      asns_ris: 90,
+                    },
+                  ],
+                },
+              });
+            }
+            if (currentMode === 'recovered') {
+              return jsonResponse({
+                status: 'ok',
+                status_code: 200,
+                data: {
+                  resource: 'IR',
+                  stats: [
+                    ...allPoints.slice(0, currentEndIdx),
+                    makePoint(currentEndIdx, 5000, 350),
+                  ],
+                },
+              });
+            }
+            return jsonResponse({
+              status: 'ok',
+              status_code: 200,
+              data: {
+                resource: 'IR',
+                stats: allPoints.slice(Math.max(0, currentEndIdx - 27), currentEndIdx + 1),
+              },
+            });
+          }) as unknown as typeof fetch,
+        }),
+      });
+
+      const pollAt = async (idx: number) => {
+        currentEndIdx = idx;
+        const winStart = new Date(startMs + Math.max(0, idx - 27) * stepMs).toISOString();
+        const winEnd = new Date(startMs + (idx + 1) * stepMs).toISOString();
+        return sigAdapter.fetchSignals({ keywords: [], startDate: winStart, endDate: winEnd });
+      };
+
+      const sigOnset = await pollAt(28);
+      expect(sigOnset).toHaveLength(1);
+      const pinnedId = sigOnset[0]!.id;
+
+      // Cross median (sample 32 -> >84h) and deepen drop at sample 33; ID and baseline stay pinned.
+      for (const idx of [31, 32, 33, 42]) {
+        const res = await pollAt(idx);
+        expect(res).toHaveLength(1);
+        expect(res[0]!.id).toBe(pinnedId);
+        expect(res[0]!.description).toContain('baseline 5000');
+      }
+
+      // Day-8 single-span outage continues the pinned anchor.
+      currentMode = 'single-span';
+      currentEndIdx = 47;
+      const singleSpanRes = await sigAdapter.fetchSignals({
+        keywords: [],
+        startDate: new Date(startMs + 28 * stepMs).toISOString(),
+        endDate: new Date(startMs + 48 * stepMs).toISOString(),
+      });
+      expect(singleSpanRes).toHaveLength(1);
+      expect(singleSpanRes[0]!.id).toBe(pinnedId);
+
+      // Recovery clears the anomaly cleanly.
+      currentMode = 'recovered';
+      const recRes = await pollAt(48);
+      expect(recRes).toEqual([]);
+
+      // Stateless RipeStatEvidenceAdapter detects 4-day blackout (72h healthy -> 96h outage) AND 9-day blackout with 14-day default starttime.
+      const evNow = startMs + 13 * 24 * 60 * 60 * 1000;
+      const requestedStarts: string[] = [];
+      const evAdapter = new RipeStatEvidenceAdapter({
+        nowFn: () => evNow,
+        http: new NetOpsHttpClient({
+          rateLimiter: fastLimiter(),
+          nowFn: () => evNow,
+          fetchFn: jest.fn(async (url: string | URL) => {
+            const parsed = new URL(String(url));
+            requestedStarts.push(parsed.searchParams.get('starttime') ?? '');
+            const stats =
+              parsed.searchParams.get('resource') === 'IR'
+                ? [
+                    ...Array.from({ length: 16 }, (_, i) => ({
+                      timeline: [{ starttime: new Date(startMs + i * stepMs).toISOString(), endtime: new Date(startMs + (i + 1) * stepMs).toISOString() }],
+                      v4_prefixes_ris: 5000,
+                      asns_ris: 350,
+                    })),
+                    ...Array.from({ length: 36 }, (_, i) => ({
+                      timeline: [{ starttime: new Date(startMs + (16 + i) * stepMs).toISOString(), endtime: new Date(startMs + (17 + i) * stepMs).toISOString() }],
+                      v4_prefixes_ris: 1500,
+                      asns_ris: 110,
+                    })),
+                  ]
+                : [
+                    ...Array.from({ length: 12 }, (_, i) => ({
+                      timeline: [{ starttime: new Date(startMs + i * stepMs).toISOString(), endtime: new Date(startMs + (i + 1) * stepMs).toISOString() }],
+                      v4_prefixes_ris: 5000,
+                      asns_ris: 350,
+                    })),
+                    ...Array.from({ length: 16 }, (_, i) => ({
+                      timeline: [{ starttime: new Date(startMs + (12 + i) * stepMs).toISOString(), endtime: new Date(startMs + (13 + i) * stepMs).toISOString() }],
+                      v4_prefixes_ris: 1500,
+                      asns_ris: 110,
+                    })),
+                  ];
+            return jsonResponse({
+              status: 'ok',
+              status_code: 200,
+              data: { resource: parsed.searchParams.get('resource'), stats },
+            });
+          }) as unknown as typeof fetch,
+        }),
+      });
+      const irEv = await evAdapter.fetchEvidence({ claim: 'Internet outage in Iran', entities: [] });
+      expect(irEv[0]?.data['isAnomaly']).toBe(true);
+      expect(irEv[0]?.excerpt).toContain('BGP anomaly detected');
+      const expectedDefaultStart = new Date(evNow - 14 * 24 * 60 * 60 * 1000).toISOString().slice(0, 19);
+      expect(requestedStarts[0]).toBe(expectedDefaultStart);
+
+      const cuEv = await evAdapter.fetchEvidence({ claim: 'Internet outage in Cuba', entities: [] });
+      expect(cuEv[0]?.data['isAnomaly']).toBe(true);
+      expect(cuEv[0]?.excerpt).toContain('BGP anomaly detected');
+
+      // Non-regression: mid-window upward route-leak spike must not false-positive as an outage.
+      const spikeStats = [
+        ...Array.from({ length: 4 }, (_, i) => makePoint(i, 5000, 350)),
+        ...Array.from({ length: 4 }, (_, i) => makePoint(4 + i, 9000, 350)),
+        ...Array.from({ length: 20 }, (_, i) => makePoint(8 + i, 5000, 350)),
+      ];
+      const spikeHealth = analyzeCountryRoutingHealth('IR', spikeStats, {
+        detectProlongedOutage: true,
+      });
+      expect(spikeHealth?.isAnomaly).toBe(false);
+
+      // Compression invariance on a 4-day blackout (12 healthy + 16 outage vs 2 spans).
+      const expanded4d = [
+        ...Array.from({ length: 12 }, (_, i) => makePoint(i, 5000, 350)),
+        ...Array.from({ length: 16 }, (_, i) => makePoint(12 + i, 1500, 110)),
+      ];
+      const compressed4d = [
+        {
+          timeline: [{ starttime: new Date(startMs).toISOString(), endtime: new Date(startMs + 12 * stepMs).toISOString() }],
+          v4_prefixes_ris: 5000,
+          asns_ris: 350,
+        },
+        {
+          timeline: [{ starttime: new Date(startMs + 12 * stepMs).toISOString(), endtime: new Date(startMs + 28 * stepMs).toISOString() }],
+          v4_prefixes_ris: 1500,
+          asns_ris: 110,
+        },
+      ];
+      const exp4dHealth = analyzeCountryRoutingHealth('CU', expanded4d, {
+        resolution: '6h',
+        detectProlongedOutage: true,
+      });
+      const cmp4dHealth = analyzeCountryRoutingHealth('CU', compressed4d, {
+        resolution: '6h',
+        detectProlongedOutage: true,
+      });
+      expect(exp4dHealth?.isAnomaly).toBe(true);
+      expect(exp4dHealth?.baselineV4Prefixes).toBe(5000);
+      expect(cmp4dHealth?.isAnomaly).toBe(true);
+      expect(cmp4dHealth?.baselineV4Prefixes).toBe(5000);
+      expect(cmp4dHealth?.anomalyStartedAt).toBe(exp4dHealth?.anomalyStartedAt);
+
+      // Cold-start RipeStatSignalAdapter detects prolonged 4-day outage and pins Day-1 onset.
+      const coldSigNow = startMs + 28 * stepMs + 1000;
+      const coldSigAdapter = new RipeStatSignalAdapter({
+        watchlist: () => ['CU'],
+        nowFn: () => coldSigNow,
+        http: new NetOpsHttpClient({
+          rateLimiter: fastLimiter(),
+          nowFn: () => coldSigNow,
+          fetchFn: jest.fn(async () =>
+            jsonResponse({
+              status: 'ok',
+              status_code: 200,
+              data: { resource: 'CU', resolution: '6h', stats: expanded4d },
+            }),
+          ) as unknown as typeof fetch,
+        }),
+      });
+      const coldSignals = await coldSigAdapter.fetchSignals({
+        keywords: [],
+        startDate: new Date(startMs).toISOString(),
+        endDate: new Date(startMs + 28 * stepMs).toISOString(),
+      });
+      expect(coldSignals).toHaveLength(1);
+      expect(coldSignals[0]!.description).toContain('baseline 5000');
+      expect(coldSignals[0]!.id).toBe(
+        `ripestat-country-CU-${Math.floor((startMs + 12 * stepMs) / 1000)}`,
+      );
+    });
+
+    it('preserves empty nested objects when measuring hydrated Investigation BSON size', async () => {
+      const InvModel =
+        mongoose.models['InvestigationMinimizeR77'] ||
+        mongoose.model('InvestigationMinimizeR77', InvestigationModel);
+      const emptyNested: Record<string, Record<string, never>> = {};
+      for (let i = 0; i < 1000; i += 1) {
+        emptyNested[`k${i}`] = {};
+      }
+      const hydrated = new InvModel({
+        query: 'r77-empty-nested',
+        name: 'R77 Empty Nested Test',
+        evidenceSeeds: [
+          {
+            id: 'seed-empty-0',
+            kind: 'note',
+            value: 'nested',
+            label: 'Nested',
+            status: 'pending',
+            notes: null,
+            metadata: emptyNested,
+            extractedEntities: [],
+            createdAt: new Date(),
+            updatedAt: new Date(),
+          },
+        ],
+      });
+      const rawPlain = hydrated.toObject({
+        depopulate: true,
+        virtuals: false,
+        versionKey: true,
+        minimize: false,
+      }) as Record<string, unknown>;
+      const expectedBytes = mongoose.mongo.BSON.calculateObjectSize(rawPlain);
+      const measuredBytes = measurePersistedBsonBytes(hydrated);
+      expect(measuredBytes).toBe(expectedBytes);
+      expect(measuredBytes!).toBeGreaterThan(10_000);
+
+      const invCol = {
+        findById: jest.fn(async () => hydrated),
+        updateMany: jest.fn(async () => 0),
+      };
+      const dbService = {
+        registerModel: jest.fn(),
+        getRepository: jest.fn((name: string) => (name === 'Investigation' ? invCol : {})),
+      };
+      const invRepo = new InvestigationRepository(dbService as never);
+      await invRepo.onModuleInit();
+      await expect(
+        invRepo.addEvidenceSeed(
+          String(hydrated._id),
+          {
+            id: 'seed-empty-1',
+            kind: 'note',
+            value: 'extra',
+            label: 'Extra',
+            status: 'pending',
+            notes: null,
+            metadata: { payload: 'x'.repeat(600) },
+            extractedEntities: [],
+            createdAt: new Date(),
+            updatedAt: new Date(),
+          },
+          { maxPersistedBsonBytes: measuredBytes! + 200 },
+        ),
+      ).rejects.toBeInstanceOf(InvestigationPayloadTooLargeError);
+      expect(invCol.updateMany).not.toHaveBeenCalled();
+    });
+
+    it('coalesces overlapping MicroCache requests and cleans up in-flight state on rejection', async () => {
+      const nowMs = Date.now();
+      const zoneResult = [
+        {
+          row: 9,
+          col: 38,
+          recent: 6,
+          prior: 2,
+          recentSources: ['SourceA', 'SourceB'],
+          oldest: new Date(nowMs - 5 * 24 * 60 * 60 * 1000),
+        },
+      ];
+      let resolveFirst!: (val: typeof zoneResult) => void;
+      const firstPromise = new Promise<typeof zoneResult>((resolve) => {
+        resolveFirst = resolve;
+      });
+      const aggSpy = jest.fn().mockReturnValueOnce(firstPromise);
+      const ctrl = new EventsController(
+        {} as GlobalEventAggregationService,
+        { aggregateZoneActivity: aggSpy } as unknown as GlobalEventRepository,
+      );
+
+      // Fire 20 overlapping calls while the single computation is still pending.
+      const calls: Array<ReturnType<EventsController['getSurgeZones']>> = [];
+      for (let i = 0; i < 20; i += 1) {
+        calls.push(ctrl.getSurgeZones());
+      }
+      await new Promise((r) => setImmediate(r));
+      expect(aggSpy).toHaveBeenCalledTimes(1);
+      resolveFirst(zoneResult);
+      const results = await Promise.all(calls);
+      expect(results).toHaveLength(20);
+      expect(results.every((r) => r.length === 1)).toBe(true);
+
+      // Subsequent call within TTL hits the populated cache.
+      const cached = await ctrl.getSurgeZones();
+      expect(cached).toHaveLength(1);
+      expect(aggSpy).toHaveBeenCalledTimes(1);
+
+      // Rejected computation clears inFlight so the next call retries cleanly.
+      const aggErrSpy = jest
+        .fn()
+        .mockRejectedValueOnce(new Error('transient aggregate error'))
+        .mockResolvedValueOnce(zoneResult);
+      const errCtrl = new EventsController(
+        {} as GlobalEventAggregationService,
+        { aggregateZoneActivity: aggErrSpy } as unknown as GlobalEventRepository,
+      );
+      await expect(errCtrl.getSurgeZones()).rejects.toThrow(/transient aggregate error/);
+      const retried = await errCtrl.getSurgeZones();
+      expect(retried).toHaveLength(1);
+      expect(aggErrSpy).toHaveBeenCalledTimes(2);
     });
   });
 });

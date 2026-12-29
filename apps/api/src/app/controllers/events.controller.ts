@@ -36,7 +36,12 @@ const FEED_DEDUP_WINDOW_MS = 7 * 24 * 60 * 60 * 1000;
  */
 class MicroCache {
   private readonly entries = new Map<string, { value: unknown; expires: number }>();
-  private readonly latestRequestToken = new Map<string, number>();
+  private readonly inFlight = new Map<
+    string,
+    { promise: Promise<unknown>; startGens: Map<string, number>; token: number }
+  >();
+  private readonly latestCommittedToken = new Map<string, number>();
+  private readonly activeRequestCount = new Map<string, number>();
   private nextRequestToken = 0;
   private readonly prefixGenerations = new Map<string, number>();
 
@@ -68,33 +73,57 @@ class MicroCache {
     if (!bypass) {
       const hit = this.entries.get(key);
       if (hit && hit.expires > Date.now()) return hit.value as T;
+      const existing = this.inFlight.get(key);
+      if (existing && !this.hasMatchingPrefixInvalidated(key, existing.startGens)) {
+        return (await existing.promise) as T;
+      }
     }
     const startGens = this.snapshotMatchingGenerations(key);
     const token = ++this.nextRequestToken;
-    this.latestRequestToken.set(key, token);
-    try {
-      const value = await compute();
-      if (
-        !this.hasMatchingPrefixInvalidated(key, startGens) &&
-        this.latestRequestToken.get(key) === token
-      ) {
-        this.set(key, value, ttlMs);
+    this.activeRequestCount.set(key, (this.activeRequestCount.get(key) ?? 0) + 1);
+    const promise = (async (): Promise<T> => {
+      try {
+        const value = await compute();
+        if (
+          !this.hasMatchingPrefixInvalidated(key, startGens) &&
+          token >= (this.latestCommittedToken.get(key) ?? 0)
+        ) {
+          this.latestCommittedToken.set(key, token);
+          this.set(key, value, ttlMs);
+        }
+        return value;
+      } finally {
+        if (this.inFlight.get(key)?.token === token) {
+          this.inFlight.delete(key);
+        }
+        const remaining = (this.activeRequestCount.get(key) ?? 1) - 1;
+        if (remaining <= 0) {
+          this.activeRequestCount.delete(key);
+        } else {
+          this.activeRequestCount.set(key, remaining);
+        }
       }
-      return value;
-    } finally {
-      if (this.latestRequestToken.get(key) === token) {
-        this.latestRequestToken.delete(key);
-      }
-    }
+    })();
+    this.inFlight.set(key, { promise, startGens, token });
+    return await promise;
   }
 
   set(key: string, value: unknown, ttlMs: number): void {
     this.entries.set(key, { value, expires: Date.now() + ttlMs });
     // Opportunistic sweep so abandoned keys don't accumulate.
-    if (this.entries.size > 200) {
+    if (this.entries.size > 200 || this.latestCommittedToken.size > 200) {
       const now = Date.now();
       for (const [k, v] of this.entries) {
         if (v.expires <= now) this.entries.delete(k);
+      }
+      for (const k of this.latestCommittedToken.keys()) {
+        if (
+          !this.entries.has(k) &&
+          !this.inFlight.has(k) &&
+          (this.activeRequestCount.get(k) ?? 0) === 0
+        ) {
+          this.latestCommittedToken.delete(k);
+        }
       }
     }
   }
@@ -104,6 +133,11 @@ class MicroCache {
     for (const k of this.entries.keys()) {
       if (k.startsWith(prefix)) {
         this.entries.delete(k);
+      }
+    }
+    for (const k of this.inFlight.keys()) {
+      if (k.startsWith(prefix)) {
+        this.inFlight.delete(k);
       }
     }
   }

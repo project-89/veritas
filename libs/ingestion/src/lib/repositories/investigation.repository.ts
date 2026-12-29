@@ -84,7 +84,12 @@ export function toPlainInvestigationDoc(doc: unknown): Record<string, unknown> |
     };
     const plain =
       typeof maybeMongoose.toObject === 'function'
-        ? maybeMongoose.toObject({ depopulate: true, virtuals: false, versionKey: true })
+        ? maybeMongoose.toObject({
+            depopulate: true,
+            virtuals: false,
+            versionKey: true,
+            minimize: false,
+          })
         : doc;
     if (!plain || typeof plain !== 'object' || Array.isArray(plain)) {
       return null;

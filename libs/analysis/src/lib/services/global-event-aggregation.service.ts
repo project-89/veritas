@@ -215,6 +215,7 @@ interface EventRepository {
       seq: number;
       status: 'staging' | 'committed' | 'abandoned';
       payloadBytes?: number;
+      nextAttemptAt?: Date;
       createdAt?: Date;
     }>
   >;
@@ -1935,6 +1936,13 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
       : event;
   }
 
+  private isOutboxRetryDeferred(nextAttemptAt?: Date | string | null): boolean {
+    if (!nextAttemptAt) return false;
+    const ms =
+      nextAttemptAt instanceof Date ? nextAttemptAt.getTime() : Date.parse(String(nextAttemptAt));
+    return Number.isFinite(ms) && ms > Date.now();
+  }
+
   /**
    * Sweep durable outbox rows whose Fold publication is pending or whose live
    * commit marker needs reconciliation, with per-event error isolation and backoff.
@@ -1964,6 +1972,8 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
             const res = await this.drainPendingFoldRevisionsDetailed(
               eventId,
               Number.MAX_SAFE_INTEGER,
+              undefined,
+              { respectBackoff: true },
             );
             if (res.publishedCount > 0) {
               drainedEvents += 1;
@@ -2012,10 +2022,12 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
       emitTs: number;
       isRevision: boolean;
     },
+    options?: { respectBackoff?: boolean },
   ): Promise<{ highestSeq: number; publishedCount: number }> {
     if (this.destroyed || !(await this.ensureFoldJournalInitialized())) {
       return { highestSeq: 0, publishedCount: 0 };
     }
+    const respectBackoff = options?.respectBackoff === true;
     let lease: { owner: string; epoch: number } | null = null;
     let leaseMissingLedger = false;
     const useLease = typeof this.eventRepo?.acquireFoldDrainLease === 'function';
@@ -2115,6 +2127,7 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
             event: Record<string, unknown>;
             payloadBytes?: number;
             status?: 'staging' | 'committed' | 'abandoned';
+            nextAttemptAt?: Date;
             createdAt?: Date;
           };
           const useProjectedIndex =
@@ -2149,6 +2162,13 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
                 if (idxRow.seq < expectedSeq) continue;
                 if (idxRow.seq > targetSeq) {
                   stopAfterPage = true;
+                  break;
+                }
+                if (respectBackoff && this.isOutboxRetryDeferred(idxRow.nextAttemptAt)) {
+                  stopAfterPage = true;
+                  if (selectedKeys.length === 0) {
+                    stopDrain = true;
+                  }
                   break;
                 }
                 if (idxRow.seq > expectedSeq) {
@@ -2332,6 +2352,10 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
                 stopDrain = true;
                 break;
               }
+              if (respectBackoff && this.isOutboxRetryDeferred(row.nextAttemptAt)) {
+                stopDrain = true;
+                break;
+              }
               try {
                 bytesRead +=
                   typeof row.payloadBytes === 'number' && row.payloadBytes > 0
@@ -2510,10 +2534,16 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
       ? Math.max(liveCurrentSeq, rejLifecycle.revisionSeq)
       : liveCurrentSeq;
     const stampedAuthoritative = this.withRevisionSeq(authoritativeCurrent, rejSeq);
+    const rejLiveCommitted =
+      !rejLifecycle ||
+      (rejLifecycle.liveMatchesLedger &&
+        (rejLifecycle.liveCommittedSeq === undefined ||
+          rejLifecycle.liveCommittedSeq >= rejLifecycle.revisionSeq));
     let foldPublished = rejLifecycle?.foldPublishedSeq ?? 0;
     if (
       !rejLookupFailed &&
-      rejLifecycle?.liveMatchesLedger &&
+      rejLifecycle &&
+      rejLiveCommitted &&
       this.foldJournal?.enabled &&
       !this.destroyed &&
       rejLifecycle.foldPublishedSeq < rejSeq
@@ -2529,7 +2559,7 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
         foldPublished = drained;
       }
     }
-    const liveIsAuthoritative = !rejLookupFailed && (!rejLifecycle || rejLifecycle.liveMatchesLedger);
+    const liveIsAuthoritative = !rejLookupFailed && rejLiveCommitted;
     const shouldBroadcast =
       !this.destroyed &&
       liveIsAuthoritative &&
@@ -2582,7 +2612,12 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
         this.logger.warn(`Failed to read lifecycle state on rejected write (${eventId}): ${err}`);
       }
     }
-    const liveIsAuthoritative = !rejLookupFailed && (!rejLifecycle || rejLifecycle.liveMatchesLedger);
+    const rejLiveCommitted =
+      !rejLifecycle ||
+      (rejLifecycle.liveMatchesLedger &&
+        (rejLifecycle.liveCommittedSeq === undefined ||
+          rejLifecycle.liveCommittedSeq >= rejLifecycle.revisionSeq));
+    const liveIsAuthoritative = !rejLookupFailed && rejLiveCommitted;
     if (!liveIsAuthoritative) {
       return;
     }
