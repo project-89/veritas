@@ -5,6 +5,8 @@ import {
   buildNetworkEventSignatureSuffix,
   normalizeIsoTimestamp,
   ONGOING_EVENT_STALE_WINDOW_MS,
+  selectBoundedEventsWithOngoingReserve,
+  shouldAcceptEventRevision,
   type TelemetryProvenance,
 } from '@veritas/shared/types';
 import {
@@ -257,6 +259,11 @@ export interface GlobalEventQueryOptions {
   now?: string;
 }
 
+export interface GlobalEventUpsertResult {
+  accepted: boolean;
+  current?: GlobalEvent;
+}
+
 // ---------------------------------------------------------------------------
 // Repository
 // ---------------------------------------------------------------------------
@@ -267,9 +274,29 @@ export class GlobalEventRepository implements OnModuleInit {
   private repo!: Repository<GlobalEventDoc>;
   private historyRepo?: Repository<GlobalEventHistoryDoc>;
   private archiveRepo?: Repository<GlobalEventArchiveDoc>;
+  private readonly writeLocks = new Map<string, Promise<void>>();
   private initialized = false;
 
   constructor(private readonly databaseService: DatabaseService) {}
+
+  private async withEventWriteLock<T>(eventId: string, fn: () => Promise<T>): Promise<T> {
+    const prev = this.writeLocks.get(eventId) ?? Promise.resolve();
+    let release!: () => void;
+    const next = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const chained = prev.catch(() => undefined).then(() => next);
+    this.writeLocks.set(eventId, chained);
+    await prev.catch(() => undefined);
+    try {
+      return await fn();
+    } finally {
+      release();
+      if (this.writeLocks.get(eventId) === chained) {
+        this.writeLocks.delete(eventId);
+      }
+    }
+  }
 
   async onModuleInit() {
     this.initializeRepository();
@@ -391,119 +418,178 @@ export class GlobalEventRepository implements OnModuleInit {
   }
 
   /**
-   * Upsert a GlobalEvent by its unique event id.
-   * If a document with the same eventId exists it is updated; otherwise created.
+   * Upsert a GlobalEvent by its unique event id using a per-event mutex and
+   * atomic conditional update (CAS) when `updateMany` is available.
    */
-  async upsertEvent(event: GlobalEvent): Promise<void> {
+  async upsertEvent(event: GlobalEvent): Promise<GlobalEventUpsertResult> {
     this.ensureInitialized();
-    try {
-      const existing = await this.repo.findOne({ eventId: event.id } as Partial<GlobalEventDoc> &
-        Record<string, unknown>);
-      const doc = this.toDocument(event);
+    return this.withEventWriteLock(event.id, async () => {
+      try {
+        const doc = this.toDocument(event);
+        for (let attempt = 0; attempt < 3; attempt++) {
+          const existing = await this.repo.findOne({ eventId: event.id } as Partial<GlobalEventDoc> &
+            Record<string, unknown>);
 
-      if (existing) {
-        const readIngestedMs = (record: {
-          provenance?: { ingestedAt?: Date | string } | null;
-          metadata?: Record<string, unknown>;
-        }): number => {
-          const metaProv =
-            record.metadata?.['provenance'] && typeof record.metadata['provenance'] === 'object'
-              ? (record.metadata['provenance'] as { ingestedAt?: unknown })
-              : undefined;
-          const raw = record.provenance?.ingestedAt ?? metaProv?.ingestedAt;
-          if (raw instanceof Date) return raw.getTime();
-          if (typeof raw === 'string') return Date.parse(raw);
-          return Number.NaN;
-        };
-        const prevTs = existing.timestamp instanceof Date ? existing.timestamp.getTime() : Number.NaN;
-        const nextTs = doc.timestamp instanceof Date ? doc.timestamp.getTime() : Number.NaN;
-        if (Number.isFinite(prevTs) && Number.isFinite(nextTs)) {
-          if (nextTs < prevTs) {
-            return;
-          }
-          if (nextTs === prevTs) {
-            const existingClosed =
-              existing.ongoing !== true && existing.endTimestamp instanceof Date;
-            if (existingClosed && doc.ongoing === true) {
-              return;
+          if (existing) {
+            if (!shouldAcceptEventRevision(existing, event, true)) {
+              return { accepted: false, current: this.toGlobalEvent(existing) };
             }
-            const prevIngestedMs = readIngestedMs(existing);
-            const nextIngestedMs = readIngestedMs(doc);
+            const id =
+              existing._id?.toString() ??
+              ((existing as unknown as Record<string, unknown>)['id'] as string);
+
+            if (typeof this.repo.updateMany === 'function') {
+              const existingIngested = existing.provenance?.ingestedAt;
+              const condFilter: Record<string, unknown> = {
+                ...(existing._id !== undefined ? { _id: existing._id } : { eventId: event.id }),
+                ongoing: existing.ongoing === true ? true : { $ne: true },
+                endTimestamp: existing.endTimestamp instanceof Date ? existing.endTimestamp : null,
+                'provenance.ingestedAt': existingIngested !== undefined ? existingIngested : null,
+              };
+              const modified = await this.repo.updateMany(
+                condFilter as Partial<GlobalEventDoc> & Record<string, unknown>,
+                doc,
+              );
+              if (modified === 0) {
+                const latest = await this.repo.findOne({
+                  eventId: event.id,
+                } as Partial<GlobalEventDoc> & Record<string, unknown>);
+                if (!latest) {
+                  continue;
+                }
+                if (!shouldAcceptEventRevision(latest, event, true)) {
+                  return { accepted: false, current: this.toGlobalEvent(latest) };
+                }
+                if (this.hasSameConcurrencyToken(latest, existing) && this.isDocEquivalent(latest, doc)) {
+                  return { accepted: true, current: this.toGlobalEvent(latest) };
+                }
+                continue;
+              }
+            } else {
+              await this.repo.updateById(id, doc);
+            }
+
+            // Append-only edit history: record substantive editorial changes.
+            let changes =
+              event.source === 'CoinGecko' ? [] : diffEventChanges(existing, doc as GlobalEventDoc);
+            const originalTitle = doc.metadata?.['originalTitle'];
             if (
-              Number.isFinite(prevIngestedMs) &&
-              Number.isFinite(nextIngestedMs) &&
-              nextIngestedMs < prevIngestedMs
+              typeof originalTitle === 'string' &&
+              normalizeTitle(originalTitle) === normalizeTitle(existing.title)
             ) {
-              return;
+              changes = changes.filter((c) => c.field !== 'title');
+            }
+            if (changes.length > 0 && this.historyRepo) {
+              try {
+                await this.historyRepo.createMany(
+                  changes.map((c) => ({ ...c, eventId: event.id, source: event.source })),
+                );
+              } catch (err) {
+                this.logger.warn(`Event history append failed for ${event.id}: ${err}`);
+              }
+            }
+            return { accepted: true, current: event };
+          }
+
+          try {
+            await this.repo.create(doc);
+          } catch (createErr) {
+            const errCode = (createErr as { code?: unknown } | null)?.code;
+            const isDuplicate =
+              errCode === 11000 || /E11000|duplicate key/i.test(String(createErr));
+            if (isDuplicate && attempt < 2) {
+              continue;
+            }
+            throw createErr;
+          }
+
+          // Slim no-TTL archive row on first sight — the long-term memory the
+          // live collection's 7-day TTL deliberately lacks.
+          if (this.archiveRepo) {
+            try {
+              await this.archiveRepo.create({
+                eventId: event.id,
+                title: event.title,
+                source: event.source,
+                category: event.category,
+                severity: event.severity,
+                ownership:
+                  typeof event.metadata?.['feedOwnership'] === 'string'
+                    ? (event.metadata['feedOwnership'] as string)
+                    : undefined,
+                audience:
+                  typeof event.metadata?.['feedAudience'] === 'string'
+                    ? (event.metadata['feedAudience'] as string)
+                    : undefined,
+                lat: event.location?.lat,
+                lng: event.location?.lng,
+                label: event.location?.label,
+                countryCode: event.location?.countryCode,
+                timestamp: new Date(event.timestamp),
+              });
+            } catch (err) {
+              this.logger.warn(`Event archive append failed for ${event.id}: ${err}`);
             }
           }
+          return { accepted: true, current: event };
         }
-        const id =
-          existing._id?.toString() ??
-          ((existing as unknown as Record<string, unknown>)['id'] as string);
-        await this.repo.updateById(id, doc);
-        // Append-only edit history: the live doc is about to be overwritten,
-        // so record what changed BEFORE the old version is gone. Best-effort —
-        // history must never break ingestion.
-        //
-        // Noise filters — history is for EDITORIAL changes:
-        // - CoinGecko titles embed prices that tick every poll; market data,
-        //   not framing.
-        // - A title "change" whose old value matches the new version's
-        //   originalTitle is the translation layer completing, not an edit.
-        let changes =
-          event.source === 'CoinGecko' ? [] : diffEventChanges(existing, doc as GlobalEventDoc);
-        const originalTitle = doc.metadata?.['originalTitle'];
-        if (
-          typeof originalTitle === 'string' &&
-          normalizeTitle(originalTitle) === normalizeTitle(existing.title)
-        ) {
-          changes = changes.filter((c) => c.field !== 'title');
-        }
-        if (changes.length > 0 && this.historyRepo) {
-          try {
-            await this.historyRepo.createMany(
-              changes.map((c) => ({ ...c, eventId: event.id, source: event.source })),
-            );
-          } catch (err) {
-            this.logger.warn(`Event history append failed for ${event.id}: ${err}`);
-          }
-        }
-      } else {
-        await this.repo.create(doc);
-        // Slim no-TTL archive row on first sight — the long-term memory the
-        // live collection's 7-day TTL deliberately lacks.
-        if (this.archiveRepo) {
-          try {
-            await this.archiveRepo.create({
-              eventId: event.id,
-              title: event.title,
-              source: event.source,
-              category: event.category,
-              severity: event.severity,
-              ownership:
-                typeof event.metadata?.['feedOwnership'] === 'string'
-                  ? (event.metadata['feedOwnership'] as string)
-                  : undefined,
-              audience:
-                typeof event.metadata?.['feedAudience'] === 'string'
-                  ? (event.metadata['feedAudience'] as string)
-                  : undefined,
-              lat: event.location?.lat,
-              lng: event.location?.lng,
-              label: event.location?.label,
-              countryCode: event.location?.countryCode,
-              timestamp: new Date(event.timestamp),
-            });
-          } catch (err) {
-            this.logger.warn(`Event archive append failed for ${event.id}: ${err}`);
-          }
-        }
+
+        const latest = await this.repo.findOne({ eventId: event.id } as Partial<GlobalEventDoc> &
+          Record<string, unknown>);
+        return { accepted: false, current: latest ? this.toGlobalEvent(latest) : undefined };
+      } catch (error: unknown) {
+        const err = error as Error;
+        this.logger.error(`Error in upsertEvent: ${err.message}`, err.stack);
+        throw error;
       }
-    } catch (error: unknown) {
-      const err = error as Error;
-      this.logger.error(`Error in upsertEvent: ${err.message}`, err.stack);
-      throw error;
+    });
+  }
+
+  private toComparableMs(val: unknown): number | null {
+    if (val instanceof Date) {
+      const ms = val.getTime();
+      return Number.isFinite(ms) ? ms : null;
+    }
+    if (typeof val === 'string') {
+      const ms = Date.parse(val);
+      return Number.isFinite(ms) ? ms : null;
+    }
+    return null;
+  }
+
+  private hasSameConcurrencyToken(a: GlobalEventDoc, b: GlobalEventDoc): boolean {
+    return (
+      Boolean(a.ongoing) === Boolean(b.ongoing) &&
+      this.toComparableMs(a.endTimestamp) === this.toComparableMs(b.endTimestamp) &&
+      this.toComparableMs(a.provenance?.ingestedAt) ===
+        this.toComparableMs(b.provenance?.ingestedAt) &&
+      this.toComparableMs(a.timestamp) === this.toComparableMs(b.timestamp)
+    );
+  }
+
+  private isDocEquivalent(existing: GlobalEventDoc, next: Partial<GlobalEventDoc>): boolean {
+    const locA = existing.location;
+    const locB = next.location;
+    if (
+      existing.title !== next.title ||
+      existing.description !== next.description ||
+      existing.severity !== next.severity ||
+      existing.magnitude !== next.magnitude ||
+      this.toComparableMs(existing.timestamp) !== this.toComparableMs(next.timestamp) ||
+      this.toComparableMs(existing.ongoingUntil) !== this.toComparableMs(next.ongoingUntil) ||
+      this.toComparableMs(existing.expiresAt) !== this.toComparableMs(next.expiresAt) ||
+      locA?.lat !== locB?.lat ||
+      locA?.lng !== locB?.lng ||
+      locA?.label !== locB?.label ||
+      locA?.countryCode !== locB?.countryCode ||
+      locA?.region !== locB?.region
+    ) {
+      return false;
+    }
+    try {
+      return JSON.stringify(existing.metadata ?? {}) === JSON.stringify(next.metadata ?? {});
+    } catch {
+      return false;
     }
   }
 
@@ -633,29 +719,15 @@ export class GlobalEventRepository implements OnModuleInit {
       const mergedDocs = ongoingDocs.length > 0 ? [...docs, ...ongoingDocs] : docs;
 
       const dedupedDocs = this.dedupeDocs(mergedDocs);
-      const boundedDocs =
-        dedupedDocs.length <= requestedLimit
-          ? dedupedDocs
-          : (() => {
-              const ongoingReserve = Math.min(requestedLimit, 50);
-              const reservedOngoing: GlobalEventDoc[] = [];
-              const remaining: GlobalEventDoc[] = [];
-              for (const d of dedupedDocs) {
-                const isActiveOngoing =
-                  d.ongoing === true &&
-                  d.ongoingUntil instanceof Date &&
-                  d.ongoingUntil.getTime() > nowMs;
-                if (reservedOngoing.length < ongoingReserve && isActiveOngoing) {
-                  reservedOngoing.push(d);
-                } else {
-                  remaining.push(d);
-                }
-              }
-              const keptOther = remaining.slice(0, Math.max(0, requestedLimit - reservedOngoing.length));
-              return [...reservedOngoing, ...keptOther].sort(
-                (a, b) => b.timestamp.getTime() - a.timestamp.getTime(),
-              );
-            })();
+      const boundedDocs = selectBoundedEventsWithOngoingReserve(
+        dedupedDocs,
+        requestedLimit,
+        (d) =>
+          d.ongoing === true &&
+          d.ongoingUntil instanceof Date &&
+          d.ongoingUntil.getTime() > nowMs,
+        (d) => d.timestamp.getTime(),
+      );
       return boundedDocs.map((d) => this.toGlobalEvent(d, nowMs));
     } catch (error: unknown) {
       const err = error as Error;
@@ -760,7 +832,7 @@ export class GlobalEventRepository implements OnModuleInit {
       }
 
       const existingById = byId.get(doc.eventId);
-      if (!existingById || doc.timestamp >= existingById.timestamp) {
+      if (!existingById || shouldAcceptEventRevision(existingById, doc, true)) {
         byId.set(doc.eventId, doc);
         signatureToId.set(signature, doc.eventId);
       }

@@ -14,7 +14,17 @@ const CF_OUTAGES_URL = 'https://api.cloudflare.com/client/v4/radar/annotations/o
 const CF_ANOMALIES_URL = 'https://api.cloudflare.com/client/v4/radar/traffic_anomalies';
 const CF_RAW_REF = 'https://radar.cloudflare.com/outage-center';
 const CF_CACHE_TTL_MS = 5 * 60 * 1000;
+const CF_PAGE_LIMIT = 50;
+const CF_MAX_PAGES = 3;
 const MAX_OUTAGE_COUNTRIES = 10;
+
+function normalizeIdSlug(raw: string): string {
+  const canon = raw.normalize('NFKC').trim().toLowerCase();
+  const ascii = canon.replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '');
+  if (ascii && !/\P{ASCII}/u.test(canon)) return ascii;
+  const digest = createHash('sha256').update(canon).digest('hex').slice(0, 12);
+  return ascii ? `${ascii}-${digest}` : digest;
+}
 
 export interface CloudflareLocationRef {
   code?: string;
@@ -346,9 +356,10 @@ export function mapCloudflareOutages(
         explicitMatch ?? inferredMatch ?? unlocatedFallback ?? inferredFallback;
       const countryAsn = selectedAsn?.asn;
       const countryAsnName = selectedAsn?.name;
+      const outageTypeSlug = normalizeIdSlug(outageType) || 'outage';
       const id = rawId
         ? `cf-outage-${rawId}-${centroid.code}`
-        : `cf-outage-${centroid.code}-${countryAsn ?? 'region'}-${observedAt}`;
+        : `cf-outage-${centroid.code}-${outageTypeSlug}-${observedAt}`;
       const place = countryAsn
         ? countryAsnName
           ? `${countryAsnName} (AS${countryAsn}, ${centroid.name})`
@@ -468,13 +479,6 @@ export function mapCloudflareAnomalies(
       rawLocName && (!locNameCentroid || locNameCentroid.code === centroid.code)
         ? rawLocName
         : undefined;
-    const normalizeIdSlug = (raw: string): string => {
-      const canon = raw.normalize('NFKC').trim().toLowerCase();
-      const ascii = canon.replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '');
-      if (ascii && !/\P{ASCII}/u.test(canon)) return ascii;
-      const digest = createHash('sha256').update(canon).digest('hex').slice(0, 12);
-      return ascii ? `${ascii}-${digest}` : digest;
-    };
     const locSlug =
       locName && locName.toLowerCase() !== centroid.name.toLowerCase()
         ? normalizeIdSlug(locName)
@@ -533,6 +537,8 @@ export interface CloudflareRadarAdapterOptions {
   http?: NetOpsHttpClient;
   getToken?: () => string | undefined;
   nowFn?: () => number;
+  pageLimit?: number;
+  maxPages?: number;
 }
 
 export class CloudflareRadarSignalAdapter implements SignalAdapter {
@@ -545,12 +551,16 @@ export class CloudflareRadarSignalAdapter implements SignalAdapter {
   private readonly http: NetOpsHttpClient;
   private readonly getToken: () => string | undefined;
   private readonly nowFn: () => number;
+  private readonly pageLimit: number;
+  private readonly maxPages: number;
   private health: NetOpsAdapterHealth = { degraded: false, lastError: null, lastSuccessAt: null };
 
   constructor(options: CloudflareRadarAdapterOptions = {}) {
     this.http = options.http ?? new NetOpsHttpClient({ nowFn: options.nowFn });
     this.getToken = options.getToken ?? (() => process.env['CLOUDFLARE_RADAR_API_TOKEN']);
     this.nowFn = options.nowFn ?? Date.now;
+    this.pageLimit = options.pageLimit ?? CF_PAGE_LIMIT;
+    this.maxPages = options.maxPages ?? CF_MAX_PAGES;
   }
 
   getHealth(): NetOpsAdapterHealth {
@@ -609,116 +619,161 @@ export class CloudflareRadarSignalAdapter implements SignalAdapter {
     const endIso = new Date(effectiveEndMs).toISOString();
     const maxObservedMs = hasExplicitWindow ? effectiveEndMs : nowMs + 5 * 60 * 1000;
     const windowOpts = { minObservedMs: effectiveStartMs, maxObservedMs };
-    const cacheWindow = hasExplicitWindow ? `${startIso}:${endIso}` : '1d';
+    const cacheWindow = hasExplicitWindow
+      ? effectiveEndMs - effectiveStartMs >= 60 * 60 * 1000
+        ? `${Math.floor(effectiveStartMs / 60_000)}:${Math.floor(effectiveEndMs / 60_000)}`
+        : `${startIso}:${endIso}`
+      : '1d';
     const out: ExternalSignal[] = [];
     let succeeded = 0;
     let failed = 0;
+    let truncated = false;
+    let truncationMsg: string | null = null;
     let lastErrorMsg: string | null = null;
 
-    try {
-      const outagesUrl = new URL(CF_OUTAGES_URL);
-      if (hasExplicitWindow) {
-        outagesUrl.searchParams.set('dateStart', startIso);
-        outagesUrl.searchParams.set('dateEnd', endIso);
-      } else {
-        outagesUrl.searchParams.set('dateRange', '1d');
-      }
-      outagesUrl.searchParams.set('limit', '50');
-      outagesUrl.searchParams.set('format', 'json');
-
-      const outagesPayload = await this.http.getJson<
-        CloudflareEnvelope<{ annotations?: CloudflareOutageAnnotation[] }>
-      >({
-        platform: 'cloudflare-radar',
-        url: outagesUrl.toString(),
-        cacheKey: `cf-radar:outages:${cacheWindow}`,
-        cacheTtlMs: CF_CACHE_TTL_MS,
-        headers,
-        signal: params.signal,
-        validate: (p) => {
-          if (!p || p.success !== true || !Array.isArray(p.result?.annotations)) {
-            throw new NetOpsHttpError(
-              'cloudflare-radar outages returned invalid or unsuccessful envelope',
-              200,
-              'cloudflare-radar',
-            );
-          }
-        },
-      });
-      out.push(
-        ...mapCloudflareOutages(outagesPayload.result!.annotations!, ingestedAt, windowOpts),
-      );
-      succeeded += 1;
-    } catch (err) {
-      if (isAbortError(err) || params.signal?.aborted) {
+    for (let page = 0; page < this.maxPages; page++) {
+      if (params.signal?.aborted) {
         this.health = {
           degraded: true,
           lastError: 'Cloudflare Radar poll timed out or aborted',
           lastSuccessAt: this.health.lastSuccessAt,
         };
-        throw err;
+        throw new DOMException('The operation was aborted.', 'AbortError');
       }
-      failed += 1;
-      lastErrorMsg = redactToken(err instanceof Error ? err.message : String(err), token);
-      this.logger.warn(`Cloudflare Radar outages fetch failed: ${lastErrorMsg}`);
+      try {
+        const outagesUrl = new URL(CF_OUTAGES_URL);
+        if (hasExplicitWindow) {
+          outagesUrl.searchParams.set('dateStart', startIso);
+          outagesUrl.searchParams.set('dateEnd', endIso);
+        } else {
+          outagesUrl.searchParams.set('dateRange', '1d');
+        }
+        outagesUrl.searchParams.set('limit', String(this.pageLimit));
+        if (page > 0) {
+          outagesUrl.searchParams.set('offset', String(page * this.pageLimit));
+        }
+        outagesUrl.searchParams.set('format', 'json');
+
+        const outagesPayload = await this.http.getJson<
+          CloudflareEnvelope<{ annotations?: CloudflareOutageAnnotation[] }>
+        >({
+          platform: 'cloudflare-radar',
+          url: outagesUrl.toString(),
+          cacheKey: `cf-radar:outages:${cacheWindow}:p${page}`,
+          cacheTtlMs: CF_CACHE_TTL_MS,
+          headers,
+          signal: params.signal,
+          validate: (p) => {
+            if (!p || p.success !== true || !Array.isArray(p.result?.annotations)) {
+              throw new NetOpsHttpError(
+                'cloudflare-radar outages returned invalid or unsuccessful envelope',
+                200,
+                'cloudflare-radar',
+              );
+            }
+          },
+        });
+        const batch = outagesPayload.result!.annotations!;
+        out.push(...mapCloudflareOutages(batch, ingestedAt, windowOpts));
+        succeeded += 1;
+        if (batch.length < this.pageLimit) {
+          break;
+        }
+        if (page === this.maxPages - 1) {
+          truncated = true;
+          truncationMsg =
+            'Cloudflare Radar response reached pagination limit; records may be truncated';
+          this.logger.warn(
+            `Cloudflare Radar outages reached maxPages=${this.maxPages} with full page (${batch.length}); records may be truncated`,
+          );
+        }
+      } catch (err) {
+        if (isAbortError(err) || params.signal?.aborted) {
+          this.health = {
+            degraded: true,
+            lastError: 'Cloudflare Radar poll timed out or aborted',
+            lastSuccessAt: this.health.lastSuccessAt,
+          };
+          throw err;
+        }
+        failed += 1;
+        lastErrorMsg = redactToken(err instanceof Error ? err.message : String(err), token);
+        this.logger.warn(`Cloudflare Radar outages fetch failed (page ${page}): ${lastErrorMsg}`);
+        break;
+      }
     }
 
-    if (params.signal?.aborted) {
-      this.health = {
-        degraded: true,
-        lastError: 'Cloudflare Radar poll timed out or aborted',
-        lastSuccessAt: this.health.lastSuccessAt,
-      };
-      throw new DOMException('The operation was aborted.', 'AbortError');
-    }
-
-    try {
-      const anomaliesUrl = new URL(CF_ANOMALIES_URL);
-      anomaliesUrl.searchParams.set('status', 'VERIFIED');
-      if (hasExplicitWindow) {
-        anomaliesUrl.searchParams.set('dateStart', startIso);
-        anomaliesUrl.searchParams.set('dateEnd', endIso);
-      } else {
-        anomaliesUrl.searchParams.set('dateRange', '1d');
-      }
-      anomaliesUrl.searchParams.set('limit', '50');
-      anomaliesUrl.searchParams.set('format', 'json');
-
-      const anomaliesPayload = await this.http.getJson<
-        CloudflareEnvelope<{ trafficAnomalies?: CloudflareTrafficAnomaly[] }>
-      >({
-        platform: 'cloudflare-radar',
-        url: anomaliesUrl.toString(),
-        cacheKey: `cf-radar:anomalies:${cacheWindow}`,
-        cacheTtlMs: CF_CACHE_TTL_MS,
-        headers,
-        signal: params.signal,
-        validate: (p) => {
-          if (!p || p.success !== true || !Array.isArray(p.result?.trafficAnomalies)) {
-            throw new NetOpsHttpError(
-              'cloudflare-radar anomalies returned invalid or unsuccessful envelope',
-              200,
-              'cloudflare-radar',
-            );
-          }
-        },
-      });
-      out.push(
-        ...mapCloudflareAnomalies(anomaliesPayload.result!.trafficAnomalies!, ingestedAt, windowOpts),
-      );
-      succeeded += 1;
-    } catch (err) {
-      if (isAbortError(err) || params.signal?.aborted) {
+    for (let page = 0; page < this.maxPages; page++) {
+      if (params.signal?.aborted) {
         this.health = {
           degraded: true,
           lastError: 'Cloudflare Radar poll timed out or aborted',
           lastSuccessAt: this.health.lastSuccessAt,
         };
-        throw err;
+        throw new DOMException('The operation was aborted.', 'AbortError');
       }
-      failed += 1;
-      lastErrorMsg = redactToken(err instanceof Error ? err.message : String(err), token);
-      this.logger.warn(`Cloudflare Radar anomalies fetch failed: ${lastErrorMsg}`);
+      try {
+        const anomaliesUrl = new URL(CF_ANOMALIES_URL);
+        anomaliesUrl.searchParams.set('status', 'VERIFIED');
+        if (hasExplicitWindow) {
+          anomaliesUrl.searchParams.set('dateStart', startIso);
+          anomaliesUrl.searchParams.set('dateEnd', endIso);
+        } else {
+          anomaliesUrl.searchParams.set('dateRange', '1d');
+        }
+        anomaliesUrl.searchParams.set('limit', String(this.pageLimit));
+        if (page > 0) {
+          anomaliesUrl.searchParams.set('offset', String(page * this.pageLimit));
+        }
+        anomaliesUrl.searchParams.set('format', 'json');
+
+        const anomaliesPayload = await this.http.getJson<
+          CloudflareEnvelope<{ trafficAnomalies?: CloudflareTrafficAnomaly[] }>
+        >({
+          platform: 'cloudflare-radar',
+          url: anomaliesUrl.toString(),
+          cacheKey: `cf-radar:anomalies:${cacheWindow}:p${page}`,
+          cacheTtlMs: CF_CACHE_TTL_MS,
+          headers,
+          signal: params.signal,
+          validate: (p) => {
+            if (!p || p.success !== true || !Array.isArray(p.result?.trafficAnomalies)) {
+              throw new NetOpsHttpError(
+                'cloudflare-radar anomalies returned invalid or unsuccessful envelope',
+                200,
+                'cloudflare-radar',
+              );
+            }
+          },
+        });
+        const batch = anomaliesPayload.result!.trafficAnomalies!;
+        out.push(...mapCloudflareAnomalies(batch, ingestedAt, windowOpts));
+        succeeded += 1;
+        if (batch.length < this.pageLimit) {
+          break;
+        }
+        if (page === this.maxPages - 1) {
+          truncated = true;
+          truncationMsg =
+            'Cloudflare Radar response reached pagination limit; records may be truncated';
+          this.logger.warn(
+            `Cloudflare Radar anomalies reached maxPages=${this.maxPages} with full page (${batch.length}); records may be truncated`,
+          );
+        }
+      } catch (err) {
+        if (isAbortError(err) || params.signal?.aborted) {
+          this.health = {
+            degraded: true,
+            lastError: 'Cloudflare Radar poll timed out or aborted',
+            lastSuccessAt: this.health.lastSuccessAt,
+          };
+          throw err;
+        }
+        failed += 1;
+        lastErrorMsg = redactToken(err instanceof Error ? err.message : String(err), token);
+        this.logger.warn(`Cloudflare Radar anomalies fetch failed (page ${page}): ${lastErrorMsg}`);
+        break;
+      }
     }
 
     if (succeeded === 0 && failed > 0) {
@@ -731,8 +786,8 @@ export class CloudflareRadarSignalAdapter implements SignalAdapter {
     }
 
     this.health = {
-      degraded: failed > 0,
-      lastError: lastErrorMsg,
+      degraded: failed > 0 || truncated,
+      lastError: lastErrorMsg ?? truncationMsg,
       lastSuccessAt: ingestedAt,
     };
 

@@ -1,6 +1,8 @@
 import {
   isOngoingEventActive,
   resolveOngoingEventUntilMs,
+  shouldAcceptEventRevision,
+  type EventRevisionLike,
   type GlobeLayerDefinition,
   type GlobeObjectSelection,
 } from '@veritas/shared/types';
@@ -134,6 +136,82 @@ export function applyFiltersToEventBackedLayer(
     return layer;
   }
   return { ...layer, points: filteredPoints, itemCount: filteredPoints.length };
+}
+
+/**
+ * Reconcile event-backed network overlay points against fresher live SSE events
+ * (e.g., an outage closure arriving before the next 60s overlay poll) so inspection
+ * cards and time-range filters reflect the latest state immediately.
+ */
+export function reconcileEventBackedLayerWithEvents<
+  T extends EventRevisionLike & {
+    id: string;
+    title?: string;
+    severity?: string;
+    source?: string;
+    location?: { lat: number; lng: number; label: string };
+  },
+>(layer: GlobeLayerDefinition, liveEvents: ReadonlyArray<T>): GlobeLayerDefinition {
+  if (
+    !isEventBackedNetworkLayer(layer) ||
+    liveEvents.length === 0 ||
+    !Array.isArray(layer.points) ||
+    layer.points.length === 0
+  ) {
+    return layer;
+  }
+  const liveById = new Map<string, T>();
+  for (const ev of liveEvents) {
+    if (!ev || typeof ev.id !== 'string') continue;
+    const prev = liveById.get(ev.id);
+    if (!prev || shouldAcceptEventRevision(prev, ev, true)) {
+      liveById.set(ev.id, ev);
+    }
+  }
+  if (liveById.size === 0) return layer;
+
+  let changed = false;
+  const nextPoints = layer.points.map((pt) => {
+    if (!pt || typeof pt !== 'object') return pt;
+    const liveEv = liveById.get(pt.id);
+    if (!liveEv) return pt;
+    const currentData =
+      pt.data && typeof pt.data === 'object' ? (pt.data as EventLikeData) : undefined;
+    if (!currentData || !shouldAcceptEventRevision(currentData, liveEv, false)) {
+      return pt;
+    }
+    changed = true;
+    const sourceLower = typeof liveEv.source === 'string' ? liveEv.source.toLowerCase() : '';
+    const nextColor =
+      liveEv.severity === 'critical'
+        ? '#FF1744'
+        : pt.color === '#FF1744'
+          ? sourceLower.includes('cloudflare')
+            ? '#FF9100'
+            : sourceLower.includes('ripestat')
+              ? '#00E5FF'
+              : '#B388FF'
+          : pt.color;
+    const nextSize =
+      liveEv.severity === 'critical' ? 1.4 : liveEv.severity === 'high' ? 1.1 : 0.85;
+    return {
+      ...pt,
+      lat:
+        typeof liveEv.location?.lat === 'number' && Number.isFinite(liveEv.location.lat)
+          ? liveEv.location.lat
+          : pt.lat,
+      lng:
+        typeof liveEv.location?.lng === 'number' && Number.isFinite(liveEv.location.lng)
+          ? liveEv.location.lng
+          : pt.lng,
+      color: nextColor,
+      size: nextSize,
+      label: typeof liveEv.title === 'string' && liveEv.title.trim() ? liveEv.title : pt.label,
+      data: liveEv,
+    };
+  });
+
+  return changed ? { ...layer, points: nextPoints } : layer;
 }
 
 /**
@@ -281,16 +359,31 @@ export function excludeOverlayOwnedEvents<T extends { id: string }>(
 ): T[] {
   const renderedByLayer = collectRenderedOverlayObjectIds(layers, fpsScale);
   const ownedIds = new Set<string>();
+  const overlayDataById = new Map<string, EventLikeData>();
 
   for (const layer of layers) {
     if (layer.kind !== 'points' || layer.id === 'maritime-vessels') continue;
     const ids = renderedByLayer.get(layer.id);
     if (!ids) continue;
+    const rawPoints = Array.isArray(layer.points) ? layer.points : [];
+    for (const pt of rawPoints) {
+      if (!pt || !ids.has(pt.id)) continue;
+      if (pt.data && typeof pt.data === 'object') {
+        overlayDataById.set(pt.id, pt.data as EventLikeData);
+      }
+    }
     for (const id of ids) {
       ownedIds.add(id);
     }
   }
 
   if (ownedIds.size === 0) return events as T[];
-  return events.filter((ev) => !ownedIds.has(ev.id));
+  return events.filter((ev) => {
+    if (!ownedIds.has(ev.id)) return true;
+    const overlayData = overlayDataById.get(ev.id);
+    if (overlayData && shouldAcceptEventRevision(overlayData, ev as EventRevisionLike, false)) {
+      return true;
+    }
+    return false;
+  });
 }

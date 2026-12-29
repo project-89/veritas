@@ -1,5 +1,8 @@
 import {
   buildNetworkEventSignatureSuffix,
+  isOngoingEventActive,
+  selectBoundedEventsWithOngoingReserve,
+  shouldAcceptEventRevision,
   validateTelemetryProvenance,
 } from '@veritas/shared/types';
 import { useEffect, useRef, useState } from 'react';
@@ -124,61 +127,6 @@ function eventSignature(event: GlobalEvent): string {
     return `${base}${buildNetworkEventSignatureSuffix(event.id, event.metadata)}`;
   }
   return base;
-}
-
-function readIngestedAtMs(event: GlobalEvent): number {
-  const rawProv =
-    event.provenance ??
-    (event.metadata?.provenance && typeof event.metadata.provenance === 'object'
-      ? (event.metadata.provenance as { ingestedAt?: unknown })
-      : undefined);
-  const raw = rawProv?.ingestedAt;
-  if (typeof raw === 'string') return Date.parse(raw);
-  return Number.NaN;
-}
-
-function isClosedOutageEvent(event: GlobalEvent): boolean {
-  const meta = event.metadata;
-  if (!meta || typeof meta !== 'object') return false;
-  const endDate = meta.endDate;
-  return (
-    typeof endDate === 'string' &&
-    Number.isFinite(Date.parse(endDate)) &&
-    meta.ongoing !== true
-  );
-}
-
-function isOngoingOutageEvent(event: GlobalEvent): boolean {
-  const meta = event.metadata;
-  if (!meta || typeof meta !== 'object') return false;
-  return meta.ongoing === true && (meta.endDate === null || meta.endDate === undefined);
-}
-
-function shouldReplaceEvent(
-  current: GlobalEvent,
-  candidate: GlobalEvent,
-  preferCandidateOnTie: boolean,
-): boolean {
-  const currentTs = new Date(current.timestamp).getTime();
-  const candidateTs = new Date(candidate.timestamp).getTime();
-  if (Number.isFinite(candidateTs) && !Number.isFinite(currentTs)) return true;
-  if (!Number.isFinite(candidateTs) && Number.isFinite(currentTs)) return false;
-  if (candidateTs !== currentTs) return candidateTs > currentTs;
-
-  const currentIngestedMs = readIngestedAtMs(current);
-  const candidateIngestedMs = readIngestedAtMs(candidate);
-  if (
-    Number.isFinite(currentIngestedMs) &&
-    Number.isFinite(candidateIngestedMs) &&
-    candidateIngestedMs !== currentIngestedMs
-  ) {
-    return candidateIngestedMs > currentIngestedMs;
-  }
-
-  if (isClosedOutageEvent(candidate) && isOngoingOutageEvent(current)) return true;
-  if (isOngoingOutageEvent(candidate) && isClosedOutageEvent(current)) return false;
-
-  return preferCandidateOnTie;
 }
 
 function hasExactCoordinates(event: GlobalEvent): boolean {
@@ -328,7 +276,13 @@ export function mergeEvents(existing: GlobalEvent[], incoming: GlobalEvent[]): G
         continue;
       }
 
-      if (shouldReplaceEvent(current, event, true)) {
+      if (
+        shouldAcceptEventRevision(
+          current,
+          event,
+          new Date(event.timestamp).getTime() >= new Date(current.timestamp).getTime(),
+        )
+      ) {
         byId.delete(existingBySignatureId);
         signatureToId.delete(signature);
         setWithSignature(event, byId.get(event.id));
@@ -342,7 +296,7 @@ export function mergeEvents(existing: GlobalEvent[], incoming: GlobalEvent[]): G
       continue;
     }
 
-    if (shouldReplaceEvent(existingById, event, true)) {
+    if (shouldAcceptEventRevision(existingById, event, true)) {
       setWithSignature(event, existingById);
     }
   }
@@ -374,9 +328,13 @@ export function mergeEvents(existing: GlobalEvent[], incoming: GlobalEvent[]): G
     }
   }
 
-  return correlated
-    .sort((a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime())
-    .slice(0, MAX_EVENTS);
+  const nowMs = Date.now();
+  return selectBoundedEventsWithOngoingReserve(
+    correlated,
+    MAX_EVENTS,
+    (ev) => isOngoingEventActive(ev, nowMs),
+    (ev) => new Date(ev.timestamp).getTime(),
+  );
 }
 
 function canUseSessionStorage(): boolean {

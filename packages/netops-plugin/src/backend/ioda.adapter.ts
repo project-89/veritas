@@ -849,11 +849,15 @@ export class IodaSignalAdapter implements SignalAdapter {
             url.searchParams.set('page', String(page));
           }
 
+          const cacheFromSec =
+            untilSec - fromSec >= 3600 ? Math.floor(fromSec / 60) * 60 : fromSec;
+          const cacheUntilSec =
+            untilSec - fromSec >= 3600 ? Math.floor(untilSec / 60) * 60 : untilSec;
           try {
             const payload = await this.http.getJson<IodaAlertsResponse>({
               platform: 'ioda',
               url: url.toString(),
-              cacheKey: `ioda:alerts:${entityType}:${fromSec}:${untilSec}:p${page}:l${this.pageLimit}`,
+              cacheKey: `ioda:alerts:${entityType}:${cacheFromSec}:${cacheUntilSec}:p${page}:l${this.pageLimit}`,
               cacheTtlMs: IODA_CACHE_TTL_MS,
               signal: pollController.signal,
               validate: validateIodaEnvelope,

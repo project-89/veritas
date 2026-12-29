@@ -15,7 +15,10 @@ import {
   type StoryCluster,
 } from '@veritas/analysis';
 import { GlobalEventRepository } from '@veritas/ingestion';
-import { isOngoingEventActive } from '@veritas/shared/types';
+import {
+  isOngoingEventActive,
+  selectBoundedEventsWithOngoingReserve,
+} from '@veritas/shared/types';
 import { filter, interval, map, merge, Observable } from 'rxjs';
 
 /** Feed dedup spans the retention window so repeated reports days apart collapse. */
@@ -138,23 +141,12 @@ export class EventsController {
       // (repeated GDACS/USGS earthquake reports, etc.) should appear once in the
       // feed, even when the reports land days apart.
       const deduped = dedupeGlobalEvents(events, { windowMs: FEED_DEDUP_WINDOW_MS });
-      if (deduped.length <= requested) {
-        return deduped;
-      }
       const nowMs = Date.now();
-      const ongoingReserve = Math.min(requested, 50);
-      const reservedOngoing: GlobalEvent[] = [];
-      const remaining: GlobalEvent[] = [];
-      for (const ev of deduped) {
-        if (reservedOngoing.length < ongoingReserve && isOngoingEventActive(ev, nowMs)) {
-          reservedOngoing.push(ev);
-        } else {
-          remaining.push(ev);
-        }
-      }
-      const keptOther = remaining.slice(0, Math.max(0, requested - reservedOngoing.length));
-      return [...reservedOngoing, ...keptOther].sort(
-        (a, b) => Date.parse(b.timestamp) - Date.parse(a.timestamp),
+      return selectBoundedEventsWithOngoingReserve(
+        deduped,
+        requested,
+        (ev) => isOngoingEventActive(ev, nowMs),
+        (ev) => Date.parse(ev.timestamp),
       );
     });
   }

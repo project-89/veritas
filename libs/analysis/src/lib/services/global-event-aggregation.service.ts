@@ -9,7 +9,9 @@ import {
 import { ModuleRef } from '@nestjs/core';
 import { TranslationService } from '@veritas/content-classification/llm';
 import {
+  isOngoingEventActive,
   PLUGIN_SIGNAL_ADAPTERS,
+  shouldAcceptEventRevision,
   validateTelemetryProvenance,
   type TelemetryProvenance,
 } from '@veritas/shared/types';
@@ -334,6 +336,7 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
     string,
     { validators: FeedValidators; items: PolledFeedItem[] }
   >();
+  private readonly rssUndatedFirstSeen = new Map<string, number>();
 
   // Adapters (stateless — instantiated directly)
   private readonly usgs = new UsgsAdapter();
@@ -794,7 +797,8 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
         );
       }
 
-      for (const event of validEvents) {
+      const { reconciled: reconciledEvents } = this.reconcileEventBatch(validEvents);
+      for (const event of reconciledEvents) {
         if (this.destroyed) return;
         try {
           await this.processEvents([event]);
@@ -872,6 +876,14 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
     const label =
       (typeof signal.metadata?.['place'] === 'string' && signal.metadata['place'].trim()) ||
       `${Math.abs(lat).toFixed(1)}°${lat >= 0 ? 'N' : 'S'} ${Math.abs(lng).toFixed(1)}°${lng >= 0 ? 'E' : 'W'}`;
+    const rawCountryCode = signal.metadata?.['countryCode'];
+    const countryCode =
+      typeof rawCountryCode === 'string' && /^[A-Za-z]{2}$/.test(rawCountryCode.trim())
+        ? rawCountryCode.trim().toUpperCase()
+        : undefined;
+    const rawRegion = signal.metadata?.['region'];
+    const region =
+      typeof rawRegion === 'string' && rawRegion.trim() ? rawRegion.trim() : undefined;
     return {
       id: typeof signal.id === 'string' ? signal.id : '',
       source:
@@ -881,7 +893,13 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
       title,
       description: this.getEventDescription(description, title, parsed.name),
       timestamp: typeof signal.timestamp === 'string' ? signal.timestamp : '',
-      location: { lat, lng, label },
+      location: {
+        lat,
+        lng,
+        label,
+        ...(countryCode ? { countryCode } : {}),
+        ...(region ? { region } : {}),
+      },
       magnitude,
       metadata:
         signal.metadata && typeof signal.metadata === 'object' && !Array.isArray(signal.metadata)
@@ -1238,10 +1256,24 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
           const dated = items
             .map((item) => {
               const parsed = item.pubDate ? new Date(item.pubDate).getTime() : Number.NaN;
-              const resolved = Number.isFinite(parsed)
-                ? parsed
-                : (dateFromUrl(item.link)?.getTime() ?? now.getTime());
-              return { item, time: resolved };
+              if (Number.isFinite(parsed)) {
+                return { item, time: parsed };
+              }
+              const urlDate = dateFromUrl(item.link)?.getTime();
+              if (urlDate !== undefined && Number.isFinite(urlDate)) {
+                return { item, time: urlDate };
+              }
+              const undatedKey = `${feed.name}:${item.link ?? decodeEntities(item.title ?? 'Untitled')}`;
+              let firstSeen = this.rssUndatedFirstSeen.get(undatedKey);
+              if (firstSeen === undefined) {
+                firstSeen = now.getTime();
+                if (this.rssUndatedFirstSeen.size >= 2_000) {
+                  const oldestKey = this.rssUndatedFirstSeen.keys().next().value;
+                  if (oldestKey !== undefined) this.rssUndatedFirstSeen.delete(oldestKey);
+                }
+                this.rssUndatedFirstSeen.set(undatedKey, firstSeen);
+              }
+              return { item, time: firstSeen };
             })
             .sort((a, b) => b.time - a.time);
 
@@ -1513,6 +1545,44 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
   // Processing
   // ---------------------------------------------------------------------------
 
+  private supportsRevisionUpdates(event: GlobalEvent): boolean {
+    return (
+      event.category === 'network' ||
+      event.provenance !== undefined ||
+      event.metadata?.['ongoing'] !== undefined ||
+      event.metadata?.['endDate'] !== undefined
+    );
+  }
+
+  private reconcileEventBatch(events: GlobalEvent[]): {
+    reconciled: GlobalEvent[];
+    droppedDuplicates: number;
+  } {
+    const batchById = new Map<string, GlobalEvent>();
+    let droppedDuplicates = 0;
+    for (const event of events) {
+      const normalizedEvent = this.sanitizeEvent(event);
+      const prevInBatch = batchById.get(normalizedEvent.id);
+      if (!prevInBatch) {
+        batchById.set(normalizedEvent.id, normalizedEvent);
+        continue;
+      }
+      droppedDuplicates += 1;
+      if (shouldAcceptEventRevision(prevInBatch, normalizedEvent, true)) {
+        batchById.set(normalizedEvent.id, normalizedEvent);
+      }
+    }
+    return { reconciled: Array.from(batchById.values()), droppedDuplicates };
+  }
+
+  private parseUpsertResult(res: unknown): { accepted: boolean; current?: GlobalEvent } {
+    if (res && typeof res === 'object' && 'accepted' in res) {
+      const typed = res as { accepted: unknown; current?: GlobalEvent };
+      return { accepted: typed.accepted !== false, current: typed.current };
+    }
+    return { accepted: true };
+  }
+
   /**
    * Public ingest entry point for authenticated external push sources (e.g.
    * sidecar webhooks) so they share identical sanitization, dedup, live SSE
@@ -1527,64 +1597,116 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
     this.pruneDedup();
 
     let accepted = 0;
-    let deduplicated = 0;
+    const { reconciled, droppedDuplicates } = this.reconcileEventBatch(events);
+    let deduplicated = droppedDuplicates;
 
-    // Reconcile duplicate IDs within the incoming batch before mutating `seen` or emitting,
-    // so an out-of-order `[closed, open]` poll cannot overwrite a closed revision.
-    const batchById = new Map<string, GlobalEvent>();
-    for (const event of events) {
-      const normalizedEvent = this.sanitizeEvent(event);
-      const prevInBatch = batchById.get(normalizedEvent.id);
-      if (!prevInBatch) {
-        batchById.set(normalizedEvent.id, normalizedEvent);
-        continue;
-      }
-      deduplicated += 1;
-      if (!this.isStaleRevision(prevInBatch, normalizedEvent)) {
-        batchById.set(normalizedEvent.id, normalizedEvent);
-      }
-    }
-
-    for (const normalizedEvent of batchById.values()) {
+    for (const normalizedEvent of reconciled) {
       if (this.destroyed) break;
 
       const fingerprint = this.eventUpdateFingerprint(normalizedEvent);
       const prevSeen = this.seen.get(normalizedEvent.id);
       if (prevSeen) {
-        if (this.isStaleRevision(prevSeen.event, normalizedEvent)) {
+        if (!this.supportsRevisionUpdates(normalizedEvent)) {
+          if (this.eventRepo && prevSeen.persistedFingerprint === null && !this.destroyed) {
+            try {
+              const res = this.parseUpsertResult(await this.eventRepo.upsertEvent(normalizedEvent));
+              if (!res.accepted) {
+                if (res.current) {
+                  const cf = this.eventUpdateFingerprint(res.current);
+                  this.seen.set(normalizedEvent.id, {
+                    ts: Date.now(),
+                    fingerprint: cf,
+                    persistedFingerprint: cf,
+                    event: res.current,
+                  });
+                }
+                deduplicated += 1;
+                continue;
+              }
+              prevSeen.persistedFingerprint = prevSeen.fingerprint;
+              prevSeen.ts = Date.now();
+              accepted += 1;
+            } catch (err) {
+              this.logger.warn(`Failed to persist event ${normalizedEvent.id}: ${err}`);
+              deduplicated += 1;
+            }
+            continue;
+          }
           deduplicated += 1;
           continue;
         }
+
+        if (!shouldAcceptEventRevision(prevSeen.event, normalizedEvent, true)) {
+          deduplicated += 1;
+          continue;
+        }
+
         const alreadyEmitted = prevSeen.fingerprint === fingerprint;
         const alreadyPersisted = !this.eventRepo || prevSeen.persistedFingerprint === fingerprint;
         if (alreadyEmitted && alreadyPersisted) {
+          const candIngestedMs = this.readEventIngestedAtMs(normalizedEvent);
+          const prevIngestedMs = this.readEventIngestedAtMs(prevSeen.event);
+          if (
+            Number.isFinite(candIngestedMs) &&
+            (!Number.isFinite(prevIngestedMs) || candIngestedMs > prevIngestedMs)
+          ) {
+            prevSeen.event = normalizedEvent;
+            prevSeen.ts = Date.now();
+            if (this.eventRepo && !this.destroyed && isOngoingEventActive(normalizedEvent)) {
+              try {
+                const res = this.parseUpsertResult(
+                  await this.eventRepo.upsertEvent(normalizedEvent),
+                );
+                if (!res.accepted && res.current) {
+                  const cf = this.eventUpdateFingerprint(res.current);
+                  prevSeen.event = res.current;
+                  prevSeen.fingerprint = cf;
+                  prevSeen.persistedFingerprint = cf;
+                }
+              } catch (err) {
+                this.logger.warn(`Failed to refresh ongoing event ${normalizedEvent.id}: ${err}`);
+              }
+            }
+          }
           deduplicated += 1;
           continue;
         }
 
-        let entry = prevSeen;
-        if (!alreadyEmitted) {
-          entry = {
-            ts: Date.now(),
-            fingerprint,
-            persistedFingerprint: prevSeen.persistedFingerprint,
-            event: normalizedEvent,
-          };
-          this.seen.set(normalizedEvent.id, entry);
-          this.subject.next(normalizedEvent);
-        } else {
-          entry.ts = Date.now();
-        }
-        accepted += 1;
-
+        // Persist BEFORE emitting so repository rejections never leak stale state to SSE/Fold.
+        let persistedNow = alreadyPersisted;
         if (this.eventRepo && !alreadyPersisted && !this.destroyed) {
           try {
-            await this.eventRepo.upsertEvent(normalizedEvent);
-            entry.persistedFingerprint = fingerprint;
+            const res = this.parseUpsertResult(await this.eventRepo.upsertEvent(normalizedEvent));
+            if (!res.accepted) {
+              if (res.current) {
+                const cf = this.eventUpdateFingerprint(res.current);
+                this.seen.set(normalizedEvent.id, {
+                  ts: Date.now(),
+                  fingerprint: cf,
+                  persistedFingerprint: cf,
+                  event: res.current,
+                });
+              }
+              deduplicated += 1;
+              continue;
+            }
+            persistedNow = true;
           } catch (err) {
             this.logger.warn(`Failed to persist event ${normalizedEvent.id}: ${err}`);
           }
         }
+        if (this.destroyed) break;
+
+        this.seen.set(normalizedEvent.id, {
+          ts: Date.now(),
+          fingerprint,
+          persistedFingerprint: persistedNow ? fingerprint : prevSeen.persistedFingerprint,
+          event: normalizedEvent,
+        });
+        if (!alreadyEmitted) {
+          this.subject.next(normalizedEvent);
+        }
+        accepted += 1;
 
         if (!alreadyEmitted && this.foldJournal?.enabled && !this.destroyed) {
           try {
@@ -1601,30 +1723,39 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
         continue;
       }
 
-      const entry: {
-        ts: number;
-        fingerprint: string;
-        persistedFingerprint: string | null;
-        event: GlobalEvent;
-      } = {
-        ts: Date.now(),
-        fingerprint,
-        persistedFingerprint: null,
-        event: normalizedEvent,
-      };
-      this.seen.set(normalizedEvent.id, entry);
-      this.subject.next(normalizedEvent);
-      accepted += 1;
-
-      // Persist if repository is available
+      // Persist BEFORE emitting when a repository is configured so post-TTL stale replays are suppressed.
+      let persistedNow = !this.eventRepo;
       if (this.eventRepo && !this.destroyed) {
         try {
-          await this.eventRepo.upsertEvent(normalizedEvent);
-          entry.persistedFingerprint = fingerprint;
+          const res = this.parseUpsertResult(await this.eventRepo.upsertEvent(normalizedEvent));
+          if (!res.accepted) {
+            if (res.current) {
+              const cf = this.eventUpdateFingerprint(res.current);
+              this.seen.set(normalizedEvent.id, {
+                ts: Date.now(),
+                fingerprint: cf,
+                persistedFingerprint: cf,
+                event: res.current,
+              });
+            }
+            deduplicated += 1;
+            continue;
+          }
+          persistedNow = true;
         } catch (err) {
           this.logger.warn(`Failed to persist event ${normalizedEvent.id}: ${err}`);
         }
       }
+      if (this.destroyed) break;
+
+      this.seen.set(normalizedEvent.id, {
+        ts: Date.now(),
+        fingerprint,
+        persistedFingerprint: persistedNow ? fingerprint : null,
+        event: normalizedEvent,
+      });
+      this.subject.next(normalizedEvent);
+      accepted += 1;
 
       // Emit to the Fold journal. A side channel: consumers read it, nothing
       // in Veritas depends on it, and a failure here must never affect ingest.
@@ -1657,36 +1788,6 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
     const raw = event.provenance?.ingestedAt ?? metaProv?.ingestedAt;
     if (typeof raw === 'string') return Date.parse(raw);
     return Number.NaN;
-  }
-
-  private isStaleRevision(current: GlobalEvent, candidate: GlobalEvent): boolean {
-    const currTs = new Date(current.timestamp).getTime();
-    const candTs = new Date(candidate.timestamp).getTime();
-    if (Number.isFinite(currTs) && Number.isFinite(candTs)) {
-      if (candTs < currTs) return true;
-      if (candTs > currTs) return false;
-    }
-    const currMeta = current.metadata ?? {};
-    const candMeta = candidate.metadata ?? {};
-    const currClosed =
-      typeof currMeta['endDate'] === 'string' &&
-      Number.isFinite(Date.parse(currMeta['endDate'])) &&
-      currMeta['ongoing'] !== true;
-    const candOpen =
-      candMeta['ongoing'] === true &&
-      (candMeta['endDate'] === null || candMeta['endDate'] === undefined);
-    if (currClosed && candOpen) return true;
-
-    const currIngestedMs = this.readEventIngestedAtMs(current);
-    const candIngestedMs = this.readEventIngestedAtMs(candidate);
-    if (
-      Number.isFinite(currIngestedMs) &&
-      Number.isFinite(candIngestedMs) &&
-      candIngestedMs < currIngestedMs
-    ) {
-      return true;
-    }
-    return false;
   }
 
   private canonicalizeForFingerprint(value: unknown, depth = 0): unknown {

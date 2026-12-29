@@ -8339,5 +8339,756 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         expect(anomalies.map((s) => s.id)).toEqual(['cf-anomaly-anom-skew-ok']);
       }
     });
+
+    it('handles R50 persistence-first replay, backward timestamps, CAS/mutex races, batch reconciliation, countryCode, watermark refresh, volatile sources, CF fallback ID/pagination, and cache sweeping/bucketing', async () => {
+      const makeCasMemoryRepo = (withUpdateMany: boolean) => {
+        const docs: Array<Record<string, unknown>> = [];
+        let nextId = 1;
+        const readDot = (obj: Record<string, unknown>, path: string): unknown => {
+          const parts = path.split('.');
+          let cur: unknown = obj;
+          for (const p of parts) {
+            if (!cur || typeof cur !== 'object') return undefined;
+            cur = (cur as Record<string, unknown>)[p];
+          }
+          return cur;
+        };
+        const matches = (doc: Record<string, unknown>, filter: Record<string, unknown>): boolean => {
+          for (const [k, cond] of Object.entries(filter)) {
+            const val = k.includes('.') ? readDot(doc, k) : doc[k];
+            if (cond === null) {
+              if (val !== null && val !== undefined) return false;
+              continue;
+            }
+            if (cond && typeof cond === 'object' && !(cond instanceof Date)) {
+              const ops = cond as Record<string, unknown>;
+              if ('$ne' in ops) {
+                if (val === ops['$ne']) return false;
+              }
+              if ('$gte' in ops) {
+                if (!(val instanceof Date) || val.getTime() < (ops['$gte'] as Date).getTime()) return false;
+              }
+              if ('$gt' in ops) {
+                if (!(val instanceof Date) || val.getTime() <= (ops['$gt'] as Date).getTime()) return false;
+              }
+              continue;
+            }
+            if (cond instanceof Date) {
+              if (!(val instanceof Date) || val.getTime() !== cond.getTime()) return false;
+              continue;
+            }
+            if (val !== cond) return false;
+          }
+          return true;
+        };
+        const dbRepo: Record<string, jest.Mock> = {
+          findOne: jest.fn(async (q: Record<string, unknown>) => {
+            const hit = docs.find((d) => matches(d, q));
+            return hit ? { ...hit } : null;
+          }),
+          create: jest.fn(async (doc: Record<string, unknown>) => {
+            if (docs.some((d) => d['eventId'] === doc['eventId'])) {
+              const err = new Error('E11000 duplicate key error') as Error & { code: number };
+              err.code = 11000;
+              throw err;
+            }
+            const row = { _id: String(nextId++), ...doc };
+            docs.push(row);
+            return { ...row };
+          }),
+          updateById: jest.fn(async (id: string, update: Record<string, unknown>) => {
+            const idx = docs.findIndex((d) => d['_id'] === id);
+            if (idx === -1) return null;
+            docs[idx] = { ...docs[idx], ...update };
+            return { ...docs[idx]! };
+          }),
+          find: jest.fn(async (filter: Record<string, unknown>, opts?: { limit?: number; sort?: Record<string, number> }) => {
+            let res = docs.filter((d) => matches(d, filter));
+            if (opts?.sort?.['timestamp'] === -1) {
+              res = [...res].sort(
+                (a, b) => (b['timestamp'] as Date).getTime() - (a['timestamp'] as Date).getTime(),
+              );
+            }
+            if (typeof opts?.limit === 'number') res = res.slice(0, opts.limit);
+            return res.map((d) => ({ ...d }));
+          }),
+        };
+        if (withUpdateMany) {
+          dbRepo['updateMany'] = jest.fn(async (filter: Record<string, unknown>, update: Record<string, unknown>) => {
+            let modified = 0;
+            for (let i = 0; i < docs.length; i++) {
+              if (!matches(docs[i]!, filter)) continue;
+              docs[i] = { ...docs[i], ...update };
+              modified += 1;
+            }
+            return modified;
+          });
+        }
+        const noopRepo = {
+          findOne: jest.fn(async () => null),
+          create: jest.fn(async (doc: Record<string, unknown>) => doc),
+          createMany: jest.fn(async () => []),
+          updateById: jest.fn(async () => null),
+          find: jest.fn(async () => []),
+        };
+        const fakeDbService = {
+          registerModel: jest.fn(),
+          getRepository: jest.fn((name: string) => (name === 'GlobalEvent' ? dbRepo : noopRepo)),
+        };
+        return { docs, dbRepo, repo: new GlobalEventRepository(fakeDbService as never) };
+      };
+
+      const nowMs = Date.now();
+      const ttl = new Date(nowMs + 7 * 24 * 60 * 60 * 1000).toISOString();
+      const tOpenStart = new Date(nowMs - 3 * 60 * 60 * 1000).toISOString();
+      const tBackStart = new Date(nowMs - 4 * 60 * 60 * 1000).toISOString();
+      const tClosedEnd = new Date(nowMs - 90 * 60 * 1000).toISOString();
+      const tIng1 = new Date(nowMs - 120 * 60 * 1000).toISOString();
+      const tIng2 = new Date(nowMs - 60 * 60 * 1000).toISOString();
+      const tIngFresh = new Date(nowMs - 5 * 60 * 1000).toISOString();
+
+      // 1. Codex P1-1: Persist-before-emit blocks stale open replay with FRESH ingestedAt after 1h seen expiry.
+      {
+        const { docs, repo } = makeCasMemoryRepo(true);
+        await repo.onModuleInit();
+        const foldAppend = jest.fn(async () => 1);
+        const agg = new GlobalEventAggregationService(
+          { get: jest.fn() } as unknown as ModuleRef,
+          repo as never,
+          { enabled: true, append: foldAppend },
+          [],
+          undefined,
+          [],
+        );
+        const emitted: Array<{ id: string; metadata: Record<string, unknown> }> = [];
+        const sub = agg.events$.subscribe((ev) => emitted.push(ev));
+        const closedEv = {
+          id: 'cf-r50-replay',
+          source: 'Cloudflare Radar',
+          category: 'network' as const,
+          severity: 'high' as const,
+          title: 'Outage IR',
+          description: 'Closed',
+          timestamp: tOpenStart,
+          location: { lat: 32, lng: 53, label: 'Iran', countryCode: 'IR' },
+          magnitude: 0.8,
+          metadata: { ongoing: false, endDate: tClosedEnd },
+          expiresAt: ttl,
+          provenance: {
+            sourceTier: 'tier-1' as const,
+            observationType: 'sensor' as const,
+            observedAt: tOpenStart,
+            ingestedAt: tIng1,
+            degradedMode: false,
+          },
+        };
+        expect(await agg.ingestExternalEvents([closedEv])).toEqual({ accepted: 1, deduplicated: 0 });
+        expect(emitted).toHaveLength(1);
+        expect(foldAppend).toHaveBeenCalledTimes(1);
+
+        // Simulate 2h later: in-memory `seen` expired, stale edge cache replays open with fresh local ingestedAt.
+        (agg as unknown as { seen: Map<string, unknown> }).seen.clear();
+        const staleOpenFreshIngested = {
+          ...closedEv,
+          description: 'Stale open replay',
+          metadata: { ongoing: true, endDate: null },
+          provenance: { ...closedEv.provenance, ingestedAt: tIngFresh },
+        };
+        expect(await agg.ingestExternalEvents([staleOpenFreshIngested])).toEqual({
+          accepted: 0,
+          deduplicated: 1,
+        });
+        expect(emitted).toHaveLength(1);
+        expect(foldAppend).toHaveBeenCalledTimes(1);
+        expect(docs[0]!['ongoing']).toBe(false);
+        expect(docs[0]!['endTimestamp']).toEqual(new Date(tClosedEnd));
+        // Next replay is suppressed from cached `seen` state.
+        expect(await agg.ingestExternalEvents([staleOpenFreshIngested])).toEqual({
+          accepted: 0,
+          deduplicated: 1,
+        });
+        sub.unsubscribe();
+        agg.onModuleDestroy();
+      }
+
+      // 2. Claude P1-1: Backward origin/start-time corrections accepted (USGS M5.1->M6.8 & Cloudflare closure).
+      {
+        const { docs, repo } = makeCasMemoryRepo(true);
+        await repo.onModuleInit();
+        const usgsOrig = new Date(nowMs - 2 * 60 * 60 * 1000);
+        const usgsEarlier = new Date(usgsOrig.getTime() - 1500);
+        const r1 = await repo.upsertEvent({
+          id: 'usgs-r50-1',
+          source: 'USGS',
+          category: 'environmental',
+          severity: 'medium',
+          title: 'M 5.1',
+          description: 'Preliminary',
+          timestamp: usgsOrig.toISOString(),
+          location: { lat: 35, lng: 139, label: 'Japan' },
+          magnitude: 0.51,
+          metadata: { mag: 5.1 },
+          expiresAt: ttl,
+        });
+        expect(r1.accepted).toBe(true);
+        const r2 = await repo.upsertEvent({
+          id: 'usgs-r50-1',
+          source: 'USGS',
+          category: 'environmental',
+          severity: 'high',
+          title: 'M 6.8',
+          description: 'Revised',
+          timestamp: usgsEarlier.toISOString(),
+          location: { lat: 35, lng: 139, label: 'Japan' },
+          magnitude: 0.68,
+          metadata: { mag: 6.8 },
+          expiresAt: ttl,
+        });
+        expect(r2.accepted).toBe(true);
+        const usgsDoc = docs.find((d) => d['eventId'] === 'usgs-r50-1')!;
+        expect(usgsDoc['title']).toBe('M 6.8');
+        expect(usgsDoc['timestamp']).toEqual(usgsEarlier);
+
+        const agg = new GlobalEventAggregationService(
+          { get: jest.fn() } as unknown as ModuleRef,
+          repo as never,
+          undefined,
+          [],
+          undefined,
+          [],
+        );
+        const cfOpen = {
+          id: 'cf-r50-backstart',
+          source: 'Cloudflare Radar',
+          category: 'network' as const,
+          severity: 'high' as const,
+          title: 'Outage IQ',
+          description: 'Open',
+          timestamp: tOpenStart,
+          location: { lat: 33, lng: 44, label: 'Iraq', countryCode: 'IQ' },
+          magnitude: 0.8,
+          metadata: { ongoing: true, endDate: null },
+          expiresAt: ttl,
+          provenance: {
+            sourceTier: 'tier-1' as const,
+            observationType: 'sensor' as const,
+            observedAt: tOpenStart,
+            ingestedAt: tIng1,
+            degradedMode: false,
+          },
+        };
+        const cfClosedBackStart = {
+          ...cfOpen,
+          description: 'Closed with earlier start',
+          timestamp: tBackStart,
+          metadata: { ongoing: false, endDate: tClosedEnd },
+          provenance: { ...cfOpen.provenance, observedAt: tBackStart, ingestedAt: tIng2 },
+        };
+        expect(await agg.ingestExternalEvents([cfOpen])).toEqual({ accepted: 1, deduplicated: 0 });
+        expect(await agg.ingestExternalEvents([cfClosedBackStart])).toEqual({
+          accepted: 1,
+          deduplicated: 0,
+        });
+        const cfDoc = docs.find((d) => d['eventId'] === 'cf-r50-backstart')!;
+        expect(cfDoc['ongoing']).toBe(false);
+        expect(cfDoc['timestamp']).toEqual(new Date(tBackStart));
+        agg.onModuleDestroy();
+      }
+
+      // 3. Codex P1-2: Concurrent upsertEvent races (both updateMany CAS + E11000 retry AND updateById-only mutex).
+      for (const withCas of [true, false]) {
+        const { docs, dbRepo, repo } = makeCasMemoryRepo(withCas);
+        await repo.onModuleInit();
+        const base = {
+          id: `race-${withCas}`,
+          source: 'Cloudflare Radar',
+          category: 'network' as const,
+          severity: 'high' as const,
+          title: 'Race outage',
+          description: 'Open',
+          timestamp: tOpenStart,
+          location: { lat: 32, lng: 53, label: 'Iran', countryCode: 'IR' },
+          magnitude: 0.8,
+          metadata: { ongoing: true, endDate: null },
+          expiresAt: ttl,
+          provenance: {
+            sourceTier: 'tier-1' as const,
+            observationType: 'sensor' as const,
+            observedAt: tOpenStart,
+            ingestedAt: tIng1,
+            degradedMode: false,
+          },
+        };
+        await repo.upsertEvent(base);
+        const closed = {
+          ...base,
+          description: 'Closed',
+          metadata: { ongoing: false, endDate: tClosedEnd },
+          provenance: { ...base.provenance, ingestedAt: tIng2 },
+        };
+        const staleOpen = {
+          ...base,
+          description: 'Stale open',
+          metadata: { ongoing: true, endDate: null },
+          provenance: { ...base.provenance, ingestedAt: tIngFresh },
+        };
+        if (withCas) {
+          // Simulate external writer closing between findOne and updateMany on the first attempt.
+          const origUpdateManyImpl = dbRepo['updateMany']!.getMockImplementation()!;
+          let injected = false;
+          dbRepo['updateMany']!.mockImplementation(async (filter: Record<string, unknown>, update: Record<string, unknown>) => {
+            if (!injected && update['ongoing'] === true) {
+              injected = true;
+              const target = docs.find((d) => d['eventId'] === base.id)!;
+              target['ongoing'] = false;
+              target['endTimestamp'] = new Date(tClosedEnd);
+              target['description'] = 'Closed externally';
+              return 0;
+            }
+            return origUpdateManyImpl(filter, update);
+          });
+          // Simulate duplicate-key race on create path.
+          const dupErr = new Error('E11000 duplicate key') as Error & { code: number };
+          dupErr.code = 11000;
+          const dupRepo = makeCasMemoryRepo(true);
+          await dupRepo.repo.onModuleInit();
+          let firstCreate = true;
+          dupRepo.dbRepo['create']!.mockImplementation(async (doc: Record<string, unknown>) => {
+            if (firstCreate) {
+              firstCreate = false;
+              dupRepo.docs.push({
+                _id: 'ext-1',
+                ...doc,
+                ongoing: false,
+                endTimestamp: new Date(tClosedEnd),
+              });
+              throw dupErr;
+            }
+            dupRepo.docs.push({ _id: 'new-2', ...doc });
+            return doc;
+          });
+          const dupRes = await dupRepo.repo.upsertEvent({ ...base, id: 'dup-race' });
+          expect(dupRes.accepted).toBe(false);
+          expect(dupRepo.docs[0]!['ongoing']).toBe(false);
+        }
+        const [resClosed, resOpen] = await Promise.all([
+          repo.upsertEvent(closed),
+          repo.upsertEvent(staleOpen),
+        ]);
+        expect(resClosed.accepted).toBe(true);
+        expect(resOpen.accepted).toBe(false);
+        expect(docs[0]!['ongoing']).toBe(false);
+        expect(docs[0]!['endTimestamp']).toEqual(new Date(tClosedEnd));
+      }
+
+      // 4. Codex P2-6 & P2-13: pollPluginAdapter reconciles [open, closed] batch AND preserves location.countryCode & region.
+      {
+        const { docs, repo } = makeCasMemoryRepo(true);
+        await repo.onModuleInit();
+        const agg = new GlobalEventAggregationService(
+          { get: jest.fn() } as unknown as ModuleRef,
+          repo as never,
+          undefined,
+          [],
+          undefined,
+          [
+            {
+              pluginId: 'veritas.plugin.test',
+              name: 'BatchTest',
+              kind: 'network',
+              intervalMinutes: 15,
+              available: () => true,
+              adapter: {
+                domain: 'social',
+                name: 'BatchTest',
+                scope: 'global' as const,
+                maxAgeMs: 60_000,
+                fetchSignals: async () => [
+                  {
+                    id: 'b-1',
+                    domain: 'social',
+                    source: 'BatchTest',
+                    title: 'Open outage',
+                    description: 'Open',
+                    timestamp: tOpenStart,
+                    magnitude: 0.8,
+                    metadata: {
+                      category: 'network',
+                      coordinates: { latitude: 32, longitude: 53 },
+                      place: 'Iran',
+                      countryCode: 'ir',
+                      region: 'middle_east',
+                      ongoing: true,
+                      endDate: null,
+                      provenance: {
+                        sourceTier: 'tier-1',
+                        observationType: 'sensor',
+                        observedAt: tOpenStart,
+                        ingestedAt: tIng1,
+                        degradedMode: false,
+                      },
+                    },
+                  },
+                  {
+                    id: 'b-1',
+                    domain: 'social',
+                    source: 'BatchTest',
+                    title: 'Closed outage',
+                    description: 'Closed',
+                    timestamp: tOpenStart,
+                    magnitude: 0.8,
+                    metadata: {
+                      category: 'network',
+                      coordinates: { latitude: 32, longitude: 53 },
+                      place: 'Iran',
+                      countryCode: 'ir',
+                      region: 'middle_east',
+                      ongoing: false,
+                      endDate: tClosedEnd,
+                      provenance: {
+                        sourceTier: 'tier-1',
+                        observationType: 'sensor',
+                        observedAt: tOpenStart,
+                        ingestedAt: tIng2,
+                        degradedMode: false,
+                      },
+                    },
+                  },
+                ],
+              },
+            },
+          ],
+        );
+        const emitted: Array<{ id: string; location: { countryCode?: string; region?: string }; metadata: Record<string, unknown> }> = [];
+        const sub = agg.events$.subscribe((ev) => emitted.push(ev));
+        const reg = (agg as unknown as { pluginSignalAdapters: unknown[] }).pluginSignalAdapters[0];
+        const parsed = (agg as unknown as { parsePluginRegistration: (r: unknown, i: number) => unknown }).parsePluginRegistration(reg, 0);
+        await (agg as unknown as { pollPluginAdapter: (p: unknown, i: number) => Promise<void> }).pollPluginAdapter(parsed, 0);
+        expect(emitted).toHaveLength(1);
+        expect(emitted[0]!.metadata['ongoing']).toBe(false);
+        expect(emitted[0]!.location.countryCode).toBe('IR');
+        expect(emitted[0]!.location.region).toBe('middle_east');
+        expect(docs[0]!['ongoing']).toBe(false);
+        sub.unsubscribe();
+        agg.onModuleDestroy();
+      }
+
+      // 5. Codex P2-9: Duplicate ongoing confirmation advances watermark & silently refreshes ongoingUntil.
+      {
+        const { docs, repo } = makeCasMemoryRepo(true);
+        await repo.onModuleInit();
+        const agg = new GlobalEventAggregationService(
+          { get: jest.fn() } as unknown as ModuleRef,
+          repo as never,
+          undefined,
+          [],
+          undefined,
+          [],
+        );
+        const emitted: unknown[] = [];
+        const sub = agg.events$.subscribe((ev) => emitted.push(ev));
+        const t10 = new Date(nowMs - 40 * 60 * 1000).toISOString();
+        const t1015 = new Date(nowMs - 25 * 60 * 1000).toISOString();
+        const t1030 = new Date(nowMs - 10 * 60 * 1000).toISOString();
+        const baseOngoing = {
+          id: 'ong-wm',
+          source: 'Cloudflare Radar',
+          category: 'network' as const,
+          severity: 'high' as const,
+          title: 'Long outage',
+          description: 'Active',
+          timestamp: tOpenStart,
+          location: { lat: 32, lng: 53, label: 'Iran', countryCode: 'IR' },
+          magnitude: 0.8,
+          metadata: { ongoing: true, endDate: null },
+          expiresAt: ttl,
+          provenance: {
+            sourceTier: 'tier-1' as const,
+            observationType: 'sensor' as const,
+            observedAt: tOpenStart,
+            ingestedAt: t10,
+            degradedMode: false,
+          },
+        };
+        expect(await agg.ingestExternalEvents([baseOngoing])).toEqual({ accepted: 1, deduplicated: 0 });
+        const initialUntil = (docs[0]!['ongoingUntil'] as Date).getTime();
+        // Confirm same content at 10:30 -> no duplicate SSE emit, DB ongoingUntil refreshed.
+        expect(
+          await agg.ingestExternalEvents([
+            { ...baseOngoing, provenance: { ...baseOngoing.provenance, ingestedAt: t1030 } },
+          ]),
+        ).toEqual({ accepted: 0, deduplicated: 1 });
+        expect(emitted).toHaveLength(1);
+        expect((docs[0]!['ongoingUntil'] as Date).getTime()).toBeGreaterThan(initialUntil);
+        // Delayed 10:15 revision arriving after 10:30 confirmation is rejected.
+        expect(
+          await agg.ingestExternalEvents([
+            {
+              ...baseOngoing,
+              description: 'Delayed 10:15 state',
+              provenance: { ...baseOngoing.provenance, ingestedAt: t1015 },
+            },
+          ]),
+        ).toEqual({ accepted: 0, deduplicated: 1 });
+        expect(emitted).toHaveLength(1);
+        expect(docs[0]!['description']).toBe('Active');
+        sub.unsubscribe();
+        agg.onModuleDestroy();
+      }
+
+      // 6. Claude P2-3: CoinGecko 6 polls emit/persist once; undated RSS keeps first-seen timestamp.
+      {
+        const { repo } = makeCasMemoryRepo(true);
+        await repo.onModuleInit();
+        const upsertSpy = jest.spyOn(repo, 'upsertEvent');
+        const agg = new GlobalEventAggregationService(
+          { get: jest.fn() } as unknown as ModuleRef,
+          repo as never,
+          undefined,
+          [{ name: 'TestFeed', url: 'https://example.com/rss', category: 'world', tier: 1, language: 'en', region: 'global' }],
+          undefined,
+          [],
+        );
+        const emitted: unknown[] = [];
+        const sub = agg.events$.subscribe((ev) => emitted.push(ev));
+        for (let i = 0; i < 6; i++) {
+          await agg.ingestExternalEvents([
+            {
+              id: 'coingecko-btc',
+              source: 'CoinGecko',
+              category: 'economic',
+              severity: 'medium',
+              title: `BTC up ${(2.1 + i * 0.1).toFixed(1)}% in 24h`,
+              description: 'Market tick',
+              timestamp: new Date(nowMs - (6 - i) * 60_000).toISOString(),
+              location: { lat: 20, lng: 0, label: 'Global', region: 'global' },
+              magnitude: 0.5,
+              metadata: { symbol: 'btc', price_change_percentage_24h: 2.1 + i * 0.1 },
+              expiresAt: ttl,
+            },
+          ]);
+        }
+        expect(emitted).toHaveLength(1);
+        expect(upsertSpy).toHaveBeenCalledTimes(1);
+
+        // Undated RSS item retains its first-seen timestamp across real pollRss() polls.
+        const rssEmitted: Array<{ id: string; timestamp: string }> = [];
+        const rssSub = agg.events$.subscribe((ev) => {
+          if (ev.id.startsWith('rss-TestFeed-')) rssEmitted.push(ev);
+        });
+        const feedValidators = (
+          agg as unknown as {
+            feedValidators: Map<
+              string,
+              { validators: { etag?: string }; items: Array<{ title?: string; link?: string }> }
+            >;
+          }
+        ).feedValidators;
+        feedValidators.set('https://example.com/rss', {
+          validators: { etag: '"r50"' },
+          items: [{ title: 'Undated Breaking Story', link: 'https://example.com/undated' }],
+        });
+        const origFetch = globalThis.fetch;
+        const RealDate = globalThis.Date;
+        let fakeNow = nowMs;
+        class FakeRssDate extends RealDate {
+          constructor(...args: unknown[]) {
+            if (args.length === 0) super(fakeNow);
+            else super(...(args as [string | number | Date]));
+          }
+          static override now(): number {
+            return fakeNow;
+          }
+        }
+        globalThis.Date = FakeRssDate as unknown as DateConstructor;
+        globalThis.fetch = jest.fn(async () => new Response(null, { status: 304 })) as unknown as typeof fetch;
+        try {
+          await (agg as unknown as { pollRss: () => Promise<void> }).pollRss();
+          expect(rssEmitted).toHaveLength(1);
+          const firstTs = rssEmitted[0]!.timestamp;
+          expect(firstTs).toBe(new RealDate(nowMs).toISOString());
+          expect(upsertSpy).toHaveBeenCalledTimes(2);
+
+          // Advance 10m and clear `seen` to verify pollRss reuses rssUndatedFirstSeen (not `seen`).
+          fakeNow = nowMs + 10 * 60_000;
+          (agg as unknown as { seen: Map<string, unknown> }).seen.clear();
+          await (agg as unknown as { pollRss: () => Promise<void> }).pollRss();
+          expect(rssEmitted).toHaveLength(2);
+          expect(rssEmitted[1]!.timestamp).toBe(firstTs);
+          const rssMap = (agg as unknown as { rssUndatedFirstSeen: Map<string, number> }).rssUndatedFirstSeen;
+          expect(rssMap.get('TestFeed:https://example.com/undated')).toBe(nowMs);
+        } finally {
+          globalThis.Date = RealDate;
+          globalThis.fetch = origFetch;
+          rssSub.unsubscribe();
+        }
+        sub.unsubscribe();
+        agg.onModuleDestroy();
+      }
+
+      // 7. Codex P2-7: ID-less Cloudflare outage open (no ASN) -> closed (AS13335) shares one stable ID.
+      {
+        const startIso = '2026-12-28T01:00:00.000Z';
+        const openSig = mapCloudflareOutages(
+          [
+            {
+              startDate: startIso,
+              endDate: null,
+              locations: ['IR'],
+              outage: { outageType: 'NATIONWIDE' },
+            },
+          ],
+          '2026-12-28T01:10:00.000Z',
+        );
+        const closedSig = mapCloudflareOutages(
+          [
+            {
+              startDate: startIso,
+              endDate: '2026-12-28T02:00:00.000Z',
+              locations: ['IR'],
+              asns: [13335],
+              outage: { outageType: 'NATIONWIDE' },
+            },
+          ],
+          '2026-12-28T02:10:00.000Z',
+        );
+        expect(openSig[0]!.id).toBe('cf-outage-IR-nationwide-2026-12-28T01:00:00.000Z');
+        expect(closedSig[0]!.id).toBe(openSig[0]!.id);
+      }
+
+      // 8. Codex P2-12: Cloudflare Radar offset pagination + degraded health on maxPages truncation.
+      {
+        const requestedUrls: string[] = [];
+        const cfNow = () => Date.parse('2026-12-28T05:40:00.000Z');
+        const makeOutageRows = (count: number, offset: number) =>
+          Array.from({ length: count }, (_, i) => ({
+            id: `p-${offset + i}`,
+            startDate: '2026-12-28T04:00:00Z',
+            endDate: null,
+            locations: ['IR'],
+            outage: { outageType: 'REGIONAL' },
+          }));
+        const cfFetch = jest.fn(async (url: string | URL | Request) => {
+          const u = new URL(String(url));
+          requestedUrls.push(u.toString());
+          const offset = Number(u.searchParams.get('offset') ?? '0');
+          if (u.pathname.includes('/annotations/outages')) {
+            return jsonResponse({
+              success: true,
+              result: { annotations: makeOutageRows(offset === 0 ? 50 : 5, offset) },
+            });
+          }
+          return jsonResponse({ success: true, result: { trafficAnomalies: [] } });
+        }) as unknown as typeof fetch;
+        const cfAdapter = new CloudflareRadarSignalAdapter({
+          nowFn: cfNow,
+          getToken: () => 'cf-r50-token-123456',
+          maxPages: 3,
+          http: new NetOpsHttpClient({ nowFn: cfNow, fetchFn: cfFetch, rateLimiter: fastLimiter() }),
+        });
+        const sigs = await cfAdapter.fetchSignals({
+          keywords: [],
+          startDate: '2026-12-27T05:40:00Z',
+          endDate: '2026-12-28T05:40:00Z',
+        });
+        expect(sigs).toHaveLength(55);
+        expect(requestedUrls.some((u) => u.includes('offset=50'))).toBe(true);
+        expect(cfAdapter.getHealth().degraded).toBe(false);
+
+        const truncFetch = jest.fn(async (url: string | URL | Request) => {
+          const u = new URL(String(url));
+          if (u.pathname.includes('/annotations/outages')) {
+            return jsonResponse({ success: true, result: { annotations: makeOutageRows(50, Number(u.searchParams.get('offset') ?? '0')) } });
+          }
+          return jsonResponse({ success: true, result: { trafficAnomalies: [] } });
+        }) as unknown as typeof fetch;
+        const truncAdapter = new CloudflareRadarSignalAdapter({
+          nowFn: cfNow,
+          getToken: () => 'cf-r50-token-123456',
+          maxPages: 2,
+          http: new NetOpsHttpClient({ nowFn: cfNow, fetchFn: truncFetch, rateLimiter: fastLimiter() }),
+        });
+        await truncAdapter.fetchSignals({
+          keywords: [],
+          startDate: '2026-12-27T05:40:00Z',
+          endDate: '2026-12-28T05:40:00Z',
+        });
+        expect(truncAdapter.getHealth().degraded).toBe(true);
+        expect(truncAdapter.getHealth().lastError).toMatch(/pagination limit/i);
+      }
+
+      // 9. Claude P2-4: NetOpsTtlCache sweeps expired entries on set, enforces byte cap, and >=1h moving windows coalesce by minute.
+      {
+        let cacheClock = 1_000_000;
+        const cache = new NetOpsTtlCache(256, () => cacheClock, 1024);
+        for (let i = 0; i < 1000; i++) {
+          cache.set(`k-${i}`, 'small', 10);
+          cacheClock += 20;
+        }
+        expect(cache.size).toBe(1);
+        expect(cache.byteSize).toBeLessThanOrEqual(1024);
+        // Oversized single item is rejected without polluting cache.
+        cache.set('huge', 'x'.repeat(2000), 60_000);
+        expect(cache.get('huge')).toBeUndefined();
+        expect(cache.byteSize).toBeLessThanOrEqual(1024);
+
+        let cfCalls = 0;
+        const cfSharedHttp = new NetOpsHttpClient({
+          nowFn: () => Date.parse('2026-12-28T05:40:00.000Z'),
+          rateLimiter: fastLimiter(),
+          fetchFn: jest.fn(async (url: string | URL | Request) => {
+            cfCalls += 1;
+            const u = new URL(String(url));
+            return jsonResponse({
+              success: true,
+              result: u.pathname.includes('/annotations/outages')
+                ? { annotations: [] }
+                : { trafficAnomalies: [] },
+            });
+          }) as unknown as typeof fetch,
+        });
+        const cfBucketAdapter = new CloudflareRadarSignalAdapter({
+          nowFn: () => Date.parse('2026-12-28T05:40:00.000Z'),
+          getToken: () => 'cf-r50-token-123456',
+          http: cfSharedHttp,
+        });
+        await cfBucketAdapter.fetchSignals({
+          keywords: [],
+          startDate: '2026-12-27T05:40:05.000Z',
+          endDate: '2026-12-28T05:40:05.000Z',
+        });
+        await cfBucketAdapter.fetchSignals({
+          keywords: [],
+          startDate: '2026-12-27T05:40:45.000Z',
+          endDate: '2026-12-28T05:40:45.000Z',
+        });
+        expect(cfCalls).toBe(2);
+
+        let iodaCalls = 0;
+        const iodaSharedHttp = new NetOpsHttpClient({
+          nowFn: () => Date.parse('2026-12-28T05:40:00.000Z'),
+          rateLimiter: fastLimiter(),
+          fetchFn: jest.fn(async () => {
+            iodaCalls += 1;
+            return jsonResponse({ type: 'alerts', data: [] });
+          }) as unknown as typeof fetch,
+        });
+        const iodaBucketAdapter = new IodaSignalAdapter({
+          nowFn: () => Date.parse('2026-12-28T05:40:00.000Z'),
+          http: iodaSharedHttp,
+        });
+        await iodaBucketAdapter.fetchSignals({
+          keywords: [],
+          startDate: '2026-12-27T05:40:05.000Z',
+          endDate: '2026-12-28T05:40:05.000Z',
+        });
+        await iodaBucketAdapter.fetchSignals({
+          keywords: [],
+          startDate: '2026-12-27T05:40:45.000Z',
+          endDate: '2026-12-28T05:40:45.000Z',
+        });
+        expect(iodaCalls).toBe(2);
+      }
+    });
   });
 });

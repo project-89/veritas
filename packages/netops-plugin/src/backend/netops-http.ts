@@ -7,21 +7,50 @@ const DEFAULT_MAX_BYTES = 1_048_576; // 1 MiB
 const DEFAULT_TIMEOUT_MS = 12_000;
 const DEFAULT_MAX_WAIT_MS = 15_000;
 const DEFAULT_CACHE_MAX_ENTRIES = 256;
+const DEFAULT_CACHE_MAX_TOTAL_BYTES = 16 * 1024 * 1024; // 16 MiB
 const USER_AGENT = 'Veritas/2.0 NetOpsPlugin (+https://github.com/project-89/veritas)';
 
+function estimateCachedValueBytes(value: unknown): number {
+  if (typeof value === 'string') return value.length * 2;
+  if (value === null || value === undefined) return 64;
+  if (typeof value === 'number' || typeof value === 'boolean') return 64;
+  try {
+    const serialized = JSON.stringify(value);
+    return serialized ? serialized.length * 2 : 64;
+  } catch {
+    return 1024;
+  }
+}
+
 export class NetOpsTtlCache {
-  private readonly store = new Map<string, { value: unknown; expiresAt: number }>();
+  private readonly store = new Map<
+    string,
+    { value: unknown; expiresAt: number; approxBytes: number }
+  >();
+  private totalBytes = 0;
 
   constructor(
     private readonly maxEntries = DEFAULT_CACHE_MAX_ENTRIES,
     private readonly nowFn: () => number = Date.now,
+    private readonly maxTotalBytes = DEFAULT_CACHE_MAX_TOTAL_BYTES,
   ) {}
+
+  private sweepExpired(now: number): void {
+    for (const [k, entry] of this.store) {
+      if (entry.expiresAt <= now) {
+        this.store.delete(k);
+        this.totalBytes -= entry.approxBytes;
+      }
+    }
+    if (this.totalBytes < 0) this.totalBytes = 0;
+  }
 
   get<T>(key: string): T | undefined {
     const entry = this.store.get(key);
     if (!entry) return undefined;
     if (entry.expiresAt <= this.nowFn()) {
       this.store.delete(key);
+      this.totalBytes = Math.max(0, this.totalBytes - entry.approxBytes);
       return undefined;
     }
     // Refresh recency order for LRU eviction.
@@ -32,23 +61,44 @@ export class NetOpsTtlCache {
 
   set<T>(key: string, value: T, ttlMs: number): void {
     if (!Number.isFinite(ttlMs) || ttlMs <= 0) return;
-    if (this.store.has(key)) {
+    const now = this.nowFn();
+    const approxBytes = estimateCachedValueBytes(value);
+    const existing = this.store.get(key);
+    if (existing) {
       this.store.delete(key);
+      this.totalBytes = Math.max(0, this.totalBytes - existing.approxBytes);
     }
-    while (this.store.size >= this.maxEntries) {
+    if (approxBytes > this.maxTotalBytes) {
+      return;
+    }
+    this.sweepExpired(now);
+    while (
+      this.store.size >= this.maxEntries ||
+      this.totalBytes + approxBytes > this.maxTotalBytes
+    ) {
       const oldest = this.store.keys().next().value;
       if (oldest === undefined) break;
+      const oldestEntry = this.store.get(oldest);
       this.store.delete(oldest);
+      if (oldestEntry) {
+        this.totalBytes = Math.max(0, this.totalBytes - oldestEntry.approxBytes);
+      }
     }
-    this.store.set(key, { value, expiresAt: this.nowFn() + ttlMs });
+    this.store.set(key, { value, expiresAt: now + ttlMs, approxBytes });
+    this.totalBytes += approxBytes;
   }
 
   clear(): void {
     this.store.clear();
+    this.totalBytes = 0;
   }
 
   get size(): number {
     return this.store.size;
+  }
+
+  get byteSize(): number {
+    return this.totalBytes;
   }
 }
 

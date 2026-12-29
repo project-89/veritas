@@ -38,6 +38,7 @@ import {
   collectRenderedOverlayObjectIds,
   isEventActiveAtCutoff,
   excludeOverlayOwnedEvents,
+  reconcileEventBackedLayerWithEvents,
   resolveLiveObjectSelection,
 } from '../../lib/worldmap-layer-sync';
 
@@ -416,8 +417,9 @@ export default function WorldMapPage() {
       seenIds.add(layer.id);
       const override = layerEnabledOverrides[layer.id];
       const withEnabled = override === undefined ? layer : { ...layer, enabled: override };
+      const reconciled = reconcileEventBackedLayerWithEvents(withEnabled, events);
       combined.push(
-        applyFiltersToEventBackedLayer(withEnabled, {
+        applyFiltersToEventBackedLayer(reconciled, {
           categories: filters.categories,
           severities: filters.severities,
           cutoffMs: filterCutoffMs,
@@ -435,6 +437,7 @@ export default function WorldMapPage() {
     return combined;
   }, [
     capabilitiesSnapshot,
+    events,
     filterCutoffMs,
     filters.categories,
     filters.severities,

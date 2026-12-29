@@ -296,3 +296,113 @@ export function isOngoingEventActive(
   const untilMs = resolveOngoingEventUntilMs(event);
   return untilMs === null || untilMs > nowMs;
 }
+
+export interface EventRevisionLike {
+  timestamp?: unknown;
+  ongoing?: unknown;
+  endTimestamp?: unknown;
+  metadata?: unknown;
+  provenance?: { ingestedAt?: unknown } | null;
+}
+
+function readRevisionMeta(event: EventRevisionLike): Record<string, unknown> {
+  return event.metadata && typeof event.metadata === 'object' && !Array.isArray(event.metadata)
+    ? (event.metadata as Record<string, unknown>)
+    : {};
+}
+
+function parseRevisionMs(val: unknown): number {
+  if (val instanceof Date) return val.getTime();
+  if (typeof val === 'string') return Date.parse(val);
+  return Number.NaN;
+}
+
+function readRevisionIngestedAtMs(event: EventRevisionLike): number {
+  const meta = readRevisionMeta(event);
+  const metaProv =
+    meta['provenance'] && typeof meta['provenance'] === 'object' && !Array.isArray(meta['provenance'])
+      ? (meta['provenance'] as Record<string, unknown>)
+      : undefined;
+  return parseRevisionMs(event.provenance?.ingestedAt ?? metaProv?.['ingestedAt']);
+}
+
+function readRevisionLifecycle(event: EventRevisionLike): { isClosed: boolean; isOngoing: boolean } {
+  const meta = readRevisionMeta(event);
+  const ongoingFlag = typeof event.ongoing === 'boolean' ? event.ongoing : meta['ongoing'] === true;
+  const hasValidEnd =
+    Number.isFinite(parseRevisionMs(event.endTimestamp)) ||
+    Number.isFinite(parseRevisionMs(meta['endDate']));
+  return {
+    isClosed: !ongoingFlag && hasValidEnd,
+    isOngoing: ongoingFlag && !hasValidEnd,
+  };
+}
+
+/**
+ * Shared revision comparator used identically across DB upsert, aggregator,
+ * SSE stream merge, and worldmap overlay reconciliation.
+ *
+ * Rules:
+ * 1. Closed is terminal vs ongoing for the same event ID.
+ * 2. Never reject solely on `timestamp` (allows backward origin/start corrections).
+ * 3. Compare `provenance.ingestedAt` when both sides carry finite timestamps.
+ * 4. On tie or missing `ingestedAt`, return `preferCandidateOnTie`.
+ */
+export function shouldAcceptEventRevision(
+  current: EventRevisionLike,
+  candidate: EventRevisionLike,
+  preferCandidateOnTie = true,
+): boolean {
+  const currState = readRevisionLifecycle(current);
+  const candState = readRevisionLifecycle(candidate);
+  if (currState.isClosed && candState.isOngoing) {
+    return false;
+  }
+  if (currState.isOngoing && candState.isClosed) {
+    return true;
+  }
+
+  const currIngestedMs = readRevisionIngestedAtMs(current);
+  const candIngestedMs = readRevisionIngestedAtMs(candidate);
+  if (Number.isFinite(currIngestedMs) && Number.isFinite(candIngestedMs)) {
+    if (candIngestedMs < currIngestedMs) return false;
+    if (candIngestedMs > currIngestedMs) return true;
+  }
+
+  return preferCandidateOnTie;
+}
+
+/**
+ * Keep up to `limit` items sorted newest-first while reserving up to
+ * `min(limit, reserveCap)` slots for actively ongoing items so long-running
+ * outages are not evicted by bursts of newer point-in-time events.
+ */
+export function selectBoundedEventsWithOngoingReserve<T>(
+  items: ReadonlyArray<T>,
+  limit: number,
+  isActiveOngoing: (item: T) => boolean,
+  getTimestampMs: (item: T) => number,
+  reserveCap = 50,
+): T[] {
+  if (limit <= 0) return [];
+  const safeTs = (item: T): number => {
+    const ms = getTimestampMs(item);
+    return Number.isFinite(ms) ? ms : Number.NEGATIVE_INFINITY;
+  };
+  const sorted = [...items].sort((a, b) => safeTs(b) - safeTs(a));
+  if (sorted.length <= limit) {
+    return sorted;
+  }
+  const ongoingReserve = Math.min(limit, reserveCap);
+  const reservedOngoing: T[] = [];
+  const remaining: T[] = [];
+  for (const item of sorted) {
+    if (reservedOngoing.length < ongoingReserve && isActiveOngoing(item)) {
+      reservedOngoing.push(item);
+    } else {
+      remaining.push(item);
+    }
+  }
+  const keptOther = remaining.slice(0, Math.max(0, limit - reservedOngoing.length));
+  return [...reservedOngoing, ...keptOther].sort((a, b) => safeTs(b) - safeTs(a));
+}

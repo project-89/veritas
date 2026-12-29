@@ -5,6 +5,7 @@ import {
   ClaimVerificationService,
   GROUNDING_DOWNGRADE_CAVEAT,
 } from './claim-verification.service';
+import type { EvidenceAdapter } from './evidence-adapters/evidence-adapter.interface';
 import type { ExtractedClaim } from './propaganda.service';
 
 // ---------------------------------------------------------------------------
@@ -9923,6 +9924,183 @@ describe('ClaimVerificationService', () => {
         });
         const cappedRes = await svcCap.verifySingleClaim(makeClaim({ claim: 'Case 62 citation cap' }));
         expect(cappedRes.evidence.supporting).toHaveLength(25);
+      }
+    });
+
+    it('Case 63 (R50): enforces boundary-safe truncation, network rate/bit & "to" range guards, scheme-less URL/path-case validation, and linear KMP performance', async () => {
+      const fetchSpy = jest.spyOn(globalThis, 'fetch');
+      mockEvidenceFetch(fetchSpy, [], []);
+
+      const makeSingleAdapter = (source: string, excerpt: string, url?: string): EvidenceAdapter => ({
+        name: source,
+        sourceType: 'network',
+        claimDomains: ['network'],
+        canVerify: () => true,
+        fetchEvidence: async () => [
+          {
+            source,
+            sourceType: 'network',
+            excerpt,
+            ...(url ? { url } : {}),
+            stance: 'neutral',
+            credibilityScore: 0.9,
+            relevance: 0.9,
+            freshness: 1,
+            retrievedAt: '2026-01-01T00:00:00.000Z',
+            data: {},
+          },
+        ],
+      });
+
+      let pairIdx = 0;
+      const runGroundingPair = async (
+        snippet: string,
+        excerpt: string,
+        url?: string,
+      ) => {
+        const svc = new ClaimVerificationService(makeConfigService('test-key'), undefined, undefined, [
+          makeSingleAdapter('Observer', snippet, url),
+        ]);
+        const capturedPrompts: string[] = [];
+        const model = {
+          generateContent: jest.fn(async (prompt: string) => {
+            capturedPrompts.push(prompt);
+            return {
+              response: {
+                text: () =>
+                  JSON.stringify({
+                    status: 'verified',
+                    confidence: 0.9,
+                    supporting: [{ source: 'Observer', excerpt, credibility: 'high' }],
+                    contradicting: [],
+                    reasoning: 'Case 63 check',
+                    caveats: [],
+                  }),
+              },
+            };
+          }),
+        };
+        (svc as unknown as { genAI: { getGenerativeModel: () => unknown } }).genAI = {
+          getGenerativeModel: () => model,
+        };
+        const res = await svc.verifySingleClaim(makeClaim({ claim: `Case 63 check ${++pairIdx}` }));
+        return { res, prompt: capturedPrompts[0] ?? '' };
+      };
+
+      // 1. Codex P1-4: Boundary-safe truncation at 8,000 chars drops split "123456" and "100 Gbit/s".
+      {
+        const pad = 'a '.repeat(3998) + 'b'; // length = 7997
+        expect(pad.length).toBe(7997);
+        const splitNum = `${pad}123456 tail`; // char 8000 splits 123|456
+        const { res: rNum, prompt: pNum } = await runGroundingPair(splitNum, '123');
+        expect(rNum.status).toBe('unverified');
+        expect(pNum).not.toContain('b123');
+        const splitRate = `${'a '.repeat(3997)}100 Gbit/s tail`; // 7994 + 3 = 7997, cuts inside Gbit/s
+        const { res: rRate, prompt: pRate } = await runGroundingPair(splitRate, '100');
+        expect(rRate.status).toBe('unverified');
+        expect(pRate).not.toContain('"a 100"');
+      }
+
+      // 2. Codex P1-5: Network rate/bit units, count-noun /s, per <time-unit>, and word "to" ranges.
+      {
+        const rejectPairs: ReadonlyArray<[string, string]> = [
+          ['Peak throughput hit 100 Gbit/s during attack.', '100'],
+          ['Peak throughput hit 100 Gbit/s during attack.', '100 Gbit'],
+          ['Flood reached 100 Mpps on ingress.', '100'],
+          ['Edge saw 100 requests/s sustained.', '100'],
+          ['Ingress hit 100 packets per second.', '100 packets'],
+          ['Ingress hit 100 packets per second.', '100'],
+          ['Loss ranged from 10% to 20% overnight.', '10%'],
+          ['Loss ranged from 10% to 20% overnight.', '20%'],
+          ['Jitter measured 5 to 10 ms across peers.', '5'],
+          ['Jitter measured 5 to 10 ms across peers.', '10 ms'],
+          ['Error rate dropped from 20% to 10% after patch.', '20%'],
+          ['Error rate dropped from 20% to 10% after patch.', '10%'],
+        ];
+        for (const [snip, ex] of rejectPairs) {
+          const { res } = await runGroundingPair(snip, ex);
+          expect({ snip, ex, status: res.status }).toEqual({ snip, ex, status: 'unverified' });
+        }
+
+        const acceptPairs: ReadonlyArray<[string, string]> = [
+          ['Peak throughput hit 100 Gbit/s during attack.', '100 Gbit/s'],
+          ['Flood reached 100 Mpps on ingress.', '100 Mpps'],
+          ['Edge saw 100 requests/s sustained.', '100 requests/s'],
+          ['Ingress hit 100 packets per second.', '100 packets per second'],
+          ['Loss ranged from 10% to 20% overnight.', '10% to 20%'],
+          ['Jitter measured 5 to 10 ms across peers.', '5 to 10 ms'],
+          ['Loss reached up to 10% during peak.', '10%'],
+        ];
+        for (const [snip, ex] of acceptPairs) {
+          const { res } = await runGroundingPair(snip, ex);
+          expect({ snip, ex, status: res.status }).toEqual({ snip, ex, status: 'verified' });
+        }
+      }
+
+      // 3. Codex P2-10: Scheme-less URLs & bare path fragments inside snippet URL spans preserve path case.
+      {
+        const snip = 'Check https://Example.NET/Foo/Bar for status.';
+        const rLowerSchemeless = await runGroundingPair(snip, 'example.net/foo/bar.');
+        expect(rLowerSchemeless.res.status).toBe('unverified');
+        const rLowerBarePath = await runGroundingPair(snip, 'foo/bar');
+        expect(rLowerBarePath.res.status).toBe('unverified');
+        const rExactSchemeless = await runGroundingPair(snip, 'example.net/Foo/Bar.');
+        expect(rExactSchemeless.res.status).toBe('verified');
+        const rExactFull = await runGroundingPair(snip, 'https://example.net/Foo/Bar');
+        expect(rExactFull.res.status).toBe('verified');
+      }
+
+      // 4. Codex P2-11 & Claude P2-2: Adversarial 12 x 50 DISTINCT repetitive near-match benchmark completes quickly.
+      {
+        const manyAdapters = Array.from({ length: 12 }, (_, i) =>
+          makeSingleAdapter(
+            `Rep-${i}`,
+            i % 2 === 0 ? `b ${'a '.repeat(1999).trim()}` : `b the ${'a '.repeat(1998).trim()}`,
+          ),
+        );
+        const svc = new ClaimVerificationService(makeConfigService('test-key'), undefined, undefined, manyAdapters);
+        installMockLlm(svc, {
+          status: 'verified',
+          confidence: 0.9,
+          supporting: Array.from({ length: 25 }, (_, i) => ({
+            source: `Rep-${i % 12}`,
+            excerpt: `${'a '.repeat(750 + i)}b`,
+            credibility: 'high' as const,
+          })),
+          contradicting: Array.from({ length: 25 }, (_, i) => ({
+            source: `Rep-${i % 12}`,
+            excerpt: 'a '.repeat(750 + i).trim(),
+            credibility: 'high' as const,
+          })),
+          reasoning: 'Case 63 adversarial KMP benchmark',
+          caveats: [],
+        });
+        const t0 = Date.now();
+        const res = await svc.verifySingleClaim(makeClaim({ claim: 'Case 63 adversarial KMP benchmark' }));
+        const elapsedMs = Date.now() - t0;
+        expect(elapsedMs).toBeLessThan(500);
+        expect(res.evidence.supporting).toHaveLength(0);
+
+        // Separate non-starved call confirms KMP Pass 1 still grounds long repetitive verbatim matches quickly.
+        const svcValid = new ClaimVerificationService(makeConfigService('test-key'), undefined, undefined, manyAdapters);
+        installMockLlm(svcValid, {
+          status: 'false',
+          confidence: 0.9,
+          supporting: [],
+          contradicting: [
+            {
+              source: 'Rep-0',
+              excerpt: 'a '.repeat(750).trim(),
+              credibility: 'high' as const,
+            },
+          ],
+          reasoning: 'Case 63 valid repetitive KMP match',
+          caveats: [],
+        });
+        const t1 = Date.now();
+        const validRes = await svcValid.verifySingleClaim(makeClaim({ claim: 'Case 63 valid repetitive KMP match' }));
+        expect(Date.now() - t1).toBeLessThan(500);
+        expect(validRes.evidence.contradicting).toHaveLength(1);
       }
     });
   });

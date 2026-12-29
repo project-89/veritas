@@ -5,6 +5,12 @@ import PerspectivesPage from '../app/perspectives/page';
 import { EventDetailFlyout } from '../components/nerv/event-detail-flyout';
 import { NervNav } from '../components/nerv/nerv-nav';
 import { mergeEvents, prefetchRecentEvents, useEventStream } from '../lib/use-event-stream';
+import {
+  applyFiltersToEventBackedLayer,
+  excludeOverlayOwnedEvents,
+  reconcileEventBackedLayerWithEvents,
+} from '../lib/worldmap-layer-sync';
+import type { GlobeLayerDefinition } from '@veritas/shared/types';
 
 jest.mock('next/navigation', () => ({
   usePathname: () => '/',
@@ -990,5 +996,128 @@ describe('VF-01 launch hygiene', () => {
     };
     const mergedDistinct = mergeEvents([asnA], [asnB]);
     expect(mergedDistinct.map((e) => e.id).sort()).toEqual(['cf-outage-A-US', 'cf-outage-B-US']);
+  });
+
+  it('preserves active ongoing outages past MAX_EVENTS, accepts backward start revisions, rejects stale open replays, and reconciles stale overlays (R50)', () => {
+    const nowMs = Date.now();
+    const ongoingStart = new Date(nowMs - 48 * 60 * 60 * 1000).toISOString();
+    const ongoingIngested = new Date(nowMs - 10 * 60 * 1000).toISOString();
+    const ttl = new Date(nowMs + 7 * 24 * 60 * 60 * 1000).toISOString();
+    const activeOngoing = {
+      id: 'cf-r50-ongoing-keep',
+      source: 'Cloudflare Radar',
+      category: 'network' as const,
+      severity: 'critical' as const,
+      title: 'Long ongoing outage',
+      description: 'Active',
+      timestamp: ongoingStart,
+      location: { lat: 32, lng: 53, label: 'Iran', countryCode: 'IR' },
+      magnitude: 0.92,
+      metadata: { ongoing: true, endDate: null },
+      expiresAt: ttl,
+      provenance: {
+        sourceTier: 'tier-1' as const,
+        observationType: 'sensor' as const,
+        observedAt: ongoingStart,
+        ingestedAt: ongoingIngested,
+        degradedMode: false,
+      },
+    };
+    const recent500 = Array.from({ length: 500 }, (_, i) => ({
+      id: `pt-${i}`,
+      source: 'USGS',
+      category: 'environmental' as const,
+      severity: 'low' as const,
+      title: `Point ${i}`,
+      description: 'Event',
+      timestamp: new Date(nowMs - (500 - i) * 1000).toISOString(),
+      location: { lat: (i % 40) - 20, lng: (i % 80) - 40, label: `Site ${i}` },
+      magnitude: 0.2,
+      metadata: {},
+      expiresAt: ttl,
+    }));
+    const liveNewer = {
+      ...recent500[0]!,
+      id: 'pt-live-new',
+      timestamp: new Date(nowMs + 1000).toISOString(),
+    };
+    const mergedCap = mergeEvents([activeOngoing, ...recent500], [liveNewer]);
+    expect(mergedCap).toHaveLength(500);
+    expect(mergedCap.some((e) => e.id === 'cf-r50-ongoing-keep')).toBe(true);
+
+    // USGS backward origin-time correction & Cloudflare backward startDate closure accepted.
+    const usgsV1 = {
+      ...recent500[0]!,
+      id: 'usgs-r50-client',
+      title: 'M 5.1',
+      timestamp: new Date(nowMs - 10_000).toISOString(),
+    };
+    const usgsV2 = {
+      ...usgsV1,
+      title: 'M 6.8',
+      severity: 'high' as const,
+      timestamp: new Date(nowMs - 11_500).toISOString(),
+    };
+    expect(mergeEvents([usgsV1], [usgsV2])[0]!.title).toBe('M 6.8');
+
+    const closedEnd = new Date(nowMs - 90 * 60 * 1000).toISOString();
+    const cfClosedBack = {
+      ...activeOngoing,
+      timestamp: new Date(nowMs - 52 * 60 * 60 * 1000).toISOString(),
+      metadata: { ongoing: false, endDate: closedEnd },
+      provenance: {
+        ...activeOngoing.provenance,
+        observedAt: new Date(nowMs - 52 * 60 * 60 * 1000).toISOString(),
+        ingestedAt: new Date(nowMs - 5 * 60 * 1000).toISOString(),
+      },
+    };
+    expect(mergeEvents([activeOngoing], [cfClosedBack])[0]!.metadata.ongoing).toBe(false);
+
+    // Stale open replay with fresher local ingestedAt must NOT reopen a closed outage.
+    const staleOpenReplay = {
+      ...activeOngoing,
+      provenance: {
+        ...activeOngoing.provenance,
+        ingestedAt: new Date(nowMs + 5_000).toISOString(),
+      },
+    };
+    expect(mergeEvents([cfClosedBack], [staleOpenReplay])[0]!.metadata.ongoing).toBe(false);
+
+    // Worldmap overlay reconciles stale open point against fresher live SSE closure BEFORE filtering.
+    const staleLayer: GlobeLayerDefinition = {
+      id: 'netops-outages',
+      name: 'NetOps Outages',
+      kind: 'points',
+      enabled: true,
+      accentColor: '#B388FF',
+      itemCount: 1,
+      capability: { status: 'available', pluginId: 'veritas.plugin.netops' },
+      points: [
+        {
+          id: activeOngoing.id,
+          lat: 32,
+          lng: 53,
+          altitude: 0.015,
+          color: '#FF1744',
+          size: 1.4,
+          label: activeOngoing.title,
+          data: activeOngoing,
+        },
+      ],
+    };
+    const reconciled = reconcileEventBackedLayerWithEvents(staleLayer, [cfClosedBack]);
+    expect((reconciled.points?.[0]?.data as typeof cfClosedBack).metadata.ongoing).toBe(false);
+    const filtered = applyFiltersToEventBackedLayer(reconciled, {
+      categories: new Set(['network']),
+      severities: new Set(['low', 'medium', 'high', 'critical']),
+      cutoffMs: nowMs - 60 * 60 * 1000,
+      nowMs,
+      search: '',
+    });
+    expect(filtered.points).toHaveLength(0);
+    // excludeOverlayOwnedEvents safety net preserves fresher base event when overlay data is older.
+    expect(excludeOverlayOwnedEvents([cfClosedBack], [staleLayer]).map((e) => e.id)).toEqual([
+      activeOngoing.id,
+    ]);
   });
 });
