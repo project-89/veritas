@@ -37,7 +37,26 @@ const FEED_DEDUP_WINDOW_MS = 7 * 24 * 60 * 60 * 1000;
 class MicroCache {
   private readonly entries = new Map<string, { value: unknown; expires: number }>();
   private readonly keySeq = new Map<string, number>();
-  private generation = 0;
+  private readonly prefixGenerations = new Map<string, number>();
+
+  private snapshotMatchingGenerations(key: string): Map<string, number> {
+    const snap = new Map<string, number>();
+    for (const [prefix, gen] of this.prefixGenerations) {
+      if (key.startsWith(prefix)) {
+        snap.set(prefix, gen);
+      }
+    }
+    return snap;
+  }
+
+  private hasMatchingPrefixInvalidated(key: string, startGens: Map<string, number>): boolean {
+    for (const [prefix, currentGen] of this.prefixGenerations) {
+      if (key.startsWith(prefix) && currentGen !== (startGens.get(prefix) ?? 0)) {
+        return true;
+      }
+    }
+    return false;
+  }
 
   async get<T>(
     key: string,
@@ -49,7 +68,7 @@ class MicroCache {
       const hit = this.entries.get(key);
       if (hit && hit.expires > Date.now()) return hit.value as T;
     }
-    const startGen = this.generation;
+    const startGens = this.snapshotMatchingGenerations(key);
     const seq = (this.keySeq.get(key) ?? 0) + 1;
     this.keySeq.set(key, seq);
     if (this.keySeq.size > 500) {
@@ -58,7 +77,7 @@ class MicroCache {
       }
     }
     const value = await compute();
-    if (this.generation === startGen && this.keySeq.get(key) === seq) {
+    if (!this.hasMatchingPrefixInvalidated(key, startGens) && this.keySeq.get(key) === seq) {
       this.set(key, value, ttlMs);
     }
     return value;
@@ -76,7 +95,7 @@ class MicroCache {
   }
 
   invalidatePrefix(prefix: string): void {
-    this.generation += 1;
+    this.prefixGenerations.set(prefix, (this.prefixGenerations.get(prefix) ?? 0) + 1);
     for (const k of this.entries.keys()) {
       if (k.startsWith(prefix)) {
         this.entries.delete(k);

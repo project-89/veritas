@@ -11,6 +11,8 @@ import {
   SnapshotSummary,
 } from '../schemas/investigation.schema';
 
+export const DEFAULT_MAX_PERSISTED_INVESTIGATION_BYTES = 12 * 1024 * 1024;
+
 export class InvestigationPayloadTooLargeError extends Error {
   readonly isPermanentValidationError = true;
 
@@ -248,13 +250,104 @@ export class InvestigationRepository implements OnModuleInit {
     }
   }
 
+  private async updateVersionedChecked(
+    id: string,
+    patch: Partial<Investigation>,
+    maxPersistedBsonBytes?: number,
+  ): Promise<Investigation | null> {
+    for (let attempt = 0; attempt < 8; attempt++) {
+      const existing = await this.findById(id);
+      if (!existing) {
+        return null;
+      }
+      const plain = toPlainInvestigationDoc(existing);
+      if (maxPersistedBsonBytes !== undefined && !plain) {
+        throw new InvestigationPayloadTooLargeError(
+          id,
+          -1,
+          maxPersistedBsonBytes,
+          'Unable to normalize persisted investigation document for BSON sizing',
+        );
+      }
+      const baseDoc = plain ?? (existing as unknown as Record<string, unknown>);
+      if (maxPersistedBsonBytes !== undefined) {
+        const candidateBytes = measurePersistedBsonBytes({ ...baseDoc, ...patch });
+        if (candidateBytes === null) {
+          throw new InvestigationPayloadTooLargeError(
+            id,
+            -1,
+            maxPersistedBsonBytes,
+            'Unable to measure persisted BSON size',
+          );
+        }
+        if (candidateBytes > maxPersistedBsonBytes) {
+          throw new InvestigationPayloadTooLargeError(
+            id,
+            candidateBytes,
+            maxPersistedBsonBytes,
+          );
+        }
+      }
+      if (typeof this.investigationRepo.updateMany === 'function') {
+        const rawVersion = baseDoc['__v'];
+        const prevUpdatedAt = baseDoc['updatedAt'] instanceof Date ? baseDoc['updatedAt'] : null;
+        const nextUpdatedAt = new Date(
+          Math.max(Date.now(), (prevUpdatedAt ? prevUpdatedAt.getTime() : 0) + 1),
+        );
+        const condFilter: Record<string, unknown> = {
+          _id: baseDoc['_id'] ?? id,
+          __v: typeof rawVersion === 'number' ? rawVersion : null,
+        };
+        const modified = await this.investigationRepo.updateMany(
+          condFilter as Record<string, unknown>,
+          {
+            $set: { ...patch, updatedAt: nextUpdatedAt },
+            $inc: { __v: 1 },
+          } as unknown as Partial<Investigation>,
+        );
+        if (typeof modified !== 'number') {
+          return this.investigationRepo.updateById(id, patch);
+        }
+        if (modified === 1) {
+          try {
+            const fresh = await this.findById(id);
+            if (fresh) return fresh;
+          } catch (readErr) {
+            this.logger.warn(
+              `Readback after update failed for investigation ${id}: ${String(readErr)}`,
+            );
+          }
+          return {
+            ...baseDoc,
+            ...patch,
+            __v: typeof rawVersion === 'number' ? rawVersion + 1 : 1,
+            updatedAt: nextUpdatedAt,
+          } as unknown as Investigation;
+        }
+        continue;
+      }
+      return this.investigationRepo.updateById(id, patch);
+    }
+    throw new Error(
+      `Concurrent modification conflict updating investigation ${id}; retry required`,
+    );
+  }
+
   /**
    * Update an investigation (name, status, settings, etc.).
    */
-  async update(id: string, data: Partial<Investigation>): Promise<Investigation> {
+  async update(
+    id: string,
+    data: Partial<Investigation>,
+    options?: { maxPersistedBsonBytes?: number },
+  ): Promise<Investigation> {
     this.ensureInitialized();
     try {
-      const updated = await this.investigationRepo.updateById(id, data);
+      const updated = await this.updateVersionedChecked(
+        id,
+        data,
+        options?.maxPersistedBsonBytes ?? DEFAULT_MAX_PERSISTED_INVESTIGATION_BYTES,
+      );
       if (!updated) {
         throw new Error(`Investigation not found: ${id}`);
       }
@@ -270,11 +363,22 @@ export class InvestigationRepository implements OnModuleInit {
   /**
    * Save UI session state for an investigation (centerMode, selections, panel widths).
    */
-  async saveSessionState(id: string, sessionState: Record<string, unknown>): Promise<void> {
+  async saveSessionState(
+    id: string,
+    sessionState: Record<string, unknown>,
+    options?: { maxPersistedBsonBytes?: number },
+  ): Promise<void> {
     this.ensureInitialized();
     try {
-      await this.investigationRepo.updateById(id, { sessionState } as Partial<Investigation>);
+      await this.updateVersionedChecked(
+        id,
+        { sessionState } as Partial<Investigation>,
+        options?.maxPersistedBsonBytes ?? DEFAULT_MAX_PERSISTED_INVESTIGATION_BYTES,
+      );
     } catch (error: unknown) {
+      if (error instanceof InvestigationPayloadTooLargeError) {
+        throw error;
+      }
       const err = error as Error;
       this.logger.error(`Error saving session state: ${err.message}`);
     }
@@ -286,9 +390,11 @@ export class InvestigationRepository implements OnModuleInit {
   async setLastScanId(id: string, scanId: string): Promise<void> {
     this.ensureInitialized();
     try {
-      await this.investigationRepo.updateById(id, {
-        lastScanId: scanId,
-      } as Partial<Investigation>);
+      await this.updateVersionedChecked(
+        id,
+        { lastScanId: scanId } as Partial<Investigation>,
+        undefined,
+      );
     } catch (error: unknown) {
       const err = error as Error;
       this.logger.error(`Error setting lastScanId: ${err.message}`, err.stack);
@@ -303,7 +409,7 @@ export class InvestigationRepository implements OnModuleInit {
   async addEvidenceSeed(
     id: string,
     seed: EvidenceSeed,
-    options?: { maxPersistedBsonBytes?: number },
+    options?: { maxPersistedBsonBytes?: number; onAlreadyPresent?: () => void },
   ): Promise<Investigation> {
     this.ensureInitialized();
     for (let attempt = 0; attempt < 8; attempt++) {
@@ -324,6 +430,14 @@ export class InvestigationRepository implements OnModuleInit {
       const prevSeeds = Array.isArray(baseDoc['evidenceSeeds'])
         ? (baseDoc['evidenceSeeds'] as unknown[])
         : [];
+      if (
+        prevSeeds.some(
+          (s) => s && typeof s === 'object' && (s as { id?: unknown }).id === seed.id,
+        )
+      ) {
+        options?.onAlreadyPresent?.();
+        return investigation;
+      }
       const nextSeeds = [...prevSeeds, seed];
 
       if (options?.maxPersistedBsonBytes !== undefined) {
@@ -358,6 +472,7 @@ export class InvestigationRepository implements OnModuleInit {
           _id: baseDoc['_id'] ?? id,
           __v: typeof rawVersion === 'number' ? rawVersion : null,
           evidenceSeeds: { $size: prevSeeds.length },
+          'evidenceSeeds.id': { $ne: seed.id },
         };
         const modified = await this.investigationRepo.updateMany(
           condFilter as Record<string, unknown>,
@@ -376,10 +491,20 @@ export class InvestigationRepository implements OnModuleInit {
           return this.update(id, { evidenceSeeds: nextSeeds } as Partial<Investigation>);
         }
         if (modified === 1) {
-          return (
-            (await this.findById(id)) ??
-            ({ ...baseDoc, evidenceSeeds: nextSeeds } as unknown as Investigation)
-          );
+          const fallback = {
+            ...baseDoc,
+            __v: typeof rawVersion === 'number' ? rawVersion + 1 : 1,
+            updatedAt: nextUpdatedAt,
+            evidenceSeeds: nextSeeds,
+          } as unknown as Investigation;
+          try {
+            return (await this.findById(id)) ?? fallback;
+          } catch (readErr) {
+            this.logger.warn(
+              `Readback after seed append failed for investigation ${id}: ${String(readErr)}`,
+            );
+            return fallback;
+          }
         }
         continue;
       }
@@ -403,9 +528,11 @@ export class InvestigationRepository implements OnModuleInit {
   async archive(id: string): Promise<void> {
     this.ensureInitialized();
     try {
-      await this.investigationRepo.updateById(id, {
-        status: 'archived',
-      } as Partial<Investigation>);
+      await this.updateVersionedChecked(
+        id,
+        { status: 'archived' } as Partial<Investigation>,
+        undefined,
+      );
       this.logger.log(`Archived investigation: ${id}`);
     } catch (error: unknown) {
       const err = error as Error;

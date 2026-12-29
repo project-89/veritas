@@ -52,6 +52,7 @@ export {
 // Identity records
 export { IdentityRecordRepository } from './lib/repositories/identity-record.repository';
 export {
+  DEFAULT_MAX_PERSISTED_INVESTIGATION_BYTES,
   InvestigationPayloadTooLargeError,
   InvestigationRepository,
   measurePersistedBsonBytes,

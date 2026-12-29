@@ -57,7 +57,7 @@ export const FOLD_JOURNAL_SINK = Symbol('FOLD_JOURNAL_SINK');
  */
 export interface FoldJournalSink {
   readonly enabled: boolean;
-  tryInitialize?(): boolean;
+  tryInitialize?(): boolean | Promise<boolean>;
   append(events: FoldEvent[]): Promise<number>;
   appendChecked?(
     events: FoldEvent[],
@@ -1869,12 +1869,12 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
     );
   }
 
-  private ensureFoldJournalInitialized(): boolean {
+  private async ensureFoldJournalInitialized(): Promise<boolean> {
     if (!this.foldJournal) return false;
     if (this.foldJournal.enabled) return true;
     if (typeof this.foldJournal.tryInitialize === 'function') {
       try {
-        this.foldJournal.tryInitialize();
+        await Promise.resolve(this.foldJournal.tryInitialize());
       } catch (err) {
         this.logger.warn(`Fold journal retry initialization failed: ${err}`);
       }
@@ -1898,7 +1898,7 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
     if (this.destroyed || this.foldOutboxSweepInFlight) {
       return { drainedEvents: 0, publishedRevisions: 0 };
     }
-    if (!this.ensureFoldJournalInitialized()) {
+    if (!(await this.ensureFoldJournalInitialized())) {
       return { drainedEvents: 0, publishedRevisions: 0 };
     }
     if (typeof this.eventRepo?.listPendingFoldOutboxEventIds !== 'function') {
@@ -1966,7 +1966,7 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
       isRevision: boolean;
     },
   ): Promise<{ highestSeq: number; publishedCount: number }> {
-    if (this.destroyed || !this.ensureFoldJournalInitialized()) {
+    if (this.destroyed || !(await this.ensureFoldJournalInitialized())) {
       return { highestSeq: 0, publishedCount: 0 };
     }
     let lease: { owner: string; epoch: number } | null = null;

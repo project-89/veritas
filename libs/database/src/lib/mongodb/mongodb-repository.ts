@@ -137,6 +137,13 @@ export class MongoDBRepository<T> implements Repository<T> {
   }
 
   /**
+   * Ensure schema-declared indexes (including unique constraints) are built on MongoDB.
+   */
+  async ensureIndexes(): Promise<void> {
+    await this.model.createIndexes();
+  }
+
+  /**
    * Create a new entity
    */
   async create(data: Partial<T>): Promise<T> {

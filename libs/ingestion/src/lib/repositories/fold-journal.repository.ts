@@ -44,6 +44,8 @@ export class FoldJournalRepository implements OnModuleInit {
   private repo!: Repository<FoldJournalEntry>;
   private cursorRepo?: Repository<FoldJournalCursorDoc>;
   private initialized = false;
+  private indexesReady = false;
+  private initPromise: Promise<boolean> | null = null;
   private appendChain: Promise<void> = Promise.resolve();
   private readonly instanceId = randomUUID();
 
@@ -69,55 +71,104 @@ export class FoldJournalRepository implements OnModuleInit {
       this.logger.warn('No DatabaseService — Fold journal disabled, events will not be emitted');
       return;
     }
-    this.tryInitialize();
+    await this.initializeAsync();
   }
 
-  tryInitialize(): boolean {
-    if (this.initialized) {
+  private async ensureRepoIndexes(repo: unknown): Promise<void> {
+    const r = repo as {
+      ensureIndexes?: () => Promise<void>;
+      createIndexes?: () => Promise<void>;
+    } | null;
+    if (r && typeof r.ensureIndexes === 'function') {
+      await r.ensureIndexes();
+    } else if (r && typeof r.createIndexes === 'function') {
+      await r.createIndexes();
+    }
+  }
+
+  private bindRepositories(): boolean {
+    if (!this.databaseService) {
+      return false;
+    }
+    try {
+      this.databaseService.registerModel('FoldJournal', FoldJournalModel);
+    } catch {
+      this.logger.debug('FoldJournal model already registered');
+    }
+    this.repo = this.databaseService.getRepository<FoldJournalEntry>('FoldJournal');
+    try {
+      this.databaseService.registerModel('FoldJournalCursor', FoldJournalCursorModel);
+    } catch {
+      this.logger.debug('FoldJournalCursor model already registered');
+    }
+    this.cursorRepo =
+      this.databaseService.getRepository<FoldJournalCursorDoc>('FoldJournalCursor');
+    if (
+      !this.supportsCursorLease() ||
+      typeof this.repo.updateMany !== 'function' ||
+      typeof this.repo.deleteMany !== 'function'
+    ) {
+      this.cursorRepo = undefined;
+      this.initialized = false;
+      this.indexesReady = false;
+      this.logger.error(
+        'Fold journal disabled: cursor lease or atomic updateMany/deleteMany storage is unavailable',
+      );
+      return false;
+    }
+    return true;
+  }
+
+  async initializeAsync(): Promise<boolean> {
+    if (this.initialized && this.indexesReady) {
       return true;
     }
     if (!this.databaseService) {
       return false;
     }
-    try {
-      try {
-        this.databaseService.registerModel('FoldJournal', FoldJournalModel);
-      } catch {
-        this.logger.debug('FoldJournal model already registered');
-      }
-      this.repo = this.databaseService.getRepository<FoldJournalEntry>('FoldJournal');
-      try {
-        this.databaseService.registerModel('FoldJournalCursor', FoldJournalCursorModel);
-      } catch {
-        this.logger.debug('FoldJournalCursor model already registered');
-      }
-      this.cursorRepo =
-        this.databaseService.getRepository<FoldJournalCursorDoc>('FoldJournalCursor');
-      if (
-        !this.supportsCursorLease() ||
-        typeof this.repo.updateMany !== 'function' ||
-        typeof this.repo.deleteMany !== 'function'
-      ) {
-        this.initialized = false;
-        this.logger.error(
-          'Fold journal disabled: cursor lease or atomic updateMany/deleteMany storage is unavailable',
-        );
-        return false;
-      }
-      this.initialized = true;
-      this.logger.log('Fold journal initialized');
-      return true;
-    } catch (error: unknown) {
-      this.cursorRepo = undefined;
-      this.initialized = false;
-      const err = error as Error;
-      this.logger.error(`Failed to initialize Fold journal: ${err.message}`, err.stack);
-      return false;
+    if (this.initPromise) {
+      return this.initPromise;
     }
+    let settled = false;
+    const pending = (async () => {
+      try {
+        if (!this.bindRepositories()) {
+          return false;
+        }
+        await Promise.all([
+          this.ensureRepoIndexes(this.repo),
+          this.ensureRepoIndexes(this.cursorRepo),
+        ]);
+        this.indexesReady = true;
+        this.initialized = true;
+        this.logger.log('Fold journal initialized');
+        return true;
+      } catch (error: unknown) {
+        this.cursorRepo = undefined;
+        this.indexesReady = false;
+        this.initialized = false;
+        const err = error as Error;
+        this.logger.error(`Failed to initialize Fold journal: ${err.message}`, err.stack);
+        return false;
+      } finally {
+        settled = true;
+        if (!this.initialized || !this.indexesReady) {
+          this.initPromise = null;
+        }
+      }
+    })();
+    if (!settled) {
+      this.initPromise = pending;
+    }
+    return pending;
+  }
+
+  tryInitialize(): Promise<boolean> {
+    return this.initializeAsync();
   }
 
   get enabled(): boolean {
-    return this.initialized;
+    return this.initialized && this.indexesReady;
   }
 
   /** Throws on storage failure so callers never confuse a read error with an empty journal. */
@@ -131,8 +182,19 @@ export class FoldJournalRepository implements OnModuleInit {
   }
 
   private isDuplicateKeyError(err: unknown): boolean {
-    const errCode = (err as { code?: unknown } | null)?.code;
-    return errCode === 11000 || /E11000|duplicate key/i.test(String(err));
+    if (!err || typeof err !== 'object') return false;
+    const errCode = (err as { code?: unknown }).code;
+    if (errCode === 11000 || errCode === 11001) return true;
+    const name = (err as { name?: unknown }).name;
+    const msg =
+      typeof (err as { message?: unknown }).message === 'string'
+        ? (err as { message: string }).message
+        : String(err);
+    return (
+      ((name === 'MongoServerError' || name === 'MongoBulkWriteError' || name === 'MongoError') &&
+        /\bE11000\b|duplicate key error/i.test(msg)) ||
+      /\bE11000\s+duplicate\s+key\b/i.test(msg)
+    );
   }
 
   private supportsCursorLease(): boolean {
@@ -264,7 +326,10 @@ export class FoldJournalRepository implements OnModuleInit {
     events: FoldEvent[],
     options?: { assertFence?: () => Promise<boolean> },
   ): Promise<{ written: number; duplicate: number; failed: number }> {
-    if (!this.initialized || events.length === 0) {
+    if ((!this.initialized || !this.indexesReady) && this.initPromise) {
+      await this.initPromise;
+    }
+    if (!this.initialized || !this.indexesReady || events.length === 0) {
       return { written: 0, duplicate: 0, failed: 0 };
     }
     if (!this.supportsCursorLease()) {
@@ -443,13 +508,9 @@ export class FoldJournalRepository implements OnModuleInit {
           clearStagedOnRelease = true;
           written++;
         } catch (error: unknown) {
-          if (this.isDuplicateKeyError(error)) {
-            duplicate++;
-          } else {
-            const err = error as Error;
-            this.logger.warn(`Fold journal append failed for ${event.id}: ${err.message}`);
-            failed++;
-          }
+          const err = error as Error;
+          this.logger.warn(`Fold journal append failed for ${event.id}: ${err.message}`);
+          failed++;
         } finally {
           if (lease) {
             try {
@@ -489,7 +550,10 @@ export class FoldJournalRepository implements OnModuleInit {
    * events sharing a timestamp could be skipped or repeated across pages.
    */
   async read(options: FoldReadOptions = {}): Promise<FoldJournalEntry[]> {
-    if (!this.initialized) return [];
+    if ((!this.initialized || !this.indexesReady) && this.initPromise) {
+      await this.initPromise;
+    }
+    if (!this.initialized || !this.indexesReady) return [];
     const limit = Math.min(Math.max(options.limit ?? 100, 1), 1000);
 
     const filter: Record<string, unknown> = { published: { $ne: false } };
@@ -514,7 +578,10 @@ export class FoldJournalRepository implements OnModuleInit {
 
   /** Cursor for the last entry, so a reader can start at the tail. */
   async latestCursor(): Promise<FoldCursor | null> {
-    if (!this.initialized) return null;
+    if ((!this.initialized || !this.indexesReady) && this.initPromise) {
+      await this.initPromise;
+    }
+    if (!this.initialized || !this.indexesReady) return null;
     try {
       const rows = await this.repo.find(
         { published: { $ne: false } } as Record<string, unknown>,

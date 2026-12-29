@@ -15401,4 +15401,821 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
       }
     });
   });
+
+  describe('Round 63 targeted regressions', () => {
+    const makeR63MongoDb = (opts?: { deferIndexes?: Promise<void> }) => {
+      const docs: Array<Record<string, unknown>> = [];
+      const closures: Array<Record<string, unknown>> = [];
+      const outboxRows: Array<Record<string, unknown>> = [];
+      const foldRows: Array<Record<string, unknown>> = [];
+      const foldCursors: Array<Record<string, unknown>> = [];
+      const investigations: Array<Record<string, unknown>> = [];
+      let nextId = 1;
+
+      const readDotPath = (row: Record<string, unknown>, path: string): unknown => {
+        const parts = path.split('.');
+        let cur: unknown = row;
+        for (let idx = 0; idx < parts.length; idx += 1) {
+          const p = parts[idx]!;
+          if (Array.isArray(cur)) {
+            const rest = parts.slice(idx).join('.');
+            return cur.map((el) =>
+              el && typeof el === 'object' ? readDotPath(el as Record<string, unknown>, rest) : undefined,
+            );
+          }
+          if (cur && typeof cur === 'object') {
+            cur = (cur as Record<string, unknown>)[p];
+          } else {
+            return undefined;
+          }
+        }
+        return cur;
+      };
+
+      const matchFilter = (row: Record<string, unknown>, filter: Record<string, unknown>): boolean => {
+        for (const [k, cond] of Object.entries(filter)) {
+          if (k === '$or' && Array.isArray(cond)) {
+            if (!cond.some((sub) => matchFilter(row, sub as Record<string, unknown>))) return false;
+            continue;
+          }
+          const val = k.includes('.') ? readDotPath(row, k) : row[k];
+          if (cond && typeof cond === 'object' && !(cond instanceof Date)) {
+            const c = cond as Record<string, unknown>;
+            if ('$size' in c) {
+              if (!Array.isArray(val) || val.length !== c['$size']) return false;
+            }
+            if ('$in' in c && Array.isArray(c['$in'])) {
+              const ok = c['$in'].some((item) =>
+                item === null ? val === null || val === undefined : val === item,
+              );
+              if (!ok) return false;
+            }
+            if ('$nin' in c && Array.isArray(c['$nin'])) {
+              const bad = c['$nin'].some((item) =>
+                item === null ? val === null || val === undefined : val === item,
+              );
+              if (bad) return false;
+            }
+            if ('$ne' in c) {
+              if (Array.isArray(val)) {
+                if (val.includes(c['$ne'])) return false;
+              } else if (val === c['$ne']) {
+                return false;
+              }
+            }
+            if ('$gt' in c) {
+              const cmp = c['$gt'];
+              const a = val instanceof Date ? val.getTime() : val;
+              const b = cmp instanceof Date ? cmp.getTime() : cmp;
+              if (!(typeof a === 'number' && typeof b === 'number' ? a > b : String(a ?? '') > String(b ?? ''))) {
+                return false;
+              }
+            }
+            if ('$gte' in c) {
+              const cmp = c['$gte'];
+              const a = val instanceof Date ? val.getTime() : val;
+              const b = cmp instanceof Date ? cmp.getTime() : cmp;
+              if (!(typeof a === 'number' && typeof b === 'number' ? a >= b : String(a ?? '') >= String(b ?? ''))) {
+                return false;
+              }
+            }
+            if ('$lt' in c) {
+              const cmp = c['$lt'];
+              const a = val instanceof Date ? val.getTime() : val;
+              const b = cmp instanceof Date ? cmp.getTime() : cmp;
+              if (!(typeof a === 'number' && typeof b === 'number' ? a < b : String(a ?? '') < String(b ?? ''))) {
+                return false;
+              }
+            }
+            if ('$lte' in c) {
+              const cmp = c['$lte'];
+              const a = val instanceof Date ? val.getTime() : val;
+              const b = cmp instanceof Date ? cmp.getTime() : cmp;
+              if (!(typeof a === 'number' && typeof b === 'number' ? a <= b : String(a ?? '') <= String(b ?? ''))) {
+                return false;
+              }
+            }
+            continue;
+          }
+          if (cond === null) {
+            if (val !== null && val !== undefined) return false;
+          } else if (cond instanceof Date) {
+            if (!(val instanceof Date) || val.getTime() !== cond.getTime()) return false;
+          } else if (val !== cond) {
+            return false;
+          }
+        }
+        return true;
+      };
+
+      const applyUpdate = (row: Record<string, unknown>, update: Record<string, unknown>): boolean => {
+        const hasOps = '$set' in update || '$push' in update || '$inc' in update;
+        if (!hasOps) {
+          let changed = false;
+          for (const [k, v] of Object.entries(update)) {
+            const prev = row[k];
+            const same =
+              prev instanceof Date && v instanceof Date ? prev.getTime() === v.getTime() : prev === v;
+            if (!same) changed = true;
+            row[k] = v;
+          }
+          return changed;
+        }
+        let changed = false;
+        if (update['$set'] && typeof update['$set'] === 'object') {
+          for (const [k, v] of Object.entries(update['$set'] as Record<string, unknown>)) {
+            row[k] = v;
+            changed = true;
+          }
+        }
+        if (update['$inc'] && typeof update['$inc'] === 'object') {
+          for (const [k, v] of Object.entries(update['$inc'] as Record<string, unknown>)) {
+            row[k] = (typeof row[k] === 'number' ? (row[k] as number) : 0) + Number(v);
+            changed = true;
+          }
+        }
+        if (update['$push'] && typeof update['$push'] === 'object') {
+          for (const [k, v] of Object.entries(update['$push'] as Record<string, unknown>)) {
+            const arr = Array.isArray(row[k]) ? [...(row[k] as unknown[])] : [];
+            arr.push(v);
+            row[k] = arr;
+            changed = true;
+          }
+        }
+        return changed;
+      };
+
+      const makeCol = (rows: Array<Record<string, unknown>>, uniqueField?: string) => ({
+        findOne: jest.fn(async (filter: Record<string, unknown>) => {
+          const hit = rows.find((r) => matchFilter(r, filter));
+          return hit ? { ...hit } : null;
+        }),
+        findById: jest.fn(async (id: string) => {
+          const hit = rows.find((r) => r['_id'] === id || r['id'] === id);
+          return hit ? { ...hit } : null;
+        }),
+        create: jest.fn(async (doc: Record<string, unknown>) => {
+          if (uniqueField && rows.some((r) => r[uniqueField] === doc[uniqueField])) {
+            throw Object.assign(new Error(`E11000 duplicate key on ${uniqueField}`), { code: 11000 });
+          }
+          const created = { _id: `r63-${nextId++}`, createdAt: new Date(), ...doc };
+          rows.push(created);
+          return { ...created };
+        }),
+        updateMany: jest.fn(async (filter: Record<string, unknown>, update: Record<string, unknown>) => {
+          let modified = 0;
+          for (const row of rows) {
+            if (!matchFilter(row, filter)) continue;
+            if (applyUpdate(row, update)) modified += 1;
+          }
+          return modified;
+        }),
+        updateById: jest.fn(async (id: string, update: Record<string, unknown>) => {
+          const hit = rows.find((r) => r['_id'] === id || r['id'] === id);
+          if (!hit) return null;
+          applyUpdate(hit, update);
+          return { ...hit };
+        }),
+        deleteMany: jest.fn(async (filter: Record<string, unknown>) => {
+          let deleted = 0;
+          for (let i = rows.length - 1; i >= 0; i -= 1) {
+            if (matchFilter(rows[i]!, filter)) {
+              rows.splice(i, 1);
+              deleted += 1;
+            }
+          }
+          return deleted;
+        }),
+        find: jest.fn(
+          async (
+            filter: Record<string, unknown> = {},
+            findOpts?: { sort?: Record<string, 1 | -1>; limit?: number; projection?: Record<string, 1> },
+          ) => {
+            let res = rows.filter((r) => matchFilter(r, filter));
+            if (findOpts?.sort) {
+              const entries = Object.entries(findOpts.sort);
+              res = [...res].sort((a, b) => {
+                for (const [f, dir] of entries) {
+                  const av = a[f] instanceof Date ? (a[f] as Date).getTime() : a[f];
+                  const bv = b[f] instanceof Date ? (b[f] as Date).getTime() : b[f];
+                  if (av !== bv) {
+                    if (av == null) return -1 * dir;
+                    if (bv == null) return 1 * dir;
+                    return (av < bv ? -1 : 1) * dir;
+                  }
+                }
+                return 0;
+              });
+            }
+            if (typeof findOpts?.limit === 'number') res = res.slice(0, findOpts.limit);
+            return res.map((r) => {
+              if (!findOpts?.projection) return { ...r };
+              const proj: Record<string, unknown> = {};
+              for (const k of Object.keys(findOpts.projection)) {
+                if (k in r) proj[k] = r[k];
+              }
+              return proj;
+            });
+          },
+        ),
+        ensureIndexes: jest.fn(async () => {
+          if (opts?.deferIndexes) await opts.deferIndexes;
+        }),
+      });
+
+      const eventCol = makeCol(docs, 'eventId');
+      const closureCol = makeCol(closures, 'eventId');
+      const outboxCol = makeCol(outboxRows, 'outboxKey');
+      const foldCol = makeCol(foldRows, 'eventId');
+      const foldCursorCol = makeCol(foldCursors, 'key');
+      const investigationCol = makeCol(investigations);
+      const snapshotCol = makeCol([]);
+      const dbService = {
+        registerModel: jest.fn(),
+        getRepository: jest.fn((name: string) => {
+          if (name === 'GlobalEvent') return eventCol;
+          if (name === 'GlobalEventClosure') return closureCol;
+          if (name === 'GlobalEventFoldOutbox') return outboxCol;
+          if (name === 'FoldJournal') return foldCol;
+          if (name === 'FoldJournalCursor') return foldCursorCol;
+          if (name === 'Investigation') return investigationCol;
+          if (name === 'Snapshot') return snapshotCol;
+          return makeCol([]);
+        }),
+      };
+      return {
+        docs,
+        closures,
+        outboxRows,
+        foldRows,
+        foldCursors,
+        investigations,
+        eventCol,
+        closureCol,
+        outboxCol,
+        foldCol,
+        foldCursorCol,
+        investigationCol,
+        dbService,
+      };
+    };
+
+    const mkR63Event = (id: string, ingestedMs: number, overrides: Record<string, unknown> = {}) => {
+      const startIso = new Date(Date.now() - 2 * 60 * 60 * 1000).toISOString();
+      return {
+        id,
+        source: 'IODA',
+        category: 'network' as const,
+        severity: 'high' as const,
+        title: 'Outage IR',
+        description: 'BGP drop',
+        timestamp: startIso,
+        expiresAt: new Date(Date.now() + 7 * 24 * 60 * 60 * 1000).toISOString(),
+        magnitude: 0.8,
+        location: { lat: 32, lng: 53, label: 'Iran', countryCode: 'IR' },
+        metadata: { ongoing: true, endDate: null },
+        provenance: {
+          sourceTier: 'tier-2' as const,
+          observationType: 'sensor' as const,
+          observedAt: startIso,
+          ingestedAt: new Date(ingestedMs).toISOString(),
+          degradedMode: false,
+        },
+        ...overrides,
+      };
+    };
+
+    it('fences watermark-only retries when rev 1 is abandoned during create and ignores already-published seqs in isAllocationStillLive', async () => {
+      const { docs, closures, outboxRows, eventCol, dbService } = makeR63MongoDb();
+      const repo = new GlobalEventRepository(dbService as never);
+      await repo.onModuleInit();
+      const foldRepo = new FoldJournalRepository(dbService as never);
+      await foldRepo.onModuleInit();
+      const agg = new GlobalEventAggregationService(
+        { get: jest.fn() } as unknown as ModuleRef,
+        repo as never,
+        foldRepo,
+        [],
+        undefined,
+        [],
+      );
+      const t0 = Date.now() - 20_000;
+      const initialEv = mkR63Event('cf-r63-wm-abandon', t0);
+      const watermarkRetryEv = mkR63Event('cf-r63-wm-abandon', t0 + 10_000);
+
+      eventCol.create.mockRejectedValueOnce(new Error('initial create failed'));
+      await expect(repo.upsertEvent(initialEv)).rejects.toThrow('initial create failed');
+      expect(closures[0]?.['revisionSeq']).toBe(1);
+      expect(outboxRows[0]?.['status']).toBe('staging');
+
+      const origCreate = eventCol.create.getMockImplementation()!;
+      eventCol.create.mockImplementationOnce(async (doc: Record<string, unknown>) => {
+        closures[0]!['lastAbandonedSeq'] = 1;
+        closures[0]!['foldPublishedSeq'] = 1;
+        outboxRows.length = 0;
+        return origCreate(doc);
+      });
+
+      const retryRes = await repo.upsertEvent(watermarkRetryEv);
+      expect(retryRes.accepted).toBe(true);
+      expect(retryRes.revisionSeq).toBe(2);
+      expect(docs[0]?.['revisionSeq']).toBe(2);
+      expect(
+        outboxRows.find((r) => r['outboxKey'] === 'cf-r63-wm-abandon#2')?.['status'],
+      ).toBe('committed');
+      const sweep = await agg.drainPendingFoldOutbox();
+      expect(sweep).toEqual({ drainedEvents: 1, publishedRevisions: 1 });
+      const rows = await foldRepo.read({ limit: 10 });
+      expect(rows[0]!.eventId).toContain(':rev:2:');
+
+      // Already-published (not abandoned) sequence must not trigger spurious reallocation.
+      const pubEv = mkR63Event('cf-r63-already-pub', t0);
+      closures.push({
+        _id: 'c-pub',
+        eventId: 'cf-r63-already-pub',
+        closed: false,
+        revisionSeq: 1,
+        foldPublishedSeq: 1,
+        lastAbandonedSeq: 0,
+        liveCommittedSeq: 0,
+        outboxCompactedThroughSeq: 0,
+        drainLeaseOwner: null,
+        drainLeaseExpiresAt: 0,
+        drainLeaseEpoch: 0,
+        contentPersistedAt: new Date(t0),
+        contentFingerprint: 'dummy',
+        source: 'IODA',
+      });
+      const pubRes = await repo.upsertEvent(pubEv);
+      expect(pubRes.accepted).toBe(true);
+      await agg.onModuleDestroy();
+    });
+
+    it('never misclassifies fence failures whose event ID contains E11000 as duplicate journal successes', async () => {
+      const { dbService } = makeR63MongoDb();
+      const foldRepo = new FoldJournalRepository(dbService as never);
+      await foldRepo.onModuleInit();
+      const now = Date.now();
+      const res = await foldRepo.appendChecked(
+        [
+          {
+            specVersion: '0.7',
+            id: 'urn:veritas:event:sidecar:node1:E11000-outage:rev:1:abc',
+            kind: 'x.veritas.global-event',
+            title: 'E11000-outage',
+            at: { t: now, worldDate: '2026-12-29' },
+            author: { kind: 'ingest', id: 'veritas' },
+            capture: {
+              scope: { workspace: 'veritas', space: 'netops' },
+            },
+            changes: [],
+          },
+        ],
+        { assertFence: async () => false },
+      );
+      expect(res).toEqual({ written: 0, duplicate: 0, failed: 1 });
+    });
+
+    it('awaits unique index creation before allowing concurrent two-replica writes and fails closed on index errors', async () => {
+      let releaseIndexes!: () => void;
+      const deferred = new Promise<void>((resolve) => {
+        releaseIndexes = resolve;
+      });
+      const shared = makeR63MongoDb({ deferIndexes: deferred });
+      const repoA = new GlobalEventRepository(shared.dbService as never);
+      const repoB = new GlobalEventRepository(shared.dbService as never);
+      const foldA = new FoldJournalRepository(shared.dbService as never);
+      const foldB = new FoldJournalRepository(shared.dbService as never);
+
+      const initPromises = [
+        repoA.onModuleInit(),
+        repoB.onModuleInit(),
+        foldA.onModuleInit(),
+        foldB.onModuleInit(),
+      ];
+      const now = Date.now();
+      const writeEventA = repoA.upsertEvent(mkR63Event('cf-r63-idx', now - 1000));
+      const writeEventB = repoB.upsertEvent(mkR63Event('cf-r63-idx', now));
+      const writeFoldA = foldA.appendChecked([
+        {
+          specVersion: '0.7',
+          id: 'urn:veritas:idx:1',
+          kind: 'x.veritas.global-event',
+          title: 'Idx 1',
+          at: { t: now, worldDate: '2026-12-29' },
+          author: { kind: 'ingest', id: 'veritas' },
+          capture: {
+            scope: { workspace: 'veritas', space: 'netops' },
+          },
+          changes: [],
+        },
+      ]);
+      const writeFoldB = foldB.appendChecked([
+        {
+          specVersion: '0.7',
+          id: 'urn:veritas:idx:2',
+          kind: 'x.veritas.global-event',
+          title: 'Idx 2',
+          at: { t: now + 1, worldDate: '2026-12-29' },
+          author: { kind: 'ingest', id: 'veritas' },
+          capture: {
+            scope: { workspace: 'veritas', space: 'netops' },
+          },
+          changes: [],
+        },
+      ]);
+
+      await new Promise((r) => setImmediate(r));
+      expect(shared.eventCol.create).not.toHaveBeenCalled();
+      expect(shared.foldCursorCol.create).not.toHaveBeenCalled();
+      expect(shared.foldCol.create).not.toHaveBeenCalled();
+
+      releaseIndexes();
+      await Promise.all([...initPromises, writeEventA, writeEventB, writeFoldA, writeFoldB]);
+      expect(shared.docs).toHaveLength(1);
+      expect(shared.foldCursors).toHaveLength(1);
+      expect(shared.foldRows).toHaveLength(2);
+
+      // Rejected index build must fail closed on both repositories.
+      const failing = makeR63MongoDb();
+      failing.closureCol.ensureIndexes.mockRejectedValueOnce(new Error('index build denied'));
+      failing.foldCursorCol.ensureIndexes.mockRejectedValueOnce(new Error('cursor index denied'));
+      const badRepo = new GlobalEventRepository(failing.dbService as never);
+      const badFold = new FoldJournalRepository(failing.dbService as never);
+      await expect(badRepo.onModuleInit()).rejects.toThrow('index build denied');
+      await badFold.onModuleInit();
+      expect(badFold.enabled).toBe(false);
+    });
+
+    it('protects newly committed outbox rows from missing-ledger orphan cleanup while deleting genuine stale orphans', async () => {
+      const { docs, closures, outboxRows, outboxCol, dbService } = makeR63MongoDb();
+      const repo = new GlobalEventRepository(dbService as never);
+      await repo.onModuleInit();
+      const now = Date.now();
+
+      // Genuine stale orphan with no concurrent writer gets deleted conditionally.
+      outboxRows.push({
+        _id: 'orphan-old',
+        outboxKey: 'cf-r63-orphan-clean#1',
+        eventId: 'cf-r63-orphan-clean',
+        seq: 1,
+        status: 'staging',
+        fingerprint: 'fp-old',
+        emitTs: now - 120_000,
+        createdAt: new Date(now - 120_000),
+        event: {},
+      });
+      const cleanRes = await repo.repairOrDeferMissingLedgerOutbox('cf-r63-orphan-clean', now);
+      expect(cleanRes).toBe('cleaned');
+      expect(outboxRows).toHaveLength(0);
+      expect(outboxCol.deleteMany).toHaveBeenCalledWith(
+        expect.objectContaining({
+          _id: 'orphan-old',
+          outboxKey: 'cf-r63-orphan-clean#1',
+          status: 'staging',
+          fingerprint: 'fp-old',
+        }),
+      );
+
+      // Concurrent writer creates ledger, commits live event, and inserts committed row before cleanup deletes.
+      outboxRows.push({
+        _id: 'orphan-race',
+        outboxKey: 'cf-r63-orphan-race#1',
+        eventId: 'cf-r63-orphan-race',
+        seq: 1,
+        status: 'staging',
+        fingerprint: 'fp-stale',
+        emitTs: now - 120_000,
+        createdAt: new Date(now - 120_000),
+        event: {},
+      });
+      const origFind = outboxCol.find.getMockImplementation()!;
+      outboxCol.find.mockImplementationOnce(
+        async (
+          filter?: Record<string, unknown>,
+          findOpts?: { sort?: Record<string, 1 | -1>; limit?: number; projection?: Record<string, 1> },
+        ) => {
+          const res = await origFind(filter, findOpts);
+        closures.push({
+          _id: 'c-race',
+          eventId: 'cf-r63-orphan-race',
+          closed: false,
+          revisionSeq: 2,
+          foldPublishedSeq: 0,
+          lastAbandonedSeq: 0,
+          liveCommittedSeq: 2,
+          outboxCompactedThroughSeq: 0,
+          drainLeaseOwner: null,
+          drainLeaseExpiresAt: 0,
+          drainLeaseEpoch: 0,
+          contentPersistedAt: new Date(now),
+          contentFingerprint: 'fp-new',
+          source: 'IODA',
+        });
+        docs.push({ eventId: 'cf-r63-orphan-race', revisionSeq: 2 });
+        outboxRows.push({
+          _id: 'committed-new',
+          outboxKey: 'cf-r63-orphan-race#2',
+          eventId: 'cf-r63-orphan-race',
+          seq: 2,
+          status: 'committed',
+          fingerprint: 'fp-new',
+          emitTs: now,
+          createdAt: new Date(now),
+          event: { title: 'New committed' },
+        });
+        return res;
+      });
+      const raceRes = await repo.repairOrDeferMissingLedgerOutbox('cf-r63-orphan-race', now);
+      expect(raceRes).toBe('bootstrapped');
+      expect(outboxRows.some((r) => r['outboxKey'] === 'cf-r63-orphan-race#2')).toBe(true);
+    });
+
+    it('keeps evidence seed appends idempotent across post-push readback errors and concurrent duplicate requests', async () => {
+      const { investigations, investigationCol, dbService } = makeR63MongoDb();
+      const invRepo = new InvestigationRepository(dbService as never);
+      await invRepo.onModuleInit();
+      investigations.push({
+        _id: 'inv-r63-idem',
+        id: 'inv-r63-idem',
+        query: 'r63-idem',
+        name: 'R63 Idem',
+        status: 'active',
+        settings: { platforms: [], timeRange: '7d', limit: 50 },
+        lastSnapshotId: null,
+        lastScanId: null,
+        linkedProjectDossierId: null,
+        evidenceSeeds: [],
+        sessionState: null,
+        __v: 0,
+        createdAt: new Date(),
+        updatedAt: new Date(),
+      });
+      const sidecar = new SidecarIngestService(
+        invRepo,
+        { prepareSeed: jest.fn(async (s: Record<string, unknown>) => s) } as never,
+        [
+          {
+            nodeId: 'r63-seed-node',
+            name: 'Seed Node',
+            token: 'r63-seed-token-value',
+            collectorType: 'mesh-gateway',
+            defaultPrivacyScope: 'local-only',
+          },
+        ],
+      );
+
+      // Post-$push readback fails once -> addEvidenceSeed still resolves and replay key is saved.
+      const origFindById = investigationCol.findById.getMockImplementation()!;
+      investigationCol.findById.mockImplementationOnce(async (id: string) => origFindById(id));
+      investigationCol.findById.mockImplementationOnce(async (id: string) => origFindById(id));
+      investigationCol.findById.mockRejectedValueOnce(new Error('transient readback error'));
+
+      const firstRes = await sidecar.ingestEvidenceSeeds('r63-seed-node', {
+        investigationId: 'inv-r63-idem',
+        seeds: [
+          {
+            kind: 'note',
+            value: 'Evidence A',
+            idempotencyKey: 'idem-seed-a',
+          },
+        ],
+      });
+      expect(firstRes.accepted).toBe(1);
+      expect((investigations[0]!['evidenceSeeds'] as unknown[]).length).toBe(1);
+
+      // Two concurrent calls with same idempotencyKey against a fresh SidecarIngestService instance
+      // (simulating lost replay cache / separate replica) still append only once.
+      const sidecar2 = new SidecarIngestService(
+        invRepo,
+        { prepareSeed: jest.fn(async (s: Record<string, unknown>) => s) } as never,
+        [
+          {
+            nodeId: 'r63-seed-node',
+            name: 'Seed Node',
+            token: 'r63-seed-token-value',
+            collectorType: 'mesh-gateway',
+            defaultPrivacyScope: 'local-only',
+          },
+        ],
+      );
+      const [c1, c2] = await Promise.all([
+        sidecar2.ingestEvidenceSeeds('r63-seed-node', {
+          investigationId: 'inv-r63-idem',
+          seeds: [{ kind: 'note', value: 'Evidence B', idempotencyKey: 'idem-seed-b' }],
+        }),
+        sidecar2.ingestEvidenceSeeds('r63-seed-node', {
+          investigationId: 'inv-r63-idem',
+          seeds: [{ kind: 'note', value: 'Evidence B', idempotencyKey: 'idem-seed-b' }],
+        }),
+      ]);
+      expect(c1.accepted + c2.accepted).toBe(1);
+      expect(c1.deduplicated + c2.deduplicated).toBe(1);
+      expect((investigations[0]!['evidenceSeeds'] as unknown[]).length).toBe(2);
+    });
+
+    it('enforces versioned BSON ceiling across concurrent saveSessionState growth and addEvidenceSeed', async () => {
+      const { investigations, investigationCol, dbService } = makeR63MongoDb();
+      const invRepo = new InvestigationRepository(dbService as never);
+      await invRepo.onModuleInit();
+      investigations.push({
+        _id: 'inv-r63-ver',
+        id: 'inv-r63-ver',
+        query: 'r63-ver',
+        name: 'R63 Ver',
+        status: 'active',
+        settings: { platforms: [], timeRange: '7d', limit: 50 },
+        lastSnapshotId: null,
+        lastScanId: null,
+        linkedProjectDossierId: null,
+        evidenceSeeds: [],
+        sessionState: {},
+        __v: 0,
+        createdAt: new Date(),
+        updatedAt: new Date(),
+      });
+      const baseBytes = measurePersistedBsonBytes(investigations[0]!)!;
+      const tightLimit = baseBytes + 900;
+
+      // Oversized saveSessionState itself throws InvestigationPayloadTooLargeError.
+      await expect(
+        invRepo.saveSessionState('inv-r63-ver', { blob: 'x'.repeat(2000) }, { maxPersistedBsonBytes: tightLimit }),
+      ).rejects.toBeInstanceOf(InvestigationPayloadTooLargeError);
+
+      // Delay seed append updateMany so saveSessionState grows doc and bumps __v first; retry must reject over budget.
+      let delayedOnce = false;
+      const origUpdateMany = investigationCol.updateMany.getMockImplementation()!;
+      investigationCol.updateMany.mockImplementation(
+        async (filter: Record<string, unknown>, update: Record<string, unknown>) => {
+          if (!delayedOnce && '$push' in update) {
+            delayedOnce = true;
+            await invRepo.saveSessionState(
+              'inv-r63-ver',
+              { blob: 's'.repeat(600) },
+              { maxPersistedBsonBytes: tightLimit },
+            );
+          }
+          return origUpdateMany(filter, update);
+        },
+      );
+      const bigSeed = {
+        id: 'seed-tight',
+        kind: 'note' as const,
+        value: 'v'.repeat(400),
+        label: 'Tight',
+        status: 'pending' as const,
+        notes: null,
+        metadata: {},
+        extractedEntities: [],
+        createdAt: new Date(),
+        updatedAt: new Date(),
+      };
+      await expect(
+        invRepo.addEvidenceSeed('inv-r63-ver', bigSeed, { maxPersistedBsonBytes: tightLimit }),
+      ).rejects.toBeInstanceOf(InvestigationPayloadTooLargeError);
+    });
+
+    it('returns more than 50 recently closed long-running outages in getRecentEvents with since', async () => {
+      const { dbService } = makeR63MongoDb();
+      const repo = new GlobalEventRepository(dbService as never);
+      await repo.onModuleInit();
+      const now = Date.now();
+      for (let i = 0; i < 80; i += 1) {
+        await repo.upsertEvent(
+          mkR63Event(`cf-r63-closed-${i}`, now - 1000 + i, {
+            timestamp: new Date(now - 5 * 24 * 60 * 60 * 1000).toISOString(),
+            metadata: { ongoing: false, endDate: new Date(now - 30 * 60_000 + i * 1000).toISOString() },
+          }),
+        );
+      }
+      for (let i = 0; i < 150; i += 1) {
+        await repo.upsertEvent(
+          mkR63Event(`cf-r63-point-${i}`, now - 1000 + i, {
+            timestamp: new Date(now - 6 * 60 * 60 * 1000 + i * 1000).toISOString(),
+            metadata: { ongoing: false, endDate: null },
+          }),
+        );
+      }
+      const res = await repo.getRecentEvents({
+        limit: 120,
+        since: new Date(now - 24 * 60 * 60 * 1000).toISOString(),
+      });
+      const closedCount = res.filter((e) => e.id.startsWith('cf-r63-closed-')).length;
+      expect(closedCount).toBe(80);
+    });
+
+    it('accepts same-ID sidecar lifecycle closures without idempotencyKey while deduplicating identical replays', async () => {
+      const { docs, dbService } = makeR63MongoDb();
+      const repo = new GlobalEventRepository(dbService as never);
+      await repo.onModuleInit();
+      const agg = new GlobalEventAggregationService(
+        { get: jest.fn() } as unknown as ModuleRef,
+        repo as never,
+        undefined,
+        [],
+        undefined,
+        [],
+      );
+      const sidecar = new SidecarIngestService(
+        { findById: jest.fn(), addEvidenceSeed: jest.fn() } as never,
+        { prepareSeed: jest.fn() } as never,
+        [
+          {
+            nodeId: 'r63-lc',
+            name: 'Lifecycle Node',
+            token: 'r63-lc-token-secret',
+            collectorType: 'mesh-gateway',
+            defaultPrivacyScope: 'local-only',
+          },
+        ],
+      );
+      const startIso = new Date(Date.now() - 2 * 60 * 60 * 1000).toISOString();
+      const endIso = new Date(Date.now() - 60_000).toISOString();
+      const openPayload = {
+        events: [
+          {
+            id: 'outage-lc',
+            category: 'network' as const,
+            severity: 'high' as const,
+            title: 'Outage LC',
+            timestamp: startIso,
+            location: { lat: 32, lng: 53, label: 'Iran', countryCode: 'IR' },
+            metadata: { ongoing: true, endDate: null },
+          },
+        ],
+      };
+      const closedPayload = {
+        events: [
+          {
+            id: 'outage-lc',
+            category: 'network' as const,
+            severity: 'high' as const,
+            title: 'Outage LC',
+            timestamp: startIso,
+            location: { lat: 32, lng: 53, label: 'Iran', countryCode: 'IR' },
+            metadata: { ongoing: false, endDate: endIso },
+          },
+        ],
+      };
+      const emit = async (evs: unknown[]) => agg.ingestExternalEvents(evs as never);
+      expect((await sidecar.ingestEvents('r63-lc', openPayload, emit)).accepted).toBe(1);
+      expect((await sidecar.ingestEvents('r63-lc', openPayload, emit)).deduplicated).toBe(1);
+      expect((await sidecar.ingestEvents('r63-lc', closedPayload, emit)).accepted).toBe(1);
+      expect((await sidecar.ingestEvents('r63-lc', closedPayload, emit)).deduplicated).toBe(1);
+      expect(docs.find((d) => d['eventId'] === 'sidecar:r63-lc:outage-lc')?.['ongoing']).toBe(false);
+      await agg.onModuleDestroy();
+    });
+
+    it('keeps in-flight divergence cache writes intact when recent:* is invalidated by SSE events', async () => {
+      const { dbService } = makeR63MongoDb();
+      const repo = new GlobalEventRepository(dbService as never);
+      await repo.onModuleInit();
+      const agg = new GlobalEventAggregationService(
+        { get: jest.fn() } as unknown as ModuleRef,
+        repo as never,
+        undefined,
+        [],
+        undefined,
+        [],
+      );
+      const ctrl = new EventsController(agg, repo);
+      ctrl.onModuleInit();
+
+      let resolveDiv!: (rows: unknown[]) => void;
+      const divPromise = new Promise<unknown[]>((resolve) => {
+        resolveDiv = resolve;
+      });
+      const repoSpy = jest.spyOn(repo, 'getRecentEvents').mockReturnValueOnce(divPromise as never);
+
+      const divReq = ctrl.getDivergence('20', '48');
+      await new Promise((r) => setImmediate(r));
+      // Trigger recent:* invalidation via SSE emission while divergence is in flight.
+      await agg.ingestExternalEvents([mkR63Event('cf-r63-sse-div', Date.now())]);
+      resolveDiv([]);
+      await divReq;
+      expect(repoSpy).toHaveBeenCalledTimes(1);
+
+      // Second divergence call hits cache instead of recomputing.
+      await ctrl.getDivergence('20', '48');
+      expect(repoSpy).toHaveBeenCalledTimes(1);
+
+      // In-flight recent:* read MUST still skip caching on recent:* invalidation.
+      let resolveRecent!: (rows: unknown[]) => void;
+      const recentPromise = new Promise<unknown[]>((resolve) => {
+        resolveRecent = resolve;
+      });
+      repoSpy.mockReturnValueOnce(recentPromise as never);
+      const recReq = ctrl.getRecent('50', 'network');
+      await new Promise((r) => setImmediate(r));
+      await agg.ingestExternalEvents([mkR63Event('cf-r63-sse-rec', Date.now() + 1000)]);
+      resolveRecent([]);
+      await recReq;
+      expect(repoSpy).toHaveBeenCalledTimes(2);
+      await ctrl.getRecent('50', 'network');
+      expect(repoSpy).toHaveBeenCalledTimes(3);
+
+      ctrl.onModuleDestroy();
+      await agg.onModuleDestroy();
+    });
+  });
 });

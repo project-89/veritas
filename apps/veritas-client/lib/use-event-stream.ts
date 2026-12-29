@@ -522,6 +522,21 @@ async function fetchRecentEventsWithRevisions(
       if (fetchSeq >= latestAppliedRecentFetchSeq) {
         latestAppliedRecentFetchSeq = fetchSeq;
         writeRecentEventsCache(defaultScopeKey, allObserved, Date.now());
+      } else {
+        const defaultCached = readRecentEventsCache(defaultScopeKey);
+        if (
+          defaultCached &&
+          defaultCached.events.some((ev) => {
+            const k = sharedKnownRevisions.get(ev.id);
+            return Boolean(k && k !== ev && !shouldAcceptEventRevision(k, ev, true));
+          })
+        ) {
+          writeRecentEventsCache(
+            defaultScopeKey,
+            mergeEvents(defaultCached.events, [], sharedKnownRevisions),
+            defaultCached.fetchedAt,
+          );
+        }
       }
       return { snapshot: valid, liveEvents, fetchSeq };
     })
@@ -799,11 +814,44 @@ export function useEventStream(options?: { categories?: string[]; regions?: stri
       updateEventsState([]);
     }
 
+    const reconcileStaleObservedRevisions = (observedRevisions: GlobalEvent[]) => {
+      if (observedRevisions.length === 0) return;
+      const prevLedger = knownRevisionsRef.current;
+      recordRevisions(observedRevisions);
+      const nextLedger = knownRevisionsRef.current;
+      if (nextLedger === prevLedger) return;
+      const supersedesAny = (list: ReadonlyArray<GlobalEvent>) =>
+        list.some((ev) => {
+          const k = nextLedger.get(ev.id);
+          return Boolean(k && k !== ev && !shouldAcceptEventRevision(k, ev, true));
+        });
+      updateEventsState((prev) => (supersedesAny(prev) ? mergeEvents(prev, [], nextLedger) : prev));
+      const scopedCached = readRecentEventsCache(scopeKey);
+      if (scopedCached && supersedesAny(scopedCached.events)) {
+        writeRecentEventsCache(
+          scopeKey,
+          mergeEvents(scopedCached.events, [], nextLedger),
+          scopedCached.fetchedAt,
+        );
+      }
+      const defaultKey = cacheKeyFor('', '');
+      if (defaultKey !== scopeKey) {
+        const defaultCached = readRecentEventsCache(defaultKey);
+        if (defaultCached && supersedesAny(defaultCached.events)) {
+          writeRecentEventsCache(
+            defaultKey,
+            mergeEvents(defaultCached.events, [], nextLedger),
+            defaultCached.fetchedAt,
+          );
+        }
+      }
+    };
+
     void fetchRecentEventsWithRevisions(false, scopeKey, categoriesKey, regionsKey)
       .then(({ events: freshEvents, observedRevisions, fetchSeq }) => {
         if (cancelled) return;
         if (fetchSeq < latestAppliedHookSeq) {
-          recordRevisions(observedRevisions);
+          reconcileStaleObservedRevisions(observedRevisions);
           return;
         }
         latestAppliedHookSeq = fetchSeq;
@@ -854,7 +902,7 @@ export function useEventStream(options?: { categories?: string[]; regions?: stri
           .then(({ events: freshEvents, observedRevisions, fetchSeq }) => {
             if (cancelled) return;
             if (fetchSeq < latestAppliedHookSeq) {
-              recordRevisions(observedRevisions);
+              reconcileStaleObservedRevisions(observedRevisions);
               return;
             }
             latestAppliedHookSeq = fetchSeq;
@@ -881,7 +929,7 @@ export function useEventStream(options?: { categories?: string[]; regions?: stri
         .then(({ events: freshEvents, observedRevisions, fetchSeq }) => {
           if (cancelled) return;
           if (fetchSeq < latestAppliedHookSeq) {
-            recordRevisions(observedRevisions);
+            reconcileStaleObservedRevisions(observedRevisions);
             return;
           }
           latestAppliedHookSeq = fetchSeq;

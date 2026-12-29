@@ -80,6 +80,12 @@ export interface Repository<T> {
   aggregate?<R>(pipeline: Record<string, unknown>[]): Promise<R[]>;
 
   /**
+   * Ensure schema-declared indexes (including unique constraints) are built on the backend
+   * before concurrent writes begin.
+   */
+  ensureIndexes?(): Promise<void>;
+
+  /**
    * Create a new entity
    * @param data The entity data
    * @returns The created entity

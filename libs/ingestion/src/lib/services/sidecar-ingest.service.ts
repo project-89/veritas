@@ -13,6 +13,7 @@ import {
 } from '@nestjs/common';
 import type { GlobalEvent } from '@veritas/analysis';
 import {
+  canonicalizeSubstantiveMetadata,
   CORE_EVENT_CATEGORIES,
   EVIDENCE_SEED_KINDS,
   MAX_INGESTED_AT_FUTURE_SKEW_MS,
@@ -30,7 +31,7 @@ import {
   type SidecarNodeStatus,
   type TelemetryProvenance,
 } from '@veritas/shared/types';
-import { createHash, randomUUID, timingSafeEqual } from 'crypto';
+import { createHash, timingSafeEqual } from 'crypto';
 import { z } from 'zod';
 import {
   InvestigationPayloadTooLargeError,
@@ -508,7 +509,29 @@ export class SidecarIngestService {
     let replayDeduped = 0;
 
     for (const item of batch.events) {
-      const itemKey = `${node.nodeId}:event:${item.idempotencyKey ?? item.id}`;
+      const contentHash = item.idempotencyKey
+        ? null
+        : sha256Hex(
+            JSON.stringify({
+              id: item.id,
+              source: item.source ?? null,
+              category: item.category,
+              severity: item.severity,
+              title: item.title,
+              description: item.description ?? null,
+              timestamp: item.timestamp,
+              expiresAt: item.expiresAt ?? null,
+              magnitude: item.magnitude ?? null,
+              location: item.location,
+              privacyScope: item.privacyScope ?? null,
+              collectorGeo: item.collectorGeo ?? null,
+              provenance: item.provenance ?? null,
+              metadata: canonicalizeSubstantiveMetadata(item.metadata ?? {}),
+            }),
+          ).slice(0, 24);
+      const itemKey = item.idempotencyKey
+        ? `${node.nodeId}:event:${item.idempotencyKey}`
+        : `${node.nodeId}:event:${item.id}:${contentHash}`;
       if (this.replayKeys.has(itemKey) || pendingItemKeySet.has(itemKey)) {
         replayDeduped += 1;
         continue;
@@ -720,7 +743,8 @@ export class SidecarIngestService {
         privacyScope,
       };
 
-      const seedId = randomUUID();
+      const seedHash = sha256Hex(itemKey);
+      const seedId = `${seedHash.slice(0, 8)}-${seedHash.slice(8, 12)}-5${seedHash.slice(13, 16)}-8${seedHash.slice(17, 20)}-${seedHash.slice(20, 32)}`;
       const prepared = await this.investigationEvidenceService.prepareSeed({
         id: seedId,
         kind: item.kind,
@@ -753,9 +777,13 @@ export class SidecarIngestService {
           `Investigation ${batch.investigationId} would exceed maximum persisted size of ${MAX_PERSISTED_INVESTIGATION_BYTES} bytes`,
         );
       }
+      let alreadyPersisted = false;
       try {
         await this.investigationRepository.addEvidenceSeed(batch.investigationId, prepared, {
           maxPersistedBsonBytes: MAX_PERSISTED_INVESTIGATION_BYTES,
+          onAlreadyPresent: () => {
+            alreadyPersisted = true;
+          },
         });
       } catch (err) {
         if (err instanceof InvestigationPayloadTooLargeError) {
@@ -763,10 +791,14 @@ export class SidecarIngestService {
         }
         throw err;
       }
-      previewSeeds.push(prepared);
       this.replayKeys.set(itemKey, nowMs);
-      accepted += 1;
-      seedIds.push(prepared.id);
+      if (alreadyPersisted) {
+        deduplicated += 1;
+      } else {
+        previewSeeds.push(prepared);
+        accepted += 1;
+        seedIds.push(prepared.id);
+      }
     }
 
     if (batchKey) {

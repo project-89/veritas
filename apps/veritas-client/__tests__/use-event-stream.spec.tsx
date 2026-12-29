@@ -365,4 +365,111 @@ describe('useEventStream reconnect & missed-closure reconciliation', () => {
     });
     expect(recentSpy).toHaveBeenCalledTimes(2);
   });
+
+  it('reconciles a newer terminal closure delivered in an older overlapping refresh without losing newer-snapshot additions', async () => {
+    const nowMs = Date.now();
+    const openRev1 = makeOngoingEvent(
+      'overlap-rev-1',
+      {
+        revisionSeq: 1,
+        metadata: { ongoing: true, endDate: null },
+        provenance: {
+          sourceTier: 'tier-2',
+          observationType: 'sensor',
+          observedAt: new Date(nowMs - 48 * 60 * 60 * 1000).toISOString(),
+          ingestedAt: new Date(nowMs - 10_000).toISOString(),
+          degradedMode: false,
+        },
+      },
+      'eu-overlap-rev',
+    );
+    const closedRev2 = makeOngoingEvent(
+      'overlap-rev-1',
+      {
+        revisionSeq: 2,
+        metadata: {
+          ongoing: false,
+          endDate: new Date(nowMs - 2_000).toISOString(),
+        },
+        provenance: {
+          sourceTier: 'tier-2',
+          observationType: 'sensor',
+          observedAt: openRev1.timestamp,
+          ingestedAt: new Date(nowMs).toISOString(),
+          degradedMode: false,
+        },
+      },
+      'eu-overlap-rev',
+    );
+    const newerOnlyB = makeOngoingEvent('overlap-new-b', {}, 'eu-overlap-rev');
+
+    let resolveOlder!: (val: GlobalEvent[]) => void;
+    const olderPromise = new Promise<GlobalEvent[]>((resolve) => {
+      resolveOlder = resolve;
+    });
+    let resolveNewer!: (val: GlobalEvent[]) => void;
+    const newerPromise = new Promise<GlobalEvent[]>((resolve) => {
+      resolveNewer = resolve;
+    });
+
+    const recentSpy = jest
+      .spyOn(api, 'fetchRecentEventsApi')
+      .mockReturnValueOnce(olderPromise)
+      .mockReturnValueOnce(newerPromise);
+
+    let captured: ReturnType<typeof useEventStream> | undefined;
+    function Harness() {
+      captured = useEventStream({ categories: ['network'], regions: ['eu-overlap-rev'] });
+      return null;
+    }
+
+    const first = render(<Harness />);
+    const es = MockEventSource.instances[0]!;
+
+    await act(async () => {
+      es.emitError();
+    });
+    await act(async () => {
+      es.emitOpen();
+    });
+
+    // Later-started reconnect refresh returns open rev 1 + overlap-new-b first.
+    await act(async () => {
+      resolveNewer([openRev1, newerOnlyB]);
+      await newerPromise;
+    });
+    await waitFor(() => {
+      expect(captured?.events.map((e) => e.id).sort()).toEqual(['overlap-new-b', 'overlap-rev-1']);
+      expect(captured?.events.find((e) => e.id === 'overlap-rev-1')?.metadata?.['ongoing']).toBe(true);
+    });
+
+    // Earlier-started initial request returns closed rev 2 (missing overlap-new-b) afterward.
+    await act(async () => {
+      resolveOlder([closedRev2]);
+      await olderPromise;
+    });
+    await waitFor(() => {
+      expect(captured?.events.map((e) => e.id).sort()).toEqual(['overlap-new-b', 'overlap-rev-1']);
+      const closed = captured?.events.find((e) => e.id === 'overlap-rev-1');
+      expect(closed?.metadata?.['ongoing']).toBe(false);
+      expect(closed?.revisionSeq).toBe(2);
+      const ledgerClosed = captured?.knownRevisions.find((e) => e.id === 'overlap-rev-1');
+      expect(ledgerClosed?.metadata?.['ongoing']).toBe(false);
+    });
+
+    // Remounting hydrates cache preserving overlap-new-b AND closed rev 2.
+    first.unmount();
+    let remounted: ReturnType<typeof useEventStream> | undefined;
+    function RemountHarness() {
+      remounted = useEventStream({ categories: ['network'], regions: ['eu-overlap-rev'] });
+      return null;
+    }
+    render(<RemountHarness />);
+    await waitFor(() => {
+      expect(remounted?.events.map((e) => e.id).sort()).toEqual(['overlap-new-b', 'overlap-rev-1']);
+      expect(remounted?.events.find((e) => e.id === 'overlap-rev-1')?.metadata?.['ongoing']).toBe(false);
+      expect(remounted?.events.find((e) => e.id === 'overlap-rev-1')?.revisionSeq).toBe(2);
+    });
+    expect(recentSpy).toHaveBeenCalledTimes(2);
+  });
 });
