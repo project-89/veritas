@@ -1206,6 +1206,10 @@ export class GlobalEventRepository implements OnModuleInit {
       return;
     }
     try {
+      const abandonClaim = await this.claimDurableAbandonment(eventId, seq);
+      if (abandonClaim === 'committed') {
+        return;
+      }
       await this.outboxRepo.updateMany(
         { outboxKey: `${eventId}#${seq}`, status: 'staging' } as Partial<GlobalEventFoldOutboxDoc> &
           Record<string, unknown>,
@@ -1235,16 +1239,112 @@ export class GlobalEventRepository implements OnModuleInit {
 
   private isSeqAbandonedInLedger(ledger: GlobalEventClosureDoc, seq: number): boolean {
     if (seq <= 0) return false;
-    const lastAbandoned = ledger.lastAbandonedSeq ?? 0;
-    if (lastAbandoned < seq) return false;
-    if ((ledger.liveCommittedSeq ?? 0) === seq) return false;
     const list = Array.isArray(ledger.abandonedSeqs) ? ledger.abandonedSeqs : null;
     const overflowThrough = ledger.abandonedSeqsOverflowThroughSeq ?? 0;
     if (list && (list.length > 0 || overflowThrough > 0)) {
       if (list.includes(seq)) return true;
+      if ((ledger.liveCommittedSeq ?? 0) === seq) return false;
       return overflowThrough >= seq;
     }
+    const lastAbandoned = ledger.lastAbandonedSeq ?? 0;
+    if (lastAbandoned < seq) return false;
+    if ((ledger.liveCommittedSeq ?? 0) === seq) return false;
     return lastAbandoned >= seq;
+  }
+
+  private buildAbandonedLedgerPatch(
+    existing: GlobalEventClosureDoc,
+    seq: number,
+  ): { patch: Partial<GlobalEventClosureDoc>; changed: boolean } {
+    const prevAbandoned = existing.lastAbandonedSeq ?? 0;
+    const prevCount = existing.abandonedCount ?? 0;
+    const rawList = Array.isArray(existing.abandonedSeqs) ? existing.abandonedSeqs : [];
+    const nextList = rawList.filter(
+      (s): s is number => typeof s === 'number' && Number.isFinite(s),
+    );
+    let nextOverflow = existing.abandonedSeqsOverflowThroughSeq ?? 0;
+    let legacyInit = false;
+    if (nextList.length === 0 && nextOverflow === 0 && prevAbandoned > 0) {
+      nextOverflow = prevAbandoned;
+      legacyInit = true;
+    }
+    let added = false;
+    if (seq > nextOverflow && !nextList.includes(seq)) {
+      nextList.push(seq);
+      nextList.sort((a, b) => a - b);
+      added = true;
+    }
+    while (nextList.length > MAX_TRACKED_ABANDONED_SEQS) {
+      const evicted = nextList.shift();
+      if (typeof evicted === 'number') {
+        nextOverflow = Math.max(nextOverflow, evicted);
+      }
+    }
+    const nextAbandoned = Math.max(prevAbandoned, seq);
+    const changed = added || legacyInit || nextAbandoned !== prevAbandoned;
+    return {
+      changed,
+      patch: {
+        lastAbandonedSeq: nextAbandoned,
+        abandonedSeqs: nextList,
+        abandonedSeqsOverflowThroughSeq: nextOverflow,
+        abandonedCount: changed ? prevCount + 1 : prevCount,
+      },
+    };
+  }
+
+  private async claimDurableAbandonment(
+    eventId: string,
+    seq: number,
+  ): Promise<'claimed' | 'already_abandoned' | 'committed'> {
+    if (seq <= 0 || !this.closureRepo || typeof this.closureRepo.findOne !== 'function') {
+      return 'claimed';
+    }
+    for (let attempt = 0; attempt < 8; attempt++) {
+      const ledger = await this.closureRepo.findOne({
+        eventId,
+      } as Partial<GlobalEventClosureDoc> & Record<string, unknown>);
+      if (!ledger) return 'claimed';
+      if (
+        this.isSeqAbandonedInLedger(ledger, seq) ||
+        (ledger.outboxCompactedThroughSeq ?? 0) >= seq
+      ) {
+        return 'already_abandoned';
+      }
+      const prevCommitted = ledger.liveCommittedSeq ?? 0;
+      const prevPublished = ledger.foldPublishedSeq ?? 0;
+      if (prevCommitted === seq || prevPublished >= seq) {
+        return 'committed';
+      }
+      const { patch } = this.buildAbandonedLedgerPatch(ledger, seq);
+      if (typeof this.closureRepo.updateMany === 'function') {
+        const prevAbandoned = ledger.lastAbandonedSeq ?? 0;
+        const prevCompacted = ledger.outboxCompactedThroughSeq ?? 0;
+        const prevAbandonedCount = ledger.abandonedCount ?? 0;
+        const condFilter: Record<string, unknown> = {
+          ...(ledger._id !== undefined ? { _id: ledger._id } : { eventId }),
+          liveCommittedSeq: prevCommitted === 0 ? { $in: [0, null] } : prevCommitted,
+          foldPublishedSeq: prevPublished === 0 ? { $in: [0, null] } : prevPublished,
+          lastAbandonedSeq: prevAbandoned === 0 ? { $in: [0, null] } : prevAbandoned,
+          outboxCompactedThroughSeq: prevCompacted === 0 ? { $in: [0, null] } : prevCompacted,
+          abandonedCount: prevAbandonedCount === 0 ? { $in: [0, null] } : prevAbandonedCount,
+        };
+        const modified = await this.closureRepo.updateMany(
+          condFilter as Partial<GlobalEventClosureDoc> & Record<string, unknown>,
+          patch,
+        );
+        if (modified > 0) return 'claimed';
+        continue;
+      }
+      const tombId =
+        ledger._id?.toString() ??
+        ((ledger as unknown as Record<string, unknown>)['id'] as string | undefined);
+      if (tombId && typeof this.closureRepo.updateById === 'function') {
+        await this.closureRepo.updateById(tombId, patch);
+      }
+      return 'claimed';
+    }
+    throw new Error(`Exhausted CAS retries claiming abandonment for ${eventId}#${seq}`);
   }
 
   private computeOngoingUntil(expiresAt: Date, rawIngested: unknown, nowMs: number): Date {
@@ -2641,12 +2741,14 @@ export class GlobalEventRepository implements OnModuleInit {
         return 'superseded_lost';
       }
       if (typeof this.closureRepo.updateMany === 'function') {
+        const prevAbandonedCount = ledger.abandonedCount ?? 0;
         const condFilter: Record<string, unknown> = {
           ...(ledger._id !== undefined ? { _id: ledger._id } : { eventId }),
           revisionSeq: seq === 1 ? { $in: [1, null] } : seq,
           liveCommittedSeq: prevCommitted === 0 ? { $in: [0, null] } : prevCommitted,
           lastAbandonedSeq: prevAbandoned === 0 ? { $in: [0, null] } : prevAbandoned,
           outboxCompactedThroughSeq: prevCompacted === 0 ? { $in: [0, null] } : prevCompacted,
+          abandonedCount: prevAbandonedCount === 0 ? { $in: [0, null] } : prevAbandonedCount,
           ...(options?.closed === false ? { closed: { $ne: true } } : {}),
           contentFingerprint: ledger.contentFingerprint ?? null,
         };
@@ -2865,6 +2967,10 @@ export class GlobalEventRepository implements OnModuleInit {
     }
     const startSeq = Math.max(fromSeqExclusive, minExclusiveSeq) + 1;
     for (let s = startSeq; s < toSeqExclusive; s += 1) {
+      const abandonClaim = await this.claimDurableAbandonment(eventId, s);
+      if (abandonClaim === 'committed') {
+        continue;
+      }
       const outboxKey = `${eventId}#${s}`;
       const modified = await this.outboxRepo.updateMany(
         { outboxKey, status: 'staging' } as Partial<GlobalEventFoldOutboxDoc> &
@@ -3160,6 +3266,7 @@ export class GlobalEventRepository implements OnModuleInit {
           lastAbandonedSeq: 0,
           abandonedSeqs: [],
           abandonedSeqsOverflowThroughSeq: 0,
+          abandonedCount: 0,
           liveCommittedSeq: initialLiveCommittedSeq,
           hasPendingFoldSnapshots: false,
           outboxCompactedThroughSeq: 0,
@@ -3230,6 +3337,9 @@ export class GlobalEventRepository implements OnModuleInit {
 
       const prevFoldPublished = existing.foldPublishedSeq ?? 0;
       const prevCompacted = existing.outboxCompactedThroughSeq ?? 0;
+      const prevCommitted = existing.liveCommittedSeq ?? 0;
+      const prevAbandoned = existing.lastAbandonedSeq ?? 0;
+      const prevAbandonedCount = existing.abandonedCount ?? 0;
       const isClosed = existingClosed || state.closed;
       let nextIngested: Date | null;
       let nextClosedIngested: Date | null;
@@ -3441,6 +3551,11 @@ export class GlobalEventRepository implements OnModuleInit {
               ? existing.closedCollectorOrderIngestedAt
               : null,
           contentFingerprint: existing.contentFingerprint ?? null,
+          liveCommittedSeq: prevCommitted === 0 ? { $in: [0, null] } : prevCommitted,
+          foldPublishedSeq: prevFoldPublished === 0 ? { $in: [0, null] } : prevFoldPublished,
+          outboxCompactedThroughSeq: prevCompacted === 0 ? { $in: [0, null] } : prevCompacted,
+          lastAbandonedSeq: prevAbandoned === 0 ? { $in: [0, null] } : prevAbandoned,
+          abandonedCount: prevAbandonedCount === 0 ? { $in: [0, null] } : prevAbandonedCount,
         };
         const modified = await this.closureRepo.updateMany(
           condFilter as Partial<GlobalEventClosureDoc> & Record<string, unknown>,
@@ -3480,9 +3595,16 @@ export class GlobalEventRepository implements OnModuleInit {
       if (nextSeq - Math.max(prevFoldPublished, prevCompacted) > maxKeep) {
         await this.compactOutboxIfNeeded(event.id, maxKeep);
       }
+      const refreshedLedger =
+        typeof this.closureRepo.findOne === 'function'
+          ? await this.closureRepo.findOne({ eventId: event.id } as Partial<GlobalEventClosureDoc> &
+              Record<string, unknown>)
+          : null;
       return {
         accepted: true,
-        ledger: { ...this.toPlainLedger(existing), ...payload },
+        ledger: refreshedLedger
+          ? this.toPlainLedger(refreshedLedger)
+          : { ...this.toPlainLedger(existing), ...payload },
         allocatedSeq: nextSeq,
         contentChanged: substantiveChange,
         reusedUnpublished,
@@ -3768,6 +3890,7 @@ export class GlobalEventRepository implements OnModuleInit {
           lastAbandonedSeq: 0,
           abandonedSeqs: [],
           abandonedSeqsOverflowThroughSeq: 0,
+          abandonedCount: 0,
           liveCommittedSeq: liveSeq,
           hasPendingFoldSnapshots: Boolean(oldest),
           outboxCompactedThroughSeq: 0,
@@ -3908,6 +4031,10 @@ export class GlobalEventRepository implements OnModuleInit {
           (!live && nowMs - ledgerRefMs > 60_000)),
     );
     if ((livePassed || ledgerPassedAndSafe) && typeof this.outboxRepo.create === 'function') {
+      const abandonClaim = await this.claimDurableAbandonment(eventId, missingSeq);
+      if (abandonClaim === 'committed') {
+        return 'in_flight';
+      }
       try {
         await this.outboxRepo.create({
           outboxKey,
@@ -3994,6 +4121,13 @@ export class GlobalEventRepository implements OnModuleInit {
       }
       return 'in_flight';
     };
+    const abandonViaLedger = async (): Promise<'committed' | 'abandoned' | 'in_flight'> => {
+      const abandonClaim = await this.claimDurableAbandonment(eventId, row.seq);
+      if (abandonClaim === 'committed') {
+        return (await markStatus('committed')) ? 'committed' : resolveLostCas();
+      }
+      return (await markStatus('abandoned')) ? 'abandoned' : resolveLostCas();
+    };
     if (
       ledger &&
       (this.isSeqAbandonedInLedger(ledger, row.seq) ||
@@ -4001,32 +4135,82 @@ export class GlobalEventRepository implements OnModuleInit {
     ) {
       return (await markStatus('abandoned')) ? 'abandoned' : resolveLostCas();
     }
-    if (live) {
-      const liveSeq = live.revisionSeq ?? 1;
-      if (liveSeq === row.seq) {
-        const liveFp = this.computeSubstantiveFingerprint(live);
-        const liveClosed = readEventLifecycleState({
-          timestamp: live.timestamp,
-          ongoing: live.ongoing,
-          endTimestamp: live.endTimestamp,
-          metadata: live.metadata,
-        }).isClosed;
-        const claimOutcome = await this.claimDurableLiveCommit(eventId, row.seq, {
-          closed: liveClosed,
-          contentFingerprint: liveFp,
-        });
-        if (claimOutcome === 'abandoned_lost' || claimOutcome === 'superseded_lost') {
-          return (await markStatus('abandoned')) ? 'abandoned' : resolveLostCas();
-        }
+    if (live && (live.revisionSeq ?? 1) === row.seq) {
+      const liveFp = this.computeSubstantiveFingerprint(live);
+      const liveClosed = readEventLifecycleState({
+        timestamp: live.timestamp,
+        ongoing: live.ongoing,
+        endTimestamp: live.endTimestamp,
+        metadata: live.metadata,
+      }).isClosed;
+      const claimOutcome = await this.claimDurableLiveCommit(eventId, row.seq, {
+        closed: liveClosed,
+        contentFingerprint: liveFp,
+      });
+      if (claimOutcome === 'abandoned_lost' || claimOutcome === 'superseded_lost') {
+        return abandonViaLedger();
+      }
+      if (liveFp === row.fingerprint) {
+        return (await markStatus('committed')) ? 'committed' : resolveLostCas();
+      }
+      const liveEv = this.toGlobalEvent(live, nowMs, true);
+      const ingestedMs =
+        this.readDocIngestedAtMs(live) ??
+        this.toComparableMs(live.createdAt) ??
+        this.toComparableMs(live.timestamp);
+      const snap = this.buildRevisionSnapshot(liveEv, live, row.seq, liveFp, ingestedMs);
+      const payloadBytes = Buffer.byteLength(JSON.stringify(snap.event), 'utf8');
+      if (!this.outboxRepo || typeof this.outboxRepo.updateMany !== 'function') {
+        row.fingerprint = snap.fingerprint;
+        row.emitTs = snap.emitTs;
+        row.event = snap.event;
+        row.payloadBytes = payloadBytes;
+        row.status = 'committed';
+        return 'committed';
+      }
+      const modified = await this.outboxRepo.updateMany(
+        { outboxKey: row.outboxKey, status: 'staging' } as Partial<GlobalEventFoldOutboxDoc> &
+          Record<string, unknown>,
+        {
+          fingerprint: snap.fingerprint,
+          emitTs: snap.emitTs,
+          event: snap.event,
+          payloadBytes,
+          status: 'committed',
+          nextAttemptAt: new Date(nowMs),
+        },
+      );
+      if (modified > 0) {
+        row.fingerprint = snap.fingerprint;
+        row.emitTs = snap.emitTs;
+        row.event = snap.event;
+        row.payloadBytes = payloadBytes;
+        row.status = 'committed';
+        return 'committed';
+      }
+      return resolveLostCas();
+    }
+    if (ledger && (ledger.liveCommittedSeq ?? 0) === row.seq) {
+      if (
+        ledger.revisionSeq !== row.seq ||
+        !ledger.contentFingerprint ||
+        ledger.contentFingerprint === row.fingerprint
+      ) {
+        return (await markStatus('committed')) ? 'committed' : resolveLostCas();
+      }
+      const freshLive = await this.repo.findOne({ eventId } as Partial<GlobalEventDoc> &
+        Record<string, unknown>);
+      if (freshLive && (freshLive.revisionSeq ?? 1) === row.seq) {
+        const liveFp = this.computeSubstantiveFingerprint(freshLive);
         if (liveFp === row.fingerprint) {
           return (await markStatus('committed')) ? 'committed' : resolveLostCas();
         }
-        const liveEv = this.toGlobalEvent(live, nowMs, true);
+        const liveEv = this.toGlobalEvent(freshLive, nowMs, true);
         const ingestedMs =
-          this.readDocIngestedAtMs(live) ??
-          this.toComparableMs(live.createdAt) ??
-          this.toComparableMs(live.timestamp);
-        const snap = this.buildRevisionSnapshot(liveEv, live, row.seq, liveFp, ingestedMs);
+          this.readDocIngestedAtMs(freshLive) ??
+          this.toComparableMs(freshLive.createdAt) ??
+          this.toComparableMs(freshLive.timestamp);
+        const snap = this.buildRevisionSnapshot(liveEv, freshLive, row.seq, liveFp, ingestedMs);
         const payloadBytes = Buffer.byteLength(JSON.stringify(snap.event), 'utf8');
         if (!this.outboxRepo || typeof this.outboxRepo.updateMany !== 'function') {
           row.fingerprint = snap.fingerprint;
@@ -4058,22 +4242,22 @@ export class GlobalEventRepository implements OnModuleInit {
         }
         return resolveLostCas();
       }
-      if (liveSeq > row.seq) {
-        return (await markStatus('abandoned')) ? 'abandoned' : resolveLostCas();
+      if (this.outboxRepo && typeof this.outboxRepo.updateMany === 'function') {
+        await this.outboxRepo.updateMany(
+          { outboxKey: row.outboxKey, status: 'staging' } as Partial<GlobalEventFoldOutboxDoc> &
+            Record<string, unknown>,
+          { nextAttemptAt: new Date(nowMs + 5_000) },
+        );
       }
+      return 'in_flight';
+    }
+    if (live && (live.revisionSeq ?? 1) > row.seq) {
+      return abandonViaLedger();
     }
     if (!live && ledger) {
       const committedSeq = ledger.liveCommittedSeq ?? 0;
-      if (
-        committedSeq === row.seq &&
-        (ledger.revisionSeq !== row.seq ||
-          !ledger.contentFingerprint ||
-          ledger.contentFingerprint === row.fingerprint)
-      ) {
-        return (await markStatus('committed')) ? 'committed' : resolveLostCas();
-      }
       if (committedSeq > row.seq) {
-        return (await markStatus('abandoned')) ? 'abandoned' : resolveLostCas();
+        return abandonViaLedger();
       }
       const rowClosed = readEventLifecycleState(
         ((row.event as Record<string, unknown> | undefined) ?? {}),
@@ -4084,11 +4268,11 @@ export class GlobalEventRepository implements OnModuleInit {
           contentFingerprint: row.fingerprint,
         })
       ) {
-        return (await markStatus('abandoned')) ? 'abandoned' : resolveLostCas();
+        return abandonViaLedger();
       }
     }
     if (isStale) {
-      return (await markStatus('abandoned')) ? 'abandoned' : resolveLostCas();
+      return abandonViaLedger();
     }
     if (this.outboxRepo && typeof this.outboxRepo.updateMany === 'function') {
       await this.outboxRepo.updateMany(
@@ -4186,34 +4370,26 @@ export class GlobalEventRepository implements OnModuleInit {
         return;
       }
       const nextPublished = Math.max(prevPublished, revisionSeq);
-      const nextAbandoned = options?.abandoned
-        ? Math.max(existing.lastAbandonedSeq ?? 0, revisionSeq)
-        : (existing.lastAbandonedSeq ?? 0);
       let abandonedTrackingPatch: Partial<GlobalEventClosureDoc> = {};
       if (options?.abandoned) {
-        const rawList = Array.isArray(existing.abandonedSeqs) ? existing.abandonedSeqs : [];
-        const nextList = rawList.filter(
-          (s): s is number => typeof s === 'number' && Number.isFinite(s),
-        );
-        let nextOverflow = existing.abandonedSeqsOverflowThroughSeq ?? 0;
-        if (nextList.length === 0 && nextOverflow === 0 && (existing.lastAbandonedSeq ?? 0) > 0) {
-          nextOverflow = existing.lastAbandonedSeq ?? 0;
-        }
-        if (revisionSeq > nextOverflow && !nextList.includes(revisionSeq)) {
-          nextList.push(revisionSeq);
-          nextList.sort((a, b) => a - b);
-        }
-        while (nextList.length > MAX_TRACKED_ABANDONED_SEQS) {
-          const evicted = nextList.shift();
-          if (typeof evicted === 'number') {
-            nextOverflow = Math.max(nextOverflow, evicted);
+        if (
+          (existing.liveCommittedSeq ?? 0) === revisionSeq &&
+          !this.isSeqAbandonedInLedger(existing, revisionSeq)
+        ) {
+          const existingOutbox =
+            this.outboxRepo && typeof this.outboxRepo.findOne === 'function'
+              ? await this.outboxRepo.findOne({
+                  outboxKey: `${eventId}#${revisionSeq}`,
+                } as Partial<GlobalEventFoldOutboxDoc> & Record<string, unknown>)
+              : null;
+          if (existingOutbox?.status !== 'abandoned') {
+            this.logger.warn(
+              `Refusing to mark committed revision ${eventId}#${revisionSeq} as abandoned in markFoldPublished`,
+            );
+            return;
           }
         }
-        abandonedTrackingPatch = {
-          lastAbandonedSeq: nextAbandoned,
-          abandonedSeqs: nextList,
-          abandonedSeqsOverflowThroughSeq: nextOverflow,
-        };
+        abandonedTrackingPatch = this.buildAbandonedLedgerPatch(existing, revisionSeq).patch;
       }
       const casPayload: Partial<GlobalEventClosureDoc> = {
         foldPublishedSeq: nextPublished,
@@ -4223,11 +4399,22 @@ export class GlobalEventRepository implements OnModuleInit {
       if (!advanced) {
         if (typeof this.closureRepo.updateMany === 'function') {
           const prevRevSeq = existing.revisionSeq ?? 1;
+          const prevCommitted = existing.liveCommittedSeq ?? 0;
+          const prevAbandoned = existing.lastAbandonedSeq ?? 0;
+          const prevAbandonedCount = existing.abandonedCount ?? 0;
           const condFilter: Record<string, unknown> = {
             ...(existing._id !== undefined ? { _id: existing._id } : { eventId }),
             foldPublishedSeq: prevPublished === 0 ? { $in: [0, null] } : prevPublished,
             revisionSeq: prevRevSeq === 1 ? { $in: [1, null] } : prevRevSeq,
             contentFingerprint: existing.contentFingerprint ?? null,
+            ...(options?.abandoned
+              ? {
+                  liveCommittedSeq: prevCommitted === 0 ? { $in: [0, null] } : prevCommitted,
+                  lastAbandonedSeq: prevAbandoned === 0 ? { $in: [0, null] } : prevAbandoned,
+                  abandonedCount:
+                    prevAbandonedCount === 0 ? { $in: [0, null] } : prevAbandonedCount,
+                }
+              : {}),
           };
           const modified = await this.closureRepo.updateMany(
             condFilter as Partial<GlobalEventClosureDoc> & Record<string, unknown>,

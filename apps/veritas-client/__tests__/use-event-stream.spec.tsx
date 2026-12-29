@@ -884,4 +884,86 @@ describe('useEventStream reconnect & missed-closure reconciliation', () => {
     const mergedDroppedStale = mergeEvents([aRev1, bHigherQuality], [newerARev2]);
     expect(mergedDroppedStale.map((e) => e.id)).toEqual(['b-new']);
   });
+
+  it('does not restore an out-of-scope revision when a delayed stale SSE event arrives', async () => {
+    const nowMs = Date.now();
+    const v1InScope = makeOngoingEvent(
+      'delayed-sse-move',
+      {
+        revisionSeq: 1,
+        metadata: { ongoing: true, endDate: null },
+        provenance: {
+          sourceTier: 'tier-2',
+          observationType: 'sensor',
+          observedAt: new Date(nowMs - 3_600_000).toISOString(),
+          ingestedAt: new Date(nowMs - 60_000).toISOString(),
+          degradedMode: false,
+        },
+      },
+      'eu-delayed-sse',
+    );
+    const v2OutOfScope = {
+      ...v1InScope,
+      revisionSeq: 2,
+      location: { ...v1InScope.location, region: 'asia' },
+      provenance: {
+        ...v1InScope.provenance!,
+        ingestedAt: new Date(nowMs).toISOString(),
+      },
+    };
+
+    jest
+      .spyOn(api, 'fetchRecentEventsApi')
+      .mockResolvedValueOnce([v1InScope])
+      .mockResolvedValueOnce([])
+      .mockResolvedValueOnce([]);
+    jest.spyOn(api, 'fetchEventByIdApi').mockImplementation(async (id: string) => {
+      if (id === 'delayed-sse-move') return v2OutOfScope;
+      return null;
+    });
+
+    let captured: ReturnType<typeof useEventStream> | undefined;
+    function Harness() {
+      captured = useEventStream({ categories: ['network'], regions: ['eu-delayed-sse'] });
+      return null;
+    }
+
+    const first = render(<Harness />);
+    const es = MockEventSource.instances[0]!;
+
+    await waitFor(() => {
+      expect(captured?.events.map((e) => e.id)).toEqual(['delayed-sse-move']);
+    });
+
+    // Reconnect probe discovers rev 2 moved out of scope to asia and evicts it.
+    await act(async () => {
+      es.emitError();
+    });
+    await act(async () => {
+      es.emitOpen();
+    });
+
+    await waitFor(() => {
+      expect(captured?.events).toEqual([]);
+      expect(captured?.knownRevisions.find((e) => e.id === 'delayed-sse-move')?.location.region).toBe(
+        'asia',
+      );
+    });
+
+    // Delayed SSE delivers stale in-scope rev 1; reconciliation must not restore out-of-scope rev 2.
+    await act(async () => {
+      es.emitEvent(v1InScope);
+    });
+    expect(captured?.events).toEqual([]);
+
+    // Remounting from cache must also stay empty.
+    first.unmount();
+    let remounted: ReturnType<typeof useEventStream> | undefined;
+    function RemountHarness() {
+      remounted = useEventStream({ categories: ['network'], regions: ['eu-delayed-sse'] });
+      return null;
+    }
+    render(<RemountHarness />);
+    expect(remounted?.events).toEqual([]);
+  });
 });

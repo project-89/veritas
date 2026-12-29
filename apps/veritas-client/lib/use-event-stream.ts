@@ -914,7 +914,13 @@ export function useEventStream(options?: { categories?: string[]; regions?: stri
     const cached = readRecentEventsCache(scopeKey);
     if (isCacheFresh(cached)) {
       recordRevisions(cached!.events);
-      updateEventsState(mergeEvents([], cached!.events, knownRevisionsRef.current));
+      updateEventsState(
+        filterEventsForScope(
+          mergeEvents([], cached!.events, knownRevisionsRef.current),
+          categoriesKey,
+          regionsKey,
+        ),
+      );
     } else {
       updateEventsState([]);
     }
@@ -994,7 +1000,11 @@ export function useEventStream(options?: { categories?: string[]; regions?: stri
         if (!matchesScope(parsed, categoriesKey, regionsKey)) return;
         recordRevisions([parsed]);
         updateEventsState((prev) => {
-          const merged = mergeEvents(prev, [parsed], knownRevisionsRef.current);
+          const merged = filterEventsForScope(
+            mergeEvents(prev, [parsed], knownRevisionsRef.current),
+            categoriesKey,
+            regionsKey,
+          );
           // Preserve existing fetchedAt — a single streamed event does NOT prove
           // the full recent-events cache is fresh.
           const existingFetchedAt = readRecentEventsCache(scopeKey)?.fetchedAt ?? 0;

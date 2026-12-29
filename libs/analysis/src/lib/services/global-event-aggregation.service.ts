@@ -1945,16 +1945,16 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
     if (this.destroyed || this.foldOutboxSweepInFlight) {
       return { drainedEvents: 0, publishedRevisions: 0 };
     }
-    if (!(await this.ensureFoldJournalInitialized())) {
-      return { drainedEvents: 0, publishedRevisions: 0 };
-    }
-    if (typeof this.eventRepo?.listPendingFoldOutboxEventIds !== 'function') {
-      return { drainedEvents: 0, publishedRevisions: 0 };
-    }
     this.foldOutboxSweepInFlight = true;
     let drainedEvents = 0;
     let publishedRevisions = 0;
     try {
+      if (!(await this.ensureFoldJournalInitialized())) {
+        return { drainedEvents: 0, publishedRevisions: 0 };
+      }
+      if (this.destroyed || typeof this.eventRepo?.listPendingFoldOutboxEventIds !== 'function') {
+        return { drainedEvents: 0, publishedRevisions: 0 };
+      }
       const eventIds = await this.eventRepo.listPendingFoldOutboxEventIds(limit);
       for (const eventId of eventIds) {
         if (this.destroyed || !this.foldJournal?.enabled) break;
@@ -2648,7 +2648,17 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
     permanentFailedEventIds?: string[];
   }> {
     if (this.destroyed) {
-      return { accepted: 0, deduplicated: 0 };
+      const allIds: string[] = [];
+      for (const ev of events) {
+        if (ev && typeof ev.id === 'string' && ev.id && !allIds.includes(ev.id)) {
+          allIds.push(ev.id);
+        }
+      }
+      return {
+        accepted: 0,
+        deduplicated: 0,
+        ...(allIds.length > 0 ? { failedEventIds: allIds } : {}),
+      };
     }
     this.pruneDedup();
 
@@ -2666,11 +2676,24 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
       }
     };
 
-    for (const normalizedEvent of reconciled) {
-      if (this.destroyed) break;
+    for (let i = 0; i < reconciled.length; i += 1) {
+      const normalizedEvent = reconciled[i];
+      if (!normalizedEvent) continue;
+      if (this.destroyed) {
+        for (let j = i; j < reconciled.length; j += 1) {
+          const remaining = reconciled[j];
+          if (remaining?.id) {
+            markFailed(remaining.id);
+          }
+        }
+        break;
+      }
 
       await this.withIngestLock(normalizedEvent.id, async () => {
-        if (this.destroyed) return;
+        if (this.destroyed) {
+          markFailed(normalizedEvent.id);
+          return;
+        }
 
         const fingerprint = this.eventUpdateFingerprint(normalizedEvent);
         const candIngestedMs = this.readEventIngestedAtMs(normalizedEvent);
@@ -2997,7 +3020,10 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
               return;
             }
           }
-          if (this.destroyed) return;
+          if (this.destroyed) {
+            markFailed(normalizedEvent.id);
+            return;
+          }
 
           const effectiveFp =
             acceptedEvent === normalizedEvent
@@ -3333,7 +3359,10 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
             }
           }
         }
-        if (this.destroyed) return;
+        if (this.destroyed) {
+          markFailed(normalizedEvent.id);
+          return;
+        }
 
         if (!isRevisionOfExisting && persistedNow) {
           this.recordContentSignature(acceptedEventB);

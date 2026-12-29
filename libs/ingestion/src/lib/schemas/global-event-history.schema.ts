@@ -189,6 +189,10 @@ export class GlobalEventClosureSchema {
   @Prop({ type: Number, required: false })
   abandonedSeqsOverflowThroughSeq?: number;
 
+  /** Monotonic counter incremented whenever an abandoned revision is recorded, used for atomic ledger CAS. */
+  @Prop({ type: Number, default: 0 })
+  abandonedCount?: number;
+
   /** Highest revisionSeq durably committed to the live `globalevents` collection. */
   @Prop({ type: Number, default: 0 })
   liveCommittedSeq?: number;
@@ -248,6 +252,7 @@ export interface GlobalEventClosureDoc {
   lastAbandonedSeq?: number;
   abandonedSeqs?: number[];
   abandonedSeqsOverflowThroughSeq?: number;
+  abandonedCount?: number;
   liveCommittedSeq?: number;
   hasPendingFoldSnapshots?: boolean;
   outboxCompactedThroughSeq?: number;

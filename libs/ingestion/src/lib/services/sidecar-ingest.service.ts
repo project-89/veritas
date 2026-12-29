@@ -657,9 +657,12 @@ export class SidecarIngestService {
       }
     }
     const allFailedIdSet = new Set<string>([...transientFailedIdSet, ...permanentFailedIdSet]);
-    const unaccountedFailure =
-      allFailedIdSet.size === 0 &&
-      emitResult.accepted + emitResult.deduplicated < eventsToEmit.length;
+    const emittedIdSet = new Set(eventsToEmit.map((ev) => ev.id));
+    const matchedFailedCount = Array.from(allFailedIdSet).filter((id) =>
+      emittedIdSet.has(id),
+    ).length;
+    const accountedCount = emitResult.accepted + emitResult.deduplicated + matchedFailedCount;
+    const unaccountedFailure = accountedCount < eventsToEmit.length;
     if (allFailedIdSet.size > 0 || unaccountedFailure) {
       if (!unaccountedFailure) {
         for (const pending of pendingExplicitKeys) {
@@ -672,8 +675,9 @@ export class SidecarIngestService {
         node.lastSeenAt = nowMs;
       }
       if (transientFailedIdSet.size > 0 || unaccountedFailure) {
+        const unaccountedCount = Math.max(0, eventsToEmit.length - accountedCount);
         throw new ServiceUnavailableException({
-          message: `Failed to persist ${transientFailedIdSet.size || eventsToEmit.length} sidecar event(s); retry required`,
+          message: `Failed to persist ${transientFailedIdSet.size + unaccountedCount || eventsToEmit.length} sidecar event(s); retry required`,
           failedEventIds: Array.from(transientFailedIdSet),
           ...(permanentFailedIdSet.size > 0
             ? { permanentFailedEventIds: Array.from(permanentFailedIdSet) }

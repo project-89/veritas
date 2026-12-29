@@ -23374,5 +23374,592 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
       });
       expect(recent.some((e) => e.id === eventId)).toBe(false);
     });
+
+    it('retries post-TTL allocation CAS when liveCommittedSeq advances before CAS and preserves rev 2 for Fold', async () => {
+      const baseMs = Date.now() - 180_000;
+      const startIso = new Date(baseMs - 60_000).toISOString();
+      const { docs, closures, outboxRows, eventCol, closureCol, outboxCol, dbService } =
+        makeR72HydratedDb();
+      const repoA = new GlobalEventRepository(dbService as never);
+      const repoB = new GlobalEventRepository(dbService as never);
+      await repoA.onModuleInit();
+      await repoB.onModuleInit();
+      const foldRepo = new FoldJournalRepository(dbService as never);
+      await foldRepo.onModuleInit();
+      const agg = new GlobalEventAggregationService(
+        { get: jest.fn() } as unknown as ModuleRef,
+        repoA as never,
+        foldRepo,
+        [],
+        undefined,
+        [],
+      );
+
+      const eventId = 'cf-r73-alloc-cas';
+      expect(
+        (
+          await repoA.upsertEvent(
+            mkR72Event(eventId, baseMs, {
+              title: 'Rev 1',
+              timestamp: startIso,
+              metadata: { ongoing: true, endDate: null },
+            }),
+          )
+        ).accepted,
+      ).toBe(true);
+      docs.splice(0, docs.length);
+
+      // Stage rev 2 while leaving liveCommittedSeq=1 (simulating B allocating rev 2 before committing live).
+      const origCreate = eventCol.create.getMockImplementation()!;
+      eventCol.create.mockImplementationOnce(async () => {
+        throw new Error('pause before rev 2 live insert');
+      });
+      await expect(
+        repoB.upsertEvent(
+          mkR72Event(eventId, baseMs + 20_000, {
+            title: 'Rev 2',
+            timestamp: startIso,
+            metadata: { ongoing: true, endDate: null },
+          }),
+        ),
+      ).rejects.toThrow(/pause before rev 2 live insert/);
+      eventCol.create.mockImplementation(origCreate);
+      expect(closures[0]!['revisionSeq']).toBe(2);
+      expect(closures[0]!['liveCommittedSeq']).toBe(1);
+      expect(outboxRows.find((r) => r['outboxKey'] === `${eventId}#2`)?.['status']).toBe('staging');
+
+      // Right before Writer A executes the rev 3 allocation CAS, Writer B commits liveCommittedSeq=2
+      // (without promoting #2) and its live doc expires.
+      const origClosureUpdateMany = closureCol.updateMany.getMockImplementation()!;
+      let rev3CasAttempts = 0;
+      let bCommitted = false;
+      closureCol.updateMany.mockImplementation(
+        async (filter: Record<string, unknown>, update: Record<string, unknown>) => {
+          if (update['revisionSeq'] === 3) {
+            rev3CasAttempts += 1;
+            if (!bCommitted) {
+              bCommitted = true;
+              closures[0]!['liveCommittedSeq'] = 2;
+            }
+          }
+          return origClosureUpdateMany(filter, update);
+        },
+      );
+
+      const rev3 = await repoA.upsertEvent(
+        mkR72Event(eventId, baseMs + 40_000, {
+          title: 'Rev 3',
+          timestamp: startIso,
+          metadata: { ongoing: true, endDate: null },
+        }),
+      );
+      expect(bCommitted).toBe(true);
+      expect(rev3CasAttempts).toBe(2);
+      expect(rev3.accepted).toBe(true);
+      expect(rev3.revisionSeq).toBe(3);
+      expect(outboxRows.find((r) => r['outboxKey'] === `${eventId}#1`)?.['status']).toBe('committed');
+      expect(outboxRows.find((r) => r['outboxKey'] === `${eventId}#2`)?.['status']).toBe('committed');
+      expect(outboxRows.find((r) => r['outboxKey'] === `${eventId}#3`)?.['status']).toBe('committed');
+      expect(outboxCol.updateMany).toHaveBeenCalled();
+
+      await agg.drainPendingFoldOutbox();
+      const foldTitles = (await foldRepo.read({ limit: 10 }))
+        .filter((r) => r.eventId.includes(eventId))
+        .map((r) => (r.event as { title: string }).title);
+      expect(foldTitles).toEqual(['Rev 1', 'Rev 2', 'Rev 3']);
+      await agg.onModuleDestroy();
+    });
+
+    it('reconciles a stale staging row as committed when fresh ledger has liveCommittedSeq despite stale live read', async () => {
+      const baseMs = Date.now() - 180_000;
+      const startIso = new Date(baseMs - 60_000).toISOString();
+      const { docs, closures, outboxRows, eventCol, closureCol, outboxCol, dbService } =
+        makeR72HydratedDb();
+      const repoA = new GlobalEventRepository(dbService as never);
+      const repoB = new GlobalEventRepository(dbService as never);
+      await repoA.onModuleInit();
+      await repoB.onModuleInit();
+      const foldRepo = new FoldJournalRepository(dbService as never);
+      await foldRepo.onModuleInit();
+      const agg = new GlobalEventAggregationService(
+        { get: jest.fn() } as unknown as ModuleRef,
+        repoA as never,
+        foldRepo,
+        [],
+        undefined,
+        [],
+      );
+
+      const eventId = 'cf-r73-stale-live-commit';
+      await repoA.upsertEvent(
+        mkR72Event(eventId, baseMs, {
+          title: 'Rev 1',
+          timestamp: startIso,
+          metadata: { ongoing: true, endDate: null },
+        }),
+      );
+      await agg.drainPendingFoldOutbox();
+      expect(closures[0]!['foldPublishedSeq']).toBe(1);
+
+      const rev2Event = mkR72Event(eventId, baseMs + 20_000, {
+        title: 'Rev 2',
+        timestamp: startIso,
+        metadata: { ongoing: true, endDate: null },
+      });
+      const origEventUpdateMany = eventCol.updateMany.getMockImplementation()!;
+      eventCol.updateMany.mockRejectedValueOnce(new Error('interrupted rev 2 live write'));
+      await expect(repoB.upsertEvent(rev2Event)).rejects.toThrow(/interrupted rev 2 live write/);
+      eventCol.updateMany.mockImplementation(origEventUpdateMany);
+
+      const stagingRow = outboxRows.find((r) => r['outboxKey'] === `${eventId}#2`)!;
+      expect(stagingRow['status']).toBe('staging');
+      stagingRow['createdAt'] = new Date(Date.now() - 120_000);
+      stagingRow['emitTs'] = Date.now() - 120_000;
+
+      // Pause Writer B right after claiming liveCommittedSeq=2 (before outbox promotion)
+      // while recovery already read stale live rev 1.
+      let releaseWriter!: () => void;
+      const writerGate = new Promise<void>((resolve) => {
+        releaseWriter = resolve;
+      });
+      let notifyWriterClaimed!: () => void;
+      const writerClaimed = new Promise<void>((resolve) => {
+        notifyWriterClaimed = resolve;
+      });
+      const origOutboxUpdateMany = outboxCol.updateMany.getMockImplementation()!;
+      let writerInOutbox = false;
+      let writerPromise: Promise<{ accepted: boolean; revisionSeq?: number }> | null = null;
+      const origClosureFindOne = closureCol.findOne.getMockImplementation()!;
+      let injectedWriter = false;
+
+      outboxCol.updateMany.mockImplementation(
+        async (filter: Record<string, unknown>, update: Record<string, unknown>) => {
+          if (
+            writerPromise &&
+            !writerInOutbox &&
+            filter['outboxKey'] === `${eventId}#2` &&
+            update['status'] === 'committed'
+          ) {
+            writerInOutbox = true;
+            notifyWriterClaimed();
+            await writerGate;
+          }
+          return origOutboxUpdateMany(filter, update);
+        },
+      );
+      closureCol.findOne.mockImplementation(async (q: Record<string, unknown>) => {
+        if (!injectedWriter && q['eventId'] === eventId) {
+          injectedWriter = true;
+          writerPromise = repoB.upsertEvent(rev2Event);
+          await writerClaimed;
+        }
+        return origClosureFindOne(q);
+      });
+
+      const recOutcome = await repoA.reconcileStagingOutboxRow(
+        eventId,
+        { ...stagingRow } as never,
+        Date.now(),
+      );
+      expect(recOutcome).toBe('committed');
+      expect(outboxRows.find((r) => r['outboxKey'] === `${eventId}#2`)?.['status']).toBe('committed');
+
+      releaseWriter();
+      const writerRes = await (writerPromise as Promise<{ accepted: boolean; revisionSeq?: number }> | null);
+      expect(writerRes?.accepted).toBe(true);
+      expect(writerRes?.revisionSeq).toBe(2);
+      expect(docs[0]!['revisionSeq']).toBe(2);
+
+      await agg.drainPendingFoldOutbox();
+      const foldTitles = (await foldRepo.read({ limit: 10 }))
+        .filter((r) => r.eventId.includes(eventId))
+        .map((r) => (r.event as { title: string }).title);
+      expect(foldTitles).toEqual(['Rev 1', 'Rev 2']);
+      await agg.onModuleDestroy();
+    });
+
+    it('enforces mutual exclusion between live commit claim and abandonment claim on the closure ledger', async () => {
+      const baseMs = Date.now() - 180_000;
+      const startIso = new Date(baseMs - 60_000).toISOString();
+
+      // Subcase 1: Both read stale live rev 1 + stale ledger liveCommittedSeq=1; Writer wins ledger CAS first.
+      {
+        const { closures, outboxRows, eventCol, closureCol, outboxCol, dbService } =
+          makeR72HydratedDb();
+        const repoA = new GlobalEventRepository(dbService as never);
+        const repoB = new GlobalEventRepository(dbService as never);
+        await repoA.onModuleInit();
+        await repoB.onModuleInit();
+        const foldRepo = new FoldJournalRepository(dbService as never);
+        await foldRepo.onModuleInit();
+        const agg = new GlobalEventAggregationService(
+          { get: jest.fn() } as unknown as ModuleRef,
+          repoA as never,
+          foldRepo,
+          [],
+          undefined,
+          [],
+        );
+
+        const eventId = 'cf-r73-mutex-writer-wins';
+        await repoA.upsertEvent(
+          mkR72Event(eventId, baseMs, {
+            title: 'Rev 1',
+            timestamp: startIso,
+            metadata: { ongoing: true, endDate: null },
+          }),
+        );
+        await agg.drainPendingFoldOutbox();
+
+        const rev2Event = mkR72Event(eventId, baseMs + 20_000, {
+          title: 'Rev 2',
+          timestamp: startIso,
+          metadata: { ongoing: true, endDate: null },
+        });
+        const origEventUpdateMany = eventCol.updateMany.getMockImplementation()!;
+        eventCol.updateMany.mockRejectedValueOnce(new Error('interrupted rev 2'));
+        await expect(repoB.upsertEvent(rev2Event)).rejects.toThrow(/interrupted rev 2/);
+        eventCol.updateMany.mockImplementation(origEventUpdateMany);
+
+        const stagingRow = outboxRows.find((r) => r['outboxKey'] === `${eventId}#2`)!;
+        stagingRow['createdAt'] = new Date(Date.now() - 120_000);
+        stagingRow['emitTs'] = Date.now() - 120_000;
+
+        const origClosureUpdateMany = closureCol.updateMany.getMockImplementation()!;
+        const origOutboxUpdateMany = outboxCol.updateMany.getMockImplementation()!;
+        let writerWon = false;
+        closureCol.updateMany.mockImplementation(
+          async (filter: Record<string, unknown>, update: Record<string, unknown>) => {
+            if (!writerWon && update['abandonedCount'] === 1) {
+              writerWon = true;
+              outboxCol.updateMany.mockImplementation(
+                async (obFilter: Record<string, unknown>, obUpdate: Record<string, unknown>) => {
+                  if (obFilter['outboxKey'] === `${eventId}#2`) {
+                    throw new Error('crash before #2 promote');
+                  }
+                  return origOutboxUpdateMany(obFilter, obUpdate);
+                },
+              );
+              await expect(repoB.upsertEvent(rev2Event)).rejects.toThrow(/crash before #2 promote/);
+              outboxCol.updateMany.mockImplementation(origOutboxUpdateMany);
+              expect(closures[0]!['liveCommittedSeq']).toBe(2);
+            }
+            return origClosureUpdateMany(filter, update);
+          },
+        );
+
+        const outcome = await repoA.reconcileStagingOutboxRow(
+          eventId,
+          { ...stagingRow } as never,
+          Date.now(),
+        );
+        expect(writerWon).toBe(true);
+        expect(outcome).toBe('committed');
+        expect(closures[0]!['abandonedSeqs']).toEqual([]);
+        expect(outboxRows.find((r) => r['outboxKey'] === `${eventId}#2`)?.['status']).toBe('committed');
+
+        await agg.drainPendingFoldOutbox();
+        const foldTitles = (await foldRepo.read({ limit: 10 }))
+          .filter((r) => r.eventId.includes(eventId))
+          .map((r) => (r.event as { title: string }).title);
+        expect(foldTitles).toEqual(['Rev 1', 'Rev 2']);
+        await agg.onModuleDestroy();
+      }
+
+      // Subcase 2: Drainer wins abandonment CAS first; Writer rolls back and fails before seq 3; next poll emits seq 3.
+      {
+        const { docs, closures, outboxRows, eventCol, closureCol, dbService } =
+          makeR72HydratedDb();
+        const repoA = new GlobalEventRepository(dbService as never);
+        const repoB = new GlobalEventRepository(dbService as never);
+        await repoA.onModuleInit();
+        await repoB.onModuleInit();
+        const foldRepo = new FoldJournalRepository(dbService as never);
+        await foldRepo.onModuleInit();
+        const agg = new GlobalEventAggregationService(
+          { get: jest.fn() } as unknown as ModuleRef,
+          repoA as never,
+          foldRepo,
+          [],
+          undefined,
+          [],
+        );
+
+        const eventId = 'cf-r73-mutex-drainer-wins';
+        await repoA.upsertEvent(
+          mkR72Event(eventId, baseMs, {
+            title: 'Rev 1',
+            timestamp: startIso,
+            metadata: { ongoing: true, endDate: null },
+          }),
+        );
+        await agg.drainPendingFoldOutbox();
+
+        const rev2Event = mkR72Event(eventId, baseMs + 20_000, {
+          title: 'Rev 2 Retried',
+          timestamp: startIso,
+          metadata: { ongoing: true, endDate: null },
+        });
+        const origEventUpdateMany = eventCol.updateMany.getMockImplementation()!;
+        eventCol.updateMany.mockRejectedValueOnce(new Error('interrupted rev 2'));
+        await expect(repoB.upsertEvent(rev2Event)).rejects.toThrow(/interrupted rev 2/);
+        eventCol.updateMany.mockImplementation(origEventUpdateMany);
+
+        const stagingRow = outboxRows.find((r) => r['outboxKey'] === `${eventId}#2`)!;
+        stagingRow['createdAt'] = new Date(Date.now() - 120_000);
+        stagingRow['emitTs'] = Date.now() - 120_000;
+
+        // Trigger Drainer right before Writer B lands live rev 2 (after Writer B allocated rev 2
+        // and while live is still rev 1), so Drainer wins abandonment CAS first. Writer B then
+        // writes live rev 2, sees abandoned_lost, rolls back to rev 1, and crashes before seq 3.
+        const origClosureFindOne = closureCol.findOne.getMockImplementation()!;
+        let drainerWon = false;
+        let sawRollback = false;
+        eventCol.updateMany.mockImplementation(
+          async (filter: Record<string, unknown>, update: Record<string, unknown>) => {
+            const setObj = (update['$set'] as Record<string, unknown> | undefined) ?? update;
+            if (!drainerWon && setObj['revisionSeq'] === 2) {
+              drainerWon = true;
+              const recOutcome = await repoA.reconcileStagingOutboxRow(
+                eventId,
+                { ...stagingRow } as never,
+                Date.now(),
+              );
+              expect(recOutcome).toBe('abandoned');
+              expect(closures[0]!['abandonedSeqs']).toEqual([2]);
+              expect(closures[0]!['liveCommittedSeq']).toBe(1);
+            }
+            const res = await origEventUpdateMany(filter, update);
+            if (drainerWon && setObj['revisionSeq'] === 1 && res > 0) {
+              sawRollback = true;
+            }
+            return res;
+          },
+        );
+        closureCol.findOne.mockImplementation(async (q: Record<string, unknown>) => {
+          if (sawRollback && q['eventId'] === eventId) {
+            throw new Error('crash before reallocating seq 3');
+          }
+          return origClosureFindOne(q);
+        });
+        await expect(repoB.upsertEvent(rev2Event)).rejects.toThrow(/crash before reallocating seq 3/);
+        closureCol.findOne.mockImplementation(origClosureFindOne);
+        eventCol.updateMany.mockImplementation(origEventUpdateMany);
+        expect(drainerWon).toBe(true);
+        expect(sawRollback).toBe(true);
+
+        expect(docs[0]!['revisionSeq']).toBe(1);
+        expect(closures[0]!['liveCommittedSeq']).toBe(1);
+
+        // Drainer finalizes abandoned seq 2.
+        await repoA.markFoldPublished(eventId, 2, { abandoned: true });
+        expect(closures[0]!['foldPublishedSeq']).toBe(2);
+
+        // Next poll of the same content sees tipWasAbandoned=true, allocates seq 3, and publishes rev 3.
+        const retryRes = await repoB.upsertEvent(rev2Event);
+        expect(retryRes.accepted).toBe(true);
+        expect(retryRes.revisionSeq).toBe(3);
+        expect(docs[0]!['revisionSeq']).toBe(3);
+
+        await agg.drainPendingFoldOutbox();
+        const foldTitles = (await foldRepo.read({ limit: 10 }))
+          .filter((r) => r.eventId.includes(eventId))
+          .map((r) => (r.event as { title: string }).title);
+        expect(foldTitles).toEqual(['Rev 1', 'Rev 2 Retried']);
+        await agg.onModuleDestroy();
+      }
+
+      // Subcase 3: explicit abandonedSeqs entry overrides liveCommittedSeq === seq.
+      {
+        const { dbService } = makeR72HydratedDb();
+        const repo = new GlobalEventRepository(dbService as never);
+        await repo.onModuleInit();
+        const isAbandoned = (
+          repo as unknown as {
+            isSeqAbandonedInLedger: (ledger: Record<string, unknown>, seq: number) => boolean;
+          }
+        ).isSeqAbandonedInLedger(
+          {
+            lastAbandonedSeq: 2,
+            abandonedSeqs: [2],
+            abandonedSeqsOverflowThroughSeq: 0,
+            liveCommittedSeq: 2,
+          },
+          2,
+        );
+        expect(isAbandoned).toBe(true);
+      }
+    });
+
+    it('reports unprocessed events on partial shutdown and enforces total sidecar accounting even with partial failure arrays', async () => {
+      const { dbService } = makeR72HydratedDb();
+      const repo = new GlobalEventRepository(dbService as never);
+      await repo.onModuleInit();
+      const agg = new GlobalEventAggregationService(
+        { get: jest.fn() } as unknown as ModuleRef,
+        repo as never,
+        undefined,
+        [],
+        undefined,
+        [],
+      );
+      const sidecar = new SidecarIngestService(undefined, undefined, [
+        {
+          nodeId: 'r73-shutdown',
+          name: 'Shutdown Node',
+          token: 'r73-shutdown-secret-token',
+          collectorType: 'mesh-gateway',
+          defaultPrivacyScope: 'local-only',
+        },
+        {
+          nodeId: 'r73-unaccounted',
+          name: 'Unaccounted Node',
+          token: 'r73-unaccounted-secret-token',
+          collectorType: 'mesh-gateway',
+          defaultPrivacyScope: 'local-only',
+        },
+      ]);
+      const origUpsert = repo.upsertEvent.bind(repo);
+      const ts = new Date(Date.now() - 60_000).toISOString();
+      const mkPayloadEv = (id: string, title: string, key: string) => ({
+        id,
+        idempotencyKey: key,
+        category: 'network',
+        severity: 'high',
+        title,
+        timestamp: ts,
+        location: { lat: 32, lng: 53, label: 'Iran', countryCode: 'IR' },
+      });
+
+      // Shutdown triggered after event A hits permanent EventPayloadTooLargeError, before B runs.
+      jest.spyOn(repo, 'upsertEvent').mockImplementation(async (ev) => {
+        if (ev.id === 'sidecar:r73-shutdown:evt-a-perm') {
+          await agg.onModuleDestroy();
+          throw new EventPayloadTooLargeError(ev.id, 20_000_000, 16_000_000);
+        }
+        return origUpsert(ev);
+      });
+
+      let caughtShutdown: unknown;
+      try {
+        await sidecar.ingestEvents(
+          'r73-shutdown',
+          {
+            events: [
+              mkPayloadEv('evt-a-perm', 'Event A Permanent', 'key-a-perm'),
+              mkPayloadEv('evt-b-skipped', 'Valid Event B', 'key-b-skipped'),
+            ],
+          },
+          (evs) => agg.ingestExternalEventsDetailed(evs),
+        );
+      } catch (err) {
+        caughtShutdown = err;
+      }
+      expect(caughtShutdown).toBeInstanceOf(ServiceUnavailableException);
+      expect((caughtShutdown as ServiceUnavailableException).getResponse()).toEqual(
+        expect.objectContaining({
+          failedEventIds: ['sidecar:r73-shutdown:evt-b-skipped'],
+          permanentFailedEventIds: ['sidecar:r73-shutdown:evt-a-perm'],
+        }),
+      );
+
+      // Retrying B on a fresh service must succeed (key-b-skipped was not recorded).
+      const freshAgg = new GlobalEventAggregationService(
+        { get: jest.fn() } as unknown as ModuleRef,
+        repo as never,
+        undefined,
+        [],
+        undefined,
+        [],
+      );
+      jest.spyOn(repo, 'upsertEvent').mockImplementation(origUpsert);
+      const retryB = await sidecar.ingestEvents(
+        'r73-shutdown',
+        { events: [mkPayloadEv('evt-b-skipped', 'Valid Event B', 'key-b-skipped')] },
+        (evs) => freshAgg.ingestExternalEventsDetailed(evs),
+      );
+      expect(retryB).toEqual({
+        accepted: 1,
+        deduplicated: 0,
+        eventIds: ['sidecar:r73-shutdown:evt-b-skipped'],
+      });
+      await freshAgg.onModuleDestroy();
+
+      // Sidecar unaccounted-failure check must still run when explicit permanent failure IDs are returned.
+      let caughtUnaccounted: unknown;
+      try {
+        await sidecar.ingestEvents(
+          'r73-unaccounted',
+          {
+            events: [
+              mkPayloadEv('u-a', 'Permanent A', 'u-key-a'),
+              mkPayloadEv('u-b', 'Missing B', 'u-key-b'),
+            ],
+          },
+          async () => ({
+            accepted: 0,
+            deduplicated: 0,
+            failedEventIds: ['sidecar:r73-unaccounted:u-a'],
+            permanentFailedEventIds: ['sidecar:r73-unaccounted:u-a'],
+          }),
+        );
+      } catch (err) {
+        caughtUnaccounted = err;
+      }
+      expect(caughtUnaccounted).toBeInstanceOf(ServiceUnavailableException);
+      const retryUb = await sidecar.ingestEvents(
+        'r73-unaccounted',
+        { events: [mkPayloadEv('u-b', 'Missing B', 'u-key-b')] },
+        async (evs) => ({ accepted: evs.length, deduplicated: 0 }),
+      );
+      expect(retryUb).toEqual({
+        accepted: 1,
+        deduplicated: 0,
+        eventIds: ['sidecar:r73-unaccounted:u-b'],
+      });
+    });
+
+    it('acquires foldOutboxSweepInFlight synchronously before awaiting journal initialization', async () => {
+      const { dbService } = makeR72HydratedDb();
+      const repo = new GlobalEventRepository(dbService as never);
+      await repo.onModuleInit();
+      const listSpy = jest.spyOn(repo, 'listPendingFoldOutboxEventIds').mockResolvedValue([]);
+
+      let resolveInit!: () => void;
+      const initGate = new Promise<void>((resolve) => {
+        resolveInit = resolve;
+      });
+      const foldStub = {
+        enabled: false,
+        tryInitialize: jest.fn(async () => {
+          await initGate;
+          foldStub.enabled = true;
+          return true;
+        }),
+        appendChecked: jest.fn(async () => ({ written: 0, duplicates: 0, failed: 0 })),
+        append: jest.fn(async () => undefined),
+      };
+      const agg = new GlobalEventAggregationService(
+        { get: jest.fn() } as unknown as ModuleRef,
+        repo as never,
+        foldStub as never,
+        [],
+        undefined,
+        [],
+      );
+
+      const concurrent = Promise.all([
+        agg.drainPendingFoldOutbox(),
+        agg.drainPendingFoldOutbox(),
+      ]);
+      expect(foldStub.tryInitialize).toHaveBeenCalledTimes(1);
+      resolveInit();
+      await concurrent;
+      expect(listSpy).toHaveBeenCalledTimes(1);
+
+      await agg.drainPendingFoldOutbox();
+      expect(listSpy).toHaveBeenCalledTimes(2);
+      await agg.onModuleDestroy();
+    });
   });
 });
