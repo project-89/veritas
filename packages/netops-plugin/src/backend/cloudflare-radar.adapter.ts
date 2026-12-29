@@ -89,21 +89,38 @@ function resolveObservedBoundsMs(
   return { minObservedMs, maxObservedMs };
 }
 
-function isWithinObservedWindow(
+function resolveEventInterval(
   observedMs: number,
   rawEndDate: string | null | undefined,
   minObservedMs: number | undefined,
   maxObservedMs: number | undefined,
-): boolean {
-  if (maxObservedMs !== undefined && observedMs > maxObservedMs) return false;
-  if (minObservedMs !== undefined && observedMs < minObservedMs) {
-    if (rawEndDate === null) return true;
-    const parsedEndIso = parseStrictIsoDate(rawEndDate);
-    if (!parsedEndIso) return false;
-    const endMs = Date.parse(parsedEndIso);
-    return endMs >= observedMs && endMs >= minObservedMs;
+): { ok: true; ongoing: boolean; endDate: string | null | undefined } | { ok: false } {
+  if (maxObservedMs !== undefined && observedMs > maxObservedMs) {
+    return { ok: false };
   }
-  return true;
+  let ongoing = false;
+  let normalizedEndDate: string | null | undefined;
+  let endMs: number | undefined;
+  if (rawEndDate === null) {
+    ongoing = true;
+    normalizedEndDate = null;
+  } else if (
+    rawEndDate === undefined ||
+    (typeof rawEndDate === 'string' && rawEndDate.trim() === '')
+  ) {
+    normalizedEndDate = undefined;
+  } else {
+    const parsedEndIso = parseStrictIsoDate(rawEndDate);
+    if (!parsedEndIso) return { ok: false };
+    endMs = Date.parse(parsedEndIso);
+    if (!Number.isFinite(endMs) || endMs < observedMs) return { ok: false };
+    normalizedEndDate = parsedEndIso;
+  }
+  if (minObservedMs !== undefined && observedMs < minObservedMs) {
+    if (ongoing) return { ok: true, ongoing: true, endDate: null };
+    if (endMs === undefined || endMs < minObservedMs) return { ok: false };
+  }
+  return { ok: true, ongoing, endDate: normalizedEndDate };
 }
 
 function resolveAsnLocation(detail: CloudflareAsnDetail | undefined): {
@@ -159,7 +176,8 @@ export function mapCloudflareOutages(
     const observedAt = parseStrictIsoDate(item.startDate);
     if (!observedAt) continue;
     const observedMs = Date.parse(observedAt);
-    if (!isWithinObservedWindow(observedMs, item.endDate, minObservedMs, maxObservedMs)) continue;
+    const interval = resolveEventInterval(observedMs, item.endDate, minObservedMs, maxObservedMs);
+    if (!interval.ok) continue;
 
     const outageObj = item.outage && typeof item.outage === 'object' ? item.outage : undefined;
     if (
@@ -295,7 +313,6 @@ export function mapCloudflareOutages(
         : undefined;
     const rawId =
       typeof item.id === 'string' || typeof item.id === 'number' ? String(item.id).trim() : '';
-    const parsedEndDate = item.endDate ? parseStrictIsoDate(item.endDate) : null;
     const multiCountry = targets.size > 1;
 
     for (const centroid of targets.values()) {
@@ -351,7 +368,11 @@ export function mapCloudflareOutages(
           ...(countryAsn ? { asn: countryAsn } : {}),
           outageType,
           ...(cause ? { outageCause: cause } : {}),
-          ...(parsedEndDate ? { endDate: parsedEndDate } : {}),
+          ...(interval.ongoing
+            ? { ongoing: true, endDate: null }
+            : interval.endDate !== undefined
+              ? { ongoing: false, endDate: interval.endDate }
+              : {}),
           provenance,
         },
       });
@@ -382,7 +403,8 @@ export function mapCloudflareAnomalies(
     const observedAt = parseStrictIsoDate(item.startDate);
     if (!observedAt) continue;
     const observedMs = Date.parse(observedAt);
-    if (!isWithinObservedWindow(observedMs, item.endDate, minObservedMs, maxObservedMs)) continue;
+    const interval = resolveEventInterval(observedMs, item.endDate, minObservedMs, maxObservedMs);
+    if (!interval.ok) continue;
 
     const asn = normalizeAsn(item.asnDetails?.asn);
     const asnLoc = resolveAsnLocation(item.asnDetails);
@@ -472,6 +494,11 @@ export function mapCloudflareAnomalies(
         ...(effectiveAsn ? { asn: effectiveAsn } : {}),
         anomalyType,
         ...(statusStr ? { anomalyStatus: statusStr } : {}),
+        ...(interval.ongoing
+          ? { ongoing: true, endDate: null }
+          : interval.endDate !== undefined
+            ? { ongoing: false, endDate: interval.endDate }
+            : {}),
         provenance,
       },
     });

@@ -1038,4 +1038,66 @@ describe('VF-07 NetOpsGlobeLayer', () => {
       'valid-pt',
     ]);
   });
+
+  it('retains ongoing and overlapping closed outages past the 24h cutoff while dropping expired and unknown-end events', () => {
+    const cutoffMs = Date.parse('2026-12-27T05:40:00.000Z');
+    const makeEv = (
+      id: string,
+      timestamp: string,
+      metadata: Record<string, unknown>,
+    ): NetOpsGlobeEvent => ({
+      id,
+      source: 'Cloudflare Radar',
+      category: 'network',
+      severity: 'high',
+      title: `Outage ${id}`,
+      timestamp,
+      location: { lat: 32, lng: 53, label: 'Iran', countryCode: 'IR' },
+      metadata,
+    });
+    const events: NetOpsGlobeEvent[] = [
+      makeEv('ongoing-out', '2026-12-26T00:00:00.000Z', { ongoing: true, endDate: null }),
+      makeEv('overlap-closed', '2026-12-26T00:00:00.000Z', {
+        ongoing: false,
+        endDate: '2026-12-27T17:40:00.000Z',
+      }),
+      makeEv('expired-closed', '2026-12-26T00:00:00.000Z', {
+        ongoing: false,
+        endDate: '2026-12-26T23:40:00.000Z',
+      }),
+      makeEv('unknown-end-old', '2026-12-26T00:00:00.000Z', {}),
+    ];
+    const points = mapNetworkEventsToGlobePoints(events);
+    const layerDef: GlobeLayerDefinition = {
+      id: 'netops-outages',
+      name: 'Network Outages',
+      kind: 'points',
+      enabled: true,
+      itemCount: points.length,
+      accentColor: '#FF9100',
+      capability: { status: 'available', source: 'Cloudflare Radar', pluginId: 'veritas.plugin.netops' },
+      points,
+    };
+    const filtered = applyFiltersToEventBackedLayer(layerDef, {
+      categories: new Set(['network']),
+      severities: new Set(['high']),
+      cutoffMs,
+      search: '',
+    });
+    expect(filtered.points?.map((p) => p.id)).toEqual(['ongoing-out', 'overlap-closed']);
+    const ongoingSelection: GlobeObjectSelection<NetOpsGlobeEvent> = {
+      layerId: 'netops-outages',
+      layerName: 'Network Outages',
+      objectId: 'ongoing-out',
+      kind: 'points',
+      label: 'Outage ongoing-out',
+      lat: 32,
+      lng: 53,
+      accentColor: '#FF9100',
+      data: events[0]!,
+    };
+    const inspection = formatNetOpsObjectInspection(ongoingSelection);
+    expect(inspection.fields).toContainEqual({ label: 'Observed', value: '2026-12-26T00:00:00.000Z' });
+    expect(inspection.fields).toContainEqual({ label: 'Status', value: 'Ongoing' });
+  });
 });

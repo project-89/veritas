@@ -217,6 +217,7 @@ const GENERIC_PROVIDER_SUFFIXES = new Set([
 ]);
 
 const MAX_CITATION_SOURCE_CHARS = 2_048;
+const MAX_CITATION_EXCERPT_CHARS = 2_048;
 
 const ITEM_URL_PLACEHOLDERS = new Set([
   'n/a',
@@ -339,6 +340,12 @@ const RANGE_RELATIVE_TIME_ADVERB_RE = /^(?:ago|later|earlier|prior|before|after|
 
 const RANGE_NON_UNIT_COUNT_NOUN_RE =
   /^(?:users?|people|customers?|citizens?|residents?|victims?|workers?|troops?|soldiers?|countries|nations?|cities|provinces?|regions?|districts?|states|homes?|sites?|stations?|servers?|nodes?|routers?|networks?|cables?|operators?|providers?|isps?|planes?|ships?|vessels?|hospitals?|schools?|companies|firms|banks|protesters?|officials?|asns?|prefixes?|exchanges?|routes?|subnets?|endpoints?|domains?|ips?|alerts?|events?|incidents?|outages?|suspects?|devices?|accounts?)$/i;
+
+const BILLION_SCALE_COUNT_NOUN_RE =
+  /^(?:users|people|customers|citizens|residents|victims|workers|troops|soldiers|subscribers|accounts|dollars|euros|pounds|yen|yuan|pesos|rupees|shares|views|downloads|requests|queries|messages|emails|transactions|parameters|tokens)$/i;
+
+const MONTH_NAME_RE =
+  /^(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)$/i;
 
 const ISO_CURRENCY_EXACT_RE = new RegExp(`^${ISO_CURRENCY_CODE_SRC}$`, 'iu');
 
@@ -627,16 +634,120 @@ const applyRangeScale = (val: number | undefined, scaleTok: string): number | un
   return Number.isFinite(scaled) ? scaled : undefined;
 };
 
+const resolveRangeUnitFactor = (rawUnit: string, dim: string): number | undefined => {
+  const lower = rawUnit.toLowerCase();
+  if (dim === 'time') {
+    return RANGE_TIME_UNIT_SECONDS.get(lower);
+  }
+  if (dim === 'data' || dim === 'rate') {
+    const m = /^([kKmMgGtTpP][iI]?)?([bB]|bytes?)(?:ps|\/s(?:ec(?:ond)?)?)?$/i.exec(rawUnit);
+    if (!m) return undefined;
+    const prefix = (m[1] ?? '').toLowerCase();
+    const prefixFactor =
+      prefix === ''
+        ? 1
+        : prefix === 'k'
+          ? 1e3
+          : prefix === 'm'
+            ? 1e6
+            : prefix === 'g'
+              ? 1e9
+              : prefix === 't'
+                ? 1e12
+                : prefix === 'p'
+                  ? 1e15
+                  : prefix === 'ki'
+                    ? 1024
+                    : prefix === 'mi'
+                      ? 1024 ** 2
+                      : prefix === 'gi'
+                        ? 1024 ** 3
+                        : prefix === 'ti'
+                          ? 1024 ** 4
+                          : undefined;
+    if (prefixFactor === undefined) return undefined;
+    const unit = m[2]!;
+    const unitFactor = /^bytes?$/i.test(unit) || unit === 'B' ? 8 : 1;
+    return prefixFactor * unitFactor;
+  }
+  if (
+    dim === 'power' ||
+    dim === 'energy' ||
+    dim === 'voltage' ||
+    dim === 'current' ||
+    dim === 'resistance'
+  ) {
+    const mCase = /^([mM])(w|wh|v|a|j|ohm|\u03a9)$/i.exec(rawUnit);
+    if (mCase) {
+      return mCase[1] === 'M' ? 1e6 : 1e-3;
+    }
+    if (/^(?:t|tera)/i.test(rawUnit) && /^(?:tw|twh)$/i.test(rawUnit)) return 1e12;
+    if (/^(?:g(?:w|wh|j)|giga)/i.test(rawUnit)) return 1e9;
+    if (/^(?:mega)/i.test(rawUnit)) return 1e6;
+    if (/^(?:k(?:w|wh|j|v|a|ohm|\u03a9)|kilo)/i.test(rawUnit)) return 1e3;
+    if (/^(?:milli)/i.test(rawUnit)) return 1e-3;
+    if (
+      /^(?:w|watts?|wh|j|joules?|v|volts?|a|amps?|amperes?|ohms?|\u03a9)$/i.test(rawUnit)
+    ) {
+      return 1;
+    }
+    return undefined;
+  }
+  if (dim === 'freq') {
+    if (lower === 'hz') return 1;
+    if (lower === 'khz') return 1e3;
+    if (lower === 'mhz') return rawUnit === 'mHz' ? 1e-3 : 1e6;
+    if (lower === 'ghz') return 1e9;
+    return undefined;
+  }
+  if (dim === 'length') {
+    if (lower === 'mm') return 1e-3;
+    if (lower === 'cm') return 1e-2;
+    if (lower === 'meter' || lower === 'meters') return 1;
+    if (lower === 'km' || lower === 'kilometer' || lower === 'kilometers') return 1e3;
+    if (lower === 'ft') return 0.3048;
+    if (lower === 'yd') return 0.9144;
+    if (lower === 'mi' || lower === 'mile' || lower === 'miles') return 1609.344;
+    return undefined;
+  }
+  if (dim === 'mass') {
+    if (lower === 'mg') return 1e-3;
+    if (lower === 'g' || lower === 'gram' || lower === 'grams') return 1;
+    if (lower === 'kg' || lower === 'kilogram' || lower === 'kilograms') return 1e3;
+    if (lower === 'oz') return 28.3495;
+    if (lower === 'lb' || lower === 'lbs') return 453.592;
+    if (lower === 'ton' || lower === 'tons') return 1e6;
+    return undefined;
+  }
+  return undefined;
+};
+
+const resolveRangeUnitKey = (rawUnit: string, dim: string): string | undefined => {
+  const lower = rawUnit.toLowerCase();
+  if (dim === 'temp') {
+    if (lower === 'c' || lower === 'celsius') return 'c';
+    if (lower === 'f' || lower === 'fahrenheit') return 'f';
+  }
+  return lower || undefined;
+};
+
 const parseScalarRangeToken = (
   val: string,
-): { dim: string; hasScale: boolean; numVal?: number; timeSecFactor?: number } | null => {
+): {
+  dim: string;
+  hasScale: boolean;
+  numVal?: number;
+  unitFactor?: number;
+  unitKey?: string;
+} | null => {
   const m = SCALAR_RANGE_TOKEN_RE.exec(val);
   if (!m) return null;
   const sign = m[1] ?? '';
   const curSym = m[2]?.toLowerCase();
   const isoCur = m[3]?.toLowerCase();
   const rawNum = m[4] ?? '';
-  const suffix = m[5]?.toLowerCase() ?? '';
+  const rawSuffix = m[5] ?? '';
+  const suffix = rawSuffix.toLowerCase();
   const cleanNum = rawNum.replace(/,/g, '').replace(/x10\^/i, 'e');
   let parsedNum: number;
   if (cleanNum.includes('^')) {
@@ -674,9 +785,13 @@ const parseScalarRangeToken = (
   }
   const mapped = RANGE_UNIT_DIM_MAP.get(suffix);
   if (mapped) {
-    return mapped === 'time'
-      ? { dim: mapped, hasScale: false, numVal, timeSecFactor: RANGE_TIME_UNIT_SECONDS.get(suffix) }
-      : { dim: mapped, hasScale: false, numVal };
+    return {
+      dim: mapped,
+      hasScale: false,
+      numVal,
+      unitFactor: resolveRangeUnitFactor(rawSuffix, mapped),
+      unitKey: resolveRangeUnitKey(rawSuffix, mapped),
+    };
   }
   return null;
 };
@@ -2811,7 +2926,10 @@ Rules:
             else if (op === '+') prevNumSep = 'plus';
             else if (/[*\u00d7\u00b7\u22c5]/.test(op)) prevNumSep = 'mul';
             else prevNumSep = 'div';
-          } else if (prevIsDirectNum && rawBetween === ':') {
+          } else if (
+            prevIsDirectNum &&
+            (rawBetween === ':' || /^[\t\p{Zs}]+:[\t\p{Zs}]+$/u.test(rawBetween))
+          ) {
             prevNumSep = 'colon';
           }
         }
@@ -2839,7 +2957,7 @@ Rules:
           nextTok &&
           nextTok.sentenceIdx === tok.sentenceIdx &&
           (ISO_CURRENCY_EXACT_RE.test(nextTok.value) ||
-            RANGE_NON_UNIT_COUNT_NOUN_RE.test(nextTok.value))
+            BILLION_SCALE_COUNT_NOUN_RE.test(nextTok.value))
         ) {
           tok.unitCaseKey = null;
           tok.bareBNeutralized = true;
@@ -2872,6 +2990,355 @@ Rules:
     return { normalized, tokens };
   }
 
+  private parseRangeUnitOrCurrency(
+    rawVal: string,
+  ): { dim: string; unitFactor?: number; unitKey?: string } | null {
+    const v = rawVal.toLowerCase();
+    if (ISO_CURRENCY_EXACT_RE.test(v)) return { dim: canonicalCurrencyDim(v) };
+    const mapped = RANGE_UNIT_DIM_MAP.get(v);
+    if (!mapped) return null;
+    return {
+      dim: mapped,
+      unitFactor: resolveRangeUnitFactor(rawVal, mapped),
+      unitKey: resolveRangeUnitKey(rawVal, mapped),
+    };
+  }
+
+  private parseRangeSides(
+    snippetTokens: ReadonlyArray<{
+      value: string;
+      rawValue: string;
+      start: number;
+      end: number;
+      sentenceIdx: number;
+      prevNumSep: string;
+    }>,
+    snippetNormalized: string,
+    lhsEndIdx: number,
+    rhsStartIdx: number,
+  ): {
+    lhs: {
+      dim: string;
+      hasScale: boolean;
+      numVal?: number;
+      unitFactor?: number;
+      unitKey?: string;
+    } | null;
+    rhs: {
+      dim: string;
+      hasScale: boolean;
+      numVal?: number;
+      unitFactor?: number;
+      unitKey?: string;
+    } | null;
+    rhsEndIdx: number;
+    postRhs:
+      | { value: string; rawValue: string; start: number; end: number; sentenceIdx: number }
+      | undefined;
+    rhsFollowedByRatePrep: boolean;
+    rhsFollowedByCountNoun: boolean;
+    rhsFollowedByOtherUnit: boolean;
+    rhsTokValue: string;
+  } {
+    const last = snippetTokens[lhsEndIdx]!;
+    const prev = snippetTokens[lhsEndIdx - 1];
+    const prev2 = snippetTokens[lhsEndIdx - 2];
+    const rhsTok = snippetTokens[rhsStartIdx]!;
+    const sameSentence = (idx: number) => {
+      const tok = snippetTokens[idx];
+      return tok && tok.sentenceIdx === last.sentenceIdx ? tok : undefined;
+    };
+    let lhs: {
+      dim: string;
+      hasScale: boolean;
+      numVal?: number;
+      unitFactor?: number;
+      unitKey?: string;
+    } | null = null;
+    const lastNum = /^\d{4}$/.test(last.value) ? Number(last.value) : null;
+    if (
+      lastNum !== null &&
+      lastNum >= 1900 &&
+      lastNum <= 2100 &&
+      prev &&
+      prev.sentenceIdx === last.sentenceIdx &&
+      /^(?:in|since|during|before|after|until|circa|year)$/i.test(prev.value)
+    ) {
+      lhs = { dim: 'year', hasScale: false, numVal: lastNum };
+    } else {
+      const single = parseScalarRangeToken(last.rawValue);
+      if (single) {
+        lhs = single;
+      } else if (prev && prev.sentenceIdx === last.sentenceIdx) {
+        const prevParsed = parseScalarRangeToken(prev.rawValue);
+        const isSlashSec =
+          /^(?:s|sec|second)$/i.test(last.value) &&
+          snippetNormalized.slice(prev.end, last.start) === '/';
+        if (isSlashSec && prevParsed?.dim === 'data') {
+          lhs = {
+            dim: 'rate',
+            hasScale: prevParsed.hasScale,
+            numVal: prevParsed.numVal,
+            unitFactor: prevParsed.unitFactor,
+            unitKey: prevParsed.unitKey,
+          };
+        } else if (
+          isSlashSec &&
+          prev2 &&
+          prev2.sentenceIdx === last.sentenceIdx &&
+          parseScalarRangeToken(prev2.rawValue)?.dim === 'bare' &&
+          this.parseRangeUnitOrCurrency(prev.rawValue)?.dim === 'data'
+        ) {
+          const prev2Parsed = parseScalarRangeToken(prev2.rawValue)!;
+          const prevUnitInfo = this.parseRangeUnitOrCurrency(prev.rawValue)!;
+          lhs = {
+            dim: 'rate',
+            hasScale: prev2Parsed.hasScale,
+            numVal: prev2Parsed.numVal,
+            unitFactor: prevUnitInfo.unitFactor,
+            unitKey: prevUnitInfo.unitKey,
+          };
+        } else if (
+          prevParsed &&
+          !prevParsed.hasScale &&
+          isRangeScaleTokenForDim(last.value, prevParsed.dim)
+        ) {
+          lhs = {
+            dim: prevParsed.dim,
+            hasScale: true,
+            numVal: applyRangeScale(prevParsed.numVal, last.value),
+            unitFactor: prevParsed.unitFactor,
+            unitKey: prevParsed.unitKey,
+          };
+        } else if (prevParsed?.dim === 'bare') {
+          const unitInfo = this.parseRangeUnitOrCurrency(last.rawValue);
+          if (unitInfo) {
+            lhs = {
+              dim: unitInfo.dim,
+              hasScale: prevParsed.hasScale,
+              numVal: prevParsed.numVal,
+              unitFactor: unitInfo.unitFactor,
+              unitKey: unitInfo.unitKey,
+            };
+          }
+        } else if (prev2 && prev2.sentenceIdx === last.sentenceIdx) {
+          const prev2Parsed = parseScalarRangeToken(prev2.rawValue);
+          const unitInfo = this.parseRangeUnitOrCurrency(last.rawValue);
+          if (
+            prev2Parsed?.dim === 'bare' &&
+            !prev2Parsed.hasScale &&
+            unitInfo &&
+            isRangeScaleTokenForDim(prev.value, unitInfo.dim)
+          ) {
+            lhs = {
+              dim: unitInfo.dim,
+              hasScale: true,
+              numVal: applyRangeScale(prev2Parsed.numVal, prev.value),
+              unitFactor: unitInfo.unitFactor,
+              unitKey: unitInfo.unitKey,
+            };
+          }
+        }
+      }
+    }
+    const rhsBase = parseScalarRangeToken(rhsTok.rawValue);
+    const rhs: {
+      dim: string;
+      hasScale: boolean;
+      numVal?: number;
+      unitFactor?: number;
+      unitKey?: string;
+    } | null = rhsBase ? { ...rhsBase } : null;
+    let rhsEndIdx = rhsStartIdx;
+    if (rhs) {
+      const nextAfterRhs = sameSentence(rhsEndIdx + 1);
+      const nextAfterScale = sameSentence(rhsEndIdx + 2);
+      const scaleMatchesCurrencyAfter = Boolean(
+        rhs.dim === 'bare' &&
+          nextAfterRhs &&
+          CURRENCY_RANGE_SCALE_TOKEN_RE.test(nextAfterRhs.value) &&
+          nextAfterScale &&
+          ISO_CURRENCY_EXACT_RE.test(nextAfterScale.value),
+      );
+      if (
+        !rhs.hasScale &&
+        nextAfterRhs &&
+        (isRangeScaleTokenForDim(nextAfterRhs.value, rhs.dim) || scaleMatchesCurrencyAfter)
+      ) {
+        rhs.hasScale = true;
+        rhs.numVal = applyRangeScale(rhs.numVal, nextAfterRhs.value);
+        rhsEndIdx += 1;
+      }
+      if (rhs.dim === 'bare') {
+        const unitTok = sameSentence(rhsEndIdx + 1);
+        const unitInfo = unitTok ? this.parseRangeUnitOrCurrency(unitTok.rawValue) : null;
+        if (unitInfo) {
+          rhs.dim = unitInfo.dim;
+          rhs.unitFactor = unitInfo.unitFactor;
+          rhs.unitKey = unitInfo.unitKey;
+          rhsEndIdx += 1;
+        }
+      }
+      if (rhs.dim === 'data') {
+        const slashTok = sameSentence(rhsEndIdx + 1);
+        if (
+          slashTok &&
+          /^(?:s|sec|second)$/i.test(slashTok.value) &&
+          snippetNormalized.slice(snippetTokens[rhsEndIdx]!.end, slashTok.start) === '/'
+        ) {
+          rhs.dim = 'rate';
+          rhsEndIdx += 1;
+        }
+      }
+    }
+    const postRhs = sameSentence(rhsEndIdx + 1);
+    return {
+      lhs,
+      rhs,
+      rhsEndIdx,
+      postRhs,
+      rhsFollowedByRatePrep: Boolean(postRhs && RANGE_RATE_PREPOSITION_RE.test(postRhs.value)),
+      rhsFollowedByCountNoun: Boolean(postRhs && RANGE_NON_UNIT_COUNT_NOUN_RE.test(postRhs.value)),
+      rhsFollowedByOtherUnit: Boolean(
+        postRhs && this.parseRangeUnitOrCurrency(postRhs.rawValue) !== null,
+      ),
+      rhsTokValue: rhsTok.value,
+    };
+  }
+
+  private isDashNumericRangeAt(
+    snippetTokens: ReadonlyArray<{
+      value: string;
+      rawValue: string;
+      start: number;
+      end: number;
+      sentenceIdx: number;
+      prevNumSep: string;
+    }>,
+    idx: number,
+    snippetNormalized: string,
+  ): boolean {
+    const last = snippetTokens[idx];
+    const prev = snippetTokens[idx - 1];
+    const after = snippetTokens[idx + 1];
+    if (!last || !after || after.sentenceIdx !== last.sentenceIdx) return false;
+    const between = snippetNormalized.slice(last.end, after.start);
+    if (!DASH_RANGE_BETWEEN_RE.test(between) || !APPROX_OPERAND_RE.test(after.value)) return false;
+    const {
+      lhs,
+      rhs,
+      postRhs,
+      rhsFollowedByRatePrep,
+      rhsFollowedByCountNoun,
+      rhsFollowedByOtherUnit,
+      rhsTokValue,
+    } = this.parseRangeSides(snippetTokens, snippetNormalized, idx, idx + 1);
+    if (!lhs || !rhs) return false;
+    const isTightAsciiHyphen = between === '-';
+    const isSpacedDash = /\s/.test(between);
+    const isVersionOrYearMonth =
+      isTightAsciiHyphen &&
+      lhs.dim === 'bare' &&
+      rhs.dim === 'bare' &&
+      !rhsFollowedByOtherUnit &&
+      Boolean(
+        (prev && prev.sentenceIdx === last.sentenceIdx && VERSION_PREFIX_RE.test(prev.value)) ||
+          (/\.\d/.test(last.value) &&
+            /^\d+$/.test(rhsTokValue) &&
+            lhs.numVal !== undefined &&
+            rhs.numVal !== undefined &&
+            rhs.numVal < lhs.numVal) ||
+          (/^\d{4}$/.test(last.value) && /^(?:0[1-9]|1[0-2])$/.test(rhsTokValue)),
+      );
+    if (isVersionOrYearMonth) return false;
+    if (!isSpacedDash) {
+      return (
+        lhs.dim === rhs.dim ||
+        (lhs.dim === 'bare' && (rhs.dim !== 'bare' || !rhsFollowedByOtherUnit)) ||
+        (rhs.dim === 'bare' && !rhsFollowedByCountNoun && !rhsFollowedByOtherUnit)
+      );
+    }
+    let isDescending = false;
+    if (lhs.numVal !== undefined && rhs.numVal !== undefined) {
+      if (lhs.dim === rhs.dim) {
+        if (lhs.dim === 'bare' || lhs.dim === 'percent' || lhs.dim.startsWith('currency:')) {
+          isDescending = lhs.numVal > rhs.numVal;
+        } else if (lhs.unitFactor !== undefined && rhs.unitFactor !== undefined) {
+          isDescending = lhs.numVal * lhs.unitFactor > rhs.numVal * rhs.unitFactor;
+        } else if (lhs.unitKey !== undefined && lhs.unitKey === rhs.unitKey) {
+          isDescending = lhs.numVal > rhs.numVal;
+        } else {
+          isDescending = false;
+        }
+      } else if (lhs.dim === 'bare' && rhs.dim !== 'bare') {
+        isDescending = lhs.numVal > rhs.numVal;
+      } else if (lhs.dim !== 'bare' && rhs.dim === 'bare') {
+        isDescending = lhs.numVal > rhs.numVal;
+      }
+    }
+    if (isDescending) return false;
+    if (lhs.dim === rhs.dim && lhs.dim !== 'bare') {
+      return true;
+    }
+    if (lhs.dim === 'bare' && rhs.dim === 'bare') {
+      const lhsIsMonthDay = Boolean(
+        prev &&
+          prev.sentenceIdx === last.sentenceIdx &&
+          MONTH_NAME_RE.test(prev.value) &&
+          lhs.numVal !== undefined &&
+          Number.isInteger(lhs.numVal) &&
+          lhs.numVal >= 1 &&
+          lhs.numVal <= 31 &&
+          !lhs.hasScale,
+      );
+      return (
+        !lhsIsMonthDay &&
+        !rhsFollowedByRatePrep &&
+        !rhsFollowedByOtherUnit &&
+        (lhs.hasScale || rhs.hasScale || !postRhs || rhsFollowedByCountNoun)
+      );
+    }
+    if (lhs.dim === 'bare' && rhs.dim !== 'bare') {
+      return (
+        !(rhs.dim.startsWith('currency:') && rhsFollowedByRatePrep) &&
+        !(lhs.hasScale && !rhs.hasScale)
+      );
+    }
+    if (lhs.dim !== 'bare' && rhs.dim === 'bare') {
+      return !postRhs;
+    }
+    return false;
+  }
+
+  private hasLeadingNumericTruncation(
+    snippetTokens: ReadonlyArray<{
+      value: string;
+      rawValue: string;
+      start: number;
+      end: number;
+      sentenceIdx: number;
+      prevNumSep: string;
+    }>,
+    startIdx: number,
+    snippetNormalized: string,
+  ): boolean {
+    if (startIdx <= 0) return false;
+    const first = snippetTokens[startIdx]!;
+    if (first.prevNumSep === '') return false;
+    if (
+      first.prevNumSep === 'plus' ||
+      first.prevNumSep === 'mul' ||
+      first.prevNumSep === 'div' ||
+      first.prevNumSep === 'colon'
+    ) {
+      return true;
+    }
+    if (first.prevNumSep === 'range') {
+      return this.isDashNumericRangeAt(snippetTokens, startIdx - 1, snippetNormalized);
+    }
+    return false;
+  }
+
   /**
    * Reject citations truncated right before a comparison/assignment operator (e.g. quoting
    * `AS13335 — announced` from `AS13335 — announced=false`). General English-prose negation
@@ -2879,176 +3346,19 @@ Rules:
    * dedicated analysis follow-up.
    */
   private hasTrailingOperatorTruncation(
-    snippetTokens: ReadonlyArray<{ value: string; start: number; end: number; sentenceIdx: number }>,
+    snippetTokens: ReadonlyArray<{
+      value: string;
+      rawValue: string;
+      start: number;
+      end: number;
+      sentenceIdx: number;
+      prevNumSep: string;
+    }>,
     endIdx: number,
     snippetNormalized: string,
   ): boolean {
-    const parseUnitOrCurrency = (
-      val: string,
-    ): { dim: string; timeSecFactor?: number } | null => {
-      const v = val.toLowerCase();
-      if (ISO_CURRENCY_EXACT_RE.test(v)) return { dim: canonicalCurrencyDim(v) };
-      const mapped = RANGE_UNIT_DIM_MAP.get(v);
-      if (!mapped) return null;
-      return mapped === 'time'
-        ? { dim: mapped, timeSecFactor: RANGE_TIME_UNIT_SECONDS.get(v) }
-        : { dim: mapped };
-    };
-    const parseRangeSides = (
-      lhsEndIdx: number,
-      rhsStartIdx: number,
-    ): {
-      lhs: { dim: string; hasScale: boolean; numVal?: number; timeSecFactor?: number } | null;
-      rhs: { dim: string; hasScale: boolean; numVal?: number; timeSecFactor?: number } | null;
-      rhsEndIdx: number;
-      postRhs: { value: string; start: number; end: number; sentenceIdx: number } | undefined;
-      rhsFollowedByRatePrep: boolean;
-      rhsFollowedByCountNoun: boolean;
-      rhsFollowedByOtherUnit: boolean;
-      rhsTokValue: string;
-    } => {
-      const last = snippetTokens[lhsEndIdx]!;
-      const prev = snippetTokens[lhsEndIdx - 1];
-      const prev2 = snippetTokens[lhsEndIdx - 2];
-      const rhsTok = snippetTokens[rhsStartIdx]!;
-      const sameSentence = (
-        idx: number,
-      ): { value: string; start: number; end: number; sentenceIdx: number } | undefined => {
-        const tok = snippetTokens[idx];
-        return tok && tok.sentenceIdx === last.sentenceIdx ? tok : undefined;
-      };
-      let lhs: { dim: string; hasScale: boolean; numVal?: number; timeSecFactor?: number } | null =
-        null;
-      const lastNum = /^\d{4}$/.test(last.value) ? Number(last.value) : null;
-      if (
-        lastNum !== null &&
-        lastNum >= 1900 &&
-        lastNum <= 2100 &&
-        prev &&
-        prev.sentenceIdx === last.sentenceIdx &&
-        /^(?:in|since|during|before|after|until|circa|year)$/i.test(prev.value)
-      ) {
-        lhs = { dim: 'year', hasScale: false, numVal: lastNum };
-      } else {
-        const single = parseScalarRangeToken(last.value);
-        if (single) {
-          lhs = single;
-        } else if (prev && prev.sentenceIdx === last.sentenceIdx) {
-          const prevParsed = parseScalarRangeToken(prev.value);
-          const isSlashSec =
-            /^(?:s|sec|second)$/i.test(last.value) &&
-            snippetNormalized.slice(prev.end, last.start) === '/';
-          if (isSlashSec && prevParsed?.dim === 'data') {
-            lhs = { dim: 'rate', hasScale: prevParsed.hasScale, numVal: prevParsed.numVal };
-          } else if (
-            isSlashSec &&
-            prev2 &&
-            prev2.sentenceIdx === last.sentenceIdx &&
-            parseScalarRangeToken(prev2.value)?.dim === 'bare' &&
-            parseUnitOrCurrency(prev.value)?.dim === 'data'
-          ) {
-            const prev2Parsed = parseScalarRangeToken(prev2.value)!;
-            lhs = { dim: 'rate', hasScale: prev2Parsed.hasScale, numVal: prev2Parsed.numVal };
-          } else if (
-            prevParsed &&
-            !prevParsed.hasScale &&
-            isRangeScaleTokenForDim(last.value, prevParsed.dim)
-          ) {
-            lhs = {
-              dim: prevParsed.dim,
-              hasScale: true,
-              numVal: applyRangeScale(prevParsed.numVal, last.value),
-              timeSecFactor: prevParsed.timeSecFactor,
-            };
-          } else if (prevParsed?.dim === 'bare') {
-            const unitInfo = parseUnitOrCurrency(last.value);
-            if (unitInfo) {
-              lhs = {
-                dim: unitInfo.dim,
-                hasScale: prevParsed.hasScale,
-                numVal: prevParsed.numVal,
-                timeSecFactor: unitInfo.timeSecFactor,
-              };
-            }
-          } else if (prev2 && prev2.sentenceIdx === last.sentenceIdx) {
-            const prev2Parsed = parseScalarRangeToken(prev2.value);
-            const unitInfo = parseUnitOrCurrency(last.value);
-            if (
-              prev2Parsed?.dim === 'bare' &&
-              !prev2Parsed.hasScale &&
-              unitInfo &&
-              isRangeScaleTokenForDim(prev.value, unitInfo.dim)
-            ) {
-              lhs = {
-                dim: unitInfo.dim,
-                hasScale: true,
-                numVal: applyRangeScale(prev2Parsed.numVal, prev.value),
-                timeSecFactor: unitInfo.timeSecFactor,
-              };
-            }
-          }
-        }
-      }
-      const rhsBase = parseScalarRangeToken(rhsTok.value);
-      const rhs: { dim: string; hasScale: boolean; numVal?: number; timeSecFactor?: number } | null =
-        rhsBase ? { ...rhsBase } : null;
-      let rhsEndIdx = rhsStartIdx;
-      if (rhs) {
-        const nextAfterRhs = sameSentence(rhsEndIdx + 1);
-        const nextAfterScale = sameSentence(rhsEndIdx + 2);
-        const scaleMatchesCurrencyAfter = Boolean(
-          rhs.dim === 'bare' &&
-            nextAfterRhs &&
-            CURRENCY_RANGE_SCALE_TOKEN_RE.test(nextAfterRhs.value) &&
-            nextAfterScale &&
-            ISO_CURRENCY_EXACT_RE.test(nextAfterScale.value),
-        );
-        if (
-          !rhs.hasScale &&
-          nextAfterRhs &&
-          (isRangeScaleTokenForDim(nextAfterRhs.value, rhs.dim) || scaleMatchesCurrencyAfter)
-        ) {
-          rhs.hasScale = true;
-          rhs.numVal = applyRangeScale(rhs.numVal, nextAfterRhs.value);
-          rhsEndIdx += 1;
-        }
-        if (rhs.dim === 'bare') {
-          const unitTok = sameSentence(rhsEndIdx + 1);
-          const unitInfo = unitTok ? parseUnitOrCurrency(unitTok.value) : null;
-          if (unitInfo) {
-            rhs.dim = unitInfo.dim;
-            rhs.timeSecFactor = unitInfo.timeSecFactor;
-            rhsEndIdx += 1;
-          }
-        }
-        if (rhs.dim === 'data') {
-          const slashTok = sameSentence(rhsEndIdx + 1);
-          if (
-            slashTok &&
-            /^(?:s|sec|second)$/i.test(slashTok.value) &&
-            snippetNormalized.slice(snippetTokens[rhsEndIdx]!.end, slashTok.start) === '/'
-          ) {
-            rhs.dim = 'rate';
-            rhsEndIdx += 1;
-          }
-        }
-      }
-      const postRhs = sameSentence(rhsEndIdx + 1);
-      return {
-        lhs,
-        rhs,
-        rhsEndIdx,
-        postRhs,
-        rhsFollowedByRatePrep: Boolean(postRhs && RANGE_RATE_PREPOSITION_RE.test(postRhs.value)),
-        rhsFollowedByCountNoun: Boolean(postRhs && RANGE_NON_UNIT_COUNT_NOUN_RE.test(postRhs.value)),
-        rhsFollowedByOtherUnit: Boolean(postRhs && parseUnitOrCurrency(postRhs.value) !== null),
-        rhsTokValue: rhsTok.value,
-      };
-    };
-
     const checkTruncationAt = (idx: number): boolean => {
       const last = snippetTokens[idx]!;
-      const prev = snippetTokens[idx - 1];
       const after = snippetTokens[idx + 1];
       const afterAfter = snippetTokens[idx + 2];
       let isTildeRange = false;
@@ -3069,7 +3379,7 @@ Rules:
           rhsFollowedByCountNoun,
           rhsFollowedByOtherUnit,
           rhsTokValue,
-        } = parseRangeSides(idx, idx + 2);
+        } = this.parseRangeSides(snippetTokens, snippetNormalized, idx, idx + 2);
         const rhsIsRelativeTimeAdverbial = Boolean(
           rhs?.dim === 'time' && postRhs && RANGE_RELATIVE_TIME_ADVERB_RE.test(postRhs.value),
         );
@@ -3093,12 +3403,12 @@ Rules:
           } else if (lhs.dim === 'time') {
             if (rhs.dim === 'time') {
               const lhsSec =
-                lhs.numVal !== undefined && lhs.timeSecFactor !== undefined
-                  ? lhs.numVal * lhs.timeSecFactor
+                lhs.numVal !== undefined && lhs.unitFactor !== undefined
+                  ? lhs.numVal * lhs.unitFactor
                   : undefined;
               const rhsSec =
-                rhs.numVal !== undefined && rhs.timeSecFactor !== undefined
-                  ? rhs.numVal * rhs.timeSecFactor
+                rhs.numVal !== undefined && rhs.unitFactor !== undefined
+                  ? rhs.numVal * rhs.unitFactor
                   : undefined;
               isTildeRange = !(
                 isPrefixApproxSpacing &&
@@ -3130,85 +3440,18 @@ Rules:
           }
         }
       }
-      if (after && after.sentenceIdx === last.sentenceIdx) {
-        const between = snippetNormalized.slice(last.end, after.start);
-        if (DASH_RANGE_BETWEEN_RE.test(between) && APPROX_OPERAND_RE.test(after.value)) {
-          const {
-            lhs,
-            rhs,
-            postRhs,
-            rhsFollowedByRatePrep,
-            rhsFollowedByCountNoun,
-            rhsFollowedByOtherUnit,
-            rhsTokValue,
-          } = parseRangeSides(idx, idx + 1);
-          if (lhs && rhs) {
-            const isTightAsciiHyphen = between === '-';
-            const isSpacedDash = /\s/.test(between);
-            const isVersionOrYearMonth =
-              isTightAsciiHyphen &&
-              lhs.dim === 'bare' &&
-              rhs.dim === 'bare' &&
-              !rhsFollowedByOtherUnit &&
-              Boolean(
-                (prev && prev.sentenceIdx === last.sentenceIdx && VERSION_PREFIX_RE.test(prev.value)) ||
-                  (/\.\d/.test(last.value) &&
-                    /^\d+$/.test(rhsTokValue) &&
-                    lhs.numVal !== undefined &&
-                    rhs.numVal !== undefined &&
-                    rhs.numVal < lhs.numVal) ||
-                  (/^\d{4}$/.test(last.value) && /^(?:0[1-9]|1[0-2])$/.test(rhsTokValue)),
-              );
-            if (!isVersionOrYearMonth) {
-              if (!isSpacedDash) {
-                if (
-                  lhs.dim === rhs.dim ||
-                  (lhs.dim === 'bare' && (rhs.dim !== 'bare' || !rhsFollowedByOtherUnit)) ||
-                  (rhs.dim === 'bare' && !rhsFollowedByCountNoun && !rhsFollowedByOtherUnit)
-                ) {
-                  return true;
-                }
-              } else {
-                const lhsCmp =
-                  lhs.dim === 'time' && lhs.numVal !== undefined && lhs.timeSecFactor !== undefined
-                    ? lhs.numVal * lhs.timeSecFactor
-                    : lhs.numVal;
-                const rhsCmp =
-                  rhs.dim === 'time' && rhs.numVal !== undefined && rhs.timeSecFactor !== undefined
-                    ? rhs.numVal * rhs.timeSecFactor
-                    : rhs.numVal;
-                const isDescending =
-                  lhsCmp !== undefined && rhsCmp !== undefined && lhsCmp > rhsCmp;
-                if (!isDescending) {
-                  if (lhs.dim === rhs.dim && lhs.dim !== 'bare') {
-                    return true;
-                  }
-                  if (lhs.dim === 'bare' && rhs.dim === 'bare') {
-                    if (
-                      !rhsFollowedByRatePrep &&
-                      !rhsFollowedByCountNoun &&
-                      !rhsFollowedByOtherUnit &&
-                      (lhs.hasScale || rhs.hasScale || !postRhs)
-                    ) {
-                      return true;
-                    }
-                  } else if (lhs.dim === 'bare' && rhs.dim !== 'bare') {
-                    if (
-                      !(rhs.dim.startsWith('currency:') && rhsFollowedByRatePrep) &&
-                      !(lhs.hasScale && !rhs.hasScale)
-                    ) {
-                      return true;
-                    }
-                  } else if (lhs.dim !== 'bare' && rhs.dim === 'bare') {
-                    if (!postRhs) {
-                      return true;
-                    }
-                  }
-                }
-              }
-            }
-          }
-        }
+      if (this.isDashNumericRangeAt(snippetTokens, idx, snippetNormalized)) {
+        return true;
+      }
+      if (
+        after &&
+        after.sentenceIdx === last.sentenceIdx &&
+        (after.prevNumSep === 'plus' ||
+          after.prevNumSep === 'mul' ||
+          after.prevNumSep === 'div' ||
+          after.prevNumSep === 'colon')
+      ) {
+        return true;
       }
       const isApproxNumericPrefix = hasTildeApproxCandidate && !isTildeRange;
       return Boolean(
@@ -3226,7 +3469,7 @@ Rules:
 
     if (checkTruncationAt(endIdx)) return true;
 
-    const endBase = parseScalarRangeToken(snippetTokens[endIdx]!.value);
+    const endBase = parseScalarRangeToken(snippetTokens[endIdx]!.rawValue);
     if (endBase) {
       const endSent = snippetTokens[endIdx]!.sentenceIdx;
       let operandEndIdx = endIdx;
@@ -3247,22 +3490,24 @@ Rules:
       if (curDim === 'bare') {
         const unitTok = snippetTokens[operandEndIdx + 1];
         const unitInfo =
-          unitTok && unitTok.sentenceIdx === endSent ? parseUnitOrCurrency(unitTok.value) : null;
+          unitTok && unitTok.sentenceIdx === endSent
+            ? this.parseRangeUnitOrCurrency(unitTok.rawValue)
+            : null;
         if (unitInfo) {
           curDim = unitInfo.dim;
           operandEndIdx += 1;
         } else if (unitTok && unitTok.sentenceIdx === endSent) {
           const fusedMatch =
             /^([\p{L}\u00b5\u03bc%]+(?:\/[\p{L}]+)?)-(\p{Nd}+(?:,\p{Nd}{3})*(?:\.\p{Nd}+)?[\p{L}%]*)$/iu.exec(
-              unitTok.value,
+              unitTok.rawValue,
             );
           if (fusedMatch) {
-            const prefixInfo = parseUnitOrCurrency(fusedMatch[1]!);
+            const prefixInfo = this.parseRangeUnitOrCurrency(fusedMatch[1]!);
             const rhsParsed = parseScalarRangeToken(fusedMatch[2]!);
             const nextAfterFused = snippetTokens[operandEndIdx + 2];
             const nextAfterFusedInfo =
               nextAfterFused && nextAfterFused.sentenceIdx === endSent
-                ? parseUnitOrCurrency(nextAfterFused.value)
+                ? this.parseRangeUnitOrCurrency(nextAfterFused.rawValue)
                 : null;
             if (
               prefixInfo &&
@@ -3313,6 +3558,9 @@ Rules:
     citedExcerpt: string,
     snippetText: string,
   ): { verbatim: boolean; overlap: number } | null {
+    if (citedExcerpt.length > MAX_CITATION_EXCERPT_CHARS) {
+      return null;
+    }
     const { tokens: citedTokens } = this.tokenizeForGrounding(citedExcerpt);
     const { normalized: snippetNormalized, tokens: snippetTokens } = this.tokenizeForGrounding(
       snippetText,
@@ -3373,6 +3621,7 @@ Rules:
         }
         if (
           allMatch &&
+          !this.hasLeadingNumericTruncation(snippetTokens, s, snippetNormalized) &&
           !this.hasTrailingOperatorTruncation(
             snippetTokens,
             s + cTokens.length - 1,
@@ -3394,6 +3643,7 @@ Rules:
           continue;
         }
         if (cTokens[0]!.hasLeadingLineBullet && !snippetTokens[s]!.hasLeadingLineBullet) continue;
+        if (this.hasLeadingNumericTruncation(snippetTokens, s, snippetNormalized)) continue;
         let cur = s;
         let matched = true;
         for (let j = 1; j < cTokens.length; j++) {
@@ -5166,6 +5416,13 @@ Rules:
       return null;
     }
     const citationUrl = citationUrlSet.size === 1 ? [...citationUrlSet][0]! : null;
+
+    if (item.excerpt.length > MAX_CITATION_EXCERPT_CHARS) {
+      this.logger.debug(
+        `Dropping oversized ${side} citation excerpt from "${item.source}" (${item.excerpt.length} chars > ${MAX_CITATION_EXCERPT_CHARS})`,
+      );
+      return null;
+    }
 
     // Build all candidate excerpt matches via boundary-preserving token-sequence grounding.
     const matches: Array<{

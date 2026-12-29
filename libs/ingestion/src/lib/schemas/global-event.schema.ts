@@ -71,6 +71,14 @@ export class GlobalEventSchema {
   @Prop({ type: Date, required: true })
   timestamp!: Date;
 
+  /** Optional interval end timestamp for events with known duration/endDate. */
+  @Prop({ type: Date, required: false })
+  endTimestamp?: Date;
+
+  /** True when the upstream source explicitly marks the event as ongoing (`endDate: null`). */
+  @Prop({ type: Boolean, required: false })
+  ongoing?: boolean;
+
   @Prop({ type: GeoLocationEmbed, required: true })
   location!: GeoLocationEmbed;
 
@@ -105,3 +113,5 @@ GlobalEventModel.index({ timestamp: -1 });
 GlobalEventModel.index({ category: 1, timestamp: -1 });
 GlobalEventModel.index({ severity: 1, timestamp: -1 });
 GlobalEventModel.index({ 'location.region': 1, timestamp: -1 });
+GlobalEventModel.index({ ongoing: 1, expiresAt: 1 });
+GlobalEventModel.index({ endTimestamp: -1 });

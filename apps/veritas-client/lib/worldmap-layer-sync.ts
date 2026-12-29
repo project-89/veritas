@@ -19,8 +19,36 @@ interface EventLikeData {
   category?: unknown;
   severity?: unknown;
   timestamp?: unknown;
+  metadata?: unknown;
   title?: unknown;
   location?: { label?: unknown } | null;
+}
+
+/**
+ * True when an event started at/after `cutoffMs`, is explicitly marked ongoing
+ * (`metadata.ongoing === true` with null/missing `endDate`), or has a valid
+ * `metadata.endDate` overlapping `[cutoffMs, ∞)`.
+ */
+export function isEventActiveAtCutoff(
+  event: { timestamp?: unknown; metadata?: unknown },
+  cutoffMs: number,
+): boolean {
+  const ts = typeof event.timestamp === 'string' ? Date.parse(event.timestamp) : Number.NaN;
+  if (!Number.isFinite(ts)) return false;
+  if (ts >= cutoffMs) return true;
+  if (event.metadata && typeof event.metadata === 'object' && !Array.isArray(event.metadata)) {
+    const meta = event.metadata as Record<string, unknown>;
+    if (meta['ongoing'] === true && (meta['endDate'] === null || meta['endDate'] === undefined)) {
+      return true;
+    }
+    if (typeof meta['endDate'] === 'string') {
+      const endMs = Date.parse(meta['endDate']);
+      if (Number.isFinite(endMs) && endMs >= ts && endMs >= cutoffMs) {
+        return true;
+      }
+    }
+  }
+  return false;
 }
 
 function isEventBackedNetworkLayer(layer: GlobeLayerDefinition): boolean {
@@ -65,8 +93,7 @@ export function applyFiltersToEventBackedLayer(
     if (typeof data.severity !== 'string' || !filters.severities.has(data.severity)) {
       return false;
     }
-    const ts = typeof data.timestamp === 'string' ? Date.parse(data.timestamp) : Number.NaN;
-    if (!Number.isFinite(ts) || ts < filters.cutoffMs) {
+    if (!isEventActiveAtCutoff(data, filters.cutoffMs)) {
       return false;
     }
     if (q) {

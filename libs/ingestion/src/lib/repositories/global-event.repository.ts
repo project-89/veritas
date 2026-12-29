@@ -23,6 +23,8 @@ interface GlobalEventDoc {
   title: string;
   description: string;
   timestamp: Date;
+  endTimestamp?: Date;
+  ongoing?: boolean;
   location: {
     lat: number;
     lng: number;
@@ -458,6 +460,18 @@ export class GlobalEventRepository implements OnModuleInit {
   }
 
   private toDocument(event: GlobalEvent): Partial<GlobalEventDoc> {
+    const startMs = new Date(event.timestamp).getTime();
+    const rawOngoing = event.metadata?.['ongoing'];
+    const rawEnd = event.metadata?.['endDate'];
+    let intervalFields: { ongoing?: boolean; endTimestamp?: Date } = {};
+    if (rawOngoing === true && (rawEnd === null || rawEnd === undefined)) {
+      intervalFields = { ongoing: true };
+    } else if (typeof rawEnd === 'string') {
+      const endMs = Date.parse(rawEnd);
+      if (Number.isFinite(endMs) && Number.isFinite(startMs) && endMs >= startMs) {
+        intervalFields = { endTimestamp: new Date(endMs), ongoing: false };
+      }
+    }
     return {
       eventId: event.id,
       source: event.source,
@@ -467,6 +481,7 @@ export class GlobalEventRepository implements OnModuleInit {
       description:
         event.description?.trim() || `${event.source}: ${event.title?.trim() || 'Untitled event'}`,
       timestamp: new Date(event.timestamp),
+      ...intervalFields,
       location: {
         ...event.location,
         lat: Number.isFinite(event.location.lat) ? event.location.lat : 0,
@@ -502,7 +517,12 @@ export class GlobalEventRepository implements OnModuleInit {
         filter['location.region'] = options.region;
       }
       if (options?.since) {
-        filter['timestamp'] = { $gte: new Date(options.since) };
+        const sinceDate = new Date(options.since);
+        filter['$or'] = [
+          { timestamp: { $gte: sinceDate } },
+          { ongoing: true, expiresAt: { $gt: sinceDate } },
+          { endTimestamp: { $gte: sinceDate } },
+        ];
       }
 
       const docs = await this.repo.find(

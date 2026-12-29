@@ -36,6 +36,7 @@ import { VESSEL_COLORS } from '../../lib/vessel-globe-math';
 import {
   applyFiltersToEventBackedLayer,
   collectRenderedOverlayObjectIds,
+  isEventActiveAtCutoff,
   excludeOverlayOwnedEvents,
   resolveLiveObjectSelection,
 } from '../../lib/worldmap-layer-sync';
@@ -267,8 +268,7 @@ export default function WorldMapPage() {
       if (!isWorldMapEvent(ev)) return false;
       if (!filters.categories.has(ev.category)) return false;
       if (!filters.severities.has(ev.severity)) return false;
-      const ts = new Date(ev.timestamp).getTime();
-      if (ts < filterCutoffMs) return false;
+      if (!isEventActiveAtCutoff(ev, filterCutoffMs)) return false;
       if (
         q &&
         !ev.title.toLowerCase().includes(q) &&
@@ -297,7 +297,7 @@ export default function WorldMapPage() {
     for (const ev of events) {
       if (!isWorldMapEvent(ev)) continue;
       if (!filters.severities.has(ev.severity)) continue;
-      if (new Date(ev.timestamp).getTime() < filterCutoffMs) continue;
+      if (!isEventActiveAtCutoff(ev, filterCutoffMs)) continue;
       if (counts[ev.category] !== undefined) counts[ev.category] += 1;
     }
     return counts;

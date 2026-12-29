@@ -9508,5 +9508,122 @@ describe('ClaimVerificationService', () => {
         expect(Date.now() - t0).toBeLessThan(100);
       }
     });
+
+    it('Case 60 (R47): unit-normalized spaced ranges, count-noun ranges, both-side numeric boundaries, bare B/b before IP, spaced colons, and excerpt length cap', async () => {
+      mockEvidenceFetch(fetchSpy, [], []);
+      const makeSingleAdapter = (source: string, excerpt: string, url?: string) => ({
+        name: `R47 ${source}`,
+        sourceType: 'network' as const,
+        claimDomains: ['r47'],
+        canVerify: () => true,
+        fetchEvidence: async () => [
+          {
+            source,
+            sourceType: 'network' as const,
+            credibilityScore: 0.9,
+            url,
+            data: {},
+            excerpt,
+            relevance: 0.9,
+            freshness: 0.95,
+            stance: 'neutral' as const,
+            retrievedAt: '2026-12-28T05:00:00.000Z',
+          },
+        ],
+      });
+
+      for (const [idx, [snippet, cited]] of ([
+        // Spaced ranges with shared/different-scale units (Codex P1-1).
+        ['Latency 5 \u2013 10 ms', 'Latency 5'],
+        ['Throughput 500 Mbps \u2013 1 Gbps', 'Throughput 500 Mbps'],
+        ['Transfer 512 MB \u2013 1 GB', 'Transfer 512 MB'],
+        ['Output 500 mW \u2013 1 W', 'Output 500 mW'],
+        ['Output 500 kW \u2013 1 MW', 'Output 500 kW'],
+        ['Throughput 500 MB/s \u2013 1 GB/s', 'Throughput 500 MB/s'],
+        // Count-noun spaced ranges (Codex P1-2).
+        ['Affected 5 \u2013 10 ASNs', 'Affected 5'],
+        ['Down 10 \u2013 20 routers', 'Down 10'],
+        // Leading & trailing numeric expression boundaries (Codex P1-3).
+        ['Loss 2%\u20135% sustained', '5% sustained'],
+        ['Outage lasted 10\u201320 minutes', '20 minutes'],
+        ['Observed at 12:30 UTC', 'Observed at 12'],
+        ['Observed at 12:30 UTC', '30 UTC'],
+        ['Total 2 \u00d7 10 Gbps', '10 Gbps'],
+        ['Total 2 \u00d7 10 Gbps', 'Total 2'],
+        ['Loss 5% + 10%', 'Loss 5%'],
+        ['Loss 5% + 10%', '10%'],
+        ['Uptime 90/95%', 'Uptime 90'],
+        ['Uptime 90/95%', '95%'],
+        ['Ratio 4 : 1 reported', 'Ratio 4'],
+        ['Ratio 4 : 1 reported', '1 reported'],
+        // Bare byte/bit protection before technical modifiers like IP (Codex P1-4).
+        ['Packet size 64 B IP datagram', 'Packet size 64 b IP datagram'],
+        ['Sent 64B IP packets', 'Sent 64b IP packets'],
+        // Spaced ratio colons (Codex P2-6).
+        ['Ratio 4 : 1 reported', 'Ratio 4 1 reported'],
+      ] as const).entries()) {
+        const svc = new ClaimVerificationService(makeConfigService('test-key'), undefined, undefined, [
+          makeSingleAdapter('Observer', snippet),
+        ]);
+        const cap: { calls?: number } = {};
+        installMockLlm(
+          svc,
+          {
+            status: 'verified',
+            confidence: 0.9,
+            supporting: [{ source: 'Observer', excerpt: cited, credibility: 'high' }],
+            contradicting: [],
+            reasoning: `Case 60 reject #${idx}`,
+            caveats: [],
+          },
+          cap,
+        );
+        expect((await svc.verifySingleClaim(makeClaim({ claim: `Case 60 reject #${idx}` }))).status).toBe('unverified');
+        expect(cap.calls).toBe(1);
+      }
+
+      for (const [idx, [snippet, cited]] of ([
+        // Spaced colon equivalence & leading-clause controls.
+        ['Ratio 4 : 1 reported', 'Ratio 4:1 reported'],
+        ['Traffic fell 40% \u2013 12 ASNs withdrew routes', '12 ASNs withdrew routes'],
+        ['Count reached 120 - 45 prefixes withdrawn', '45 prefixes withdrawn'],
+        ['Observed December 28 - 5 providers affected', '5 providers affected'],
+        ['Observed December 2 - 5 providers affected', 'Observed December 2'],
+        ['Loss reached $5m \u2013 $2m recovered later', '$2m recovered later'],
+        ['Day 1: 50 outages reported', 'Day 1'],
+        ['Day 1: 50 outages reported', '50 outages reported'],
+      ] as const).entries()) {
+        const svc = new ClaimVerificationService(makeConfigService('test-key'), undefined, undefined, [
+          makeSingleAdapter('Observer', snippet),
+        ]);
+        installMockLlm(svc, {
+          status: 'verified',
+          confidence: 0.9,
+          supporting: [{ source: 'Observer', excerpt: cited, credibility: 'high' }],
+          contradicting: [],
+          reasoning: `Case 60 accept #${idx}`,
+          caveats: [],
+        });
+        expect((await svc.verifySingleClaim(makeClaim({ claim: `Case 60 accept #${idx}` }))).status).toBe('verified');
+      }
+
+      // Excerpt length cap before synchronous matching (Claude P2-2).
+      for (const oversized of ['~~'.repeat(16_000), 'word '.repeat(600)]) {
+        const svc = new ClaimVerificationService(makeConfigService('test-key'), undefined, undefined, [
+          makeSingleAdapter('Observer', oversized),
+        ]);
+        installMockLlm(svc, {
+          status: 'verified',
+          confidence: 0.9,
+          supporting: [{ source: 'Observer', excerpt: oversized, credibility: 'high' }],
+          contradicting: [],
+          reasoning: 'Case 60 oversized excerpt cap',
+          caveats: [],
+        });
+        const t0 = Date.now();
+        expect((await svc.verifySingleClaim(makeClaim({ claim: 'Case 60 oversized excerpt cap' }))).status).toBe('unverified');
+        expect(Date.now() - t0).toBeLessThan(50);
+      }
+    });
   });
 });

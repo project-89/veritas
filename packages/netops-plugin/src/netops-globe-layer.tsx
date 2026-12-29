@@ -110,6 +110,11 @@ export function formatNetOpsObjectInspection(
   if (timestamp) {
     fields.push({ label: 'Observed', value: timestamp });
   }
+  if (meta['ongoing'] === true && (meta['endDate'] === null || meta['endDate'] === undefined)) {
+    fields.push({ label: 'Status', value: 'Ongoing' });
+  } else if (typeof meta['endDate'] === 'string' && meta['endDate']) {
+    fields.push({ label: 'Ended', value: meta['endDate'] });
+  }
   if (prov && typeof prov === 'object') {
     if (typeof prov.sourceTier === 'string' && prov.sourceTier.trim()) {
       fields.push({ label: 'Source Tier', value: prov.sourceTier });

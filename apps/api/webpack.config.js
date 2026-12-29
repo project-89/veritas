@@ -16,18 +16,18 @@ module.exports = {
       ),
       '@veritas/ingestion': join(__dirname, '../../libs/ingestion/src/index.ts'),
       '@veritas/plugin-atlas': join(__dirname, '../../packages/atlas-plugin/src/index.ts'),
-      '@veritas/plugin-netops': join(__dirname, '../../packages/netops-plugin/src/index.ts'),
       '@veritas/plugin-netops/backend': join(
         __dirname,
         '../../packages/netops-plugin/src/backend/index.ts',
       ),
-      '@veritas/plugin-magi': join(
-        __dirname,
-        '../../private-plugins/packages/magi-plugin/src/index.ts',
-      ),
+      '@veritas/plugin-netops': join(__dirname, '../../packages/netops-plugin/src/index.ts'),
       '@veritas/plugin-magi/backend': join(
         __dirname,
         '../../private-plugins/packages/magi-plugin/src/backend/index.ts',
+      ),
+      '@veritas/plugin-magi': join(
+        __dirname,
+        '../../private-plugins/packages/magi-plugin/src/index.ts',
       ),
       '@veritas/shared/plugins': join(
         __dirname,

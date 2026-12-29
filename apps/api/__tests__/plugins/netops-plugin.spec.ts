@@ -8,7 +8,7 @@ import {
   GlobalEventAggregationService,
   type EvidenceAdapter,
 } from '@veritas/analysis';
-import { GlobalEventModel, IngestionService, WebSearchService } from '@veritas/ingestion';
+import { GlobalEventModel, GlobalEventRepository, IngestionService, WebSearchService } from '@veritas/ingestion';
 import {
   ISO_COUNTRY_CENTROIDS,
   analyzeCountryRoutingHealth,
@@ -6967,32 +6967,64 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
           expect(new URL(rawUrl).searchParams.get('dateEnd')).toBe('2026-12-28T05:40:00.000Z');
         }
 
-        // RIPEstat fractional counts rejected (Codex P2-7).
+        // RIPEstat fractional aggregates retained and outage detected (Claude P1-1).
         const fracBase = Date.parse('2026-01-01T00:00:00Z');
-        const fracHealth = analyzeCountryRoutingHealth(
-          'IR',
-          [
-            {
-              v4_prefixes_ris: 1000,
-              asns_ris: 100,
-              timeline: [{ starttime: new Date(fracBase).toISOString(), endtime: new Date(fracBase).toISOString() }],
-            },
-            {
-              v4_prefixes_ris: 1000,
-              asns_ris: 100,
-              timeline: [{ starttime: new Date(fracBase + 60_000).toISOString(), endtime: new Date(fracBase + 60_000).toISOString() }],
-            },
-            {
-              v4_prefixes_ris: 0.5,
-              asns_ris: 10.5,
-              timeline: [{ starttime: new Date(fracBase + 120_000).toISOString(), endtime: new Date(fracBase + 120_000).toISOString() }],
-            },
-          ],
-          { resolution: '1m' },
-        )!;
-        expect(fracHealth.baselineV4Prefixes).toBe(1000);
-        expect(fracHealth.latestV4Prefixes).toBe(1000);
-        expect(fracHealth.isAnomaly).toBe(false);
+        const makeFracSeries = (lastV4: number, lastAsns: number) => [
+          ...Array.from({ length: 10 }, (_, i) => ({
+            v4_prefixes_ris: 8450,
+            asns_ris: 562.5,
+            timeline: [
+              {
+                starttime: new Date(fracBase + i * 3_600_000).toISOString(),
+                endtime: new Date(fracBase + i * 3_600_000).toISOString(),
+              },
+            ],
+          })),
+          ...Array.from({ length: 2 }, (_, i) => ({
+            v4_prefixes_ris: lastV4,
+            asns_ris: lastAsns,
+            timeline: [
+              {
+                starttime: new Date(fracBase + (10 + i) * 3_600_000).toISOString(),
+                endtime: new Date(fracBase + (10 + i) * 3_600_000).toISOString(),
+              },
+            ],
+          })),
+          // Invalid non-finite / negative entries remain ignored.
+          {
+            v4_prefixes_ris: -10,
+            asns_ris: 100,
+            timeline: [
+              {
+                starttime: new Date(fracBase + 12 * 3_600_000).toISOString(),
+                endtime: new Date(fracBase + 12 * 3_600_000).toISOString(),
+              },
+            ],
+          },
+          {
+            v4_prefixes_ris: Number.NaN,
+            asns_ris: 100,
+            timeline: [
+              {
+                starttime: new Date(fracBase + 13 * 3_600_000).toISOString(),
+                endtime: new Date(fracBase + 13 * 3_600_000).toISOString(),
+              },
+            ],
+          },
+        ];
+        const fracAsnOutage = analyzeCountryRoutingHealth('IR', makeFracSeries(4000, 300.5), {
+          resolution: '1h',
+        })!;
+        expect(fracAsnOutage.isAnomaly).toBe(true);
+        expect(fracAsnOutage.latestV4Prefixes).toBe(4000);
+        expect(fracAsnOutage.prefixDropPct).toBeCloseTo(52.7, 1);
+
+        const fracPrefixOutage = analyzeCountryRoutingHealth('IR', makeFracSeries(4000.5, 300), {
+          resolution: '1h',
+        })!;
+        expect(fracPrefixOutage.isAnomaly).toBe(true);
+        expect(fracPrefixOutage.latestV4Prefixes).toBe(4000.5);
+        expect(fracPrefixOutage.prefixDropPct).toBeCloseTo(52.7, 1);
 
         // RIPEstat mixed point/span removal perf guard (Codex P2-5).
         const nMix = 6_000;
@@ -7109,6 +7141,356 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
           `ioda-country-ir-bgp-${iodaTs}-critical`,
         ]);
         expect(iodaPoll2.map((s) => s.id).sort()).toEqual(iodaPoll1.map((s) => s.id).sort());
+      }
+
+      // Round 47: RDAP Accept header, RIPEstat/IODA inverted windows, IODA country aliases, Cloudflare reversed intervals, RIPEstat scaling, and ongoing event repo integration.
+      {
+        const r47Now = () => Date.parse('2026-12-28T05:40:00.000Z');
+        const r47Base = Date.parse('2026-01-01T00:00:00Z');
+
+        // 1. RDAP Accept header preserved across cross-origin redirect (Claude P2-1).
+        const seenRdapAccepts: Array<{ url: string; accept: string | null }> = [];
+        const rdapFetch = jest.fn(async (url: string | URL | Request, init?: RequestInit) => {
+          const u = String(url);
+          const hdrs = new Headers(init?.headers);
+          if (u.startsWith('https://rdap.org/')) {
+            seenRdapAccepts.push({ url: u, accept: hdrs.get('accept') });
+            const target = u.includes('/domain/')
+              ? 'https://rdap.verisign.com/com/v1/domain/example.com'
+              : u.includes('/ip/')
+                ? 'https://rdap.lacnic.net/rdap/ip/200.160.2.3'
+                : 'https://rdap.lacnic.net/rdap/autnum/28573';
+            return new Response(null, { status: 302, headers: { location: target } });
+          }
+          if (u.includes('rdap.')) {
+            seenRdapAccepts.push({ url: u, accept: hdrs.get('accept') });
+            if (u.includes('/domain/')) {
+              return jsonResponse({
+                objectClassName: 'domain',
+                ldhName: 'example.com',
+                links: [{ rel: 'self', href: u }],
+              });
+            }
+            if (u.includes('/ip/')) {
+              return jsonResponse({
+                objectClassName: 'ip network',
+                startAddress: '200.160.2.0',
+                endAddress: '200.160.2.255',
+                name: 'LACNIC-TEST',
+                links: [{ rel: 'self', href: u }],
+              });
+            }
+            return jsonResponse({
+              objectClassName: 'autnum',
+              startAutnum: 28573,
+              endAutnum: 28573,
+              name: 'CLARO',
+              links: [{ rel: 'self', href: u }],
+            });
+          }
+          if (u.includes('crt.sh')) return jsonResponse([]);
+          if (u.includes('network-info')) {
+            return jsonResponse({
+              status: 'ok',
+              status_code: 200,
+              data: { resource: '200.160.2.3', prefix: '200.160.2.0/24', asns: ['28573'] },
+            });
+          }
+          return jsonResponse({
+            status: 'ok',
+            status_code: 200,
+            data: { resource: '28573', holder: 'CLARO', announced: true },
+          });
+        }) as unknown as typeof fetch;
+        const rdapPivot = new InfraPivotEvidenceAdapter({
+          nowFn: r47Now,
+          http: new NetOpsHttpClient({ nowFn: r47Now, fetchFn: rdapFetch, rateLimiter: fastLimiter() }),
+        });
+        await rdapPivot.fetchEvidence({ claim: 'example.com outage', entities: [] });
+        await rdapPivot.fetchEvidence({ claim: '200.160.2.3 outage', entities: [] });
+        await rdapPivot.fetchEvidence({ claim: 'AS28573 outage', entities: [] });
+        expect(seenRdapAccepts).toHaveLength(6);
+        for (const entry of seenRdapAccepts) {
+          expect(entry.accept).toBe('application/rdap+json, application/json');
+        }
+
+        // 2. RIPEstat & IODA inverted and future-only windows short-circuit before cache/HTTP (Codex P2-7).
+        const noCallFetch = jest.fn(async () => jsonResponse({})) as unknown as typeof fetch;
+        const cacheReadSpy = jest.fn(async () => null);
+        const ripeInvAdapter = new RipeStatSignalAdapter({
+          nowFn: r47Now,
+          http: new NetOpsHttpClient({ nowFn: r47Now, fetchFn: noCallFetch, rateLimiter: fastLimiter() }),
+          watchlist: () => ['IR'],
+        });
+        const iodaInvAdapter = new IodaSignalAdapter({
+          nowFn: r47Now,
+          http: new NetOpsHttpClient({ nowFn: r47Now, fetchFn: noCallFetch, rateLimiter: fastLimiter() }),
+          cacheStore: {
+            findGlobalCache: cacheReadSpy,
+            findQueryCache: jest.fn(async () => null),
+            saveSignals: jest.fn(async () => undefined),
+          },
+        });
+        for (const [startDate, endDate] of [
+          ['2026-12-28T00:00:00Z', '2026-12-27T02:00:00Z'],
+          ['2026-12-29T00:00:00Z', '2026-12-30T00:00:00Z'],
+        ] as const) {
+          expect(await ripeInvAdapter.fetchSignals({ keywords: [], startDate, endDate })).toEqual([]);
+          expect(await iodaInvAdapter.fetchSignals({ keywords: [], startDate, endDate })).toEqual([]);
+        }
+        expect(noCallFetch).toHaveBeenCalledTimes(0);
+        expect(cacheReadSpy).toHaveBeenCalledTimes(0);
+
+        // 3. IODA country aliases share clearance key and canonical ISO-2 ID (Codex P2-8).
+        const iodaTs47 = 1798350300;
+        const iodaNow47 = '2026-12-28T05:00:00.000Z';
+        expect(
+          mapIodaAlerts(
+            [
+              { entity: { type: 'country', code: 'IR', name: 'Iran' }, datasource: 'bgp', time: iodaTs47, level: 'critical', value: 10, historyValue: 100 },
+              { entity: { type: 'country', code: 'IRN', name: 'Iran' }, datasource: 'bgp', time: iodaTs47 + 60, level: 'normal', value: 100, historyValue: 100 },
+              { entity: { type: 'country', code: 'GB', name: 'United Kingdom' }, datasource: 'bgp', time: iodaTs47, level: 'critical', value: 10, historyValue: 100 },
+              { entity: { type: 'country', code: 'UK', name: 'United Kingdom' }, datasource: 'bgp', time: iodaTs47 + 60, level: 'normal', value: 100, historyValue: 100 },
+            ],
+            iodaNow47,
+          ),
+        ).toEqual([]);
+        const dedupedAliases = mapIodaAlerts(
+          [
+            { entity: { type: 'country', code: 'IR', name: 'Iran' }, datasource: 'BGP', time: iodaTs47, level: 'critical', value: 10, historyValue: 100 },
+            { entity: { type: 'country', code: 'IRN', name: 'Iran' }, datasource: 'bgp', time: iodaTs47, level: 'critical', value: 10, historyValue: 100 },
+          ],
+          iodaNow47,
+        );
+        expect(dedupedAliases.map((s) => s.id)).toEqual([`ioda-country-ir-bgp-${iodaTs47}-critical`]);
+
+        // 4. Cloudflare rejects reversed and malformed non-null endDate inside window (Codex P2-9).
+        const cfWin = {
+          minObservedMs: Date.parse('2026-12-28T00:00:00Z'),
+          maxObservedMs: Date.parse('2026-12-28T02:30:00Z'),
+        };
+        expect(
+          mapCloudflareOutages(
+            [
+              {
+                id: 'rev-out',
+                startDate: '2026-12-28T01:40:00Z',
+                endDate: '2026-12-28T00:50:00Z',
+                locations: ['IR'],
+                outage: { outageType: 'REGIONAL' },
+              },
+              {
+                id: 'bad-end-out',
+                startDate: '2026-12-28T01:00:00Z',
+                endDate: 'not-a-date',
+                locations: ['IR'],
+                outage: { outageType: 'REGIONAL' },
+              },
+            ],
+            '2026-12-28T05:40:00.000Z',
+            cfWin,
+          ),
+        ).toEqual([]);
+        expect(
+          mapCloudflareAnomalies(
+            [
+              {
+                uuid: 'rev-anom',
+                type: 'LOCATION',
+                status: 'VERIFIED',
+                startDate: '2026-12-28T01:40:00Z',
+                endDate: '2026-12-28T00:50:00Z',
+                locationDetails: { code: 'IR', name: 'Iran' },
+              },
+            ],
+            '2026-12-28T05:40:00.000Z',
+            cfWin,
+          ),
+        ).toEqual([]);
+
+        // 5. RIPEstat disjoint-span scaling guard via max-segment-tree (Codex P2-10).
+        const makeDisjointSpans = (count: number) => [
+          {
+            v4_prefixes_ris: 1000,
+            asns_ris: 100,
+            timeline: Array.from({ length: count }, (_, i) => ({
+              starttime: new Date(r47Base + i * 45_000).toISOString(),
+              endtime: new Date(r47Base + i * 45_000 + 15_000).toISOString(),
+            })),
+          },
+        ];
+        const t3k = Date.now();
+        analyzeCountryRoutingHealth('IR', makeDisjointSpans(3_000), { resolution: '15s' });
+        const d3k = Math.max(Date.now() - t3k, 1);
+        const t12k = Date.now();
+        const res12k = analyzeCountryRoutingHealth('IR', makeDisjointSpans(12_000), { resolution: '15s' })!;
+        const d12k = Date.now() - t12k;
+        expect(d12k).toBeLessThan(150);
+        expect(d12k / d3k).toBeLessThan(8);
+        expect(res12k.baselineV4Prefixes).toBe(1000);
+        expect(res12k.isAnomaly).toBe(false);
+
+        // 6. Cloudflare ongoing outage/anomaly persisted and retrieved via GlobalEventRepository overlap query (Codex P1-5).
+        const cfOngoingFetch = jest.fn(async (url: string | URL | Request) => {
+          const u = String(url);
+          if (u.includes('annotations/outages')) {
+            return jsonResponse({
+              success: true,
+              result: {
+                annotations: [
+                  {
+                    id: 'ongoing-out',
+                    startDate: '2026-12-26T00:00:00Z',
+                    endDate: null,
+                    locations: ['IR'],
+                    outage: { outageType: 'REGIONAL' },
+                  },
+                ],
+              },
+            });
+          }
+          return jsonResponse({
+            success: true,
+            result: {
+              trafficAnomalies: [
+                {
+                  uuid: 'ongoing-anom',
+                  type: 'LOCATION',
+                  status: 'VERIFIED',
+                  startDate: '2026-12-26T00:00:00Z',
+                  endDate: null,
+                  locationDetails: { code: 'IR', name: 'Iran' },
+                },
+              ],
+            },
+          });
+        }) as unknown as typeof fetch;
+        const cfOngoingAdapter = new CloudflareRadarSignalAdapter({
+          nowFn: r47Now,
+          getToken: () => 'cf-r47-token-123456',
+          http: new NetOpsHttpClient({ nowFn: r47Now, fetchFn: cfOngoingFetch, rateLimiter: fastLimiter() }),
+        });
+        const ongoingSignals = await cfOngoingAdapter.fetchSignals({
+          keywords: [],
+          startDate: '2026-12-27T05:40:00Z',
+          endDate: '2026-12-28T05:40:00Z',
+        });
+        expect(ongoingSignals.map((s) => s.id).sort()).toEqual([
+          'cf-anomaly-ongoing-anom',
+          'cf-outage-ongoing-out',
+        ]);
+        for (const sig of ongoingSignals) {
+          expect(sig.timestamp).toBe('2026-12-26T00:00:00.000Z');
+          expect(sig.metadata['ongoing']).toBe(true);
+          expect(sig.metadata['endDate']).toBeNull();
+        }
+        const storedDocs: Array<Record<string, unknown>> = [];
+        let seenQueryFilter: Record<string, unknown> | undefined;
+        const matchesOrClause = (
+          doc: Record<string, unknown>,
+          clause: Record<string, unknown>,
+        ): boolean => {
+          for (const [k, cond] of Object.entries(clause)) {
+            const val = doc[k];
+            if (cond && typeof cond === 'object') {
+              const ops = cond as Record<string, unknown>;
+              if ('$gte' in ops) {
+                if (!(val instanceof Date) || val.getTime() < (ops['$gte'] as Date).getTime()) return false;
+              }
+              if ('$gt' in ops) {
+                if (!(val instanceof Date) || val.getTime() <= (ops['$gt'] as Date).getTime()) return false;
+              }
+            } else if (val !== cond) {
+              return false;
+            }
+          }
+          return true;
+        };
+        const fakeDbRepo = {
+          findOne: jest.fn(async () => null),
+          create: jest.fn(async (doc: Record<string, unknown>) => {
+            storedDocs.push(doc);
+            return doc;
+          }),
+          updateById: jest.fn(async () => null),
+          find: jest.fn(async (filter: Record<string, unknown>) => {
+            seenQueryFilter = filter;
+            const orClauses = filter['$or'] as Array<Record<string, unknown>> | undefined;
+            if (!orClauses) return storedDocs;
+            return storedDocs.filter((doc) => orClauses.some((clause) => matchesOrClause(doc, clause)));
+          }),
+        };
+        const noopRepo = {
+          findOne: jest.fn(async () => null),
+          create: jest.fn(async (doc: Record<string, unknown>) => doc),
+          createMany: jest.fn(async () => []),
+          updateById: jest.fn(async () => null),
+          find: jest.fn(async () => []),
+        };
+        const fakeDbService = {
+          registerModel: jest.fn(),
+          getRepository: jest.fn((name: string) => (name === 'GlobalEvent' ? fakeDbRepo : noopRepo)),
+        };
+        const repo = new GlobalEventRepository(fakeDbService as never);
+        await repo.onModuleInit();
+        for (const sig of ongoingSignals) {
+          await repo.upsertEvent({
+            id: sig.id,
+            source: sig.source,
+            category: 'network',
+            severity: 'high',
+            title: sig.title,
+            description: sig.description,
+            timestamp: sig.timestamp,
+            location: { lat: 32, lng: 53, label: 'Iran', countryCode: 'IR' },
+            magnitude: sig.magnitude,
+            metadata: sig.metadata,
+            expiresAt: '2027-01-04T05:40:00.000Z',
+          });
+        }
+        // Also persist closed-prior and unknown-end-prior events; the 24h overlap query must exclude them.
+        await repo.upsertEvent({
+          id: 'cf-outage-closed-prior',
+          source: 'Cloudflare Radar',
+          category: 'network',
+          severity: 'high',
+          title: 'Closed prior',
+          description: 'Closed before window',
+          timestamp: '2026-12-26T00:00:00.000Z',
+          location: { lat: 32, lng: 53, label: 'Iran', countryCode: 'IR' },
+          magnitude: 0.78,
+          metadata: { ongoing: false, endDate: '2026-12-26T12:00:00.000Z' },
+          expiresAt: '2027-01-04T05:40:00.000Z',
+        });
+        await repo.upsertEvent({
+          id: 'cf-anomaly-unknown-prior',
+          source: 'Cloudflare Radar',
+          category: 'network',
+          severity: 'high',
+          title: 'Unknown prior',
+          description: 'Unknown end before window',
+          timestamp: '2026-12-26T00:00:00.000Z',
+          location: { lat: 32, lng: 53, label: 'Iran', countryCode: 'IR' },
+          magnitude: 0.72,
+          metadata: {},
+          expiresAt: '2027-01-04T05:40:00.000Z',
+        });
+        const sinceIso = '2026-12-27T05:40:00.000Z';
+        const recent = await repo.getRecentEvents({ category: 'network', since: sinceIso });
+        expect(recent.map((e) => e.id).sort()).toEqual([
+          'cf-anomaly-ongoing-anom',
+          'cf-outage-ongoing-out',
+        ]);
+        expect(
+          storedDocs
+            .slice(0, 2)
+            .every((d) => d['ongoing'] === true && d['endTimestamp'] === undefined),
+        ).toBe(true);
+        expect(seenQueryFilter?.['$or']).toEqual([
+          { timestamp: { $gte: new Date(sinceIso) } },
+          { ongoing: true, expiresAt: { $gt: new Date(sinceIso) } },
+          { endTimestamp: { $gte: new Date(sinceIso) } },
+        ]);
       }
     });
   });

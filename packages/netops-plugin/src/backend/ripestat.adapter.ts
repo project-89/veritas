@@ -367,10 +367,10 @@ export function analyzeCountryRoutingHealth(
       !s ||
       typeof s !== 'object' ||
       typeof s.v4_prefixes_ris !== 'number' ||
-      !Number.isSafeInteger(s.v4_prefixes_ris) ||
+      !Number.isFinite(s.v4_prefixes_ris) ||
       s.v4_prefixes_ris < 0 ||
       typeof s.asns_ris !== 'number' ||
-      !Number.isSafeInteger(s.asns_ris) ||
+      !Number.isFinite(s.asns_ris) ||
       s.asns_ris < 0
     ) {
       continue;
@@ -1114,6 +1114,65 @@ export function analyzeCountryRoutingHealth(
     }
   };
   const spanBlocks: SpanBlock[] = [];
+  let blockTreeSize = 0;
+  let blockTreeMaxEnd: number[] = [];
+  let blockTreeDirty = false;
+  const rebuildBlockTree = (): void => {
+    const n = spanBlocks.length;
+    if (n === 0) {
+      blockTreeSize = 0;
+      blockTreeMaxEnd = [];
+      blockTreeDirty = false;
+      return;
+    }
+    let size = 1;
+    while (size < n) size <<= 1;
+    blockTreeSize = size;
+    blockTreeMaxEnd = new Array<number>(size * 2).fill(Number.NEGATIVE_INFINITY);
+    for (let i = 0; i < n; i++) {
+      blockTreeMaxEnd[size + i] = spanBlocks[i]!.maxEnd;
+    }
+    for (let i = size - 1; i >= 1; i--) {
+      const l = blockTreeMaxEnd[i << 1]!;
+      const r = blockTreeMaxEnd[(i << 1) | 1]!;
+      blockTreeMaxEnd[i] = l >= r ? l : r;
+    }
+    blockTreeDirty = false;
+  };
+  const updateBlockTreeLeaf = (b: number): void => {
+    if (blockTreeDirty || b < 0 || b >= blockTreeSize) {
+      blockTreeDirty = true;
+      return;
+    }
+    let pos = blockTreeSize + b;
+    blockTreeMaxEnd[pos] = spanBlocks[b]!.maxEnd;
+    while (pos > 1) {
+      const parent = pos >>> 1;
+      const l = blockTreeMaxEnd[parent << 1]!;
+      const r = blockTreeMaxEnd[(parent << 1) | 1]!;
+      const next = l >= r ? l : r;
+      if (blockTreeMaxEnd[parent] === next) break;
+      blockTreeMaxEnd[parent] = next;
+      pos = parent;
+    }
+  };
+  const collectOverlappingBlocks = (maxBlockIdx: number, startMs: number): number[] => {
+    if (maxBlockIdx < 0 || spanBlocks.length === 0) return [];
+    if (blockTreeDirty) rebuildBlockTree();
+    const out: number[] = [];
+    const visit = (node: number, l: number, r: number): void => {
+      if (l > maxBlockIdx || blockTreeMaxEnd[node]! < startMs) return;
+      if (l === r) {
+        if (l < spanBlocks.length) out.push(l);
+        return;
+      }
+      const mid = (l + r) >>> 1;
+      visit((node << 1) | 1, mid + 1, r);
+      visit(node << 1, l, mid);
+    };
+    visit(1, 0, blockTreeSize - 1);
+    return out;
+  };
   const checkDisjoint = (items: ReadonlyArray<GridSegment>): boolean => {
     for (let i = 1; i < items.length; i++) {
       if (items[i]!.startMs <= items[i - 1]!.endMs) return false;
@@ -1132,12 +1191,15 @@ export function analyzeCountryRoutingHealth(
   };
   const bubbleBlockRight = (startIdx: number): void => {
     let pos = startIdx;
+    let moved = false;
     while (pos + 1 < spanBlocks.length && spanBlocks[pos]!.minStart > spanBlocks[pos + 1]!.minStart) {
       const tmp = spanBlocks[pos]!;
       spanBlocks[pos] = spanBlocks[pos + 1]!;
       spanBlocks[pos + 1] = tmp;
       pos++;
+      moved = true;
     }
+    if (moved) blockTreeDirty = true;
   };
   const upperBoundBlockMinStart = (target: number): number => {
     let lo = 0;
@@ -1165,16 +1227,19 @@ export function analyzeCountryRoutingHealth(
     recomputeBlockBounds(block);
     recomputeBlockBounds(rightBlock);
     spanBlocks.splice(blockIdx + 1, 0, rightBlock);
+    blockTreeDirty = true;
     bubbleBlockRight(blockIdx + 1);
   };
   const insertSpan = (seg: GridSegment): void => {
     if (spanBlocks.length === 0) {
       spanBlocks.push({ minStart: seg.startMs, maxEnd: seg.endMs, items: [seg], disjoint: true });
+      blockTreeDirty = true;
       return;
     }
     const lo = upperBoundBlockMinStart(seg.startMs);
     const idx = lo > 0 ? lo - 1 : 0;
     const block = spanBlocks[idx]!;
+    const prevMaxEnd = block.maxEnd;
     if (block.disjoint) {
       if (seg.startMs > block.maxEnd) {
         block.items.push(seg);
@@ -1207,6 +1272,7 @@ export function analyzeCountryRoutingHealth(
       if (seg.startMs < block.minStart) block.minStart = seg.startMs;
       if (seg.endMs > block.maxEnd) block.maxEnd = seg.endMs;
     }
+    if (block.maxEnd !== prevMaxEnd) updateBlockTreeLeaf(idx);
     splitOversizedBlock(idx);
   };
   let nextSeq = 0;
@@ -1269,7 +1335,9 @@ export function analyzeCountryRoutingHealth(
       deletePointsInSpan(seg.startMs, seg.endMs);
     }
     const maxBlockIdx = upperBoundBlockMinStart(seg.endMs) - 1;
-    for (let b = maxBlockIdx; b >= 0; b--) {
+    const hitBlocks = collectOverlappingBlocks(maxBlockIdx, seg.startMs);
+    for (let hi = 0; hi < hitBlocks.length; hi++) {
+      const b = hitBlocks[hi]!;
       const block = spanBlocks[b]!;
       if (block.maxEnd < seg.startMs || block.minStart > seg.endMs) continue;
       if (block.disjoint) {
@@ -1336,12 +1404,15 @@ export function analyzeCountryRoutingHealth(
         }
         if (changed) {
           const prevMinStart = block.minStart;
+          const prevMaxEnd = block.maxEnd;
           items.splice(hitLo, hitHi - hitLo, ...replacements);
           if (items.length === 0) {
             spanBlocks.splice(b, 1);
+            blockTreeDirty = true;
           } else {
             block.minStart = items[0]!.startMs;
             block.maxEnd = items[items.length - 1]!.endMs;
+            if (block.maxEnd !== prevMaxEnd) updateBlockTreeLeaf(b);
             if (block.minStart > prevMinStart) bubbleBlockRight(b);
             if (items.length > SPAN_BLOCK_SPLIT) {
               splitOversizedBlock(b);
@@ -1402,10 +1473,13 @@ export function analyzeCountryRoutingHealth(
       if (changed) {
         if (updated.length === 0) {
           spanBlocks.splice(b, 1);
+          blockTreeDirty = true;
         } else {
           const prevMinStart = block.minStart;
+          const prevMaxEnd = block.maxEnd;
           block.items = updated;
           recomputeBlockBounds(block);
+          if (block.maxEnd !== prevMaxEnd) updateBlockTreeLeaf(b);
           if (block.minStart > prevMinStart) bubbleBlockRight(b);
           splitOversizedBlock(b);
         }
@@ -1602,9 +1676,15 @@ export class RipeStatSignalAdapter implements SignalAdapter {
     const ingestedAt = new Date(nowMs).toISOString();
     const parsedStart = Date.parse(params.startDate);
     const parsedEnd = Date.parse(params.endDate);
+    const hasExplicitStart = Number.isFinite(parsedStart);
     const hasExplicitEnd = Number.isFinite(parsedEnd);
+    if (
+      (hasExplicitStart && hasExplicitEnd && parsedStart > parsedEnd) ||
+      (hasExplicitStart && parsedStart > nowMs)
+    ) {
+      return [];
+    }
     const effectiveEndMs = hasExplicitEnd ? parsedEnd : nowMs;
-    const hasExplicitStart = Number.isFinite(parsedStart) && parsedStart < effectiveEndMs;
     const effectiveStartMs = hasExplicitStart
       ? parsedStart
       : effectiveEndMs - 7 * 24 * 60 * 60 * 1000;

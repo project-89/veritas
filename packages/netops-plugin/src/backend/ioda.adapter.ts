@@ -198,6 +198,24 @@ function isValidEpochSeconds(raw: unknown, options?: IodaEpochOptions): raw is n
   );
 }
 
+function canonicalizeIodaEntityCode(entityType: string, entityCode: string): string {
+  if (entityType === 'asn') {
+    return normalizeAsn(entityCode) ?? entityCode.toLowerCase();
+  }
+  if (entityType === 'country') {
+    return resolveCountryCentroid(entityCode)?.code.toLowerCase() ?? entityCode.toLowerCase();
+  }
+  if (entityType === 'region') {
+    const dotIdx = entityCode.indexOf('.');
+    if (dotIdx > 0) {
+      const prefix = entityCode.slice(0, dotIdx);
+      const iso = resolveCountryCentroid(prefix)?.code.toLowerCase();
+      if (iso) return `${iso}${entityCode.slice(dotIdx).toLowerCase()}`;
+    }
+  }
+  return entityCode.toLowerCase();
+}
+
 export function selectActiveIodaAlerts(
   alerts: ReadonlyArray<IodaAlert>,
   options?: IodaEpochOptions,
@@ -216,10 +234,7 @@ export function selectActiveIodaAlerts(
         ? alert.datasource.trim()
         : 'unknown';
     if (!entityCode) continue;
-    const normalizedCode =
-      entityType === 'asn'
-        ? (normalizeAsn(entityCode) ?? entityCode.toLowerCase())
-        : entityCode.toLowerCase();
+    const normalizedCode = canonicalizeIodaEntityCode(entityType, entityCode);
     const key = `${entityType}:${normalizedCode}:${datasource.toLowerCase()}`;
     const prev = latestByKey.get(key);
     const prevTime = typeof prev?.time === 'number' ? prev.time : -1;
@@ -277,10 +292,7 @@ export function mapIodaAlertsWithStats(
         : 'unknown';
     const entityType = String(alert.entity.type ?? 'unknown').toLowerCase();
     const entityCode = String(alert.entity.code ?? '').trim();
-    const normalizedCode =
-      entityType === 'asn'
-        ? (normalizeAsn(entityCode) ?? entityCode.toLowerCase())
-        : entityCode.toLowerCase();
+    const normalizedCode = canonicalizeIodaEntityCode(entityType, entityCode);
     const normalizedDatasource = datasource.toLowerCase();
     const id = `ioda-${entityType}-${normalizedCode}-${normalizedDatasource}-${timeSec}-${level}`;
 
@@ -752,9 +764,17 @@ export class IodaSignalAdapter implements SignalAdapter {
     const nowMs = this.nowFn();
     const parsedEnd = Date.parse(params.endDate);
     const parsedStart = Date.parse(params.startDate);
-    const untilSec = Math.floor((Number.isFinite(parsedEnd) ? parsedEnd : nowMs) / 1000);
+    const hasParsedStart = Number.isFinite(parsedStart);
+    const hasParsedEnd = Number.isFinite(parsedEnd);
+    if (
+      (hasParsedStart && hasParsedEnd && parsedStart > parsedEnd) ||
+      (hasParsedStart && parsedStart > nowMs)
+    ) {
+      return [];
+    }
+    const untilSec = Math.floor((hasParsedEnd ? parsedEnd : nowMs) / 1000);
     const fromSec = Math.floor(
-      (Number.isFinite(parsedStart) && parsedStart < untilSec * 1000
+      (hasParsedStart
         ? parsedStart
         : untilSec * 1000 - IODA_DEFAULT_WINDOW_HOURS * 3600 * 1000) / 1000,
     );

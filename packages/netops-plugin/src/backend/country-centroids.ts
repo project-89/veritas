@@ -312,7 +312,7 @@ export function resolveCountryCentroid(input: string | null | undefined): Countr
     return { code: upper, name: direct.name, lat: direct.lat, lng: direct.lng };
   }
 
-  const sharedCode = resolveCountryIso2(trimmed)?.toUpperCase();
+  const sharedCode = resolveCountryIso2(trimmed, { allowThreeLetterCode: true })?.toUpperCase();
   if (sharedCode) {
     const entry = ISO_COUNTRY_CENTROIDS[sharedCode];
     if (entry) {
