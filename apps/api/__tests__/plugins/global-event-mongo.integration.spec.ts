@@ -1,0 +1,631 @@
+import mongoose from 'mongoose';
+import {
+  GlobalEventClosureModel,
+  GlobalEventFoldOutboxModel,
+  GlobalEventModel,
+  GlobalEventRepository,
+} from '@veritas/ingestion';
+
+const MONGO_URI = process.env['MONGODB_TEST_URI'];
+const describeMongo = MONGO_URI ? describe : describe.skip;
+
+function wrapModel(model: mongoose.Model<Record<string, unknown>>) {
+  return {
+    find: async (
+      filter: Record<string, unknown> = {},
+      opts: {
+        projection?: Record<string, 0 | 1>;
+        sort?: Record<string, 1 | -1>;
+        skip?: number;
+        limit?: number;
+        lean?: boolean;
+        maxTimeMS?: number;
+      } = {},
+    ) => {
+      let q = model.find(filter);
+      if (opts.projection) q = q.select(opts.projection);
+      if (opts.sort) q = q.sort(opts.sort);
+      if (opts.skip) q = q.skip(opts.skip);
+      if (opts.limit) q = q.limit(opts.limit);
+      if (opts.maxTimeMS) q = q.maxTimeMS(opts.maxTimeMS);
+      return opts.lean ? q.lean().exec() : q.exec();
+    },
+    findOne: async (
+      filter: Record<string, unknown> = {},
+      opts: { projection?: Record<string, 0 | 1>; lean?: boolean; maxTimeMS?: number } = {},
+    ) => {
+      let q = model.findOne(filter);
+      if (opts.projection) q = q.select(opts.projection);
+      if (opts.maxTimeMS) q = q.maxTimeMS(opts.maxTimeMS);
+      return opts.lean ? q.lean().exec() : q.exec();
+    },
+    create: async (doc: Record<string, unknown>) => model.create(doc),
+    updateMany: async (filter: Record<string, unknown>, update: Record<string, unknown>) => {
+      const res = await model.updateMany(filter, update).exec();
+      return res.modifiedCount ?? 0;
+    },
+    updateById: async (id: string, update: Record<string, unknown>) =>
+      model.findByIdAndUpdate(id, update, { new: true }).exec(),
+    deleteMany: async (filter: Record<string, unknown>) => {
+      const res = await model.deleteMany(filter).exec();
+      return res.deletedCount ?? 0;
+    },
+    aggregate: async (
+      pipeline: Array<Record<string, unknown>>,
+      opts: { maxTimeMS?: number } = {},
+    ) => {
+      const agg = model.aggregate(pipeline as never);
+      if (opts.maxTimeMS) agg.option({ maxTimeMS: opts.maxTimeMS });
+      return agg.exec();
+    },
+    ensureIndexes: async () => {
+      await model.createIndexes();
+    },
+  };
+}
+
+describeMongo('GlobalEventRepository real MongoDB integration', () => {
+  let conn: mongoose.Connection;
+  let EventModel: mongoose.Model<Record<string, unknown>>;
+  let ClosureModel: mongoose.Model<Record<string, unknown>>;
+  let OutboxModel: mongoose.Model<Record<string, unknown>>;
+  let repo: GlobalEventRepository;
+  let repos: Record<string, ReturnType<typeof wrapModel>>;
+
+  beforeAll(async () => {
+    conn = await mongoose.createConnection(MONGO_URI!).asPromise();
+    EventModel = conn.model(
+      'GlobalEvent',
+      GlobalEventModel as unknown as mongoose.Schema,
+      'global_events',
+    );
+    ClosureModel = conn.model(
+      'GlobalEventClosure',
+      GlobalEventClosureModel as unknown as mongoose.Schema,
+      'global_event_closures',
+    );
+    OutboxModel = conn.model(
+      'GlobalEventFoldOutbox',
+      GlobalEventFoldOutboxModel as unknown as mongoose.Schema,
+      'global_event_fold_outbox',
+    );
+    repos = {
+      GlobalEvent: wrapModel(EventModel),
+      GlobalEventClosure: wrapModel(ClosureModel),
+      GlobalEventFoldOutbox: wrapModel(OutboxModel),
+    };
+    repo = new GlobalEventRepository({
+      registerModel: () => undefined,
+      getRepository: (name: string) => repos[name],
+    } as never);
+    await repo.onModuleInit();
+  });
+
+  beforeEach(async () => {
+    await Promise.all([
+      EventModel.deleteMany({}),
+      ClosureModel.deleteMany({}),
+      OutboxModel.deleteMany({}),
+    ]);
+  });
+
+  afterAll(async () => {
+    await conn.close();
+  });
+
+  it('keeps fresh closed rev 1 durably closed when rev 2 is abandoned after live TTL expiry', async () => {
+    const nowMs = Date.now();
+    const eid = 'mongo-fresh-closed';
+    const closedRes = await repo.upsertEvent({
+      id: eid,
+      source: 'Cloudflare Radar',
+      category: 'network',
+      severity: 'high',
+      title: 'Closed Outage',
+      description: 'desc',
+      timestamp: new Date(nowMs - 3_600_000).toISOString(),
+      location: { lat: 32, lng: 53, label: 'Tehran', countryCode: 'IR', region: 'me' },
+      magnitude: 0.8,
+      metadata: { ongoing: false, endDate: new Date(nowMs - 1_800_000).toISOString() },
+      expiresAt: new Date(nowMs + 86_400_000).toISOString(),
+    });
+    expect(closedRes.accepted).toBe(true);
+    const ledgerAfter1 = await ClosureModel.findOne({ eventId: eid }).lean();
+    expect(ledgerAfter1?.['committedClosed']).toBe(true);
+    expect(ledgerAfter1?.['closed']).toBe(true);
+
+    await ClosureModel.updateOne(
+      { eventId: eid },
+      { $set: { revisionSeq: 2, hasUncommittedTip: true } },
+    );
+    await EventModel.deleteMany({ eventId: eid });
+    const claimFn = (
+      repo as unknown as { claimDurableAbandonment: (e: string, s: number) => Promise<string> }
+    ).claimDurableAbandonment.bind(repo);
+    expect(await claimFn(eid, 2)).toBe('claimed');
+    const ledgerAfterAbandon = await ClosureModel.findOne({ eventId: eid }).lean();
+    expect(ledgerAfterAbandon?.['closed']).toBe(true);
+
+    const reopenRes = await repo.upsertEvent({
+      id: eid,
+      source: 'Cloudflare Radar',
+      category: 'network',
+      severity: 'high',
+      title: 'Reopen Attempt',
+      description: 'desc',
+      timestamp: new Date(nowMs - 1_000).toISOString(),
+      location: { lat: 32, lng: 53, label: 'Tehran', countryCode: 'IR', region: 'me' },
+      magnitude: 0.8,
+      metadata: { ongoing: true },
+      expiresAt: new Date(nowMs + 86_400_000).toISOString(),
+    });
+    expect(reopenRes.accepted).toBe(false);
+  });
+
+  it('bounds pending bucket BSON size, normalizes 257-char sources, and guards no-ledger scalar types', async () => {
+    const nowMs = Date.now();
+    const recentDate = new Date(nowMs - 60_000);
+    const expiresDate = new Date(nowMs + 86_400_000);
+    const srcBase = 'Z'.repeat(256);
+    const srcA = `${srcBase}A`;
+    const srcB = `${srcBase}B`;
+
+    // 257-char sources remain distinct.
+    await EventModel.collection.insertMany([
+      {
+        eventId: 'src-257-a',
+        revisionSeq: 1,
+        source: srcA,
+        category: 'network',
+        severity: 'high',
+        title: 'A',
+        description: 'd',
+        timestamp: recentDate,
+        location: { lat: 32, lng: 53, label: 'Tehran', region: 'me' },
+        magnitude: 0.7,
+        metadata: {},
+        expiresAt: expiresDate,
+      },
+      {
+        eventId: 'src-257-b',
+        revisionSeq: 1,
+        source: srcB,
+        category: 'network',
+        severity: 'high',
+        title: 'B',
+        description: 'd',
+        timestamp: recentDate,
+        location: { lat: 32, lng: 53, label: 'Tehran', region: 'me' },
+        magnitude: 0.7,
+        metadata: {},
+        expiresAt: expiresDate,
+      },
+    ]);
+    const srcZones = await repo.aggregateZoneActivity({
+      cellDeg: 6,
+      sinceMs: 24 * 3_600_000,
+      recentMs: 6 * 3_600_000,
+    });
+    expect(srcZones).toHaveLength(1);
+    expect(srcZones[0]!.recentSources.sort()).toEqual([srcA, srcB]);
+
+    // 20 pending rows with 1,000,000 B corrupt string timestamps + 2,000 pending rows with 9,000 B legacy IDs do not trigger 10334.
+    await Promise.all([EventModel.deleteMany({}), ClosureModel.deleteMany({})]);
+    const corruptBatch: Array<Record<string, unknown>> = [];
+    const corruptClosures: Array<Record<string, unknown>> = [];
+    for (let i = 0; i < 20; i += 1) {
+      const eid = `corrupt-ts-${i}`;
+      const fb = {
+        eventId: eid,
+        revisionSeq: 1,
+        source: 'Cloudflare Radar',
+        category: 'network',
+        severity: 'high',
+        title: 'FB',
+        description: 'd',
+        timestamp: recentDate,
+        location: { lat: 32, lng: 53, label: 'Tehran', region: 'me' },
+        magnitude: 0.5,
+        metadata: {},
+        expiresAt: expiresDate,
+      };
+      corruptBatch.push({ ...fb, revisionSeq: 2, timestamp: 't'.repeat(1_000_000), lastCommittedSnapshot: fb });
+      corruptClosures.push({ eventId: eid, revisionSeq: 2, liveCommittedSeq: 0, lastAbandonedSeq: 0, abandonedSeqs: [], source: 'Cloudflare Radar' });
+    }
+    await EventModel.collection.insertMany(corruptBatch, { ordered: false });
+    await ClosureModel.collection.insertMany(corruptClosures, { ordered: false });
+    await expect(
+      repo.aggregateZoneActivity({ cellDeg: 6, sinceMs: 24 * 3_600_000, recentMs: 6 * 3_600_000 }),
+    ).resolves.toBeDefined();
+
+    await Promise.all([EventModel.deleteMany({}), ClosureModel.deleteMany({})]);
+    const hugeIdDocs: Array<Record<string, unknown>> = [];
+    const hugeIdClosures: Array<Record<string, unknown>> = [];
+    for (let i = 0; i < 2_000; i += 1) {
+      const eid = `legacy-${String(i).padStart(4, '0')}-${'x'.repeat(9_000)}`;
+      hugeIdDocs.push({
+        eventId: eid,
+        revisionSeq: 2,
+        source: 'Cloudflare Radar',
+        category: 'network',
+        severity: 'high',
+        title: 'Huge ID',
+        description: 'd',
+        timestamp: recentDate,
+        location: { lat: 32, lng: 53, label: 'Tehran', region: 'me' },
+        magnitude: 0.5,
+        metadata: {},
+        expiresAt: expiresDate,
+      });
+      hugeIdClosures.push({ eventId: eid, revisionSeq: 2, liveCommittedSeq: 0, lastAbandonedSeq: 0, abandonedSeqs: [], source: 'Cloudflare Radar' });
+    }
+    await EventModel.collection.insertMany(hugeIdDocs, { ordered: false });
+    await ClosureModel.collection.insertMany(hugeIdClosures, { ordered: false });
+    await expect(
+      repo.aggregateZoneActivity({ cellDeg: 6, sinceMs: 24 * 3_600_000, recentMs: 6 * 3_600_000 }),
+    ).resolves.toBeDefined();
+
+    // No-ledger path rejects timestamp arrays and eventId arrays.
+    await EventModel.deleteMany({});
+    await EventModel.collection.insertMany([
+      {
+        eventId: 'arr-ts',
+        revisionSeq: 1,
+        source: 'Cloudflare Radar',
+        category: 'network',
+        severity: 'high',
+        title: 'ArrTS',
+        description: 'd',
+        timestamp: [recentDate],
+        location: { lat: 32, lng: 53, label: 'Tehran', region: 'me' },
+        magnitude: 0.5,
+        metadata: {},
+        expiresAt: expiresDate,
+      },
+      {
+        eventId: ['arr-eid'],
+        revisionSeq: 1,
+        source: 'Cloudflare Radar',
+        category: 'network',
+        severity: 'high',
+        title: 'ArrEID',
+        description: 'd',
+        timestamp: recentDate,
+        location: { lat: 32, lng: 53, label: 'Tehran', region: 'me' },
+        magnitude: 0.5,
+        metadata: {},
+        expiresAt: expiresDate,
+      },
+    ]);
+    const noLedgerRepo = new GlobalEventRepository({
+      registerModel: () => undefined,
+      getRepository: (name: string) => (name === 'GlobalEvent' ? repos['GlobalEvent'] : undefined),
+    } as never);
+    await noLedgerRepo.onModuleInit();
+    expect(
+      await noLedgerRepo.aggregateZoneActivity({
+        cellDeg: 6,
+        sinceMs: 24 * 3_600_000,
+        recentMs: 6 * 3_600_000,
+      }),
+    ).toEqual([]);
+  }, 60_000);
+
+  it('recovers truncated 1,200 B legacy ID fallbacks and caps 32,000 distinct 586 B sources', async () => {
+    const nowMs = Date.now();
+    const recentDate = new Date(nowMs - 60_000);
+    const expiresDate = new Date(nowMs + 86_400_000);
+    const eidAb = `trunc-ab-${'a'.repeat(1200)}`;
+    const eidInv = `trunc-inv-${'b'.repeat(1200)}`;
+    const mkRev1 = (eventId: string, title: string) => ({
+      eventId,
+      revisionSeq: 1,
+      source: 'Cloudflare Radar',
+      category: 'network',
+      severity: 'high',
+      title,
+      description: 'good',
+      timestamp: recentDate,
+      location: { lat: 32, lng: 53, label: 'Tehran', region: 'me' },
+      magnitude: 0.8,
+      metadata: {},
+      expiresAt: expiresDate,
+    });
+    const r1Ab = mkRev1(eidAb, 'Recovered Trunc Abandoned');
+    const r1Inv = mkRev1(eidInv, 'Recovered Trunc Invalid');
+    await EventModel.collection.insertMany([
+      { ...r1Ab, revisionSeq: 2, title: 'Bad 2', lastCommittedSnapshot: r1Ab },
+      { ...r1Inv, revisionSeq: 0, title: 'Bad 0', lastCommittedSnapshot: r1Inv },
+    ]);
+    await ClosureModel.collection.insertMany([
+      { eventId: eidAb, revisionSeq: 2, liveCommittedSeq: 1, lastAbandonedSeq: 2, abandonedSeqs: [2], source: 'Cloudflare Radar' },
+      { eventId: eidInv, revisionSeq: 1, liveCommittedSeq: 1, lastAbandonedSeq: 0, abandonedSeqs: [], source: 'Cloudflare Radar' },
+    ]);
+    const rec = await repo.getRecentEvents({ limit: 10 });
+    expect(rec.map((e) => e.title).sort()).toEqual([
+      'Recovered Trunc Abandoned',
+      'Recovered Trunc Invalid',
+    ]);
+
+    await Promise.all([EventModel.deleteMany({}), ClosureModel.deleteMany({})]);
+    for (let start = 0; start < 32_000; start += 2_000) {
+      const batch: Array<Record<string, unknown>> = [];
+      for (let i = start; i < start + 2_000; i += 1) {
+        const src = `${String(i).padStart(6, '0')}-${'中'.repeat(193)}`;
+        batch.push({
+          eventId: `stress-${i}`,
+          revisionSeq: 1,
+          source: src,
+          category: 'network',
+          severity: 'high',
+          title: `S ${i}`,
+          description: 'd',
+          timestamp: recentDate,
+          location: { lat: 32, lng: 53, label: 'Tehran', region: 'me' },
+          magnitude: 0.7,
+          metadata: {},
+          expiresAt: expiresDate,
+        });
+      }
+      await EventModel.collection.insertMany(batch, { ordered: false });
+    }
+    const zones = await repo.aggregateZoneActivity({
+      cellDeg: 6,
+      sinceMs: 24 * 3_600_000,
+      recentMs: 6 * 3_600_000,
+    });
+    expect(zones).toHaveLength(1);
+    expect(zones[0]!.recent).toBe(32_000);
+    expect(zones[0]!.recentSources).toHaveLength(16);
+
+    // Same 32,000 distinct 586 B UTF-8 sources with committedSeq=1 (pre-lookup $group fast path).
+    await EventModel.updateMany({}, { $set: { committedSeq: 1 } });
+    const fastZones = await repo.aggregateZoneActivity({
+      cellDeg: 6,
+      sinceMs: 24 * 3_600_000,
+      recentMs: 6 * 3_600_000,
+    });
+    expect(fastZones).toHaveLength(1);
+    expect(fastZones[0]!.recent).toBe(32_000);
+    expect(fastZones[0]!.recentSources).toHaveLength(16);
+  }, 60_000);
+
+  it('stamps committedSeq post-commit, bypasses $lookup for committed events, and skips out-of-window docs', async () => {
+    const nowMs = Date.now();
+    const eid = 'mongo-committed-seq-life';
+    const r1 = await repo.upsertEvent({
+      id: eid,
+      source: 'Cloudflare Radar',
+      category: 'network',
+      severity: 'high',
+      title: 'Rev 1',
+      description: 'd1',
+      timestamp: new Date(nowMs - 60_000).toISOString(),
+      location: { lat: 32, lng: 53, label: 'Tehran', region: 'me' },
+      magnitude: 0.7,
+      metadata: { ongoing: true, endDate: null },
+      expiresAt: new Date(nowMs + 86_400_000).toISOString(),
+    });
+    expect(r1.accepted).toBe(true);
+    const live1 = await EventModel.findOne({ eventId: eid }).lean();
+    expect(live1?.['revisionSeq']).toBe(1);
+    expect(live1?.['committedSeq']).toBe(1);
+
+    // Simulate uncommitted rev 2 with rev 1 fallback: aggregateZoneActivity must count rev 1 (RIPE/Tehran) not uncommitted rev 2.
+    await EventModel.updateOne(
+      { eventId: eid },
+      {
+        $set: {
+          revisionSeq: 2,
+          committedSeq: 0,
+          source: 'UncommittedRev2',
+          location: { lat: 10, lng: 10, label: 'Other', region: 'af' },
+          lastCommittedSnapshot: {
+            eventId: eid,
+            revisionSeq: 1,
+            source: 'Cloudflare Radar',
+            category: 'network',
+            severity: 'high',
+            title: 'Rev 1',
+            description: 'd1',
+            timestamp: new Date(nowMs - 60_000),
+            location: { lat: 32, lng: 53, label: 'Tehran', region: 'me' },
+            magnitude: 0.7,
+            metadata: {},
+            expiresAt: new Date(nowMs + 86_400_000),
+          },
+        },
+      },
+    );
+    await ClosureModel.updateOne(
+      { eventId: eid },
+      { $set: { revisionSeq: 2, liveCommittedSeq: 1, hasUncommittedTip: true } },
+    );
+    const midZones = await repo.aggregateZoneActivity({
+      cellDeg: 6,
+      sinceMs: 24 * 3_600_000,
+      recentMs: 6 * 3_600_000,
+    });
+    expect(midZones).toHaveLength(1);
+    expect(midZones[0]!.recentSources).toEqual(['Cloudflare Radar']);
+
+    // Commit substantive update via upsertEvent after uncommitted rev 2: allocates rev 3, clears lastCommittedSnapshot, and stamps committedSeq = 3.
+    const r2 = await repo.upsertEvent({
+      id: eid,
+      source: 'Cloudflare Radar',
+      category: 'network',
+      severity: 'high',
+      title: 'Rev 2 Committed',
+      description: 'd2',
+      timestamp: new Date(nowMs - 30_000).toISOString(),
+      location: { lat: 32, lng: 53, label: 'Tehran', region: 'me' },
+      magnitude: 0.8,
+      metadata: { ongoing: true, endDate: null },
+      expiresAt: new Date(nowMs + 86_400_000).toISOString(),
+    });
+    expect(r2.accepted).toBe(true);
+    const live2 = await EventModel.findOne({ eventId: eid }).lean();
+    expect(live2?.['revisionSeq']).toBe(3);
+    expect(live2?.['committedSeq']).toBe(3);
+    expect(live2?.['lastCommittedSnapshot']).toBeUndefined();
+
+    // Scale + explain: 100k committed in-window + 25k old + 5 abandoned(fallback) + 100 legacy (no committedSeq).
+    await Promise.all([
+      EventModel.deleteMany({}),
+      ClosureModel.deleteMany({}),
+      OutboxModel.deleteMany({}),
+    ]);
+    const sources = ['IODA', 'RIPE', 'USGS', 'ACLED', 'GDELT', 'ReliefWeb'];
+    const batchSize = 10_000;
+    for (let off = 0; off < 100_000; off += batchSize) {
+      const evs: Array<Record<string, unknown>> = [];
+      const cls: Array<Record<string, unknown>> = [];
+      for (let i = 0; i < batchSize; i += 1) {
+        const idx = off + i;
+        const id = `scale-ev-${idx}`;
+        evs.push({
+          eventId: id,
+          source: sources[idx % sources.length],
+          category: 'network',
+          severity: 'high',
+          title: 't',
+          description: 'd',
+          timestamp: new Date(nowMs - (idx % 43_200) * 1_000),
+          revisionSeq: 1,
+          committedSeq: 1,
+          location: {
+            lat: (idx % 120) - 60 + 0.5,
+            lng: ((idx * 7) % 300) - 150 + 0.5,
+            label: 'Z',
+            region: 'r',
+          },
+          magnitude: 1,
+          metadata: {},
+          expiresAt: new Date(nowMs + 7 * 86_400_000),
+        });
+        cls.push({
+          eventId: id,
+          revisionSeq: 1,
+          liveCommittedSeq: 1,
+          lastAbandonedSeq: 0,
+          abandonedSeqs: [],
+        });
+      }
+      await EventModel.collection.insertMany(evs, { ordered: false });
+      await ClosureModel.collection.insertMany(cls, { ordered: false });
+    }
+    for (let off = 0; off < 25_000; off += batchSize) {
+      const size = Math.min(batchSize, 25_000 - off);
+      const evs: Array<Record<string, unknown>> = [];
+      for (let i = 0; i < size; i += 1) {
+        evs.push({
+          eventId: `scale-old-${off + i}`,
+          source: 'IODA',
+          category: 'network',
+          severity: 'low',
+          title: 't',
+          description: 'd',
+          timestamp: new Date(nowMs - 5 * 86_400_000),
+          revisionSeq: 1,
+          committedSeq: 1,
+          location: { lat: 10, lng: 10, label: 'Z', region: 'r' },
+          magnitude: 1,
+          metadata: {},
+          expiresAt: new Date(nowMs + 7 * 86_400_000),
+        });
+      }
+      await EventModel.collection.insertMany(evs, { ordered: false });
+    }
+    const extraEvs: Array<Record<string, unknown>> = [];
+    const extraCls: Array<Record<string, unknown>> = [];
+    for (let i = 0; i < 5; i += 1) {
+      const id = `scale-ab-${i}`;
+      extraEvs.push({
+        eventId: id,
+        source: 'IODA',
+        category: 'network',
+        severity: 'high',
+        title: 't',
+        description: 'd',
+        timestamp: new Date(nowMs - 1_000),
+        revisionSeq: 2,
+        committedSeq: 1,
+        location: { lat: 12, lng: 12, label: 'Z', region: 'r' },
+        lastCommittedSnapshot: {
+          eventId: id,
+          revisionSeq: 1,
+          source: 'RIPE',
+          timestamp: new Date(nowMs - 2_000),
+          location: { lat: 12, lng: 12, label: 'Z', region: 'r' },
+        },
+        magnitude: 1,
+        metadata: {},
+        expiresAt: new Date(nowMs + 7 * 86_400_000),
+      });
+      extraCls.push({
+        eventId: id,
+        revisionSeq: 2,
+        liveCommittedSeq: 1,
+        lastAbandonedSeq: 2,
+        abandonedSeqs: [2],
+      });
+    }
+    for (let i = 0; i < 100; i += 1) {
+      const id = `scale-leg-${i}`;
+      extraEvs.push({
+        eventId: id,
+        source: 'USGS',
+        category: 'network',
+        severity: 'high',
+        title: 't',
+        description: 'd',
+        timestamp: new Date(nowMs - 1_000),
+        revisionSeq: 1,
+        location: { lat: 18, lng: 18, label: 'Z', region: 'r' },
+        magnitude: 1,
+        metadata: {},
+        expiresAt: new Date(nowMs + 7 * 86_400_000),
+      });
+      extraCls.push({
+        eventId: id,
+        revisionSeq: 1,
+        liveCommittedSeq: 1,
+        lastAbandonedSeq: 0,
+        abandonedSeqs: [],
+      });
+    }
+    await EventModel.collection.insertMany(extraEvs, { ordered: false });
+    await ClosureModel.collection.insertMany(extraCls, { ordered: false });
+
+    const origAggregate = repos['GlobalEvent']!.aggregate;
+    let capturedPipeline: Array<Record<string, unknown>> = [];
+    repos['GlobalEvent']!.aggregate = async (p, opts) => {
+      capturedPipeline = p;
+      return origAggregate(p, opts);
+    };
+    const t0 = Date.now();
+    const scaleZones = await repo.aggregateZoneActivity({
+      cellDeg: 6,
+      sinceMs: 24 * 3_600_000,
+      recentMs: 6 * 3_600_000,
+    });
+    const elapsedMs = Date.now() - t0;
+    repos['GlobalEvent']!.aggregate = origAggregate;
+    const totalCount = scaleZones.reduce((acc, z) => acc + z.recent + z.prior, 0);
+    expect(totalCount).toBe(100_105);
+    expect(elapsedMs).toBeLessThan(5_000);
+
+    const exp = await EventModel.collection
+      .aggregate(capturedPipeline as never, { explain: true })
+      .toArray();
+    const stages = (exp[0] as { stages?: Array<Record<string, unknown>> } | undefined)?.stages ?? [];
+    const cursorStats = (
+      stages[0]?.['$cursor'] as { executionStats?: { totalDocsExamined?: number } } | undefined
+    )?.executionStats;
+    const lookupStats = stages.find((s) => '$lookup' in s) as
+      | { totalDocsExamined?: number }
+      | undefined;
+    expect(cursorStats?.totalDocsExamined).toBeLessThanOrEqual(100_200);
+    expect(lookupStats?.totalDocsExamined).toBe(105);
+  }, 60_000);
+});

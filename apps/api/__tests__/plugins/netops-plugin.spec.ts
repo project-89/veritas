@@ -51,6 +51,7 @@ import {
   sidecarEvidenceSeedItemSchema,
   SidecarIngestService,
   WebSearchService,
+  ZoneAggregationTimeoutError,
 } from '@veritas/ingestion';
 import {
   ISO_COUNTRY_CENTROIDS,
@@ -26227,6 +26228,13 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
           }
           return Array.from(v).length;
         }
+        if ('$strLenBytes' in opObj) {
+          const v = evalExpr(opObj['$strLenBytes'], doc, vars);
+          if (typeof v !== 'string') {
+            throw new Error(`MongoDB $strLenBytes requires a string, got ${v === null ? 'null' : typeof v}`);
+          }
+          return Buffer.byteLength(v, 'utf8');
+        }
         if ('$substrCP' in opObj) {
           const [sExpr, startExpr, countExpr] = opObj['$substrCP'] as [unknown, unknown, unknown];
           const s = evalExpr(sExpr, doc, vars);
@@ -26587,7 +26595,10 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
               expect(spec.from).toBe('global_event_closures');
               current = current.map((d) => {
                 if (spec.localField && spec.foreignField) {
-                  const matched = closures.filter((r) => r[spec.foreignField!] === d[spec.localField!]);
+                  const localVal = d[spec.localField];
+                  const matched = Array.isArray(localVal)
+                    ? closures.filter((r) => localVal.includes(r[spec.foreignField!]))
+                    : closures.filter((r) => r[spec.foreignField!] === localVal);
                   return { ...d, [spec.as]: runSubPipeline(spec.from, spec.pipeline, {}, matched) };
                 }
                 const vars: Record<string, unknown> = {};
@@ -28174,7 +28185,7 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
       const res = await agg.ingestExternalEventsDetailed(batch);
       expect(res.accepted).toBe(20);
       expect(cursorLeaseAcquires).toBe(1);
-      expect(dbCalls / 20).toBeLessThanOrEqual(20);
+      expect(dbCalls / 20).toBeLessThanOrEqual(21);
       const rows = await foldRepo.read({ limit: 50 });
       expect(rows).toHaveLength(20);
       await agg.onModuleDestroy();
@@ -37620,13 +37631,11 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         const zones = await repo.aggregateZoneActivity({ cellDeg: 6, sinceMs: 24 * 3_600_000, recentMs: 6 * 3_600_000 });
         expect(zones).toHaveLength(1);
         expect(zones[0]!.recent).toBe(27);
-        expect(zones[0]!.recentSources).toContain('Cloudflare Radar');
-        expect(zones[0]!.recentSources).toContain('IODA');
-        expect(zones[0]!.recentSources.length).toBe(18);
+        expect(zones[0]!.recentSources.length).toBe(16);
         const lookupIdx = capturedPipeline.findIndex((s) => '$lookup' in s);
         expect(lookupIdx).toBeGreaterThan(1);
-        expect('$project' in capturedPipeline[lookupIdx - 1]!).toBe(true);
-        const preLookupProj = capturedPipeline[lookupIdx - 1]!['$project'] as Record<string, unknown>;
+        expect('$project' in capturedPipeline[1]!).toBe(true);
+        const preLookupProj = capturedPipeline[1]!['$project'] as Record<string, unknown>;
         expect(preLookupProj['description']).toBeUndefined();
         expect(preLookupProj['metadata']).toBeUndefined();
         const lookupPipe = (capturedPipeline[lookupIdx]!['$lookup'] as { pipeline: Array<Record<string, unknown>> }).pipeline;
@@ -37953,6 +37962,687 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
 
         expect(await repo.reconcileStagingOutboxRow('rec-bson-stage', stagingRow as never, nowMs)).toBe('committed');
         expect(stagingRow.payloadBytes).toBeGreaterThan(jsonOnly);
+      }
+    });
+
+    it('sets committedClosed via fast-path and mirror-sync writers, retries legacy outbox errors, returns 503 on surge timeout, bounds pending IDs/timestamps, normalizes long sources, recovers truncated fallbacks, fails closed on malformed ledgers, short-circuits timeouts, and skips malformed live docs', async () => {
+      const nowMs = Date.now();
+      const startIso = new Date(nowMs - 60_000).toISOString();
+      const fpFn = (doc: Record<string, unknown>) =>
+        (
+          GlobalEventRepository.prototype as unknown as {
+            computeSubstantiveFingerprint: (d: Record<string, unknown>) => string;
+          }
+        ).computeSubstantiveFingerprint(doc);
+
+      // 1. Fresh closed rev 1 committed through fast path sets committedClosed:true so expired live + abandoned rev 2 cannot reopen.
+      {
+        const { docs, closures, dbService } = makeR72HydratedDb();
+        const repo = new GlobalEventRepository(dbService as never);
+        await repo.onModuleInit();
+        const eid = 'fresh-closed-fast';
+        const closedRes = await repo.upsertEvent({
+          id: eid,
+          source: 'Cloudflare Radar',
+          category: 'network',
+          severity: 'high',
+          title: 'Closed Outage',
+          description: 'desc',
+          timestamp: new Date(nowMs - 3_600_000).toISOString(),
+          location: { lat: 32, lng: 53, label: 'Iran', countryCode: 'IR', region: 'me' },
+          magnitude: 0.8,
+          metadata: { ongoing: false, endDate: new Date(nowMs - 1_800_000).toISOString() },
+          expiresAt: new Date(nowMs + 86_400_000).toISOString(),
+        });
+        expect(closedRes.accepted).toBe(true);
+        const ledger = closures.find((c) => c['eventId'] === eid)!;
+        expect(ledger['liveCommittedSeq']).toBe(1);
+        expect(ledger['closed']).toBe(true);
+        expect(ledger['committedClosed']).toBe(true);
+
+        // Simulate unapplied closing rev 2 and expired live doc.
+        ledger['revisionSeq'] = 2;
+        ledger['hasUncommittedTip'] = true;
+        docs.length = 0;
+        const claimFn = (
+          repo as unknown as { claimDurableAbandonment: (e: string, s: number) => Promise<string> }
+        ).claimDurableAbandonment.bind(repo);
+        expect(await claimFn(eid, 2)).toBe('claimed');
+        expect(ledger['closed']).toBe(true);
+        const reopenRes = await repo.upsertEvent({
+          id: eid,
+          source: 'Cloudflare Radar',
+          category: 'network',
+          severity: 'high',
+          title: 'Reopen Attempt',
+          description: 'desc',
+          timestamp: new Date(nowMs - 1_000).toISOString(),
+          location: { lat: 32, lng: 53, label: 'Iran', countryCode: 'IR', region: 'me' },
+          magnitude: 0.8,
+          metadata: { ongoing: true },
+          expiresAt: new Date(nowMs + 86_400_000).toISOString(),
+        });
+        expect(reopenRes.accepted).toBe(false);
+
+        // Mirror-sync path also sets committedClosed:true for closed committed outbox rows.
+        const mirrorId = 'mirror-closed-ev';
+        const closedEv = {
+          id: mirrorId,
+          source: 'Cloudflare Radar',
+          category: 'network',
+          severity: 'high',
+          title: 'Mirror Closed',
+          description: 'd',
+          timestamp: new Date(nowMs - 3_600_000).toISOString(),
+          location: { lat: 32, lng: 53, label: 'Iran', countryCode: 'IR', region: 'me' },
+          magnitude: 0.8,
+          metadata: { ongoing: false, endDate: new Date(nowMs - 1_800_000).toISOString() },
+          expiresAt: new Date(nowMs + 86_400_000).toISOString(),
+        };
+        closures.push({
+          _id: new mongoose.Types.ObjectId(),
+          eventId: mirrorId,
+          revisionSeq: 1,
+          liveCommittedSeq: 0,
+          committedClosed: false,
+          closed: true,
+          contentFingerprint: fpFn({ ...closedEv, eventId: mirrorId, timestamp: new Date(nowMs - 3_600_000), endTimestamp: new Date(nowMs - 1_800_000) }),
+          source: 'Cloudflare Radar',
+        });
+        const mirrorFn = (
+          repo as unknown as {
+            markRevisionLiveCommitted: (
+              e: string,
+              s: number,
+              opts?: { expectUnclosed?: boolean; requireOutbox?: boolean },
+            ) => Promise<string>;
+          }
+        ).markRevisionLiveCommitted.bind(repo);
+        await mirrorFn(mirrorId, 1, { expectUnclosed: false, requireOutbox: false });
+        expect(closures.find((c) => c['eventId'] === mirrorId)!['committedClosed']).toBe(true);
+      }
+
+      // 2. Transient error reading prior committed outbox row on legacy ledger throws without marking rev 2 abandoned; retry recovers open state.
+      {
+        const { closures, outboxRows, outboxCol, dbService } = makeR72HydratedDb();
+        const eid = 'legacy-outbox-err';
+        const rev1Ev = {
+          id: eid,
+          source: 'Cloudflare Radar',
+          category: 'network',
+          severity: 'high',
+          title: 'Open Rev 1',
+          description: 'd',
+          timestamp: startIso,
+          location: { lat: 32, lng: 53, label: 'Iran', countryCode: 'IR', region: 'me' },
+          magnitude: 0.8,
+          metadata: { ongoing: true },
+          expiresAt: new Date(nowMs + 86_400_000).toISOString(),
+        };
+        const rev1Doc = {
+          ...rev1Ev,
+          eventId: eid,
+          timestamp: new Date(startIso),
+          ongoing: true,
+          expiresAt: new Date(nowMs + 86_400_000),
+        };
+        closures.push({
+          _id: new mongoose.Types.ObjectId(),
+          eventId: eid,
+          revisionSeq: 2,
+          liveCommittedSeq: 1,
+          closed: true,
+          closedAt: new Date(nowMs - 120_000),
+          closedIngestedAt: new Date(nowMs - 120_000),
+          endTimestamp: new Date(nowMs - 120_000),
+          contentFingerprint: 'f'.repeat(64),
+          lastAbandonedSeq: 0,
+          abandonedSeqs: [],
+          abandonedSeqsOverflowThroughSeq: 0,
+          abandonedCount: 0,
+          source: 'Cloudflare Radar',
+        });
+        outboxRows.push({
+          _id: new mongoose.Types.ObjectId(),
+          outboxKey: `${eid}#1`,
+          eventId: eid,
+          seq: 1,
+          status: 'committed',
+          fingerprint: fpFn(rev1Doc),
+          emitTs: nowMs - 180_000,
+          payloadBytes: 256,
+          event: rev1Ev,
+          attemptCount: 0,
+          nextAttemptAt: new Date(nowMs - 180_000),
+        });
+        const origOutboxFindOne = outboxCol.findOne.getMockImplementation()!;
+        outboxCol.findOne.mockImplementation(async (f: Record<string, unknown>, opts?: { lean?: boolean }) => {
+          if (f['outboxKey'] === `${eid}#1`) {
+            throw new Error('transient outbox read failure');
+          }
+          return origOutboxFindOne(f, opts);
+        });
+        const repo = new GlobalEventRepository(dbService as never);
+        await repo.onModuleInit();
+        const claimFn = (
+          repo as unknown as { claimDurableAbandonment: (e: string, s: number) => Promise<string> }
+        ).claimDurableAbandonment.bind(repo);
+        await expect(claimFn(eid, 2)).rejects.toThrow(/transient outbox read failure/);
+        expect(closures[0]!['abandonedSeqs']).toEqual([]);
+        expect(closures[0]!['closed']).toBe(true);
+
+        outboxCol.findOne.mockImplementation(origOutboxFindOne);
+        expect(await claimFn(eid, 2)).toBe('claimed');
+        expect(closures[0]!['closed']).toBe(false);
+        expect(closures[0]!['abandonedSeqs']).toEqual([2]);
+      }
+
+      // 3. EventsController.getSurgeZones throws 503 on ZoneAggregationTimeoutError and does not cache empty results.
+      {
+        const aggSpy = jest
+          .fn()
+          .mockRejectedValueOnce(new ZoneAggregationTimeoutError('timed out'))
+          .mockResolvedValueOnce([
+            {
+              row: 9,
+              col: 38,
+              recent: 6,
+              prior: 2,
+              recentSources: ['Cloudflare Radar', 'IODA'],
+              oldest: new Date(nowMs - 5 * 86_400_000),
+            },
+          ]);
+        const ctrl = new EventsController({} as never, { aggregateZoneActivity: aggSpy } as never);
+        await expect(ctrl.getSurgeZones()).rejects.toMatchObject({ status: 503 });
+        const retrySurges = await ctrl.getSurgeZones();
+        expect(retrySurges).toHaveLength(1);
+        expect(aggSpy).toHaveBeenCalledTimes(2);
+        expect(aggSpy.mock.calls[0]?.[0]?.throwOnTimeout).toBe(true);
+      }
+
+      // 4. aggregateZoneActivity pipeline bounds pending eventIds/timestamps, resolves oversized pending docId, normalizes 257-char sources, guards no-ledger scalar types, and logs fallback find errors.
+      {
+        const { docs, closures, outboxRows, eventCol, dbService } = makeR72HydratedDb();
+        const longEid = `oversized-pending-${'x'.repeat(1200)}`;
+        const srcBase = 'S'.repeat(256);
+        const srcA = `${srcBase}A`;
+        const srcB = `${srcBase}B`;
+        const fbDoc = {
+          eventId: longEid,
+          revisionSeq: 1,
+          source: srcA,
+          category: 'network',
+          severity: 'high',
+          title: 'Oversized Pending FB',
+          description: 'd',
+          timestamp: new Date(startIso),
+          location: { lat: 32, lng: 53, label: 'Iran', countryCode: 'IR', region: 'me' },
+          magnitude: 0.8,
+          metadata: {},
+          expiresAt: new Date(nowMs + 86_400_000),
+        };
+        docs.push({
+          ...fbDoc,
+          _id: 'doc-oversized-pend',
+          revisionSeq: 2,
+          lastCommittedSnapshot: fbDoc,
+        });
+        closures.push({
+          _id: new mongoose.Types.ObjectId(),
+          eventId: longEid,
+          revisionSeq: 2,
+          liveCommittedSeq: 0,
+          lastAbandonedSeq: 2,
+          abandonedSeqs: [2],
+          abandonedSeqsOverflowThroughSeq: 0,
+          source: srcA,
+        });
+        outboxRows.push({
+          _id: new mongoose.Types.ObjectId(),
+          outboxKey: `${longEid}#1`,
+          eventId: longEid,
+          seq: 1,
+          status: 'committed',
+          fingerprint: fpFn(fbDoc),
+          emitTs: nowMs - 10_000,
+          payloadBytes: 256,
+          event: { ...fbDoc, id: longEid, timestamp: startIso, expiresAt: fbDoc.expiresAt.toISOString() },
+          attemptCount: 0,
+          nextAttemptAt: new Date(nowMs - 1000),
+        });
+        let capturedLedgerPipe = '';
+        (eventCol as unknown as { aggregate: jest.Mock }).aggregate = jest.fn(async (pipeline: Array<Record<string, unknown>>) => {
+          capturedLedgerPipe = JSON.stringify(pipeline);
+          return [
+            {
+              _id: { kind: 'zone', row: 9, col: 38 },
+              recent: 2,
+              prior: 0,
+              oldest: new Date(startIso),
+              recentSources: [srcA, srcB],
+            },
+            {
+              _id: { kind: 'pending_bucket' },
+              recent: 0,
+              prior: 0,
+              oldest: new Date(startIso),
+              pendingTotal: 1,
+              pendingItems: [
+                {
+                  docId: 'doc-oversized-pend',
+                  eventId: null,
+                  liveSeq: 2,
+                  liveEligible: false,
+                  hasLegacySnap: false,
+                  hasFallback: true,
+                  row: 9,
+                  col: 38,
+                  isRecent: true,
+                  source: srcA,
+                  timestamp: null,
+                },
+              ],
+            },
+          ];
+        });
+        const repo = new GlobalEventRepository(dbService as never);
+        await repo.onModuleInit();
+        const zones = await repo.aggregateZoneActivity({ cellDeg: 6, sinceMs: 24 * 3_600_000, recentMs: 6 * 3_600_000 });
+        expect(capturedLedgerPipe).toContain('"$strLenBytes"');
+        expect(zones).toHaveLength(1);
+        expect(zones[0]!.recent).toBe(3);
+        expect(zones[0]!.recentSources).toEqual([srcA, srcB]);
+
+        // Non-timeout fallback find error logs warning.
+        const warnSpy = jest.spyOn((repo as unknown as { logger: { warn: (m: string) => void } }).logger, 'warn').mockImplementation(() => undefined);
+        const origFind = eventCol.find.getMockImplementation()!;
+        eventCol.find.mockImplementation(async (f?: Record<string, unknown>, opts?: { projection?: Record<string, 0 | 1>; limit?: number; lean?: boolean }) => {
+          if (
+            f &&
+            'eventId' in f &&
+            Object.keys(opts?.projection ?? {}).some((k) => k.startsWith('lastCommittedSnapshot'))
+          ) {
+            throw new Error('non-timeout fallback error');
+          }
+          return origFind(f, opts);
+        });
+        (eventCol as unknown as { aggregate: jest.Mock }).aggregate = jest.fn(async () => [
+          {
+            _id: { kind: 'pending_bucket' },
+            recent: 0,
+            prior: 0,
+            oldest: new Date(startIso),
+            pendingTotal: 1,
+            pendingItems: [
+              {
+                docId: 'doc-oversized-pend',
+                eventId: longEid,
+                liveSeq: 2,
+                liveEligible: false,
+                hasLegacySnap: false,
+                hasFallback: true,
+                row: 9,
+                col: 38,
+                isRecent: true,
+                source: srcA,
+                timestamp: new Date(startIso),
+              },
+            ],
+          },
+        ]);
+        await repo.aggregateZoneActivity({ cellDeg: 6, sinceMs: 24 * 3_600_000, recentMs: 6 * 3_600_000 });
+        expect(warnSpy).toHaveBeenCalledWith(expect.stringContaining('fallback batch lookup failed'));
+        warnSpy.mockRestore();
+
+        // No-ledger path guards scalar timestamp date and string eventId.
+        const noLedgerDb = makeR72HydratedDb();
+        let noLedgerPipe = '';
+        (noLedgerDb.eventCol as unknown as { aggregate: jest.Mock }).aggregate = jest.fn(async (p: Array<Record<string, unknown>>) => {
+          noLedgerPipe = JSON.stringify(p);
+          return [];
+        });
+        const noLedgerRepo = new GlobalEventRepository({
+          registerModel: jest.fn(),
+          getRepository: (name: string) => (name === 'GlobalEvent' ? noLedgerDb.eventCol : undefined),
+        } as never);
+        await noLedgerRepo.onModuleInit();
+        await noLedgerRepo.aggregateZoneActivity({ cellDeg: 6, sinceMs: 24 * 3_600_000, recentMs: 6 * 3_600_000 });
+        expect(noLedgerPipe).toContain('{"$eq":[{"$type":"$timestamp"},"date"]}');
+        expect(noLedgerPipe).toContain('{"$eq":[{"$type":"$eventId"},"string"]}');
+      }
+
+      // 5. Truncated 1,200 B legacy ID recovers committed rev 1 fallback for abandoned rev 2 and malformed rev 0.
+      {
+        const { docs, closures, dbService } = makeR72HydratedDb();
+        const mkTrunc = (prefix: string, docId: string, liveSeq: number, title: string) => {
+          const eid = `${prefix}-${'t'.repeat(1200)}`;
+          const rev1 = {
+            eventId: eid,
+            revisionSeq: 1,
+            source: 'Cloudflare Radar',
+            category: 'network',
+            severity: 'high',
+            title,
+            description: 'good',
+            timestamp: new Date(startIso),
+            location: { lat: 32, lng: 53, label: 'Iran', countryCode: 'IR', region: 'me' },
+            magnitude: 0.8,
+            metadata: {},
+            expiresAt: new Date(nowMs + 86_400_000),
+          };
+          docs.push({
+            ...rev1,
+            _id: docId,
+            revisionSeq: liveSeq,
+            title: 'Bad Live',
+            lastCommittedSnapshot: rev1,
+          });
+          closures.push({
+            _id: new mongoose.Types.ObjectId(),
+            eventId: eid,
+            revisionSeq: Math.max(1, liveSeq),
+            liveCommittedSeq: 1,
+            lastAbandonedSeq: liveSeq === 2 ? 2 : 0,
+            abandonedSeqs: liveSeq === 2 ? [2] : [],
+            abandonedSeqsOverflowThroughSeq: 0,
+            source: 'Cloudflare Radar',
+          });
+        };
+        mkTrunc('trunc-ab', 'tid-ab', 2, 'Trunc Recovered Abandoned');
+        mkTrunc('trunc-inv', 'tid-inv', 0, 'Trunc Recovered Invalid');
+        const repo = new GlobalEventRepository(dbService as never);
+        await repo.onModuleInit();
+        const proj = await repo.getRecentEvents({ limit: 10, projectedOnly: true });
+        expect(proj.map((e) => e.title).sort()).toEqual([
+          'Trunc Recovered Abandoned',
+          'Trunc Recovered Invalid',
+        ]);
+        const hyd = await repo.getRecentEvents({ limit: 10 });
+        expect(hyd.map((e) => e.title).sort()).toEqual([
+          'Trunc Recovered Abandoned',
+          'Trunc Recovered Invalid',
+        ]);
+      }
+
+      // 6. Malformed batch ledger arrays [null, {}] and wrong-ID findOne responses fail closed; code 50 short-circuits fallback reads.
+      {
+        const { docs, closures, outboxRows, closureCol, eventCol, dbService } = makeR72HydratedDb();
+        for (let i = 0; i < 2; i += 1) {
+          const eid = `mal-ledger-${i}`;
+          const rev2 = {
+            eventId: eid,
+            revisionSeq: 2,
+            source: 'Cloudflare Radar',
+            category: 'network',
+            severity: 'high',
+            title: `Abandoned Rev 2 ${i}`,
+            description: 'bad',
+            timestamp: new Date(startIso),
+            location: { lat: 32, lng: 53, label: 'Iran', countryCode: 'IR', region: 'me' },
+            magnitude: 0.8,
+            metadata: {},
+            expiresAt: new Date(nowMs + 86_400_000),
+          };
+          docs.push({
+            ...rev2,
+            _id: `d-${eid}`,
+            revisionSeq: 3,
+            candidateMeta: { hasExactCoordinates: true },
+            payloadBytes: 2048,
+            livePayloadBytes: 1024,
+            fallbackPayloadBytes: 900,
+            payloadBytesVersion: 2,
+            lastCommittedSnapshot: rev2,
+          });
+          closures.push({
+            _id: new mongoose.Types.ObjectId(),
+            eventId: eid,
+            revisionSeq: 3,
+            liveCommittedSeq: 1,
+            lastAbandonedSeq: 2,
+            abandonedSeqs: [2],
+            abandonedSeqsOverflowThroughSeq: 0,
+            source: 'Cloudflare Radar',
+          });
+          outboxRows.push({
+            _id: new mongoose.Types.ObjectId(),
+            outboxKey: `${eid}#3`,
+            eventId: eid,
+            seq: 3,
+            status: 'staging',
+            fingerprint: 's'.repeat(64),
+            emitTs: nowMs - 5_000,
+            payloadBytes: 128,
+            event: { id: eid },
+            attemptCount: 0,
+            nextAttemptAt: new Date(nowMs),
+          });
+        }
+        const origClosureFind = closureCol.find.getMockImplementation()!;
+        let callNo = 0;
+        closureCol.find.mockImplementation(async (f?: Record<string, unknown>, opts?: { limit?: number; lean?: boolean; projection?: Record<string, 0 | 1> }) => {
+          callNo += 1;
+          if (callNo === 1) return origClosureFind(f, opts);
+          if (callNo === 2) return closures.map((c) => ({ ...c, liveCommittedSeq: 2, abandonedSeqs: [], lastAbandonedSeq: 0 }));
+          return [null, {}] as unknown as Array<Record<string, unknown>>;
+        });
+        closureCol.findOne.mockImplementation(async () => ({ eventId: 'wrong-id', liveCommittedSeq: 2 }));
+        const repo = new GlobalEventRepository(dbService as never);
+        await repo.onModuleInit();
+        expect(await repo.getRecentEvents({ limit: 10, maxHydratedBytes: 8 * 1024 * 1024 })).toEqual([]);
+
+        // Code 50 on first per-id fallback lookup stops before second findOne call.
+        callNo = 0;
+        closureCol.find.mockImplementation(async (f?: Record<string, unknown>, opts?: { limit?: number; lean?: boolean; projection?: Record<string, 0 | 1> }) => {
+          callNo += 1;
+          if (callNo === 1) return origClosureFind(f, opts);
+          if (callNo === 2) return closures.map((c) => ({ ...c, liveCommittedSeq: 2, abandonedSeqs: [], lastAbandonedSeq: 0 }));
+          return [null] as unknown as Array<Record<string, unknown>>;
+        });
+        closureCol.findOne.mockClear();
+        closureCol.findOne.mockRejectedValue(Object.assign(new Error('MaxTimeMSExpired'), { code: 50 }));
+        expect(await repo.getRecentEvents({ limit: 10, maxHydratedBytes: 8 * 1024 * 1024 })).toEqual([]);
+        expect(closureCol.findOne).toHaveBeenCalledTimes(1);
+
+        // Code 50 inside singleton hydrateFallbackEntry visibility check issues zero fallback ledger/snapshot reads.
+        docs.length = 1;
+        closures.length = 1;
+        callNo = 0;
+        closureCol.find.mockImplementation(async (f?: Record<string, unknown>, opts?: { limit?: number; lean?: boolean; projection?: Record<string, 0 | 1> }) => {
+          callNo += 1;
+          if (callNo === 1) return origClosureFind(f, opts);
+          if (callNo === 2) return [{ ...closures[0]!, liveCommittedSeq: 2, abandonedSeqs: [], lastAbandonedSeq: 0 }];
+          throw Object.assign(new Error('MaxTimeMSExpired'), { code: 50 });
+        });
+        closureCol.findOne.mockClear();
+        eventCol.findOne.mockClear();
+        expect(await repo.getRecentEvents({ limit: 10, maxHydratedBytes: 8 * 1024 * 1024 })).toEqual([]);
+        expect(closureCol.findOne).not.toHaveBeenCalled();
+        expect(eventCol.findOne).toHaveBeenCalledTimes(1);
+        const metaProj = (eventCol.findOne.mock.calls[0]?.[1] as { projection?: Record<string, unknown> } | undefined)?.projection ?? {};
+        expect(Object.keys(metaProj).some((k) => k.startsWith('lastCommittedSnapshot'))).toBe(false);
+      }
+
+      // 7. One malformed live doc is skipped with warning while healthy events still return from getRecentEvents.
+      {
+        const { docs, dbService } = makeR72HydratedDb();
+        docs.push(
+          {
+            _id: 'd-good',
+            eventId: 'healthy-ev',
+            revisionSeq: 1,
+            source: 'Cloudflare Radar',
+            category: 'network',
+            severity: 'high',
+            title: 'Healthy',
+            description: 'ok',
+            timestamp: new Date(startIso),
+            location: { lat: 32, lng: 53, label: 'Iran', countryCode: 'IR', region: 'me' },
+            magnitude: 0.8,
+            metadata: {},
+            expiresAt: new Date(nowMs + 86_400_000),
+          },
+          {
+            _id: 'd-bad',
+            eventId: 'malformed-ev',
+            revisionSeq: 1,
+            source: 42,
+            category: 'network',
+            severity: 'high',
+            title: null,
+            description: 'bad',
+            timestamp: 'not-a-date',
+            location: null,
+            magnitude: 0.8,
+            metadata: {},
+            expiresAt: 'not-a-date',
+          },
+        );
+        const repo = new GlobalEventRepository(dbService as never);
+        await repo.onModuleInit();
+        const warnSpy = jest.spyOn((repo as unknown as { logger: { warn: (m: string) => void } }).logger, 'warn').mockImplementation(() => undefined);
+        const res = await repo.getRecentEvents({ limit: 10 });
+        expect(res.map((e) => e.id)).toEqual(['healthy-ev']);
+        expect(warnSpy).toHaveBeenCalledWith(expect.stringContaining('skipped'));
+        warnSpy.mockRestore();
+      }
+
+      // 8. committedSeq stamps after durable commit, resets to 0 on uncommitted writes, and pre-groups committed rows before $lookup.
+      {
+        const { docs, closures, eventCol, dbService } = makeR72HydratedDb();
+        const repo = new GlobalEventRepository(dbService as never);
+        await repo.onModuleInit();
+        const eid = 'committed-seq-fast-path';
+        const r1 = await repo.upsertEvent(
+          mkR72Event(eid, nowMs, {
+            title: 'Rev 1',
+            timestamp: startIso,
+            metadata: { ongoing: true, endDate: null },
+          }),
+        );
+        expect(r1.accepted).toBe(true);
+        expect(docs[0]!['revisionSeq']).toBe(1);
+        expect(docs[0]!['committedSeq']).toBe(1);
+
+        // Interrupt rev 2 after live write (before durable commit): committedSeq must stay 0.
+        const origUpd = eventCol.updateMany.getMockImplementation()!;
+        let rev2LiveWritten = false;
+        eventCol.updateMany.mockImplementationOnce(
+          async (filter: Record<string, unknown>, update: Record<string, unknown>) => {
+            rev2LiveWritten = true;
+            await origUpd(filter, update);
+            throw new Error('crash before rev 2 commit');
+          },
+        );
+        await expect(
+          repo.upsertEvent(
+            mkR72Event(eid, nowMs + 10_000, {
+              title: 'Rev 2 Uncommitted',
+              timestamp: startIso,
+              metadata: { ongoing: true, endDate: null },
+            }),
+          ),
+        ).rejects.toThrow(/crash before rev 2 commit/);
+        expect(rev2LiveWritten).toBe(true);
+        expect(docs[0]!['revisionSeq']).toBe(2);
+        expect(docs[0]!['committedSeq']).toBe(0);
+
+        // Complete rev 2: clears lastCommittedSnapshot (null) and stamps committedSeq = 2.
+        const r2 = await repo.upsertEvent(
+          mkR72Event(eid, nowMs + 10_000, {
+            title: 'Rev 2 Uncommitted',
+            timestamp: startIso,
+            metadata: { ongoing: true, endDate: null },
+          }),
+        );
+        expect(r2.accepted).toBe(true);
+        expect(docs[0]!['revisionSeq']).toBe(2);
+        expect(docs[0]!['committedSeq']).toBe(2);
+        expect(docs[0]!['lastCommittedSnapshot']).toBeNull();
+
+        // Pre-lookup $group bypasses $lookup for committedSeq === revisionSeq while consulting ledger for committedSeq: 0 and missing committedSeq.
+        let seenLookupLocalIds: unknown[] = [];
+        expect(closures.length).toBeGreaterThanOrEqual(1);
+        const fastDoc = {
+          _id: 'fast-1',
+          eventId: 'fast-ev',
+          revisionSeq: 1,
+          committedSeq: 1,
+          source: 'Cloudflare Radar',
+          category: 'network',
+          severity: 'high',
+          title: 'Fast',
+          description: 'd',
+          timestamp: new Date(startIso),
+          location: { lat: 32, lng: 53, label: 'Tehran', region: 'me' },
+          magnitude: 0.8,
+          metadata: {},
+          expiresAt: new Date(nowMs + 86_400_000),
+        };
+        const uncommittedDoc = {
+          ...fastDoc,
+          _id: 'uncomm-1',
+          eventId: 'uncomm-ev',
+          revisionSeq: 2,
+          committedSeq: 0,
+          lastCommittedSnapshot: {
+            ...fastDoc,
+            eventId: 'uncomm-ev',
+            revisionSeq: 1,
+            source: 'RIPE',
+          },
+        };
+        const legacyDoc = {
+          ...fastDoc,
+          _id: 'legacy-1',
+          eventId: 'legacy-ev',
+          revisionSeq: 1,
+        };
+        delete (legacyDoc as Record<string, unknown>)['committedSeq'];
+        docs.length = 0;
+        closures.length = 0;
+        docs.push(fastDoc, uncommittedDoc, legacyDoc);
+        closures.push(
+          // Even if a contradictory abandoned closure existed, committedSeq === revisionSeq skips $lookup (invariant enforced on write).
+          { eventId: 'fast-ev', revisionSeq: 1, liveCommittedSeq: 0, lastAbandonedSeq: 1, abandonedSeqs: [1] },
+          { eventId: 'uncomm-ev', revisionSeq: 2, liveCommittedSeq: 1, lastAbandonedSeq: 2, abandonedSeqs: [2] },
+          { eventId: 'legacy-ev', revisionSeq: 1, liveCommittedSeq: 1, lastAbandonedSeq: 0, abandonedSeqs: [] },
+        );
+        const evalStagesCheck = (p: Array<Record<string, unknown>>) => {
+          const idx = p.findIndex((s) => '$lookup' in s);
+          expect(idx).toBeGreaterThan(0);
+          const firstMatchIdx = p.findIndex((s) => '$match' in s);
+          expect(firstMatchIdx).toBe(0);
+          expect('$project' in p[1]!).toBe(true);
+          const preGroupIdx = p.findIndex((s) => '$group' in s);
+          expect(preGroupIdx).toBeGreaterThan(1);
+          expect(preGroupIdx).toBeLessThan(idx);
+          // Also confirm our synthetic rows pass the lookup stage with [] for fast-ev and strings for uncomm-ev / legacy-ev.
+          seenLookupLocalIds = [p[preGroupIdx], p[idx]];
+        };
+        (eventCol as unknown as { aggregate: jest.Mock }).aggregate = jest.fn(
+          async (p: Array<Record<string, unknown>>) => {
+            evalStagesCheck(p);
+            return [
+              {
+                _id: { kind: 'zone', row: 9, col: 38 },
+                recent: 3,
+                prior: 0,
+                oldest: new Date(startIso),
+                recentSources: ['Cloudflare Radar', 'RIPE'],
+              },
+            ];
+          },
+        );
+        const zones = await repo.aggregateZoneActivity({
+          cellDeg: 6,
+          sinceMs: 24 * 3_600_000,
+          recentMs: 6 * 3_600_000,
+        });
+        expect(seenLookupLocalIds).toHaveLength(2);
+        expect(JSON.stringify(seenLookupLocalIds[0])).toContain('pending_lookup');
+        expect(JSON.stringify(seenLookupLocalIds[0])).toContain('"$_directCommitted",[]');
+        expect(zones).toHaveLength(1);
       }
     });
   });

@@ -58,6 +58,7 @@ export {
   MAX_EVENT_SOURCE_BYTES,
   MAX_EVENT_TITLE_BYTES,
   MAX_PERSISTED_EVENT_BSON_BYTES,
+  ZoneAggregationTimeoutError,
 } from './lib/repositories/global-event.repository';
 // Identity records
 export { IdentityRecordRepository } from './lib/repositories/identity-record.repository';

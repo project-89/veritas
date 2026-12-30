@@ -337,6 +337,13 @@ export type GlobalEventFoldOutboxStatus = 'staging' | 'committed' | 'abandoned';
  * Dedicated per-revision durable Fold outbox so large metadata payloads never
  * inflate the slim GlobalEventClosure ledger past MongoDB's 16 MiB limit and
  * each revision tracks commitment and retry backoff independently.
+ *
+ * Operational notes:
+ * - No automatic TTL index is attached so unpublished revisions are never lost
+ *   while the Fold journal is unavailable or disabled.
+ * - Per-event compaction trims settled/excess history once a single event
+ *   exceeds 1,000 rows; operators should monitor pending outbox backlog size
+ *   when Fold emission is disabled or experiencing extended downtime.
  */
 @Schema({
   collection: 'global_event_fold_outbox',

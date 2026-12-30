@@ -126,6 +126,10 @@ export class GlobalEventSchema {
   @Prop({ type: Number, required: false })
   revisionSeq?: number;
 
+  /** Highest live revisionSeq durably committed in `global_event_closures`; strictly <= `revisionSeq` and stamped only after durable commit. */
+  @Prop({ type: Number, required: false })
+  committedSeq?: number;
+
   /** Persisted BSON/JSON size estimate so projected candidate queries can budget hydration. */
   @Prop({ type: Number, required: false })
   payloadBytes?: number;

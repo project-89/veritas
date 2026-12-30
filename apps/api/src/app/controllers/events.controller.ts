@@ -8,6 +8,7 @@ import {
   OnModuleInit,
   Param,
   Query,
+  ServiceUnavailableException,
   Sse,
 } from '@nestjs/common';
 import {
@@ -17,7 +18,7 @@ import {
   GlobalEventAggregationService,
   type StoryCluster,
 } from '@veritas/analysis';
-import { GlobalEventRepository } from '@veritas/ingestion';
+import { GlobalEventRepository, ZoneAggregationTimeoutError } from '@veritas/ingestion';
 import {
   isOngoingEventActive,
   resolveEventActivityMs,
@@ -397,50 +398,61 @@ export class EventsController implements OnModuleInit, OnModuleDestroy {
   async getSurgeZones(): Promise<
     Array<{ lat: number; lng: number; recent24h: number; baselinePerDay: number; factor: number }>
   > {
-    return this.cache.get('surge', 120_000, async () => {
-      // Same 6° binning as the tactical hex grid, so markers align with cells.
-      // Counting happens IN Mongo — fetching a week of raw events stopped
-      // working once daily volume exceeded any reasonable fetch cap.
-      const CELL_DEG = 6;
-      const DAY_MS = 24 * 60 * 60 * 1000;
-      const zones = await this.eventRepo.aggregateZoneActivity({
-        cellDeg: CELL_DEG,
-        sinceMs: 7 * DAY_MS,
-        recentMs: DAY_MS,
+    try {
+      return await this.cache.get('surge', 120_000, async () => {
+        // Same 6° binning as the tactical hex grid, so markers align with cells.
+        // Counting happens IN Mongo — fetching a week of raw events stopped
+        // working once daily volume exceeded any reasonable fetch cap.
+        const CELL_DEG = 6;
+        const DAY_MS = 24 * 60 * 60 * 1000;
+        const zones = await this.eventRepo.aggregateZoneActivity({
+          cellDeg: CELL_DEG,
+          sinceMs: 7 * DAY_MS,
+          recentMs: DAY_MS,
+          throwOnTimeout: true,
+        });
+        if (zones.length === 0) return [];
+
+        // Require real history before claiming anything is anomalous.
+        const now = Date.now();
+        const oldest = Math.min(...zones.map((z) => new Date(z.oldest).getTime() || now));
+        if (now - oldest < 48 * 60 * 60 * 1000) return [];
+
+        const priorDays = Math.max(1, Math.min(6, (now - DAY_MS - oldest) / DAY_MS));
+        const MIN_RECENT = 4;
+        const MIN_SOURCES = 2;
+        const MIN_FACTOR = 2.5;
+
+        return zones
+          .map((z) => {
+            const baselinePerDay = z.prior / priorDays;
+            return {
+              lat: 90 - (z.row + 0.5) * CELL_DEG,
+              lng: -180 + (z.col + 0.5) * CELL_DEG,
+              recent24h: z.recent,
+              baselinePerDay: Math.round(baselinePerDay * 10) / 10,
+              // Floor the baseline so an always-quiet zone needs real volume,
+              // not 2 posts over 0, to register.
+              factor: Math.round((z.recent / Math.max(baselinePerDay, 1)) * 10) / 10,
+              sources: z.recentSources.length,
+            };
+          })
+          .filter(
+            (c) => c.recent24h >= MIN_RECENT && c.sources >= MIN_SOURCES && c.factor >= MIN_FACTOR,
+          )
+          .sort((a, b) => b.factor - a.factor)
+          .slice(0, 12)
+          .map(({ sources: _sources, ...zone }) => zone);
       });
-      if (zones.length === 0) return [];
-
-      // Require real history before claiming anything is anomalous.
-      const now = Date.now();
-      const oldest = Math.min(...zones.map((z) => new Date(z.oldest).getTime() || now));
-      if (now - oldest < 48 * 60 * 60 * 1000) return [];
-
-      const priorDays = Math.max(1, Math.min(6, (now - DAY_MS - oldest) / DAY_MS));
-      const MIN_RECENT = 4;
-      const MIN_SOURCES = 2;
-      const MIN_FACTOR = 2.5;
-
-      return zones
-        .map((z) => {
-          const baselinePerDay = z.prior / priorDays;
-          return {
-            lat: 90 - (z.row + 0.5) * CELL_DEG,
-            lng: -180 + (z.col + 0.5) * CELL_DEG,
-            recent24h: z.recent,
-            baselinePerDay: Math.round(baselinePerDay * 10) / 10,
-            // Floor the baseline so an always-quiet zone needs real volume,
-            // not 2 posts over 0, to register.
-            factor: Math.round((z.recent / Math.max(baselinePerDay, 1)) * 10) / 10,
-            sources: z.recentSources.length,
-          };
-        })
-        .filter(
-          (c) => c.recent24h >= MIN_RECENT && c.sources >= MIN_SOURCES && c.factor >= MIN_FACTOR,
-        )
-        .sort((a, b) => b.factor - a.factor)
-        .slice(0, 12)
-        .map(({ sources: _sources, ...zone }) => zone);
-    });
+    } catch (err) {
+      if (
+        err instanceof ZoneAggregationTimeoutError ||
+        (err as { code?: unknown } | null)?.code === 'ZONE_AGGREGATION_TIMEOUT'
+      ) {
+        throw new ServiceUnavailableException('Surge zone aggregation timed out');
+      }
+      throw err;
+    }
   }
 
   /**
