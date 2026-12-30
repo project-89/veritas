@@ -2117,13 +2117,7 @@ export class GlobalEventRepository implements OnModuleInit {
       ) {
         return 'committed';
       }
-      if (
-        Array.isArray(ledger.revisionSnapshots) &&
-        ledger.revisionSnapshots.some((s) => {
-          const parsed = this.parseValidLegacyRevisionSnapshot(s, eventId);
-          return parsed !== null && parsed.seq === seq;
-        })
-      ) {
+      if (this.findAuthoritativeLegacySnapshot(eventId, ledger, seq) !== null) {
         return 'committed';
       }
       if (this.outboxRepo && typeof this.outboxRepo.findOne === 'function') {
@@ -2551,13 +2545,7 @@ export class GlobalEventRepository implements OnModuleInit {
     if (this.isLiveSeqCommittedByCounters(ledger, liveSeq)) {
       return true;
     }
-    return (
-      Array.isArray(ledger.revisionSnapshots) &&
-      ledger.revisionSnapshots.some((s) => {
-        const parsed = this.parseValidLegacyRevisionSnapshot(s, ledger.eventId);
-        return parsed !== null && parsed.seq === liveSeq;
-      })
-    );
+    return this.findAuthoritativeLegacySnapshot(ledger.eventId, ledger, liveSeq) !== null;
   }
 
   private async isLiveSeqDurablyCommitted(
@@ -3697,18 +3685,49 @@ export class GlobalEventRepository implements OnModuleInit {
     return canonicalizeSubstantiveMetadata(value, MAX_CANONICAL_METADATA_DEPTH, depth);
   }
 
+  private resolveEffectiveEndTimestamp(doc: Partial<GlobalEventDoc>): Date | null {
+    const rawMeta =
+      doc.metadata && typeof doc.metadata === 'object' && !Array.isArray(doc.metadata)
+        ? (doc.metadata as Record<string, unknown>)
+        : {};
+    const lifecycleState = readEventLifecycleState({
+      timestamp: doc.timestamp,
+      ongoing: typeof doc.ongoing === 'boolean' ? doc.ongoing : undefined,
+      endTimestamp: doc.endTimestamp,
+      metadata: rawMeta,
+    });
+    if (!lifecycleState.isClosed) {
+      return null;
+    }
+    const ms = this.toComparableMs(doc.endTimestamp ?? rawMeta['endDate']);
+    return ms !== null ? new Date(ms) : null;
+  }
+
   private canonicalSubstantiveJson(doc: Partial<GlobalEventDoc>): string {
     const loc = doc.location;
     const lat = canonicalFiniteNumber(loc?.lat);
     const lng = canonicalFiniteNumber(loc?.lng);
     const mag = canonicalFiniteNumber(doc.magnitude);
+    const rawMeta =
+      doc.metadata && typeof doc.metadata === 'object' && !Array.isArray(doc.metadata)
+        ? (doc.metadata as Record<string, unknown>)
+        : {};
+    const lifecycleState = readEventLifecycleState({
+      timestamp: doc.timestamp,
+      ongoing: typeof doc.ongoing === 'boolean' ? doc.ongoing : undefined,
+      endTimestamp: doc.endTimestamp,
+      metadata: rawMeta,
+    });
+    const endTimestampMs = lifecycleState.isClosed
+      ? this.toComparableMs(doc.endTimestamp ?? rawMeta['endDate'])
+      : null;
     return JSON.stringify({
       source: doc.source ?? '',
       category: doc.category ?? '',
       severity: doc.severity ?? '',
       timestamp: this.toComparableMs(doc.timestamp),
-      endTimestamp: this.toComparableMs(doc.endTimestamp),
-      ongoing: Boolean(doc.ongoing),
+      endTimestamp: endTimestampMs,
+      ongoing: lifecycleState.isOngoing,
       title: doc.title ?? '',
       description: doc.description ?? '',
       lat,
@@ -3801,6 +3820,46 @@ export class GlobalEventRepository implements OnModuleInit {
     return rec['outboxKey'] === `${expectedEventId}#${expectedSeq}`;
   }
 
+  private findAuthoritativeLegacySnapshot(
+    eventId: string,
+    ledger: GlobalEventClosureDoc,
+    targetSeq: number,
+  ): GlobalEventRevisionSnapshot | null {
+    if (!Array.isArray(ledger.revisionSnapshots)) {
+      return null;
+    }
+    const seq = this.readValidPositiveIntSeq(targetSeq);
+    if (seq === null || this.isSeqAbandonedInLedger(ledger, seq)) {
+      return null;
+    }
+    const compactedThrough =
+      this.readNonNegativeIntCounter(ledger.outboxCompactedThroughSeq) ?? 0;
+    if (seq <= compactedThrough) {
+      return null;
+    }
+    const ledgerSeq = this.readValidLiveRevisionSeq(ledger);
+    if (ledgerSeq >= 1 && seq > ledgerSeq) {
+      return null;
+    }
+    const tipFp =
+      typeof ledger.contentFingerprint === 'string' && ledger.contentFingerprint.length > 0
+        ? ledger.contentFingerprint
+        : null;
+    for (const raw of ledger.revisionSnapshots) {
+      const parsed = this.parseValidLegacyRevisionSnapshot(raw, eventId);
+      if (!parsed || parsed.seq !== seq) {
+        continue;
+      }
+      if (seq === ledgerSeq && tipFp !== null && parsed.fingerprint !== tipFp) {
+        continue;
+      }
+      if (this.doesOutboxPayloadMatchFingerprint(parsed.event, parsed.fingerprint)) {
+        return parsed;
+      }
+    }
+    return null;
+  }
+
   private evaluateCommittedOutboxOwnership(
     eventId: string,
     ledger: GlobalEventClosureDoc,
@@ -3810,7 +3869,7 @@ export class GlobalEventRepository implements OnModuleInit {
       ledgerSeq: number;
       liveCommittedSeq: number;
       hasPersistedLiveCommitted: boolean;
-      legacySnapshotSeqs: ReadonlySet<number>;
+      legacySnapshotFingerprints: ReadonlyMap<number, string>;
     },
   ): 'ok' | 'abandoned' | 'reject' {
     if (this.isSeqAbandonedInLedger(ledger, rSeq)) {
@@ -3822,11 +3881,12 @@ export class GlobalEventRepository implements OnModuleInit {
     if (ctx.ledgerSeq >= 1 && rSeq > ctx.ledgerSeq) {
       return 'reject';
     }
-    if (
-      ctx.hasPersistedLiveCommitted &&
-      rSeq > ctx.liveCommittedSeq &&
-      !ctx.legacySnapshotSeqs.has(rSeq)
-    ) {
+    const legacyFp = ctx.legacySnapshotFingerprints.get(rSeq);
+    if (ctx.hasPersistedLiveCommitted && rSeq > ctx.liveCommittedSeq) {
+      if (!legacyFp || row.fingerprint !== legacyFp) {
+        return 'reject';
+      }
+    } else if (legacyFp !== undefined && row.fingerprint !== legacyFp) {
       return 'reject';
     }
     if (
@@ -3845,6 +3905,139 @@ export class GlobalEventRepository implements OnModuleInit {
       return 'reject';
     }
     return 'ok';
+  }
+
+  private async findAvailableOutboxSeqForStaging(
+    eventId: string,
+    startSeq: number,
+    expectedFingerprint: string,
+    ledger?: GlobalEventClosureDoc,
+  ): Promise<{ seq: number; available: boolean }> {
+    const advancePastLedgerAbandoned = (s: number): number => {
+      if (!ledger) {
+        return s;
+      }
+      let cur = s;
+      const rawList = Array.isArray(ledger.abandonedSeqs) ? ledger.abandonedSeqs : null;
+      const validCount = rawList
+        ? rawList.filter((x) => this.readValidPositiveIntSeq(x) !== null).length
+        : 0;
+      const overflowThrough =
+        this.readNonNegativeIntCounter(ledger.abandonedSeqsOverflowThroughSeq) ?? 0;
+      const lastAbandoned = this.readNonNegativeIntCounter(ledger.lastAbandonedSeq) ?? 0;
+      const committedSeq = this.readNonNegativeIntCounter(ledger.liveCommittedSeq) ?? -1;
+      if (this.isSeqAbandonedInLedger(ledger, cur)) {
+        if (validCount > 0 || overflowThrough > 0) {
+          if (overflowThrough >= cur) {
+            cur =
+              committedSeq >= cur && committedSeq <= overflowThrough
+                ? committedSeq
+                : overflowThrough + 1;
+          }
+        } else if (lastAbandoned >= cur) {
+          cur =
+            committedSeq >= cur && committedSeq <= lastAbandoned
+              ? committedSeq
+              : lastAbandoned + 1;
+        }
+      }
+      for (let step = 0; step < validCount + 2; step++) {
+        if (this.isSeqAbandonedInLedger(ledger, cur)) {
+          cur += 1;
+        } else {
+          break;
+        }
+      }
+      return cur;
+    };
+    const isSelfMatchingRow = (row: unknown, seq: number): boolean =>
+      (this.isValidStagingOutboxRow(row, eventId, seq) ||
+        this.isValidCommittedOutboxRow(row, eventId, seq)) &&
+      row.fingerprint === expectedFingerprint &&
+      this.doesOutboxPayloadMatchFingerprint(row.event, expectedFingerprint);
+
+    let seq = advancePastLedgerAbandoned(startSeq);
+    if (!this.outboxRepo || typeof this.outboxRepo.findOne !== 'function') {
+      return { seq, available: true };
+    }
+    const firstRow = await this.outboxRepo.findOne(
+      { outboxKey: `${eventId}#${seq}` } as Partial<GlobalEventFoldOutboxDoc> &
+        Record<string, unknown>,
+      { lean: true },
+    );
+    if (!firstRow) {
+      return { seq, available: true };
+    }
+    if (isSelfMatchingRow(firstRow, seq)) {
+      return { seq, available: true };
+    }
+    if (!this.isValidAbandonedOutboxRow(firstRow, eventId, seq)) {
+      return { seq, available: false };
+    }
+    seq = advancePastLedgerAbandoned(seq + 1);
+    if (typeof this.outboxRepo.find === 'function') {
+      const PAGE_SIZE = 128;
+      const MAX_PAGES = 256;
+      for (let page = 0; page < MAX_PAGES; page++) {
+        const pageStartSeq = seq;
+        const rows = await this.outboxRepo.find(
+          { eventId, seq: { $gt: seq - 1 } } as unknown as Partial<GlobalEventFoldOutboxDoc> &
+            Record<string, unknown>,
+          {
+            sort: { seq: 1 },
+            limit: PAGE_SIZE,
+            projection: { outboxKey: 1, eventId: 1, seq: 1, status: 1, fingerprint: 1 },
+            lean: true,
+          },
+        );
+        if (!Array.isArray(rows) || rows.length === 0) {
+          break;
+        }
+        let stoppedOnGapOrNonAbandoned = false;
+        for (const row of rows) {
+          const rowSeq = row ? this.readValidPositiveIntSeq(row.seq) : null;
+          if (rowSeq === null || rowSeq < seq) {
+            continue;
+          }
+          if (rowSeq > seq) {
+            stoppedOnGapOrNonAbandoned = true;
+            break;
+          }
+          if (this.isValidAbandonedOutboxRow(row, eventId, seq)) {
+            seq = advancePastLedgerAbandoned(seq + 1);
+            continue;
+          }
+          stoppedOnGapOrNonAbandoned = true;
+          break;
+        }
+        if (stoppedOnGapOrNonAbandoned || rows.length < PAGE_SIZE || seq === pageStartSeq) {
+          break;
+        }
+      }
+    }
+    for (let confirm = 0; confirm < 4096; confirm++) {
+      const checkRow = await this.outboxRepo.findOne(
+        { outboxKey: `${eventId}#${seq}` } as Partial<GlobalEventFoldOutboxDoc> &
+          Record<string, unknown>,
+        { lean: true },
+      );
+      if (!checkRow) {
+        if (ledger && this.isSeqAbandonedInLedger(ledger, seq)) {
+          seq = advancePastLedgerAbandoned(seq + 1);
+          continue;
+        }
+        return { seq, available: true };
+      }
+      if (isSelfMatchingRow(checkRow, seq)) {
+        return { seq, available: true };
+      }
+      if (this.isValidAbandonedOutboxRow(checkRow, eventId, seq)) {
+        seq = advancePastLedgerAbandoned(seq + 1);
+        continue;
+      }
+      return { seq, available: false };
+    }
+    return { seq, available: false };
   }
 
   private async isOutboxSlotAvailableForStaging(
@@ -4921,36 +5114,20 @@ export class GlobalEventRepository implements OnModuleInit {
           bootstrapPrevSeq = prevSeq;
         }
         let precheckedBootstrapSlot = false;
+        let bootstrapSlotAvailable = true;
         if (
           allocSeq !== bootstrapPrevSeq &&
           this.outboxRepo &&
           typeof this.outboxRepo.findOne === 'function'
         ) {
-          for (let skip = 0; skip < 16; skip++) {
-            const slotRow = await this.outboxRepo.findOne(
-              { outboxKey: `${event.id}#${allocSeq}` } as Partial<GlobalEventFoldOutboxDoc> &
-                Record<string, unknown>,
-              { lean: true },
-            );
-            if (!slotRow) {
-              precheckedBootstrapSlot = true;
-              break;
-            }
-            if (this.isValidAbandonedOutboxRow(slotRow, event.id, allocSeq)) {
-              allocSeq += 1;
-              continue;
-            }
-            if (
-              (this.isValidStagingOutboxRow(slotRow, event.id, allocSeq) ||
-                this.isValidCommittedOutboxRow(slotRow, event.id, allocSeq)) &&
-              slotRow.fingerprint === state.contentFingerprint &&
-              this.doesOutboxPayloadMatchFingerprint(slotRow.event, state.contentFingerprint)
-            ) {
-              precheckedBootstrapSlot = true;
-              break;
-            }
-            break;
-          }
+          const slotProbe = await this.findAvailableOutboxSeqForStaging(
+            event.id,
+            allocSeq,
+            state.contentFingerprint,
+          );
+          allocSeq = slotProbe.seq;
+          bootstrapSlotAvailable = slotProbe.available;
+          precheckedBootstrapSlot = true;
         }
         const initialLiveCommittedSeq = state.bootstrapExisting
           ? Math.max(1, state.bootstrapExisting.seq)
@@ -4986,12 +5163,13 @@ export class GlobalEventRepository implements OnModuleInit {
         try {
           if (
             allocSeq !== bootstrapPrevSeq &&
-            !precheckedBootstrapSlot &&
-            !(await this.isOutboxSlotAvailableForStaging(
-              event.id,
-              allocSeq,
-              state.contentFingerprint,
-            ))
+            (precheckedBootstrapSlot
+              ? !bootstrapSlotAvailable
+              : !(await this.isOutboxSlotAvailableForStaging(
+                  event.id,
+                  allocSeq,
+                  state.contentFingerprint,
+                )))
           ) {
             const freshLedger =
               typeof this.closureRepo.findOne === 'function'
@@ -5193,32 +5371,46 @@ export class GlobalEventRepository implements OnModuleInit {
                   state.bootstrapExisting &&
                   typeof this.closureRepo.updateMany === 'function'
                 ) {
+                  const prevDoc = state.bootstrapExisting.doc;
                   const prevClosed = readEventLifecycleState({
-                    timestamp: state.bootstrapExisting.doc.timestamp,
-                    ongoing: state.bootstrapExisting.doc.ongoing,
-                    endTimestamp: state.bootstrapExisting.doc.endTimestamp,
-                    metadata: state.bootstrapExisting.doc.metadata,
+                    timestamp: prevDoc.timestamp,
+                    ongoing: prevDoc.ongoing,
+                    endTimestamp: prevDoc.endTimestamp,
+                    metadata: prevDoc.metadata,
                   }).isClosed;
+                  const prevIngestedDate =
+                    state.bootstrapExisting.ingestedMs !== null
+                      ? new Date(state.bootstrapExisting.ingestedMs)
+                      : null;
+                  const prevCollectorNodeId = readSidecarCollectorNodeId(prevDoc);
+                  const rawPrevCollectorMs = readSidecarCollectorOrderMs(prevDoc);
+                  const prevCollectorOrderDate = Number.isFinite(rawPrevCollectorMs)
+                    ? new Date(rawPrevCollectorMs)
+                    : null;
+                  const prevEndTimestamp = prevClosed
+                    ? this.resolveEffectiveEndTimestamp(prevDoc)
+                    : null;
                   const modified = await this.closureRepo
                     .updateMany(
                       rbFilter as Partial<GlobalEventClosureDoc> & Record<string, unknown>,
                       {
                         closed: prevClosed,
-                        endTimestamp: prevClosed
-                          ? (state.bootstrapExisting.doc.endTimestamp ?? null)
-                          : null,
-                        ingestedAt:
-                          state.bootstrapExisting.ingestedMs !== null
-                            ? new Date(state.bootstrapExisting.ingestedMs)
-                            : null,
+                        endTimestamp: prevEndTimestamp,
+                        ingestedAt: prevIngestedDate,
                         closedAt: prevClosed ? now : null,
-                        closedIngestedAt: prevClosed
-                          ? state.bootstrapExisting.ingestedMs !== null
-                            ? new Date(state.bootstrapExisting.ingestedMs)
-                            : null
+                        closedIngestedAt: prevClosed ? prevIngestedDate : null,
+                        collectorNodeId: prevCollectorNodeId,
+                        collectorOrderAt: prevCollectorOrderDate,
+                        closedCollectorOrderAt: prevClosed ? prevCollectorOrderDate : null,
+                        collectorOrderIngestedAt: prevCollectorOrderDate
+                          ? prevIngestedDate
                           : null,
+                        closedCollectorOrderIngestedAt:
+                          prevClosed && prevCollectorOrderDate ? prevIngestedDate : null,
                         revisionSeq: bootstrapPrevSeq,
+                        contentPersistedAt: prevIngestedDate ?? now,
                         contentFingerprint: state.bootstrapExisting.fingerprint,
+                        source: prevDoc.source,
                       },
                     )
                     .catch(() => 0);
@@ -5421,32 +5613,17 @@ export class GlobalEventRepository implements OnModuleInit {
       const substantiveChange = !fpMatchesTip || lifecycleClosedTransition || tipWasAbandoned;
       let nextSeq = substantiveChange ? prevSeq + 1 : prevSeq;
       let precheckedNextSlot = false;
+      let nextSlotAvailable = true;
       if (substantiveChange && this.outboxRepo && typeof this.outboxRepo.findOne === 'function') {
-        for (let skip = 0; skip < 16; skip++) {
-          const slotRow = await this.outboxRepo.findOne(
-            { outboxKey: `${event.id}#${nextSeq}` } as Partial<GlobalEventFoldOutboxDoc> &
-              Record<string, unknown>,
-            { lean: true },
-          );
-          if (!slotRow) {
-            precheckedNextSlot = true;
-            break;
-          }
-          if (this.isValidAbandonedOutboxRow(slotRow, event.id, nextSeq)) {
-            nextSeq += 1;
-            continue;
-          }
-          if (
-            (this.isValidStagingOutboxRow(slotRow, event.id, nextSeq) ||
-              this.isValidCommittedOutboxRow(slotRow, event.id, nextSeq)) &&
-            slotRow.fingerprint === nextFp &&
-            this.doesOutboxPayloadMatchFingerprint(slotRow.event, nextFp)
-          ) {
-            precheckedNextSlot = true;
-            break;
-          }
-          break;
-        }
+        const slotProbe = await this.findAvailableOutboxSeqForStaging(
+          event.id,
+          nextSeq,
+          nextFp,
+          existing,
+        );
+        nextSeq = slotProbe.seq;
+        nextSlotAvailable = slotProbe.available;
+        precheckedNextSlot = true;
       }
       const nextContentPersistedAt =
         substantiveChange || !existing.contentPersistedAt
@@ -5539,8 +5716,9 @@ export class GlobalEventRepository implements OnModuleInit {
       }
       if (
         (substantiveChange || reusedUnpublished) &&
-        !precheckedNextSlot &&
-        !(await this.isOutboxSlotAvailableForStaging(event.id, nextSeq, nextFp))
+        (precheckedNextSlot
+          ? !nextSlotAvailable
+          : !(await this.isOutboxSlotAvailableForStaging(event.id, nextSeq, nextFp)))
       ) {
         if (await hasLedgerMoved()) {
           continue;
@@ -6316,7 +6494,7 @@ export class GlobalEventRepository implements OnModuleInit {
         await this.closureRepo.create({
           eventId,
           closed: liveState.isClosed,
-          endTimestamp: liveState.isClosed ? (live.endTimestamp ?? null) : null,
+          endTimestamp: liveState.isClosed ? this.resolveEffectiveEndTimestamp(live) : null,
           ingestedAt: liveIngestedDate,
           closedIngestedAt: liveState.isClosed ? liveIngestedDate : null,
           collectorNodeId: liveCollectorNodeId,
@@ -6470,15 +6648,9 @@ export class GlobalEventRepository implements OnModuleInit {
             { lean: true },
           )
         : null;
-    const legacySnap =
-      ledger && Array.isArray(ledger.revisionSnapshots)
-        ? ledger.revisionSnapshots
-            .map((s) => this.parseValidLegacyRevisionSnapshot(s, eventId))
-            .find(
-              (s): s is GlobalEventRevisionSnapshot =>
-                s !== null && s.seq === missingSeq && !this.isSeqAbandonedInLedger(ledger, s.seq),
-            )
-        : undefined;
+    const legacySnap = ledger
+      ? this.findAuthoritativeLegacySnapshot(eventId, ledger, missingSeq)
+      : null;
     if (legacySnap && typeof this.outboxRepo.create === 'function') {
       let payloadBytes = 2;
       try {
@@ -7758,25 +7930,23 @@ export class GlobalEventRepository implements OnModuleInit {
       liveCommittedSeqOverride ?? 0,
     );
     const minSeq = Math.max(foldPublishedSeq, outboxCompactedThroughSeq);
-    const legacySnapshotSeqs = new Set<number>(
-      Array.isArray(ledger.revisionSnapshots)
-        ? ledger.revisionSnapshots
-            .map((s) => this.parseValidLegacyRevisionSnapshot(s, eventId))
-            .filter(
-              (s): s is GlobalEventRevisionSnapshot =>
-                s !== null &&
-                s.seq > minSeq &&
-                !this.isSeqAbandonedInLedger(ledger, s.seq) &&
-                this.doesOutboxPayloadMatchFingerprint(s.event, s.fingerprint),
-            )
-            .map((s) => s.seq)
-        : [],
-    );
+    const legacySnapshotFingerprints = new Map<number, string>();
+    const needsLegacyCheck =
+      (hasPersistedLiveCommitted && rSeq > liveCommittedSeq) ||
+      (!hasPersistedLiveCommitted &&
+        Array.isArray(ledger.revisionSnapshots) &&
+        ledger.revisionSnapshots.length > 0);
+    if (needsLegacyCheck && rSeq > minSeq) {
+      const legacySnap = this.findAuthoritativeLegacySnapshot(eventId, ledger, rSeq);
+      if (legacySnap) {
+        legacySnapshotFingerprints.set(rSeq, legacySnap.fingerprint);
+      }
+    }
     return this.evaluateCommittedOutboxOwnership(eventId, ledger, row, rSeq, {
       ledgerSeq,
       liveCommittedSeq,
       hasPersistedLiveCommitted,
-      legacySnapshotSeqs,
+      legacySnapshotFingerprints,
     });
   }
 
@@ -7898,6 +8068,7 @@ export class GlobalEventRepository implements OnModuleInit {
     liveCommittedSeqPersisted?: boolean;
     outboxCompactedThroughSeq: number;
     legacySnapshotSeqs?: number[];
+    legacySnapshotFingerprints?: Record<number, string>;
     abandonedSeqs?: number[];
     closed: boolean;
     contentFingerprint?: string;
@@ -7949,19 +8120,38 @@ export class GlobalEventRepository implements OnModuleInit {
       liveDurablyCommitted ? liveSeq : 0,
     );
     const minSeq = Math.max(foldPublishedSeq, outboxCompactedThroughSeq);
-    const legacyInlineSnapshots = Array.isArray(ledger.revisionSnapshots)
-      ? ledger.revisionSnapshots
-          .map((s) => this.parseValidLegacyRevisionSnapshot(s, eventId))
-          .filter(
-            (s): s is GlobalEventRevisionSnapshot =>
-              s !== null &&
-              s.seq > minSeq &&
-              !this.isSeqAbandonedInLedger(ledger, s.seq) &&
-              this.doesOutboxPayloadMatchFingerprint(s.event, s.fingerprint),
-          )
-          .sort((a, b) => a.seq - b.seq)
-      : [];
-    const legacySnapshotSeqs = new Set(legacyInlineSnapshots.map((s) => s.seq));
+    const legacyInlineSnapshots: GlobalEventRevisionSnapshot[] = [];
+    const legacySnapshotFingerprints = new Map<number, string>();
+    if (Array.isArray(ledger.revisionSnapshots)) {
+      const tipFp =
+        typeof ledger.contentFingerprint === 'string' && ledger.contentFingerprint.length > 0
+          ? ledger.contentFingerprint
+          : null;
+      for (const raw of ledger.revisionSnapshots) {
+        const parsed = this.parseValidLegacyRevisionSnapshot(raw, eventId);
+        if (!parsed || parsed.seq <= minSeq) {
+          continue;
+        }
+        if (ledgerSeq >= 1 && parsed.seq > ledgerSeq) {
+          continue;
+        }
+        if (this.isSeqAbandonedInLedger(ledger, parsed.seq)) {
+          continue;
+        }
+        if (parsed.seq === ledgerSeq && tipFp !== null && parsed.fingerprint !== tipFp) {
+          continue;
+        }
+        if (legacySnapshotFingerprints.has(parsed.seq)) {
+          continue;
+        }
+        if (!this.doesOutboxPayloadMatchFingerprint(parsed.event, parsed.fingerprint)) {
+          continue;
+        }
+        legacySnapshotFingerprints.set(parsed.seq, parsed.fingerprint);
+        legacyInlineSnapshots.push(parsed);
+      }
+      legacyInlineSnapshots.sort((a, b) => a.seq - b.seq);
+    }
     const abandonedSeqSet = new Set<number>();
     const rawAbandonedSeqs = ledger.abandonedSeqs;
     if (Array.isArray(rawAbandonedSeqs)) {
@@ -7983,7 +8173,7 @@ export class GlobalEventRepository implements OnModuleInit {
       ledgerSeq,
       liveCommittedSeq,
       hasPersistedLiveCommitted,
-      legacySnapshotSeqs,
+      legacySnapshotFingerprints,
     };
     if (
       legacyInlineSnapshots.length > 0 &&
@@ -8109,7 +8299,8 @@ export class GlobalEventRepository implements OnModuleInit {
       liveCommittedSeq,
       liveCommittedSeqPersisted: hasPersistedLiveCommitted,
       outboxCompactedThroughSeq,
-      legacySnapshotSeqs: Array.from(legacySnapshotSeqs),
+      legacySnapshotSeqs: Array.from(legacySnapshotFingerprints.keys()),
+      legacySnapshotFingerprints: Object.fromEntries(legacySnapshotFingerprints),
       abandonedSeqs: Array.from(abandonedSeqSet).sort((a, b) => a - b),
       closed: this.isLedgerClosed(ledger),
       contentFingerprint: ledger.contentFingerprint ?? undefined,

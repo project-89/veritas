@@ -11787,5 +11787,96 @@ describe('ClaimVerificationService', () => {
         });
       }
     });
+
+    it('validates multi-value JSON delimiters, ordered string delimiters, tokenless gap deletions, adjacent container whitespace, and external source punctuation', async () => {
+      mockEvidenceFetch(fetchSpy, [], []);
+      const makeSingleAdapter = (source: string, excerpt: string): EvidenceAdapter => ({
+        name: `JSON Delim ${source}`,
+        sourceType: 'network' as const,
+        claimDomains: ['json-delim'],
+        canVerify: () => true,
+        fetchEvidence: async () => [
+          {
+            source,
+            sourceType: 'network' as const,
+            credibilityScore: 0.9,
+            data: {},
+            excerpt,
+            relevance: 0.9,
+            freshness: 0.95,
+            stance: 'neutral' as const,
+            retrievedAt: '2026-12-28T05:00:00.000Z',
+          },
+        ],
+      });
+      let idx = 0;
+      const runCase = async (
+        status: 'verified' | 'false',
+        snippet: string,
+        excerpt: string,
+      ) => {
+        const svc = new ClaimVerificationService(makeConfigService('test-key'), undefined, undefined, [
+          makeSingleAdapter('Observer', snippet),
+        ]);
+        const citations = [{ source: 'Observer', excerpt, credibility: 'high' as const }];
+        installMockLlm(svc, {
+          status,
+          confidence: 0.9,
+          supporting: status === 'verified' ? citations : [],
+          contradicting: status === 'false' ? citations : [],
+          reasoning: `JSON delim audit ${idx}`,
+          caveats: [],
+        });
+        return svc.verifySingleClaim(makeClaim({ claim: `JSON delim audit ${++idx}` }));
+      };
+
+      const mustReject: ReadonlyArray<[string, string]> = [
+        ['[true,false]', 'true:false'],
+        ['[true,false]', ',true,false,'],
+        ['[1,2]', '1,2,'],
+        ['[1,2]', ',1,2'],
+        ['{"note":"123 routes, 456 errors"}', '123, routes, 456 errors'],
+        ['{"note":"5, 6 routes"}', '5 6, routes'],
+        ['{"note":"prefix 5, 6 routes suffix"}', '5 6, routes'],
+        ['{"note":"123 routes, 456 errors"}', '123 routes,, 456 errors'],
+        ['{"note":"a: b, c"}', 'a, b: c'],
+        ['[{"a":1},"",{"b":2}]', '{"a":1} {"b":2}'],
+        ['[{"a":1},{},{"b":2}]', '{"a":1} {"b":2}'],
+        ['Alert [{"id":1},""] logged', 'Alert {"id":1} logged'],
+        ['Alert ["",{"id":1}] logged', 'Alert {"id":1} logged'],
+        ['Alert [1,2,""] logged', 'Alert 1,2 logged'],
+        ['[1,2,"",3]', '1,2,3'],
+        ['Alert {"routes":703,"errors":[]} logged', ': {"routes":703,"errors":[]}'],
+        ['Alert {"routes":703,"errors":[]} logged', '{"routes":703,"errors":[]},'],
+      ];
+      for (const [snip, ex] of mustReject) {
+        expect({ snip, ex, status: (await runCase('verified', snip, ex)).status }).toEqual({
+          snip,
+          ex,
+          status: 'unverified',
+        });
+      }
+
+      const mustAccept: ReadonlyArray<[string, string]> = [
+        ['Alert {"a":1},{"b":2} logged', 'Alert {"a":1}, {"b":2} logged'],
+        ['Alert {"a":1}, {"b":2} logged', 'Alert {"a":1},{"b":2} logged'],
+        ['Alert: {"routes":703,"errors":[]} logged', ': {"routes":703,"errors":[]}'],
+        ['Alert {"routes":703,"errors":[]}, logged', '{"routes":703,"errors":[]},'],
+        ['Alert: {"routes":703,"errors":[]} logged', ': {"routes":703,"errors":[]} logged'],
+        ['[1,2,3]', '1,2'],
+        ['{"note":"123 routes, 456 errors"}', '123 routes, 456 errors'],
+        ['{"note":"5, 6 routes"}', '5, 6 routes'],
+        ['[{"a":1},"",{"b":2}]', '{"a":1}'],
+        ['Alert [{"id":1},""] logged', '{"id":1}'],
+        ['[{"a":1},"",{"b":2}]', '{"a":1},"",{"b":2}'],
+      ];
+      for (const [snip, ex] of mustAccept) {
+        expect({ snip, ex, status: (await runCase('verified', snip, ex)).status }).toEqual({
+          snip,
+          ex,
+          status: 'verified',
+        });
+      }
+    });
   });
 });

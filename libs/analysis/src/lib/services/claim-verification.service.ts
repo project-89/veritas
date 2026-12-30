@@ -6237,6 +6237,7 @@ Rules:
     pass2GlobalBudget: { remaining: number } = { remaining: GROUNDING_PASS2_GLOBAL_OPS },
     pass2CitBudget: { remaining: number } = { remaining: GROUNDING_PASS2_PER_CITATION_OPS },
     allowJsonStringFallback = true,
+    enforceDelimAlignment = false,
   ): { verbatim: boolean; overlap: number } | null {
     if (citedExcerpt.length > MAX_CITATION_EXCERPT_CHARS) {
       return null;
@@ -6495,14 +6496,98 @@ Rules:
         (sp) => sp.end > extSnipStart && sp.start < extSnipEnd,
       );
       const hasStructChar = (s: string): boolean => /[{}[\]":,]/.test(s);
+      const collapseWs = (s: string): string => s.replace(/\s+/g, '');
+      const stripPrefixIgnoreWs = (text: string, prefix: string): string | null => {
+        const p = collapseWs(prefix);
+        if (p.length === 0) return text.trim();
+        let pi = 0;
+        let ti = 0;
+        while (ti < text.length && pi < p.length) {
+          if (/\s/.test(text[ti]!)) {
+            ti += 1;
+            continue;
+          }
+          if (text[ti] !== p[pi]) return null;
+          ti += 1;
+          pi += 1;
+        }
+        return pi === p.length ? text.slice(ti).trim() : null;
+      };
+      const stripSuffixIgnoreWs = (text: string, suffix: string): string | null => {
+        const sfx = collapseWs(suffix);
+        if (sfx.length === 0) return text.trim();
+        let si = sfx.length - 1;
+        let ti = text.length - 1;
+        while (ti >= 0 && si >= 0) {
+          if (/\s/.test(text[ti]!)) {
+            ti -= 1;
+            continue;
+          }
+          if (text[ti] !== sfx[si]) return null;
+          ti -= 1;
+          si -= 1;
+        }
+        return si < 0 ? text.slice(0, ti + 1).trim() : null;
+      };
+      const extractDelimSeq = (gap: string): string => gap.replace(/[^,:]/g, '');
+      const verifyAlignedTokenDelimGaps = (
+        cNorm: string,
+        cToks: ReadonlyArray<GroundingToken>,
+        firstK: number,
+        lastK: number,
+        getSnipIdxFn: (k: number) => number,
+        outerLexRef?: ReadonlyArray<{ start: number; end: number; tok: string }>,
+      ): boolean => {
+        for (let k = firstK; k < lastK; k += 1) {
+          const citedDelims = extractDelimSeq(cNorm.slice(cToks[k]!.end, cToks[k + 1]!.start));
+          const sTokK = snippetTokens[getSnipIdxFn(k)]!;
+          const sTokNext = snippetTokens[getSnipIdxFn(k + 1)]!;
+          const srcDelims = extractDelimSeq(snippetNormalized.slice(sTokK.end, sTokNext.start));
+          if (citedDelims.length > 0 && citedDelims !== srcDelims) {
+            return false;
+          }
+          if (outerLexRef) {
+            for (const t of outerLexRef) {
+              if (t.start >= sTokK.end && t.end <= sTokNext.start && t.tok !== ',' && t.tok !== ':') {
+                return false;
+              }
+            }
+          }
+        }
+        return true;
+      };
+      const extSrcBefore = (outer: JsonSpan): string => {
+        let lo = 0;
+        for (const st of snippetTokens) {
+          if (st.end <= outer.start && st.end > lo) lo = st.end;
+        }
+        for (const sj of sJsonSpans) {
+          if (sj.end <= outer.start && sj.end > lo) lo = sj.end;
+        }
+        return snippetNormalized.slice(lo, outer.start).trim();
+      };
+      const extSrcAfter = (outer: JsonSpan): string => {
+        let hi = snippetNormalized.length;
+        for (const st of snippetTokens) {
+          if (st.start >= outer.end && st.start < hi) hi = st.start;
+        }
+        for (const sj of sJsonSpans) {
+          if (sj.start >= outer.end && sj.start < hi) hi = sj.start;
+        }
+        return snippetNormalized.slice(outer.end, hi).trim();
+      };
       const verifyGapsAroundMatchedSpans = (
         spans: ReadonlyArray<{ cj: JsonSpan; ms: NestedJsonSpan }>,
         rangeStart: number,
         rangeEnd: number,
-        outerBound?: JsonSpan,
-        outerBoundLex?: ReadonlyArray<{ start: number; end: number; tok: string }>,
-        srcBeforeOuter?: string,
-        srcAfterOuter?: string,
+        options?: {
+          outerBound?: JsonSpan;
+          outerBoundLex?: ReadonlyArray<{ start: number; end: number; tok: string }>;
+          hasPrecedingToken?: boolean;
+          hasFollowingToken?: boolean;
+          srcBeforeOuter?: string;
+          srcAfterOuter?: string;
+        },
       ): boolean => {
         if (spans.length === 0) return true;
         const findContainingOuter = (
@@ -6512,12 +6597,12 @@ Rules:
           outerLex: ReadonlyArray<{ start: number; end: number; tok: string }>;
         } | null => {
           if (
-            outerBound &&
-            outerBoundLex &&
-            ms.start >= outerBound.start &&
-            ms.end <= outerBound.end
+            options?.outerBound &&
+            options?.outerBoundLex &&
+            ms.start >= options.outerBound.start &&
+            ms.end <= options.outerBound.end
           ) {
-            return { outer: outerBound, outerLex: outerBoundLex };
+            return { outer: options.outerBound, outerLex: options.outerBoundLex };
           }
           for (const ov of overlapping) {
             if (ms.start >= ov.start && ms.end <= ov.end) {
@@ -6528,58 +6613,173 @@ Rules:
           return null;
         };
         let lead = cNormalized.slice(rangeStart, spans[0]!.cj.start).trim();
-        if (srcBeforeOuter && srcBeforeOuter.length > 0 && lead.startsWith(srcBeforeOuter)) {
-          lead = lead.slice(srcBeforeOuter.length).trim();
-        }
-        if (hasStructChar(lead)) {
-          const containing = findContainingOuter(spans[0]!.ms);
-          if (!containing) return false;
-          const firstIdx = containing.outerLex.findIndex((t) => t.start >= spans[0]!.ms.start);
-          const leadLex = lexJsonSlice(lead);
+        const firstContaining = findContainingOuter(spans[0]!.ms);
+        const firstIdx = firstContaining
+          ? firstContaining.outerLex.findIndex((t) => t.start >= spans[0]!.ms.start)
+          : -1;
+        if (options?.hasPrecedingToken) {
+          if (firstContaining) {
+            const extBefore = options.srcBeforeOuter ?? extSrcBefore(firstContaining.outer);
+            if (extBefore.length > 0) {
+              const stripped = stripPrefixIgnoreWs(lead, extBefore);
+              if (stripped !== null) {
+                lead = stripped;
+              }
+            }
+          }
+          let consumedLen = 0;
+          if (hasStructChar(lead)) {
+            if (!firstContaining) return false;
+            const leadLex = lexJsonSlice(lead);
+            if (
+              !leadLex ||
+              leadLex.length === 0 ||
+              firstIdx < leadLex.length ||
+              !jsonLexMatches(
+                firstContaining.outerLex.slice(firstIdx - leadLex.length, firstIdx).map((t) => t.tok),
+                leadLex,
+              )
+            ) {
+              return false;
+            }
+            consumedLen = leadLex.length;
+          }
           if (
-            !leadLex ||
-            leadLex.length === 0 ||
-            firstIdx < leadLex.length ||
-            !jsonLexMatches(
-              containing.outerLex.slice(firstIdx - leadLex.length, firstIdx).map((t) => t.tok),
-              leadLex,
-            )
+            firstContaining &&
+            firstIdx >= 0 &&
+            !firstContaining.outerLex
+              .slice(0, firstIdx - consumedLen)
+              .every((t) => t.tok === '{' || t.tok === '[')
           ) {
             return false;
+          }
+        } else if (hasStructChar(lead)) {
+          if (!firstContaining) return false;
+          const leadLex = lexJsonSlice(lead);
+          const internalOk = Boolean(
+            leadLex &&
+              leadLex.length > 0 &&
+              firstIdx >= leadLex.length &&
+              jsonLexMatches(
+                firstContaining.outerLex.slice(firstIdx - leadLex.length, firstIdx).map((t) => t.tok),
+                leadLex,
+              ),
+          );
+          if (!internalOk) {
+            const internalPrefix = snippetNormalized
+              .slice(firstContaining.outer.start, spans[0]!.ms.start)
+              .trim();
+            const afterInternal =
+              internalPrefix.length > 0 ? stripSuffixIgnoreWs(lead, internalPrefix) : lead;
+            const extBefore = options?.srcBeforeOuter ?? extSrcBefore(firstContaining.outer);
+            if (
+              afterInternal === null ||
+              collapseWs(afterInternal).length === 0 ||
+              !collapseWs(extBefore).endsWith(collapseWs(afterInternal))
+            ) {
+              return false;
+            }
           }
         }
         const lastPair = spans[spans.length - 1]!;
         let trail = cNormalized.slice(lastPair.cj.end, rangeEnd).trim();
-        if (srcAfterOuter && srcAfterOuter.length > 0 && trail.endsWith(srcAfterOuter)) {
-          trail = trail.slice(0, trail.length - srcAfterOuter.length).trim();
-        }
-        if (hasStructChar(trail)) {
-          const containing = findContainingOuter(lastPair.ms);
-          if (!containing) return false;
-          const rawAfterIdx = containing.outerLex.findIndex((t) => t.start >= lastPair.ms.end);
-          const afterIdx = rawAfterIdx === -1 ? containing.outerLex.length : rawAfterIdx;
-          const trailLex = lexJsonSlice(trail);
+        const lastContaining = findContainingOuter(lastPair.ms);
+        const rawAfterIdx = lastContaining
+          ? lastContaining.outerLex.findIndex((t) => t.start >= lastPair.ms.end)
+          : -1;
+        const afterIdx = lastContaining
+          ? rawAfterIdx === -1
+            ? lastContaining.outerLex.length
+            : rawAfterIdx
+          : -1;
+        if (options?.hasFollowingToken) {
+          if (lastContaining) {
+            const extAfter = options.srcAfterOuter ?? extSrcAfter(lastContaining.outer);
+            if (extAfter.length > 0) {
+              const stripped = stripSuffixIgnoreWs(trail, extAfter);
+              if (stripped !== null) {
+                trail = stripped;
+              }
+            }
+          }
+          let consumedLen = 0;
+          if (hasStructChar(trail)) {
+            if (!lastContaining) return false;
+            const trailLex = lexJsonSlice(trail);
+            if (
+              !trailLex ||
+              trailLex.length === 0 ||
+              afterIdx + trailLex.length > lastContaining.outerLex.length ||
+              !jsonLexMatches(
+                lastContaining.outerLex.slice(afterIdx, afterIdx + trailLex.length).map((t) => t.tok),
+                trailLex,
+              )
+            ) {
+              return false;
+            }
+            consumedLen = trailLex.length;
+          }
           if (
-            !trailLex ||
-            trailLex.length === 0 ||
-            afterIdx + trailLex.length > containing.outerLex.length ||
-            !jsonLexMatches(
-              containing.outerLex.slice(afterIdx, afterIdx + trailLex.length).map((t) => t.tok),
-              trailLex,
-            )
+            lastContaining &&
+            afterIdx >= 0 &&
+            !lastContaining.outerLex
+              .slice(afterIdx + consumedLen)
+              .every((t) => t.tok === '}' || t.tok === ']')
           ) {
             return false;
+          }
+        } else if (hasStructChar(trail)) {
+          if (!lastContaining) return false;
+          const trailLex = lexJsonSlice(trail);
+          const internalOk = Boolean(
+            trailLex &&
+              trailLex.length > 0 &&
+              afterIdx + trailLex.length <= lastContaining.outerLex.length &&
+              jsonLexMatches(
+                lastContaining.outerLex.slice(afterIdx, afterIdx + trailLex.length).map((t) => t.tok),
+                trailLex,
+              ),
+          );
+          if (!internalOk) {
+            const internalSuffix = snippetNormalized
+              .slice(lastPair.ms.end, lastContaining.outer.end)
+              .trim();
+            const afterInternal =
+              internalSuffix.length > 0 ? stripPrefixIgnoreWs(trail, internalSuffix) : trail;
+            const extAfter = options?.srcAfterOuter ?? extSrcAfter(lastContaining.outer);
+            if (
+              afterInternal === null ||
+              collapseWs(afterInternal).length === 0 ||
+              !collapseWs(extAfter).startsWith(collapseWs(afterInternal))
+            ) {
+              return false;
+            }
           }
         }
         for (let i = 0; i + 1 < spans.length; i += 1) {
           const betweenCited = cNormalized.slice(spans[i]!.cj.end, spans[i + 1]!.cj.start).trim();
-          if (!hasStructChar(betweenCited)) continue;
-          const betweenCLex = lexJsonSlice(betweenCited);
           const betweenSource = snippetNormalized
             .slice(spans[i]!.ms.end, spans[i + 1]!.ms.start)
             .trim();
-          const betweenSLex = betweenSource.length === 0 ? [] : lexJsonSlice(betweenSource);
-          if (!betweenCLex || !betweenSLex || !jsonLexMatches(betweenSLex, betweenCLex)) {
+          const c1 = findContainingOuter(spans[i]!.ms);
+          const c2 = findContainingOuter(spans[i + 1]!.ms);
+          const sameOuter = Boolean(c1 && c2 && c1.outer === c2.outer);
+          if (sameOuter) {
+            const betweenCLex = betweenCited.length === 0 ? [] : lexJsonSlice(betweenCited);
+            const betweenSLex = betweenSource.length === 0 ? [] : lexJsonSlice(betweenSource);
+            if (!betweenCLex || !betweenSLex || !jsonLexMatches(betweenSLex, betweenCLex)) {
+              return false;
+            }
+          } else if (hasStructChar(betweenCited)) {
+            const betweenCLex = lexJsonSlice(betweenCited);
+            const betweenSLex = betweenSource.length === 0 ? [] : lexJsonSlice(betweenSource);
+            const lexOk = Boolean(
+              betweenCLex && betweenSLex && jsonLexMatches(betweenSLex, betweenCLex),
+            );
+            if (!lexOk && collapseWs(betweenSource) !== collapseWs(betweenCited)) {
+              return false;
+            }
+          } else if (/[{}[\]"]/.test(betweenSource)) {
             return false;
           }
         }
@@ -6662,7 +6862,10 @@ Rules:
         );
         if (allTokensCovered) {
           const paired = cJsonSpans.map((cj, i) => ({ cj, ms: matchedSourceSpans[i]! }));
-          return verifyGapsAroundMatchedSpans(paired, 0, cNormalized.length);
+          return verifyGapsAroundMatchedSpans(paired, 0, cNormalized.length, {
+            hasPrecedingToken: false,
+            hasFollowingToken: false,
+          });
         }
       }
       if (overlapping.length === 0) return true;
@@ -6763,33 +6966,30 @@ Rules:
               outerPairs.push({ cj: cJsonSpans[i]!, ms });
             }
           }
-          const outerCLo = firstOuterK > 0 ? cTokensRef[firstOuterK - 1]!.end : 0;
-          const outerCHi =
+          let outerCLo = firstOuterK > 0 ? cTokensRef[firstOuterK - 1]!.end : 0;
+          let outerCHi =
             lastOuterK + 1 < cTokensRef.length
               ? cTokensRef[lastOuterK + 1]!.start
               : cNormalized.length;
-          const srcBeforeOuter =
-            firstOuterK > 0
-              ? snippetNormalized
-                  .slice(snippetTokens[getSnipIdx(firstOuterK - 1)]!.end, outer.start)
-                  .trim()
-              : undefined;
-          const srcAfterOuter =
-            lastOuterK + 1 < cTokensRef.length
-              ? snippetNormalized
-                  .slice(outer.end, snippetTokens[getSnipIdx(lastOuterK + 1)]!.start)
-                  .trim()
-              : undefined;
+          if (outerPairs.length > 0) {
+            const firstPairStart = outerPairs[0]!.cj.start;
+            const lastPairEnd = outerPairs[outerPairs.length - 1]!.cj.end;
+            for (const cj of cJsonSpans) {
+              if (cj.end <= firstPairStart && cj.end > outerCLo) outerCLo = cj.end;
+              if (cj.start >= lastPairEnd && cj.start < outerCHi) outerCHi = cj.start;
+            }
+          }
+          const srcBeforeOuter = extSrcBefore(outer);
+          const srcAfterOuter = extSrcAfter(outer);
           if (
-            !verifyGapsAroundMatchedSpans(
-              outerPairs,
-              outerCLo,
-              outerCHi,
-              outer,
-              outerLex ?? undefined,
+            !verifyGapsAroundMatchedSpans(outerPairs, outerCLo, outerCHi, {
+              outerBound: outer,
+              outerBoundLex: outerLex ?? undefined,
+              hasPrecedingToken: firstOuterK > 0,
+              hasFollowingToken: lastOuterK + 1 < cTokensRef.length,
               srcBeforeOuter,
               srcAfterOuter,
-            )
+            })
           ) {
             return false;
           }
@@ -6819,6 +7019,10 @@ Rules:
           }
           cLo = firstOuterK > 0 ? cTokensRef[firstOuterK - 1]!.end : 0;
           cHi = lastOuterK + 1 < cTokensRef.length ? cTokensRef[lastOuterK + 1]!.start : cNormalized.length;
+          for (const cj of cJsonSpans) {
+            if (cj.end <= subStart && cj.end > cLo) cLo = cj.end;
+            if (cj.start >= subEnd && cj.start < cHi) cHi = cj.start;
+          }
         }
         const sSpanStart = wholeCitationInOuter ? Math.max(outer.start, extSnipStart) : sSubStart;
         const sSpanEnd = wholeCitationInOuter ? Math.min(outer.end, extSnipEnd) : sSubEnd;
@@ -6981,6 +7185,11 @@ Rules:
                 if (!srcTrailInside.trimStart().startsWith(trimmedTrail)) return false;
               }
             }
+            if (
+              !verifyAlignedTokenDelimGaps(cNormalized, cTokensRef, firstOuterK, lastOuterK, getSnipIdx)
+            ) {
+              return false;
+            }
             continue;
           }
           let lastHeadClippedK = -1;
@@ -7009,6 +7218,17 @@ Rules:
               }
             }
             if (lastHeadClippedK !== -1) {
+              if (
+                !verifyAlignedTokenDelimGaps(
+                  cNormalized,
+                  cTokensRef,
+                  firstOuterK,
+                  lastHeadClippedK,
+                  getSnipIdx,
+                )
+              ) {
+                return false;
+              }
               const nextSrc = outerLex[firstLexIdx + 1]!;
               headSrcTrail = snippetNormalized.slice(
                 snippetTokens[getSnipIdx(lastHeadClippedK)]!.end,
@@ -7056,6 +7276,17 @@ Rules:
               }
             }
             if (firstTailClippedK !== -1) {
+              if (
+                !verifyAlignedTokenDelimGaps(
+                  cNormalized,
+                  cTokensRef,
+                  firstTailClippedK,
+                  lastOuterK,
+                  getSnipIdx,
+                )
+              ) {
+                return false;
+              }
               const prevSrc = outerLex[lastLexIdx - 1]!;
               tailSrcLead = snippetNormalized.slice(
                 lastLex.start,
@@ -7146,12 +7377,13 @@ Rules:
               }
               if (!checkRawQuotedStrings(midSLex.slice(0, midCLex.length))) return false;
             } else {
-              const srcAfterOuter = snippetNormalized
-                .slice(outer.end, snippetTokens[getSnipIdx(lastOuterK + 1)]!.start)
-                .trim();
+              const srcAfterOuter = extSrcAfter(outer);
               let midCited = cNormalized.slice(midCitedStart, cHi).trim();
-              if (srcAfterOuter.length > 0 && midCited.endsWith(srcAfterOuter)) {
-                midCited = midCited.slice(0, midCited.length - srcAfterOuter.length).trim();
+              if (srcAfterOuter.length > 0) {
+                const stripped = stripSuffixIgnoreWs(midCited, srcAfterOuter);
+                if (stripped !== null) {
+                  midCited = stripped;
+                }
               }
               const midCLex =
                 midCited.length === 0
@@ -7212,12 +7444,13 @@ Rules:
             }
             if (!checkRawQuotedStrings(midSLex.slice(midSLex.length - midCLex.length))) return false;
           } else {
-            const srcBeforeOuter = snippetNormalized
-              .slice(snippetTokens[getSnipIdx(firstOuterK - 1)]!.end, outer.start)
-              .trim();
+            const srcBeforeOuter = extSrcBefore(outer);
             let midCited = cNormalized.slice(cLo, midCitedEnd).trim();
-            if (srcBeforeOuter.length > 0 && midCited.startsWith(srcBeforeOuter)) {
-              midCited = midCited.slice(srcBeforeOuter.length).trim();
+            if (srcBeforeOuter.length > 0) {
+              const stripped = stripPrefixIgnoreWs(midCited, srcBeforeOuter);
+              if (stripped !== null) {
+                midCited = stripped;
+              }
             }
             const midCLex =
               midCited.length === 0
@@ -7336,69 +7569,121 @@ Rules:
           ((leadingClipped || trailingClipped) &&
             sLex.some((t) => t.startsWith('PRIM:') || t.startsWith('NUM:')));
         if (!isStructuredSlice) {
-          if (effFirstLex && effFirstLex === effLastLex) {
-            const leadGap = cNormalized.slice(effCLo, cTokensRef[firstOuterK]!.start);
-            const trailGap = cNormalized.slice(cTokensRef[lastOuterK]!.end, effCHi);
-            const leadHasDelim = /[,:]/.test(leadGap);
-            const trailHasDelim = /[,:]/.test(trailGap);
-            if (effFirstLex.tok.startsWith('STR:')) {
-              const firstSnipIdx = getSnipIdx(firstOuterK);
-              const lastSnipIdx = getSnipIdx(lastOuterK);
-              const srcLeadInside = snippetNormalized.slice(
-                effFirstLex.start + 1,
-                snippetTokens[firstSnipIdx]!.start,
-              );
-              const srcTrailInside = snippetNormalized.slice(
-                snippetTokens[lastSnipIdx]!.end,
-                effFirstLex.end - 1,
-              );
-              const srcInner = snippetNormalized.slice(
-                snippetTokens[firstSnipIdx]!.start,
-                snippetTokens[lastSnipIdx]!.end,
-              );
-              const citedInner = cNormalized.slice(
-                cTokensRef[firstOuterK]!.start,
-                cTokensRef[lastOuterK]!.end,
-              );
-              if (
-                (leadHasDelim && !srcLeadInside.trimEnd().endsWith(leadGap.trim())) ||
-                (trailHasDelim && !srcTrailInside.trimStart().startsWith(trailGap.trim())) ||
-                (citedInner.includes(',') && !srcInner.includes(',')) ||
-                (citedInner.includes(':') && !srcInner.includes(':'))
-              ) {
-                return false;
+          if (effFirstLex && effLastLex) {
+            if (
+              !verifyAlignedTokenDelimGaps(
+                cNormalized,
+                cTokensRef,
+                firstOuterK,
+                lastOuterK,
+                getSnipIdx,
+                effFirstLex !== effLastLex ? (outerLex ?? undefined) : undefined,
+              )
+            ) {
+              return false;
+            }
+            const firstLexIdx = outerLex ? outerLex.indexOf(effFirstLex) : -1;
+            const lastLexIdx = outerLex ? outerLex.indexOf(effLastLex) : -1;
+            let leadGap = cNormalized.slice(effCLo, cTokensRef[firstOuterK]!.start);
+            if (firstOuterK > 0) {
+              const srcBeforeOuter = extSrcBefore(outer);
+              if (srcBeforeOuter.length > 0) {
+                const stripped = stripPrefixIgnoreWs(leadGap, srcBeforeOuter);
+                if (stripped !== null) {
+                  leadGap = stripped;
+                }
               }
-            } else if ((leadHasDelim || trailHasDelim) && outerLex) {
-              const effLexIdx = outerLex.indexOf(effFirstLex);
-              if (leadHasDelim) {
+            }
+            let leadConsumedLen = 0;
+            if (/[,:]/.test(leadGap)) {
+              let matchedLead = false;
+              if (effFirstLex.tok.startsWith('STR:')) {
+                const srcLeadInside = snippetNormalized.slice(
+                  effFirstLex.start + 1,
+                  snippetTokens[getSnipIdx(firstOuterK)]!.start,
+                );
+                if (srcLeadInside.trimEnd().endsWith(leadGap.trim())) {
+                  matchedLead = true;
+                }
+              }
+              if (!matchedLead) {
                 const leadLex = lexJsonSlice(leadGap.trim());
                 if (
+                  !outerLex ||
                   !leadLex ||
-                  effLexIdx < leadLex.length ||
+                  leadLex.length === 0 ||
+                  firstLexIdx < leadLex.length ||
                   !jsonLexMatches(
-                    outerLex.slice(effLexIdx - leadLex.length, effLexIdx).map((t) => t.tok),
+                    outerLex.slice(firstLexIdx - leadLex.length, firstLexIdx).map((t) => t.tok),
                     leadLex,
                   )
                 ) {
                   return false;
                 }
+                leadConsumedLen = leadLex.length;
               }
-              if (trailHasDelim) {
+            }
+            if (
+              firstOuterK > 0 &&
+              outerLex &&
+              firstLexIdx >= 0 &&
+              !outerLex
+                .slice(0, firstLexIdx - leadConsumedLen)
+                .every((t) => t.tok === '{' || t.tok === '[')
+            ) {
+              return false;
+            }
+            let trailGap = cNormalized.slice(cTokensRef[lastOuterK]!.end, effCHi);
+            if (lastOuterK + 1 < cTokensRef.length) {
+              const srcAfterOuter = extSrcAfter(outer);
+              if (srcAfterOuter.length > 0) {
+                const stripped = stripSuffixIgnoreWs(trailGap, srcAfterOuter);
+                if (stripped !== null) {
+                  trailGap = stripped;
+                }
+              }
+            }
+            let trailConsumedLen = 0;
+            if (/[,:]/.test(trailGap)) {
+              let matchedTrail = false;
+              if (effLastLex.tok.startsWith('STR:')) {
+                const srcTrailInside = snippetNormalized.slice(
+                  snippetTokens[getSnipIdx(lastOuterK)]!.end,
+                  effLastLex.end - 1,
+                );
+                if (srcTrailInside.trimStart().startsWith(trailGap.trim())) {
+                  matchedTrail = true;
+                }
+              }
+              if (!matchedTrail) {
                 const trailLex = lexJsonSlice(trailGap.trim());
                 if (
+                  !outerLex ||
                   !trailLex ||
-                  effLexIdx < 0 ||
-                  effLexIdx + 1 + trailLex.length > outerLex.length ||
+                  trailLex.length === 0 ||
+                  lastLexIdx < 0 ||
+                  lastLexIdx + 1 + trailLex.length > outerLex.length ||
                   !jsonLexMatches(
                     outerLex
-                      .slice(effLexIdx + 1, effLexIdx + 1 + trailLex.length)
+                      .slice(lastLexIdx + 1, lastLexIdx + 1 + trailLex.length)
                       .map((t) => t.tok),
                     trailLex,
                   )
                 ) {
                   return false;
                 }
+                trailConsumedLen = trailLex.length;
               }
+            }
+            if (
+              lastOuterK + 1 < cTokensRef.length &&
+              outerLex &&
+              lastLexIdx >= 0 &&
+              !outerLex
+                .slice(lastLexIdx + 1 + trailConsumedLen)
+                .every((t) => t.tok === '}' || t.tok === ']')
+            ) {
+              return false;
             }
           }
           continue;
@@ -7436,24 +7721,19 @@ Rules:
         }
         if (!cLex || !jsonLexMatches(sLex, cLex)) return false;
         if (!usedRawDirect && cExpBounds && outerLex && effFirstLex && effLastLex) {
-          const srcBeforeOuter =
-            firstOuterK > 0
-              ? snippetNormalized
-                  .slice(snippetTokens[getSnipIdx(firstOuterK - 1)]!.end, outer.start)
-                  .trim()
-              : '';
-          const srcAfterOuter =
-            lastOuterK + 1 < cTokensRef.length
-              ? snippetNormalized
-                  .slice(outer.end, snippetTokens[getSnipIdx(lastOuterK + 1)]!.start)
-                  .trim()
-              : '';
+          const srcBeforeOuter = firstOuterK > 0 ? extSrcBefore(outer) : '';
+          const srcAfterOuter = lastOuterK + 1 < cTokensRef.length ? extSrcAfter(outer) : '';
+          const firstLexIdx = outerLex.indexOf(effFirstLex);
+          const lastLexIdx = outerLex.indexOf(effLastLex);
           let leadUnconsumed = cNormalized.slice(effCLo, cExpBounds.s).trim();
-          if (srcBeforeOuter.length > 0 && leadUnconsumed.startsWith(srcBeforeOuter)) {
-            leadUnconsumed = leadUnconsumed.slice(srcBeforeOuter.length).trim();
+          if (srcBeforeOuter.length > 0) {
+            const stripped = stripPrefixIgnoreWs(leadUnconsumed, srcBeforeOuter);
+            if (stripped !== null) {
+              leadUnconsumed = stripped;
+            }
           }
+          let leadConsumedLen = 0;
           if (hasStructChar(leadUnconsumed)) {
-            const firstLexIdx = outerLex.indexOf(effFirstLex);
             const leadLex = lexJsonSlice(leadUnconsumed);
             if (
               !leadLex ||
@@ -7466,15 +7746,26 @@ Rules:
             ) {
               return false;
             }
+            leadConsumedLen = leadLex.length;
+          }
+          if (
+            firstOuterK > 0 &&
+            firstLexIdx >= 0 &&
+            !outerLex
+              .slice(0, firstLexIdx - leadConsumedLen)
+              .every((t) => t.tok === '{' || t.tok === '[')
+          ) {
+            return false;
           }
           let trailUnconsumed = cNormalized.slice(cExpBounds.e, effCHi).trim();
-          if (srcAfterOuter.length > 0 && trailUnconsumed.endsWith(srcAfterOuter)) {
-            trailUnconsumed = trailUnconsumed
-              .slice(0, trailUnconsumed.length - srcAfterOuter.length)
-              .trim();
+          if (srcAfterOuter.length > 0) {
+            const stripped = stripSuffixIgnoreWs(trailUnconsumed, srcAfterOuter);
+            if (stripped !== null) {
+              trailUnconsumed = stripped;
+            }
           }
+          let trailConsumedLen = 0;
           if (hasStructChar(trailUnconsumed)) {
-            const lastLexIdx = outerLex.indexOf(effLastLex);
             const trailLex = lexJsonSlice(trailUnconsumed);
             if (
               !trailLex ||
@@ -7490,6 +7781,16 @@ Rules:
             ) {
               return false;
             }
+            trailConsumedLen = trailLex.length;
+          }
+          if (
+            lastOuterK + 1 < cTokensRef.length &&
+            lastLexIdx >= 0 &&
+            !outerLex
+              .slice(lastLexIdx + 1 + trailConsumedLen)
+              .every((t) => t.tok === '}' || t.tok === ']')
+          ) {
+            return false;
           }
         }
       }
@@ -7549,6 +7850,40 @@ Rules:
           cUrlSpans,
           inRange,
         );
+      };
+
+      const verifyFallbackDelimAlignment = (
+        cNorm: string,
+        cToks: ReadonlyArray<GroundingToken>,
+        matchedSnipIndices: ReadonlyArray<number> | number,
+      ): boolean => {
+        if (!enforceDelimAlignment) return true;
+        const getSnipIdxFn = (k: number): number =>
+          typeof matchedSnipIndices === 'number' ? matchedSnipIndices + k : matchedSnipIndices[k]!;
+        for (let k = 0; k < m - 1; k += 1) {
+          const citedDelims = cNorm.slice(cToks[k]!.end, cToks[k + 1]!.start).replace(/[^,:]/g, '');
+          const sTokK = snippetTokens[getSnipIdxFn(k)]!;
+          const sTokNext = snippetTokens[getSnipIdxFn(k + 1)]!;
+          const srcDelims = snippetNormalized.slice(sTokK.end, sTokNext.start).replace(/[^,:]/g, '');
+          if (citedDelims.length > 0 && citedDelims !== srcDelims) {
+            return false;
+          }
+        }
+        const leadGap = cNorm.slice(0, cToks[0]!.start);
+        if (/[,:]/.test(leadGap)) {
+          const srcLead = snippetNormalized.slice(0, snippetTokens[getSnipIdxFn(0)]!.start);
+          if (!srcLead.trimEnd().endsWith(leadGap.trim())) {
+            return false;
+          }
+        }
+        const trailGap = cNorm.slice(cToks[m - 1]!.end);
+        if (/[,:]/.test(trailGap)) {
+          const srcTrail = snippetNormalized.slice(snippetTokens[getSnipIdxFn(m - 1)]!.end);
+          if (!srcTrail.trimStart().startsWith(trailGap.trim())) {
+            return false;
+          }
+        }
+        return true;
       };
 
       // Pass 1: linear-time KMP exact contiguous token-sequence match preserving boundaries, units, bullets, operators, signs, currencies, and digits.
@@ -7637,6 +7972,7 @@ Rules:
                 cTokens[m - 1]!.end,
               ) &&
               verifyUrlAndPathCase(snippetTokens[s]!.start, snippetTokens[s + m - 1]!.end, s) &&
+              verifyFallbackDelimAlignment(cNormalized, cTokens, s) &&
               verifyJsonGrounding(
                 cNormalized,
                 citedRawText,
@@ -7775,6 +8111,7 @@ Rules:
             cTokens[m - 1]!.end,
           ) &&
           verifyUrlAndPathCase(snippetTokens[s]!.start, snippetTokens[cur]!.end, matchedIndices) &&
+          verifyFallbackDelimAlignment(cNormalized, cTokens, matchedIndices) &&
           verifyJsonGrounding(
             cNormalized,
             citedRawText,
@@ -7851,6 +8188,7 @@ Rules:
           pass2GlobalBudget,
           pass2CitBudget,
           false,
+          true,
         );
         if (innerMatch) return innerMatch;
       }

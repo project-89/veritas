@@ -31848,5 +31848,566 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         expect(r2.revisionSeq).toBe(2);
       }
     });
+
+    it('enforces legacy snapshot payload binding, pre-upgrade lifecycle fingerprint parity, bootstrap collector watermark rollback, paged abandoned-slot skipping, gap fingerprint validation, and linear publish hashing', async () => {
+      const nowMs = Date.now();
+      const startIso = new Date(nowMs - 120_000).toISOString();
+      const pastEndIso = new Date(nowMs - 60_000).toISOString();
+      const laterEndIso = new Date(nowMs - 30_000).toISOString();
+      const makeEvent = (
+        id: string,
+        title: string,
+        tsOffsetMs = 0,
+        meta: Record<string, unknown> = {},
+      ) => ({
+        id,
+        source: 'Cloudflare Radar',
+        category: 'network' as const,
+        severity: 'high' as const,
+        title,
+        description: `desc-${title}`,
+        timestamp: startIso,
+        location: { lat: 32, lng: 53, label: 'Iran', countryCode: 'IR', region: 'me' },
+        magnitude: 0.8,
+        metadata: {
+          provenance: { ingestedAt: new Date(nowMs - 40_000 + tsOffsetMs).toISOString() },
+          ...meta,
+        },
+        expiresAt: new Date(nowMs + 86_400_000).toISOString(),
+      });
+
+      // 1. Legacy snapshot exemption authorizes only its exact authoritative payload/fingerprint.
+      {
+        const { closures, outboxRows, dbService } = makeR72HydratedDb();
+        const repo = new GlobalEventRepository(dbService as never);
+        await repo.onModuleInit();
+        const foldRepo = new FoldJournalRepository(dbService as never);
+        await foldRepo.onModuleInit();
+        const agg = new GlobalEventAggregationService(
+          { get: jest.fn() } as unknown as ModuleRef,
+          repo as never,
+          foldRepo,
+          [],
+          undefined,
+          [],
+        );
+        const eid = 'leg-fp-bind';
+        const snapFp = (
+          repo as unknown as { computeSnapshotEventFingerprint: (e: unknown) => string }
+        ).computeSnapshotEventFingerprint.bind(repo);
+        const evA = makeEvent(eid, 'payload-A', 0, { ongoing: true });
+        const fpA = snapFp(evA);
+        const evB = makeEvent(eid, 'payload-B', 1_000, { ongoing: true });
+        const fpB = snapFp(evB);
+        const ev5 = makeEvent(eid, 'tip-5', 2_000, { ongoing: true });
+        const fp5 = snapFp(ev5);
+        closures.push({
+          _id: new mongoose.Types.ObjectId(),
+          eventId: eid,
+          closed: false,
+          revisionSeq: 5,
+          liveCommittedSeq: 3,
+          foldPublishedSeq: 3,
+          outboxCompactedThroughSeq: 0,
+          lastAbandonedSeq: 0,
+          abandonedSeqs: [],
+          abandonedSeqsOverflowThroughSeq: 0,
+          abandonedCount: 0,
+          contentFingerprint: fp5,
+          source: 'Cloudflare Radar',
+          revisionSnapshots: [
+            { seq: 4, fingerprint: fpA, emitTs: nowMs - 30_000, event: evA },
+          ],
+        });
+        const rowB = {
+          _id: new mongoose.Types.ObjectId(),
+          outboxKey: `${eid}#4`,
+          eventId: eid,
+          seq: 4,
+          status: 'committed',
+          fingerprint: fpB,
+          emitTs: nowMs - 29_000,
+          event: evB,
+          payloadBytes: 256,
+          nextAttemptAt: new Date(nowMs - 1_000),
+          createdAt: new Date(nowMs - 29_000),
+        };
+        const rowA = {
+          ...rowB,
+          fingerprint: fpA,
+          event: evA,
+        };
+        expect(await repo.validateOutboxRowForPublish(eid, rowB as never)).toBe('reject');
+        expect(
+          (await repo.validateOutboxRowsForPublishBatch([{ eventId: eid, row: rowB as never }])).get(
+            `${eid}#4`,
+          ),
+        ).toBe('reject');
+        expect(await repo.validateOutboxRowForPublish(eid, rowA as never)).toBe('ok');
+        expect(
+          (await repo.validateOutboxRowsForPublishBatch([{ eventId: eid, row: rowA as never }])).get(
+            `${eid}#4`,
+          ),
+        ).toBe('ok');
+        outboxRows.push(rowB);
+        const drainRes = await agg.drainPendingFoldOutbox(5);
+        expect(drainRes.publishedRevisions).toBe(0);
+        expect(closures[0]?.['foldPublishedSeq']).toBe(3);
+        await agg.onModuleDestroy();
+      }
+
+      // 2. Pre-upgrade live documents with lifecycle metadata (and no top-level ongoing/endTimestamp/revisionSeq) publish cleanly.
+      for (const variant of ['ongoing', 'closed'] as const) {
+        const { docs, closures, outboxRows, dbService } = makeR72HydratedDb();
+        const repo = new GlobalEventRepository(dbService as never);
+        await repo.onModuleInit();
+        const foldRepo = new FoldJournalRepository(dbService as never);
+        await foldRepo.onModuleInit();
+        const agg = new GlobalEventAggregationService(
+          { get: jest.fn() } as unknown as ModuleRef,
+          repo as never,
+          foldRepo,
+          [],
+          undefined,
+          [],
+        );
+        const eid = `pre-upg-${variant}`;
+        docs.push({
+          _id: `live-${eid}`,
+          eventId: eid,
+          source: 'Cloudflare Radar',
+          category: 'network',
+          severity: 'high',
+          title: `initial-${variant}`,
+          description: `desc-${variant}`,
+          timestamp: new Date(nowMs - 120_000),
+          location: { lat: 32, lng: 53, label: 'Iran', countryCode: 'IR', region: 'me' },
+          magnitude: 0.8,
+          metadata:
+            variant === 'ongoing'
+              ? { ongoing: true, provenance: { ingestedAt: new Date(nowMs - 50_000).toISOString() } }
+              : {
+                  endDate: pastEndIso,
+                  provenance: { ingestedAt: new Date(nowMs - 50_000).toISOString() },
+                },
+          expiresAt: new Date(nowMs + 86_400_000),
+        });
+        const nextEv = makeEvent(
+          eid,
+          `updated-${variant}`,
+          10_000,
+          variant === 'ongoing' ? { ongoing: true } : { ongoing: false, endDate: laterEndIso },
+        );
+        const upRes = await repo.upsertEvent(nextEv);
+        expect(upRes.accepted).toBe(true);
+        expect(upRes.revisionSeq).toBe(2);
+        const drainRes = await agg.drainPendingFoldOutbox(5);
+        expect(drainRes.publishedRevisions).toBe(2);
+        expect(closures[0]?.['foldPublishedSeq']).toBe(2);
+        expect(outboxRows.filter((r) => r['eventId'] === eid && r['status'] === 'committed')).toHaveLength(0);
+        await agg.onModuleDestroy();
+      }
+      {
+        const { docs, closures, dbService } = makeR72HydratedDb();
+        const repo = new GlobalEventRepository(dbService as never);
+        await repo.onModuleInit();
+        const foldRepo = new FoldJournalRepository(dbService as never);
+        await foldRepo.onModuleInit();
+        const agg = new GlobalEventAggregationService(
+          { get: jest.fn() } as unknown as ModuleRef,
+          repo as never,
+          foldRepo,
+          [],
+          undefined,
+          [],
+        );
+        const eid = 'pre-upg-repair';
+        docs.push({
+          _id: `live-${eid}`,
+          eventId: eid,
+          revisionSeq: 1,
+          source: 'Cloudflare Radar',
+          category: 'network',
+          severity: 'high',
+          title: 'repair-initial',
+          description: 'desc-repair-initial',
+          timestamp: new Date(nowMs - 120_000),
+          location: { lat: 32, lng: 53, label: 'Iran', countryCode: 'IR', region: 'me' },
+          magnitude: 0.8,
+          metadata: {
+            ongoing: true,
+            provenance: { ingestedAt: new Date(nowMs - 50_000).toISOString() },
+          },
+          expiresAt: new Date(nowMs + 86_400_000),
+        });
+        expect(await repo.repairOrDeferMissingLedgerOutbox(eid, nowMs)).toBe('bootstrapped');
+        expect(await repo.reconcileOutboxGap(eid, 1, undefined, nowMs)).toBe('repaired_committed');
+        const drainRes = await agg.drainPendingFoldOutbox(5);
+        expect(drainRes.publishedRevisions).toBe(1);
+        expect(closures[0]?.['foldPublishedSeq']).toBe(1);
+        await agg.onModuleDestroy();
+      }
+
+      // 3. Bootstrap collision rollback restores collector watermarks while preserving concurrent foldPublishedSeq.
+      {
+        const { docs, closures, outboxRows, dbService } = makeR72HydratedDb();
+        const eid = 'boot-col-rb';
+        const t10Iso = new Date(nowMs - 50_000).toISOString();
+        const t20Iso = new Date(nowMs - 40_000).toISOString();
+        const t30Iso = new Date(nowMs - 30_000).toISOString();
+        const live3 = {
+          _id: `live-${eid}`,
+          eventId: eid,
+          revisionSeq: 3,
+          source: 'Cloudflare Radar',
+          category: 'network',
+          severity: 'high',
+          title: 'open-3',
+          description: 'desc-open-3',
+          timestamp: new Date(nowMs - 120_000),
+          ongoing: true,
+          endTimestamp: null,
+          location: { lat: 32, lng: 53, label: 'Iran', countryCode: 'IR', region: 'me' },
+          magnitude: 0.8,
+          metadata: {
+            ongoing: true,
+            collectorNodeId: 'A',
+            collectorIngestedAt: t10Iso,
+            provenance: { ingestedAt: t10Iso },
+          },
+          expiresAt: new Date(nowMs + 86_400_000),
+        };
+        docs.push(live3);
+        const repo = new GlobalEventRepository(dbService as never);
+        await repo.onModuleInit();
+        const fpFn = (
+          repo as unknown as { computeSubstantiveFingerprint: (d: Record<string, unknown>) => string }
+        ).computeSubstantiveFingerprint.bind(repo);
+        outboxRows.push({
+          _id: new mongoose.Types.ObjectId(),
+          outboxKey: `${eid}#3`,
+          eventId: eid,
+          seq: 3,
+          status: 'committed',
+          fingerprint: fpFn(live3),
+          emitTs: nowMs - 50_000,
+          event: makeEvent(eid, 'open-3', -10_000, {
+            ongoing: true,
+            collectorNodeId: 'A',
+            collectorIngestedAt: t10Iso,
+            provenance: { ingestedAt: t10Iso },
+          }),
+        });
+        const closureCol = dbService.getRepository('GlobalEventClosure') as unknown as {
+          create: (d: Record<string, unknown>) => Promise<Record<string, unknown>>;
+        };
+        const origCreate = closureCol.create;
+        let injected = false;
+        closureCol.create = async (d) => {
+          const created = await origCreate(d);
+          if (!injected) {
+            injected = true;
+            closures[0]!['foldPublishedSeq'] = 3;
+            outboxRows.push({
+              _id: new mongoose.Types.ObjectId(),
+              outboxKey: `${eid}#4`,
+              eventId: eid,
+              seq: 4,
+              status: 'staging',
+              fingerprint: 'e'.repeat(64),
+              emitTs: nowMs - 25_000,
+              event: makeEvent(eid, 'foreign-4', 10_000, { ongoing: true }),
+            });
+          }
+          return created;
+        };
+        await expect(
+          repo.upsertEvent(
+            makeEvent(eid, 'close-4', 10_000, {
+              ongoing: false,
+              endDate: pastEndIso,
+              collectorNodeId: 'A',
+              collectorIngestedAt: t30Iso,
+              provenance: { ingestedAt: t30Iso },
+            }),
+          ),
+        ).rejects.toThrow(/Outbox sequence collision/);
+        closureCol.create = origCreate;
+        expect(closures[0]?.['closed']).toBe(false);
+        expect(closures[0]?.['revisionSeq']).toBe(3);
+        expect(closures[0]?.['foldPublishedSeq']).toBe(3);
+        expect(closures[0]?.['collectorNodeId']).toBe('A');
+        expect((closures[0]?.['collectorOrderAt'] as Date).toISOString()).toBe(t10Iso);
+        expect(closures[0]?.['closedCollectorOrderAt']).toBeNull();
+        // Remove the foreign blocker row before verifying t=20 is accepted (not rejected by stale t=30 watermark).
+        const foreignIdx = outboxRows.findIndex((r) => r['outboxKey'] === `${eid}#4`);
+        if (foreignIdx >= 0) outboxRows.splice(foreignIdx, 1);
+        const retryRes = await repo.upsertEvent(
+          makeEvent(eid, 'open-4-from-t20', 0, {
+            ongoing: true,
+            collectorNodeId: 'A',
+            collectorIngestedAt: t20Iso,
+            provenance: { ingestedAt: t20Iso },
+          }),
+        );
+        expect(retryRes.accepted).toBe(true);
+        expect(retryRes.revisionSeq).toBe(4);
+      }
+
+      // 4. Paged abandoned-slot skipping handles 16, 17, and 150 consecutive holes (existing and bootstrap), while still rejecting foreign blockers.
+      for (const holeCount of [16, 17, 150]) {
+        for (const mode of ['existing', 'bootstrap'] as const) {
+          const { docs, closures, outboxRows, dbService } = makeR72HydratedDb();
+          const eid = `ab-run-${mode}-${holeCount}`;
+          const live3 = {
+            _id: `live-${eid}`,
+            eventId: eid,
+            revisionSeq: 3,
+            source: 'Cloudflare Radar',
+            category: 'network',
+            severity: 'high',
+            title: 'base-3',
+            description: 'desc-base-3',
+            timestamp: new Date(nowMs - 120_000),
+            ongoing: true,
+            endTimestamp: null,
+            location: { lat: 32, lng: 53, label: 'Iran', countryCode: 'IR', region: 'me' },
+            magnitude: 0.8,
+            metadata: {
+              ongoing: true,
+              provenance: { ingestedAt: new Date(nowMs - 40_000).toISOString() },
+            },
+            expiresAt: new Date(nowMs + 86_400_000),
+          };
+          docs.push(live3);
+          const repo = new GlobalEventRepository(dbService as never);
+          await repo.onModuleInit();
+          const fpFn = (
+            repo as unknown as { computeSubstantiveFingerprint: (d: Record<string, unknown>) => string }
+          ).computeSubstantiveFingerprint.bind(repo);
+          const baseFp = fpFn(live3);
+          outboxRows.push({
+            _id: new mongoose.Types.ObjectId(),
+            outboxKey: `${eid}#3`,
+            eventId: eid,
+            seq: 3,
+            status: 'committed',
+            fingerprint: baseFp,
+            emitTs: nowMs - 40_000,
+            event: makeEvent(eid, 'base-3', 0, { ongoing: true }),
+          });
+          if (mode === 'existing') {
+            closures.push({
+              _id: new mongoose.Types.ObjectId(),
+              eventId: eid,
+              closed: false,
+              endTimestamp: null,
+              ingestedAt: new Date(nowMs - 40_000),
+              closedIngestedAt: null,
+              revisionSeq: 3,
+              liveCommittedSeq: 3,
+              foldPublishedSeq: 3,
+              outboxCompactedThroughSeq: 0,
+              lastAbandonedSeq: 0,
+              abandonedSeqs: [],
+              abandonedSeqsOverflowThroughSeq: 0,
+              abandonedCount: 0,
+              contentPersistedAt: new Date(nowMs - 40_000),
+              contentFingerprint: baseFp,
+              source: 'Cloudflare Radar',
+            });
+          }
+          for (let s = 4; s < 4 + holeCount; s++) {
+            outboxRows.push({
+              _id: new mongoose.Types.ObjectId(),
+              outboxKey: `${eid}#${s}`,
+              eventId: eid,
+              seq: s,
+              status: 'abandoned',
+              fingerprint: '0'.repeat(64),
+              emitTs: nowMs - 30_000,
+              event: {},
+              payloadBytes: 2,
+            });
+          }
+          const r1 = await repo.upsertEvent(
+            makeEvent(eid, `after-${holeCount}-1`, 5_000, { ongoing: true }),
+          );
+          expect(r1.accepted).toBe(true);
+          expect(r1.revisionSeq).toBe(4 + holeCount);
+          const r2 = await repo.upsertEvent(
+            makeEvent(eid, `after-${holeCount}-2`, 6_000, { ongoing: true }),
+          );
+          expect(r2.accepted).toBe(true);
+          expect(r2.revisionSeq).toBe(5 + holeCount);
+        }
+      }
+      {
+        const { docs, closures, outboxRows, dbService } = makeR72HydratedDb();
+        const eid = 'ab-run-foreign';
+        const repo = new GlobalEventRepository(dbService as never);
+        await repo.onModuleInit();
+        const rInit = await repo.upsertEvent(makeEvent(eid, 'base-1', 0, { ongoing: true }));
+        expect(rInit.accepted).toBe(true);
+        for (let s = 2; s <= 18; s++) {
+          outboxRows.push({
+            _id: new mongoose.Types.ObjectId(),
+            outboxKey: `${eid}#${s}`,
+            eventId: eid,
+            seq: s,
+            status: 'abandoned',
+            fingerprint: '0'.repeat(64),
+            emitTs: nowMs - 30_000,
+            event: {},
+            payloadBytes: 2,
+          });
+        }
+        outboxRows.push({
+          _id: new mongoose.Types.ObjectId(),
+          outboxKey: `${eid}#19`,
+          eventId: eid,
+          seq: 19,
+          status: 'staging',
+          fingerprint: 'd'.repeat(64),
+          emitTs: nowMs - 20_000,
+          event: makeEvent(eid, 'foreign-19', 1_000, { ongoing: true }),
+        });
+        await expect(
+          repo.upsertEvent(makeEvent(eid, 'blocked-update', 5_000, { ongoing: true })),
+        ).rejects.toThrow(/Outbox sequence collision/);
+        expect(docs[0]?.['title']).toBe('base-1');
+        expect(closures[0]?.['revisionSeq']).toBe(1);
+      }
+
+      // 5. Gap recovery refuses fingerprint-invalid legacy snapshots and falls through to valid live-doc recovery.
+      {
+        const { docs, closures, outboxRows, dbService } = makeR72HydratedDb();
+        const eid = 'gap-tampered-leg';
+        const repo = new GlobalEventRepository(dbService as never);
+        await repo.onModuleInit();
+        const live4 = {
+          _id: `live-${eid}`,
+          eventId: eid,
+          revisionSeq: 4,
+          source: 'Cloudflare Radar',
+          category: 'network',
+          severity: 'high',
+          title: 'valid-live-4',
+          description: 'desc-valid-live-4',
+          timestamp: new Date(nowMs - 120_000),
+          ongoing: true,
+          endTimestamp: null,
+          location: { lat: 32, lng: 53, label: 'Iran', countryCode: 'IR', region: 'me' },
+          magnitude: 0.8,
+          metadata: {
+            ongoing: true,
+            provenance: { ingestedAt: new Date(nowMs - 40_000).toISOString() },
+          },
+          expiresAt: new Date(nowMs + 86_400_000),
+        };
+        docs.push(live4);
+        const fpFn = (
+          repo as unknown as { computeSubstantiveFingerprint: (d: Record<string, unknown>) => string }
+        ).computeSubstantiveFingerprint.bind(repo);
+        const validFp = fpFn(live4);
+        closures.push({
+          _id: new mongoose.Types.ObjectId(),
+          eventId: eid,
+          closed: false,
+          revisionSeq: 4,
+          liveCommittedSeq: 3,
+          foldPublishedSeq: 3,
+          outboxCompactedThroughSeq: 0,
+          lastAbandonedSeq: 0,
+          abandonedSeqs: [],
+          abandonedSeqsOverflowThroughSeq: 0,
+          abandonedCount: 0,
+          contentFingerprint: validFp,
+          source: 'Cloudflare Radar',
+          revisionSnapshots: [
+            {
+              seq: 4,
+              fingerprint: validFp,
+              emitTs: nowMs - 30_000,
+              event: makeEvent(eid, 'tampered-legacy-4', 0, { ongoing: true }),
+            },
+          ],
+        });
+        expect(await repo.reconcileOutboxGap(eid, 4, undefined, nowMs)).toBe('repaired_committed');
+        const repairedRow = outboxRows.find((r) => r['outboxKey'] === `${eid}#4`);
+        expect(repairedRow).toBeDefined();
+        expect((repairedRow?.['event'] as { title?: string })?.title).toBe('valid-live-4');
+        expect(await repo.validateOutboxRowForPublish(eid, repairedRow as never)).toBe('ok');
+      }
+
+      // 6. Publishing 100 committed revisions with 100 inline snapshots hashes linearly instead of quadratically.
+      {
+        const { closures, outboxRows, dbService } = makeR72HydratedDb();
+        const eid = 'linear-leg-hash';
+        const repo = new GlobalEventRepository(dbService as never);
+        await repo.onModuleInit();
+        const foldRepo = new FoldJournalRepository(dbService as never);
+        await foldRepo.onModuleInit();
+        const agg = new GlobalEventAggregationService(
+          { get: jest.fn() } as unknown as ModuleRef,
+          repo as never,
+          foldRepo,
+          [],
+          undefined,
+          [],
+        );
+        const snapFp = (
+          repo as unknown as { computeSnapshotEventFingerprint: (e: unknown) => string }
+        ).computeSnapshotEventFingerprint.bind(repo);
+        const inlineSnaps: Array<Record<string, unknown>> = [];
+        let lastFp = '';
+        for (let s = 1; s <= 100; s++) {
+          const ev = makeEvent(eid, `rev-${s}`, s * 100, { ongoing: true });
+          const fp = snapFp(ev);
+          lastFp = fp;
+          inlineSnaps.push({ seq: s, fingerprint: fp, emitTs: nowMs - 40_000 + s * 100, event: ev });
+          outboxRows.push({
+            _id: new mongoose.Types.ObjectId(),
+            outboxKey: `${eid}#${s}`,
+            eventId: eid,
+            seq: s,
+            status: 'committed',
+            fingerprint: fp,
+            emitTs: nowMs - 40_000 + s * 100,
+            event: ev,
+            payloadBytes: 256,
+            nextAttemptAt: new Date(nowMs - 1_000),
+            createdAt: new Date(nowMs - 40_000 + s * 100),
+          });
+        }
+        closures.push({
+          _id: new mongoose.Types.ObjectId(),
+          eventId: eid,
+          closed: false,
+          revisionSeq: 100,
+          liveCommittedSeq: 100,
+          foldPublishedSeq: 0,
+          outboxCompactedThroughSeq: 0,
+          lastAbandonedSeq: 0,
+          abandonedSeqs: [],
+          abandonedSeqsOverflowThroughSeq: 0,
+          abandonedCount: 0,
+          contentFingerprint: lastFp,
+          source: 'Cloudflare Radar',
+          revisionSnapshots: inlineSnaps,
+        });
+        const hashSpy = jest.spyOn(
+          repo as unknown as { computeSnapshotEventFingerprint: (e: unknown) => string },
+          'computeSnapshotEventFingerprint',
+        );
+        for (let pass = 0; pass < 10 && (closures[0]?.['foldPublishedSeq'] as number) < 100; pass++) {
+          await agg.drainPendingFoldOutbox(5);
+        }
+        expect(closures[0]?.['foldPublishedSeq']).toBe(100);
+        expect(hashSpy.mock.calls.length).toBeLessThanOrEqual(300);
+        hashSpy.mockRestore();
+        await agg.onModuleDestroy();
+      }
+    });
   });
 });

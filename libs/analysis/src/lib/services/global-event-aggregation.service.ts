@@ -171,6 +171,7 @@ interface EventRepository {
     liveCommittedSeqPersisted?: boolean;
     outboxCompactedThroughSeq?: number;
     legacySnapshotSeqs?: number[];
+    legacySnapshotFingerprints?: Record<number, string>;
     abandonedSeqs?: number[];
     closed: boolean;
     contentFingerprint?: string;
@@ -2631,9 +2632,12 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
                       return 'abandoned' as const;
                     }
                     const enforceLiveCommitted = lc.liveCommittedSeqPersisted !== false;
+                    const legacyFp = lc.legacySnapshotFingerprints?.[rowSeq];
                     const isLegacyExempt =
-                      Array.isArray(lc.legacySnapshotSeqs) &&
-                      lc.legacySnapshotSeqs.includes(rowSeq);
+                      typeof legacyFp === 'string' && legacyFp.length > 0
+                        ? workingRow.fingerprint === legacyFp
+                        : Array.isArray(lc.legacySnapshotSeqs) &&
+                          lc.legacySnapshotSeqs.includes(rowSeq);
                     const exceedsLive =
                       enforceLiveCommitted &&
                       !isLegacyExempt &&
