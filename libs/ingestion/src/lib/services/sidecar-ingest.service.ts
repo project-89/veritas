@@ -14,23 +14,39 @@ import {
 import type { GlobalEvent } from '@veritas/analysis';
 import {
   CORE_EVENT_CATEGORIES,
+  canonicalizeSubstantiveMetadata,
   EVIDENCE_SEED_KINDS,
+  MAX_INGESTED_AT_FUTURE_SKEW_MS,
+  normalizeEventLifecycleMetadata,
+  normalizeIsoTimestamp,
   OBSERVATION_TYPES,
   PRIVACY_SCOPES,
-  SIDECAR_INGEST_SCOPES,
-  SOURCE_TIERS,
-  normalizeIsoTimestamp,
   type PrivacyScope,
+  SIDECAR_INGEST_SCOPES,
   type SidecarCollectorGeo,
   type SidecarCollectorProvenance,
   type SidecarIngestScope,
   type SidecarNodeConfig,
   type SidecarNodeStatus,
+  SOURCE_TIERS,
   type TelemetryProvenance,
 } from '@veritas/shared/types';
-import { createHash, randomUUID, timingSafeEqual } from 'crypto';
+import { createHash, timingSafeEqual } from 'crypto';
 import { z } from 'zod';
-import { InvestigationRepository } from '../repositories/investigation.repository';
+import {
+  MAX_EVENT_ID_BYTES,
+  MAX_EVENT_LOCATION_COUNTRY_BYTES,
+  MAX_EVENT_LOCATION_LABEL_BYTES,
+  MAX_EVENT_LOCATION_REGION_BYTES,
+  MAX_EVENT_SOURCE_BYTES,
+  MAX_EVENT_TITLE_BYTES,
+} from '../repositories/global-event.repository';
+import {
+  InvestigationPayloadTooLargeError,
+  InvestigationRepository,
+  measurePersistedBsonBytes,
+  toPlainInvestigationDoc,
+} from '../repositories/investigation.repository';
 import type { EvidenceSeed } from '../schemas/investigation.schema';
 import { InvestigationEvidenceService } from './investigation-evidence.service';
 
@@ -42,6 +58,113 @@ const RATE_LIMIT_WINDOW_MS = 60 * 1000;
 const ONLINE_THRESHOLD_MS = 5 * 60 * 1000;
 const REPLAY_TTL_MS = 24 * 60 * 60 * 1000;
 const MAX_REPLAY_KEYS = 50_000;
+export const MAX_SIDECAR_METADATA_BYTES = 256 * 1024;
+export const MAX_SIDECAR_METADATA_NODES = 20_000;
+export const MAX_SIDECAR_BATCH_BYTES = 2 * 1024 * 1024;
+export const MAX_SIDECAR_EVENT_BYTES = 260 * 1024;
+export const MAX_SIDECAR_SEED_ENTITIES = 200;
+export const MAX_PERSISTED_INVESTIGATION_BYTES = 12 * 1024 * 1024;
+export const MAX_SIDECAR_HEARTBEAT_METRICS_BYTES = 64 * 1024;
+const MAX_SIDECAR_METADATA_DEPTH = 12;
+const MAX_SIDECAR_EVENT_ENVELOPE_NODES = 256;
+const MAX_SIDECAR_SEED_ENVELOPE_NODES = MAX_SIDECAR_SEED_ENTITIES * 3 + 256;
+const RESERVED_SIDECAR_KEYS = new Set([
+  '_bsontype',
+  'prototype',
+  '__proto__',
+  'constructor',
+  ...Object.getOwnPropertyNames(Object.prototype),
+]);
+
+function measureSerializedUtf8Bytes(
+  value: unknown,
+  maxDepth: number,
+  maxNodes = MAX_SIDECAR_METADATA_NODES,
+): number | null {
+  let nodes = 0;
+  const seen = new WeakSet<object>();
+  const checkDepth = (node: unknown, depth: number): boolean => {
+    nodes += 1;
+    if (nodes > maxNodes) return false;
+    if (node === null || typeof node !== 'object') return true;
+    if (depth > maxDepth) return false;
+    if (seen.has(node)) return false;
+    seen.add(node);
+    try {
+      if (Array.isArray(node)) {
+        for (let i = 0; i < node.length; i += 1) {
+          if (!checkDepth(node[i], depth + 1)) return false;
+        }
+        return true;
+      }
+      const rec = node as Record<string, unknown>;
+      for (const k in rec) {
+        if (!Object.prototype.hasOwnProperty.call(rec, k)) continue;
+        if (!checkDepth(rec[k], depth + 1)) return false;
+      }
+      return true;
+    } finally {
+      seen.delete(node);
+    }
+  };
+  if (!checkDepth(value, 0)) return null;
+  try {
+    const serialized = JSON.stringify(value);
+    if (serialized === undefined) return null;
+    return Buffer.byteLength(serialized, 'utf8');
+  } catch {
+    return null;
+  }
+}
+
+function containsInvalidBsonKey(value: unknown, maxDepth: number, depth = 0): boolean {
+  if (!value || typeof value !== 'object' || value instanceof Date || depth > maxDepth) {
+    return false;
+  }
+  if (Array.isArray(value)) {
+    return value.some((item) => containsInvalidBsonKey(item, maxDepth, depth + 1));
+  }
+  for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+    if (
+      k.includes('\0') ||
+      k.startsWith('$') ||
+      RESERVED_SIDECAR_KEYS.has(k) ||
+      containsInvalidBsonKey(v, maxDepth, depth + 1)
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function boundedSidecarMetadataSchema(maxBytes: number, maxDepth = MAX_SIDECAR_METADATA_DEPTH) {
+  return z
+    .unknown()
+    .refine(
+      (val): val is Record<string, unknown> => {
+        if (!val || typeof val !== 'object' || Array.isArray(val) || val instanceof Date) {
+          return false;
+        }
+        const proto = Object.getPrototypeOf(val);
+        return proto === Object.prototype || proto === null;
+      },
+      { message: 'Expected plain metadata object' },
+    )
+    .refine(
+      (val) => {
+        const size = measureSerializedUtf8Bytes(val, maxDepth, MAX_SIDECAR_METADATA_NODES);
+        return size !== null && size <= maxBytes;
+      },
+      {
+        message: `Object must be JSON-serializable, nesting <= ${maxDepth}, structural nodes <= ${MAX_SIDECAR_METADATA_NODES}, and serialized UTF-8 size <= ${maxBytes} bytes`,
+      },
+    )
+    .refine((val) => !containsInvalidBsonKey(val, maxDepth), {
+      message:
+        'Metadata contains unsupported or BSON-incompatible key (null byte, leading "$", or reserved property)',
+    })
+    .pipe(z.record(z.string(), z.unknown()));
+}
 
 const isoTimestampSchema = z
   .string()
@@ -58,6 +181,24 @@ export const sidecarGeoSchema = z
     altitudeM: z.number().finite().optional(),
   })
   .strict();
+
+const LONE_SURROGATE_RE = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/;
+
+function containsLoneSurrogate(value: unknown, maxDepth: number, depth = 0): boolean {
+  if (typeof value === 'string') return LONE_SURROGATE_RE.test(value);
+  if (!value || typeof value !== 'object' || value instanceof Date || depth > maxDepth) {
+    return false;
+  }
+  if (Array.isArray(value)) {
+    return value.some((item) => containsLoneSurrogate(item, maxDepth, depth + 1));
+  }
+  for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+    if (LONE_SURROGATE_RE.test(k) || containsLoneSurrogate(v, maxDepth, depth + 1)) {
+      return true;
+    }
+  }
+  return false;
+}
 
 export const sidecarProvenanceInputSchema = z
   .object({
@@ -90,14 +231,50 @@ export const sidecarEventItemSchema = z
       })
       .strict(),
     magnitude: z.number().finite().min(0).max(1).optional(),
-    metadata: z.record(z.string(), z.unknown()).optional(),
+    metadata: boundedSidecarMetadataSchema(MAX_SIDECAR_METADATA_BYTES).optional(),
     expiresAt: isoTimestampSchema.optional(),
     privacyScope: z.enum(PRIVACY_SCOPES).optional(),
     collectorGeo: sidecarGeoSchema.optional(),
     provenance: sidecarProvenanceInputSchema.optional(),
     idempotencyKey: z.string().trim().min(1).max(200).optional(),
   })
-  .strict();
+  .strict()
+  .superRefine((item, ctx) => {
+    const byteChecks: Array<[string, string | undefined, number]> = [
+      ['id', item.id, MAX_EVENT_ID_BYTES],
+      ['source', item.source, MAX_EVENT_SOURCE_BYTES],
+      ['title', item.title, MAX_EVENT_TITLE_BYTES],
+      ['location.label', item.location.label, MAX_EVENT_LOCATION_LABEL_BYTES],
+      ['location.region', item.location.region, MAX_EVENT_LOCATION_REGION_BYTES],
+      ['location.countryCode', item.location.countryCode, MAX_EVENT_LOCATION_COUNTRY_BYTES],
+    ];
+    for (const [field, value, maxBytes] of byteChecks) {
+      if (typeof value === 'string' && Buffer.byteLength(value, 'utf8') > maxBytes) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: field.split('.'),
+          message: `Field ${field} exceeds maximum UTF-8 size of ${maxBytes} bytes`,
+        });
+      }
+    }
+    const totalBytes = measureSerializedUtf8Bytes(
+      item,
+      MAX_SIDECAR_METADATA_DEPTH + 4,
+      MAX_SIDECAR_METADATA_NODES + MAX_SIDECAR_EVENT_ENVELOPE_NODES,
+    );
+    if (totalBytes === null || totalBytes > MAX_SIDECAR_EVENT_BYTES) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: `Sidecar event item exceeds maximum serialized UTF-8 size of ${MAX_SIDECAR_EVENT_BYTES} bytes, structural node cap, or nesting depth`,
+      });
+    }
+    if (containsLoneSurrogate(item, MAX_SIDECAR_METADATA_DEPTH + 4)) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: 'Payload contains ill-formed UTF-16 lone surrogate',
+      });
+    }
+  });
 
 export const sidecarEventsBatchSchema = z
   .object({
@@ -105,7 +282,53 @@ export const sidecarEventsBatchSchema = z
     collectorGeo: sidecarGeoSchema.optional(),
     events: z.array(sidecarEventItemSchema).min(1).max(100),
   })
-  .strict();
+  .strict()
+  .superRefine((batch, ctx) => {
+    if (containsLoneSurrogate(batch.batchId, 1) || containsLoneSurrogate(batch.collectorGeo, 4)) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: 'Payload contains ill-formed UTF-16 lone surrogate',
+      });
+    }
+    const wrapperBytes = measureSerializedUtf8Bytes(
+      { ...batch, events: [] },
+      4,
+      MAX_SIDECAR_EVENT_ENVELOPE_NODES,
+    );
+    if (wrapperBytes === null) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: `Sidecar events batch exceeds maximum serialized UTF-8 size of ${MAX_SIDECAR_BATCH_BYTES} bytes`,
+      });
+      return;
+    }
+    let totalBatchBytes = wrapperBytes + Math.max(0, batch.events.length - 1);
+    if (totalBatchBytes > MAX_SIDECAR_BATCH_BYTES) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: `Sidecar events batch exceeds maximum serialized UTF-8 size of ${MAX_SIDECAR_BATCH_BYTES} bytes`,
+      });
+      return;
+    }
+    for (const item of batch.events) {
+      const itemBytes = measureSerializedUtf8Bytes(
+        item,
+        MAX_SIDECAR_METADATA_DEPTH + 4,
+        MAX_SIDECAR_METADATA_NODES + MAX_SIDECAR_EVENT_ENVELOPE_NODES,
+      );
+      if (itemBytes === null) {
+        return;
+      }
+      totalBatchBytes += itemBytes;
+      if (totalBatchBytes > MAX_SIDECAR_BATCH_BYTES) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message: `Sidecar events batch exceeds maximum serialized UTF-8 size of ${MAX_SIDECAR_BATCH_BYTES} bytes`,
+        });
+        return;
+      }
+    }
+  });
 
 export const sidecarEvidenceSeedItemSchema = z
   .object({
@@ -113,7 +336,7 @@ export const sidecarEvidenceSeedItemSchema = z
     value: z.string().trim().min(1).max(4000),
     label: z.string().max(300).optional(),
     notes: z.string().max(4000).nullable().optional(),
-    metadata: z.record(z.string(), z.unknown()).optional(),
+    metadata: boundedSidecarMetadataSchema(MAX_SIDECAR_METADATA_BYTES).optional(),
     extractedEntities: z
       .array(
         z
@@ -123,13 +346,33 @@ export const sidecarEvidenceSeedItemSchema = z
           })
           .strict(),
       )
+      .max(MAX_SIDECAR_SEED_ENTITIES)
       .optional(),
     privacyScope: z.enum(PRIVACY_SCOPES).optional(),
     collectorGeo: sidecarGeoSchema.optional(),
     provenance: sidecarProvenanceInputSchema.optional(),
     idempotencyKey: z.string().trim().min(1).max(200).optional(),
   })
-  .strict();
+  .strict()
+  .superRefine((item, ctx) => {
+    const totalBytes = measureSerializedUtf8Bytes(
+      item,
+      MAX_SIDECAR_METADATA_DEPTH + 4,
+      MAX_SIDECAR_METADATA_NODES + MAX_SIDECAR_SEED_ENVELOPE_NODES,
+    );
+    if (totalBytes === null || totalBytes > MAX_SIDECAR_EVENT_BYTES) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: `Sidecar evidence seed item exceeds maximum serialized UTF-8 size of ${MAX_SIDECAR_EVENT_BYTES} bytes, structural node cap, or nesting depth`,
+      });
+    }
+    if (containsLoneSurrogate(item, MAX_SIDECAR_METADATA_DEPTH + 4)) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: 'Payload contains ill-formed UTF-16 lone surrogate',
+      });
+    }
+  });
 
 export const sidecarEvidenceSeedsBatchSchema = z
   .object({
@@ -138,14 +381,64 @@ export const sidecarEvidenceSeedsBatchSchema = z
     collectorGeo: sidecarGeoSchema.optional(),
     seeds: z.array(sidecarEvidenceSeedItemSchema).min(1).max(50),
   })
-  .strict();
+  .strict()
+  .superRefine((batch, ctx) => {
+    if (
+      containsLoneSurrogate(batch.investigationId, 1) ||
+      containsLoneSurrogate(batch.batchId, 1) ||
+      containsLoneSurrogate(batch.collectorGeo, 4)
+    ) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: 'Payload contains ill-formed UTF-16 lone surrogate',
+      });
+    }
+    const wrapperBytes = measureSerializedUtf8Bytes(
+      { ...batch, seeds: [] },
+      4,
+      MAX_SIDECAR_EVENT_ENVELOPE_NODES,
+    );
+    if (wrapperBytes === null) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: `Sidecar evidence seeds batch exceeds maximum serialized UTF-8 size of ${MAX_SIDECAR_BATCH_BYTES} bytes`,
+      });
+      return;
+    }
+    let totalBatchBytes = wrapperBytes + Math.max(0, batch.seeds.length - 1);
+    if (totalBatchBytes > MAX_SIDECAR_BATCH_BYTES) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: `Sidecar evidence seeds batch exceeds maximum serialized UTF-8 size of ${MAX_SIDECAR_BATCH_BYTES} bytes`,
+      });
+      return;
+    }
+    for (const item of batch.seeds) {
+      const itemBytes = measureSerializedUtf8Bytes(
+        item,
+        MAX_SIDECAR_METADATA_DEPTH + 4,
+        MAX_SIDECAR_METADATA_NODES + MAX_SIDECAR_SEED_ENVELOPE_NODES,
+      );
+      if (itemBytes === null) {
+        return;
+      }
+      totalBatchBytes += itemBytes;
+      if (totalBatchBytes > MAX_SIDECAR_BATCH_BYTES) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message: `Sidecar evidence seeds batch exceeds maximum serialized UTF-8 size of ${MAX_SIDECAR_BATCH_BYTES} bytes`,
+        });
+        return;
+      }
+    }
+  });
 
 export const sidecarHeartbeatSchema = z
   .object({
     status: z.enum(['ok', 'degraded']).optional(),
     collectorGeo: sidecarGeoSchema.optional(),
     detail: z.string().trim().max(500).optional(),
-    metrics: z.record(z.string(), z.unknown()).optional(),
+    metrics: boundedSidecarMetadataSchema(MAX_SIDECAR_HEARTBEAT_METRICS_BYTES, 8).optional(),
   })
   .strict();
 
@@ -230,7 +523,9 @@ export class SidecarIngestService {
         this.logger.warn('VERITAS_SIDECAR_NODES must be a JSON array');
         return [];
       }
-      return parsed.filter((item): item is SidecarNodeConfig => Boolean(item && typeof item === 'object'));
+      return parsed.filter((item): item is SidecarNodeConfig =>
+        Boolean(item && typeof item === 'object'),
+      );
     } catch (err) {
       this.logger.warn(
         `Failed to parse VERITAS_SIDECAR_NODES: ${err instanceof Error ? err.message : 'invalid JSON'}`,
@@ -244,7 +539,9 @@ export class SidecarIngestService {
     const token = typeof cfg.token === 'string' ? cfg.token.trim() : '';
     const collectorType = typeof cfg.collectorType === 'string' ? cfg.collectorType.trim() : '';
     if (!nodeId || !token || !collectorType) {
-      this.logger.warn('Skipping invalid sidecar node config (missing nodeId, token, or collectorType)');
+      this.logger.warn(
+        'Skipping invalid sidecar node config (missing nodeId, token, or collectorType)',
+      );
       return;
     }
 
@@ -400,15 +697,37 @@ export class SidecarIngestService {
   async ingestEvents(
     nodeId: string,
     rawBody: unknown,
-    emitFn: (events: GlobalEvent[]) => Promise<{ accepted: number; deduplicated: number }>,
+    emitFn: (events: GlobalEvent[]) => Promise<{
+      accepted: number;
+      deduplicated: number;
+      acceptedEventIds?: string[];
+      failedEventIds?: string[];
+      permanentFailedEventIds?: string[];
+    }>,
   ): Promise<{ accepted: number; deduplicated: number; eventIds: string[] }> {
     const node = this.getNodeOrThrow(nodeId);
     const parsedResult = sidecarEventsBatchSchema.safeParse(rawBody);
     if (!parsedResult.success) {
-      throw new BadRequestException(`Invalid events payload: ${formatZodIssues(parsedResult.error)}`);
+      throw new BadRequestException(
+        `Invalid events payload: ${formatZodIssues(parsedResult.error)}`,
+      );
     }
 
     const batch = parsedResult.data;
+    for (const item of batch.events) {
+      const namespacedId = `sidecar:${node.nodeId}:${item.id}`;
+      const effectiveSource = item.source ?? node.name;
+      if (Buffer.byteLength(namespacedId, 'utf8') > MAX_EVENT_ID_BYTES) {
+        throw new BadRequestException(
+          `Namespaced sidecar event id exceeds maximum UTF-8 size of ${MAX_EVENT_ID_BYTES} bytes`,
+        );
+      }
+      if (Buffer.byteLength(effectiveSource, 'utf8') > MAX_EVENT_SOURCE_BYTES) {
+        throw new BadRequestException(
+          `Sidecar event source exceeds maximum UTF-8 size of ${MAX_EVENT_SOURCE_BYTES} bytes`,
+        );
+      }
+    }
     const nowMs = Date.now();
     const nowIso = new Date(nowMs).toISOString();
     this.pruneReplayKeys(nowMs);
@@ -421,19 +740,19 @@ export class SidecarIngestService {
     }
 
     const eventsToEmit: GlobalEvent[] = [];
-    const pendingItemKeys: string[] = [];
+    const pendingExplicitKeys: Array<{ eventId: string; itemKey: string }> = [];
+    const pendingExplicitKeySet = new Set<string>();
+    const batchLatestImplicitHash = new Map<string, string>();
     let replayDeduped = 0;
 
     for (const item of batch.events) {
-      const itemKey = `${node.nodeId}:event:${item.idempotencyKey ?? item.id}`;
-      if (this.replayKeys.has(itemKey) || pendingItemKeys.includes(itemKey)) {
-        replayDeduped += 1;
-        continue;
-      }
-
       const collectorGeo = item.collectorGeo ?? batch.collectorGeo ?? node.collectorGeo;
       const privacyScope: PrivacyScope =
-        item.privacyScope ?? item.provenance?.privacyScope ?? node.defaultPrivacyScope ?? 'local-only';
+        item.privacyScope ??
+        item.provenance?.privacyScope ??
+        node.defaultPrivacyScope ??
+        'local-only';
+      const source = item.source ?? node.name;
       const canonicalTimestamp = normalizeIsoTimestamp(item.timestamp) ?? nowIso;
       const canonicalExpiresAt =
         (item.expiresAt ? normalizeIsoTimestamp(item.expiresAt) : null) ??
@@ -441,9 +760,45 @@ export class SidecarIngestService {
       const observedAt =
         (item.provenance?.observedAt ? normalizeIsoTimestamp(item.provenance.observedAt) : null) ??
         canonicalTimestamp;
-      const ingestedAt =
-        (item.provenance?.ingestedAt ? normalizeIsoTimestamp(item.provenance.ingestedAt) : null) ??
-        nowIso;
+      const collectorIngestedAt = item.provenance?.ingestedAt
+        ? normalizeIsoTimestamp(item.provenance.ingestedAt)
+        : null;
+      const namespacedId = `sidecar:${node.nodeId}:${item.id}`;
+
+      const contentHash = sha256Hex(
+        JSON.stringify({
+          id: item.id,
+          source,
+          category: item.category,
+          severity: item.severity,
+          title: item.title,
+          description: item.description ?? null,
+          timestamp: canonicalTimestamp,
+          expiresAt: canonicalExpiresAt,
+          magnitude: item.magnitude ?? null,
+          location: item.location,
+          privacyScope,
+          collectorGeo: collectorGeo ?? null,
+          observedAt,
+          collectorIngestedAt: collectorIngestedAt ?? null,
+          provenance: item.provenance ?? null,
+          metadata: canonicalizeSubstantiveMetadata(item.metadata ?? {}),
+        }),
+      ).slice(0, 24);
+      const implicitKey = `${node.nodeId}:event:${item.id}`;
+      let explicitItemKey: string | null = null;
+      if (item.idempotencyKey) {
+        explicitItemKey = `${node.nodeId}:event:${item.idempotencyKey}`;
+        if (this.replayKeys.has(explicitItemKey) || pendingExplicitKeySet.has(explicitItemKey)) {
+          replayDeduped += 1;
+          continue;
+        }
+      } else if (batchLatestImplicitHash.get(implicitKey) === contentHash) {
+        replayDeduped += 1;
+        continue;
+      }
+
+      const ingestedAt = nowIso;
 
       const provenance: TelemetryProvenance = {
         sourceTier: item.provenance?.sourceTier ?? 'tier-2',
@@ -461,8 +816,6 @@ export class SidecarIngestService {
         collectorGeo,
         privacyScope,
       };
-      const source = item.source ?? node.name;
-      const namespacedId = `sidecar:${node.nodeId}:${item.id}`;
 
       eventsToEmit.push({
         id: namespacedId,
@@ -474,18 +827,71 @@ export class SidecarIngestService {
         timestamp: canonicalTimestamp,
         location: item.location,
         magnitude: item.magnitude ?? 0.5,
-        metadata: this.stampSidecarMetadata(item.metadata, stamp, { sourceEventId: item.id }),
+        metadata: normalizeEventLifecycleMetadata(
+          canonicalTimestamp,
+          this.stampSidecarMetadata(item.metadata, stamp, {
+            sourceEventId: item.id,
+            ...(collectorIngestedAt ? { collectorIngestedAt } : {}),
+          }),
+          nowMs + MAX_INGESTED_AT_FUTURE_SKEW_MS,
+        ),
         expiresAt: canonicalExpiresAt,
         provenance,
       });
-      pendingItemKeys.push(itemKey);
+      if (explicitItemKey) {
+        pendingExplicitKeys.push({ eventId: namespacedId, itemKey: explicitItemKey });
+        pendingExplicitKeySet.add(explicitItemKey);
+      }
+      batchLatestImplicitHash.set(implicitKey, contentHash);
     }
 
     const emitResult =
       eventsToEmit.length > 0 ? await emitFn(eventsToEmit) : { accepted: 0, deduplicated: 0 };
 
-    for (const key of pendingItemKeys) {
-      this.replayKeys.set(key, nowMs);
+    const permanentFailedIdSet = new Set(emitResult.permanentFailedEventIds ?? []);
+    const rawFailedIdSet = new Set(emitResult.failedEventIds ?? []);
+    const transientFailedIdSet = new Set<string>();
+    for (const id of rawFailedIdSet) {
+      if (!permanentFailedIdSet.has(id)) {
+        transientFailedIdSet.add(id);
+      }
+    }
+    const allFailedIdSet = new Set<string>([...transientFailedIdSet, ...permanentFailedIdSet]);
+    const emittedIdSet = new Set(eventsToEmit.map((ev) => ev.id));
+    const matchedFailedCount = Array.from(allFailedIdSet).filter((id) =>
+      emittedIdSet.has(id),
+    ).length;
+    const accountedCount = emitResult.accepted + emitResult.deduplicated + matchedFailedCount;
+    const unaccountedFailure = accountedCount < eventsToEmit.length;
+    if (allFailedIdSet.size > 0 || unaccountedFailure) {
+      if (!unaccountedFailure) {
+        for (const pending of pendingExplicitKeys) {
+          if (!allFailedIdSet.has(pending.eventId)) {
+            this.replayKeys.set(pending.itemKey, nowMs);
+          }
+        }
+        node.eventsIngested += emitResult.accepted;
+        node.duplicatesSkipped += replayDeduped + emitResult.deduplicated;
+        node.lastSeenAt = nowMs;
+      }
+      if (transientFailedIdSet.size > 0 || unaccountedFailure) {
+        const unaccountedCount = Math.max(0, eventsToEmit.length - accountedCount);
+        throw new ServiceUnavailableException({
+          message: `Failed to persist ${transientFailedIdSet.size + unaccountedCount || eventsToEmit.length} sidecar event(s); retry required`,
+          failedEventIds: Array.from(transientFailedIdSet),
+          ...(permanentFailedIdSet.size > 0
+            ? { permanentFailedEventIds: Array.from(permanentFailedIdSet) }
+            : {}),
+        });
+      }
+      throw new BadRequestException({
+        message: `Rejected ${permanentFailedIdSet.size} invalid sidecar event(s)`,
+        permanentFailedEventIds: Array.from(permanentFailedIdSet),
+      });
+    }
+
+    for (const pending of pendingExplicitKeys) {
+      this.replayKeys.set(pending.itemKey, nowMs);
     }
     if (batchKey) {
       this.replayKeys.set(batchKey, nowMs);
@@ -499,7 +905,11 @@ export class SidecarIngestService {
     return {
       accepted: emitResult.accepted,
       deduplicated: totalDeduped,
-      eventIds: eventsToEmit.map((ev) => ev.id),
+      eventIds: Array.isArray(emitResult.acceptedEventIds)
+        ? emitResult.acceptedEventIds
+        : emitResult.accepted > 0
+          ? eventsToEmit.map((ev) => ev.id)
+          : [],
     };
   }
 
@@ -553,10 +963,28 @@ export class SidecarIngestService {
     let deduplicated = 0;
     const seedIds: string[] = [];
     const seenInBatch = new Set<string>();
+    const plainInv = toPlainInvestigationDoc(investigation);
+    if (!plainInv || measurePersistedBsonBytes(plainInv) === null) {
+      throw new BadRequestException(
+        `Unable to measure persisted BSON size for investigation ${batch.investigationId}`,
+      );
+    }
+    const previewSeeds: unknown[] = Array.isArray(plainInv['evidenceSeeds'])
+      ? [...(plainInv['evidenceSeeds'] as unknown[])]
+      : [];
+    const persistedSeedIds = new Set<string>();
+    for (const existingSeed of previewSeeds) {
+      if (
+        existingSeed &&
+        typeof existingSeed === 'object' &&
+        typeof (existingSeed as { id?: unknown }).id === 'string'
+      ) {
+        persistedSeedIds.add((existingSeed as { id: string }).id);
+      }
+    }
 
     for (const item of batch.seeds) {
-      const dedupSuffix =
-        item.idempotencyKey ?? sha256Hex(`${item.kind}|${item.value.trim()}`);
+      const dedupSuffix = item.idempotencyKey ?? sha256Hex(`${item.kind}|${item.value.trim()}`);
       const itemKey = `${node.nodeId}:seed:${batch.investigationId}:${dedupSuffix}`;
       if (this.replayKeys.has(itemKey) || seenInBatch.has(itemKey)) {
         deduplicated += 1;
@@ -566,13 +994,17 @@ export class SidecarIngestService {
 
       const collectorGeo = item.collectorGeo ?? batch.collectorGeo ?? node.collectorGeo;
       const privacyScope: PrivacyScope =
-        item.privacyScope ?? item.provenance?.privacyScope ?? node.defaultPrivacyScope ?? 'local-only';
+        item.privacyScope ??
+        item.provenance?.privacyScope ??
+        node.defaultPrivacyScope ??
+        'local-only';
       const observedAt =
         (item.provenance?.observedAt ? normalizeIsoTimestamp(item.provenance.observedAt) : null) ??
         nowIso;
-      const ingestedAt =
-        (item.provenance?.ingestedAt ? normalizeIsoTimestamp(item.provenance.ingestedAt) : null) ??
-        nowIso;
+      const collectorIngestedAt = item.provenance?.ingestedAt
+        ? normalizeIsoTimestamp(item.provenance.ingestedAt)
+        : null;
+      const ingestedAt = nowIso;
 
       const provenance: TelemetryProvenance = {
         sourceTier: item.provenance?.sourceTier ?? 'tier-2',
@@ -591,7 +1023,13 @@ export class SidecarIngestService {
         privacyScope,
       };
 
-      const seedId = randomUUID();
+      const seedHash = sha256Hex(itemKey);
+      const seedId = `${seedHash.slice(0, 8)}-${seedHash.slice(8, 12)}-5${seedHash.slice(13, 16)}-8${seedHash.slice(17, 20)}-${seedHash.slice(20, 32)}`;
+      if (persistedSeedIds.has(seedId)) {
+        this.replayKeys.set(itemKey, nowMs);
+        deduplicated += 1;
+        continue;
+      }
       const prepared = await this.investigationEvidenceService.prepareSeed({
         id: seedId,
         kind: item.kind,
@@ -599,17 +1037,54 @@ export class SidecarIngestService {
         label: item.label?.trim() ?? '',
         status: 'pending',
         notes: item.notes ?? null,
-        metadata: this.stampSidecarMetadata(item.metadata, stamp),
+        metadata: this.stampSidecarMetadata(
+          item.metadata,
+          stamp,
+          collectorIngestedAt && collectorIngestedAt !== nowIso ? { collectorIngestedAt } : {},
+        ),
         extractedEntities: item.extractedEntities ?? [],
         provenance,
         createdAt: now,
         updatedAt: now,
       } satisfies EvidenceSeed);
 
-      await this.investigationRepository.addEvidenceSeed(batch.investigationId, prepared);
+      const nextCandidateBytes = measurePersistedBsonBytes({
+        ...plainInv,
+        evidenceSeeds: [...previewSeeds, prepared],
+      });
+      if (nextCandidateBytes === null) {
+        throw new BadRequestException(
+          `Unable to measure persisted BSON size for investigation ${batch.investigationId}`,
+        );
+      }
+      if (nextCandidateBytes > MAX_PERSISTED_INVESTIGATION_BYTES) {
+        throw new BadRequestException(
+          `Investigation ${batch.investigationId} would exceed maximum persisted size of ${MAX_PERSISTED_INVESTIGATION_BYTES} bytes`,
+        );
+      }
+      let alreadyPersisted = false;
+      try {
+        await this.investigationRepository.addEvidenceSeed(batch.investigationId, prepared, {
+          maxPersistedBsonBytes: MAX_PERSISTED_INVESTIGATION_BYTES,
+          onAlreadyPresent: () => {
+            alreadyPersisted = true;
+          },
+        });
+      } catch (err) {
+        if (err instanceof InvestigationPayloadTooLargeError) {
+          throw new BadRequestException(err.message);
+        }
+        throw err;
+      }
       this.replayKeys.set(itemKey, nowMs);
-      accepted += 1;
-      seedIds.push(prepared.id);
+      persistedSeedIds.add(prepared.id);
+      if (alreadyPersisted) {
+        deduplicated += 1;
+      } else {
+        previewSeeds.push(prepared);
+        accepted += 1;
+        seedIds.push(prepared.id);
+      }
     }
 
     if (batchKey) {

@@ -6,6 +6,11 @@ import {
   HttpStatus,
   Logger,
 } from '@nestjs/common';
+import {
+  InvestigationConcurrentModificationError,
+  InvestigationNotFoundError,
+  InvestigationPayloadTooLargeError,
+} from '@veritas/ingestion';
 import { Request, Response } from 'express';
 import {
   redactSensitiveQueryParams,
@@ -23,7 +28,15 @@ export class GlobalExceptionFilter implements ExceptionFilter {
     const request = ctx.getRequest<Request>();
 
     const status =
-      exception instanceof HttpException ? exception.getStatus() : HttpStatus.INTERNAL_SERVER_ERROR;
+      exception instanceof HttpException
+        ? exception.getStatus()
+        : exception instanceof InvestigationPayloadTooLargeError
+          ? HttpStatus.PAYLOAD_TOO_LARGE
+          : exception instanceof InvestigationConcurrentModificationError
+            ? HttpStatus.CONFLICT
+            : exception instanceof InvestigationNotFoundError
+              ? HttpStatus.NOT_FOUND
+              : HttpStatus.INTERNAL_SERVER_ERROR;
 
     const rawMessage =
       exception instanceof HttpException
@@ -46,14 +59,25 @@ export class GlobalExceptionFilter implements ExceptionFilter {
       safeStack,
     );
 
+    const safeObj =
+      safeMessage && typeof safeMessage === 'object' && !Array.isArray(safeMessage)
+        ? (safeMessage as Record<string, unknown>)
+        : null;
+    const failedEventIds = Array.isArray(safeObj?.['failedEventIds'])
+      ? safeObj['failedEventIds'].filter((id): id is string => typeof id === 'string')
+      : undefined;
+    const permanentFailedEventIds = Array.isArray(safeObj?.['permanentFailedEventIds'])
+      ? safeObj['permanentFailedEventIds'].filter((id): id is string => typeof id === 'string')
+      : undefined;
+
     response.status(status).json({
       statusCode: status,
       timestamp: new Date().toISOString(),
       path: safeUrl,
       message:
-        typeof safeMessage === 'string'
-          ? safeMessage
-          : ((safeMessage as Record<string, unknown>).message ?? safeMessage),
+        typeof safeMessage === 'string' ? safeMessage : (safeObj?.['message'] ?? safeMessage),
+      ...(failedEventIds !== undefined ? { failedEventIds } : {}),
+      ...(permanentFailedEventIds !== undefined ? { permanentFailedEventIds } : {}),
     });
   }
 }

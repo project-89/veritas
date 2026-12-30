@@ -24,12 +24,52 @@ class GeoLocationEmbed {
   region?: string;
 }
 
+@Schema({ _id: false })
+class CandidateMetaEmbed {
+  @Prop({ type: Boolean, required: false })
+  hasExactCoordinates?: boolean;
+
+  @Prop({ type: Number, required: false })
+  mag?: number;
+
+  @Prop({ type: Boolean, required: false })
+  earthquakeLike?: boolean;
+
+  @Prop({ type: String, required: false })
+  sourceEventId?: string;
+
+  @Prop({ type: String, required: false })
+  asn?: string;
+
+  @Prop({ type: String, required: false })
+  iodaDatasource?: string;
+
+  @Prop({ type: String, required: false })
+  feedOwnership?: string;
+
+  @Prop({ type: String, required: false })
+  feedAudience?: string;
+
+  @Prop({ type: String, required: false })
+  collectorNodeId?: string;
+
+  @Prop({ type: Date, required: false })
+  collectorIngestedAt?: Date;
+
+  @Prop({ type: Date, required: false })
+  metaProvenanceIngestedAt?: Date;
+
+  @Prop({ type: Date, required: false })
+  metaProvenanceObservedAt?: Date;
+}
+
 // ---------------------------------------------------------------------------
 // GlobalEvent — real-time events ingested from external signal adapters
 // ---------------------------------------------------------------------------
 
 @Schema({
   collection: 'global_events',
+  minimize: false,
   timestamps: { createdAt: true, updatedAt: false },
   toJSON: {
     transform: (_: unknown, ret: Record<string, unknown>) => {
@@ -71,6 +111,50 @@ export class GlobalEventSchema {
   @Prop({ type: Date, required: true })
   timestamp!: Date;
 
+  /** Optional interval end timestamp for events with known duration/endDate. */
+  @Prop({ type: Date, required: false, default: null })
+  endTimestamp?: Date | null;
+
+  /** True when the upstream source explicitly marks the event as ongoing (`endDate: null`). */
+  @Prop({ type: Boolean, required: false, default: false })
+  ongoing?: boolean;
+
+  /** Staleness cap for ongoing events so vanished upstream outages do not stay active for the full TTL. */
+  @Prop({ type: Date, required: false, default: null })
+  ongoingUntil?: Date | null;
+
+  /** Monotonically increasing revision counter for accepted substantive updates to this event. */
+  @Prop({ type: Number, required: false })
+  revisionSeq?: number;
+
+  /** Highest live revisionSeq durably committed in `global_event_closures`; strictly <= `revisionSeq` and stamped only after durable commit. */
+  @Prop({ type: Number, required: false })
+  committedSeq?: number;
+
+  /** Persisted BSON/JSON size estimate so projected candidate queries can budget hydration. */
+  @Prop({ type: Number, required: false })
+  payloadBytes?: number;
+
+  /** Live-only BSON/JSON size estimate excluding `lastCommittedSnapshot`. */
+  @Prop({ type: Number, required: false })
+  livePayloadBytes?: number;
+
+  /** Fallback snapshot BSON/JSON size estimate for `lastCommittedSnapshot` hydration budgeting. */
+  @Prop({ type: Number, required: false })
+  fallbackPayloadBytes?: number | null;
+
+  /** Version tag for `payloadBytes` semantics (2 = max(BSON bytes, serialized JSON bytes)). */
+  @Prop({ type: Number, required: false })
+  payloadBytesVersion?: number;
+
+  /** Bounded scalar summary fields used by Phase 1 candidate projection without reading arbitrary metadata. */
+  @Prop({ type: CandidateMetaEmbed, required: false })
+  candidateMeta?: CandidateMetaEmbed;
+
+  /** Previous durably committed live document snapshot served during an uncommitted tip write. */
+  @Prop({ type: Object, required: false })
+  lastCommittedSnapshot?: Record<string, unknown> | null;
+
   @Prop({ type: GeoLocationEmbed, required: true })
   location!: GeoLocationEmbed;
 
@@ -105,3 +189,12 @@ GlobalEventModel.index({ timestamp: -1 });
 GlobalEventModel.index({ category: 1, timestamp: -1 });
 GlobalEventModel.index({ severity: 1, timestamp: -1 });
 GlobalEventModel.index({ 'location.region': 1, timestamp: -1 });
+GlobalEventModel.index({ ongoing: 1, ongoingUntil: 1 });
+GlobalEventModel.index({ endTimestamp: -1 });
+GlobalEventModel.index(
+  { 'lastCommittedSnapshot.timestamp': -1 },
+  {
+    name: 'last_committed_snapshot_ts_idx',
+    partialFilterExpression: { 'lastCommittedSnapshot.revisionSeq': { $gte: 1 } },
+  },
+);

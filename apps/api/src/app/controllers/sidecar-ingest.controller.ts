@@ -21,7 +21,9 @@ export class SidecarIngestController {
   @UseGuards(SidecarNodeAuthGuard)
   async ingestEvents(@Req() req: SidecarAuthenticatedRequest, @Body() body: unknown) {
     return this.sidecarIngestService.ingestEvents(req.sidecarNodeId ?? '', body, (events) =>
-      this.globalEvents.ingestExternalEvents(events),
+      typeof this.globalEvents.ingestExternalEventsDetailed === 'function'
+        ? this.globalEvents.ingestExternalEventsDetailed(events)
+        : this.globalEvents.ingestExternalEvents(events),
     );
   }
 

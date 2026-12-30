@@ -11,6 +11,8 @@ function createQueryMock(resolvedValue: any = null) {
     skip: jest.fn().mockReturnThis(),
     limit: jest.fn().mockReturnThis(),
     sort: jest.fn().mockReturnThis(),
+    select: jest.fn().mockReturnThis(),
+    maxTimeMS: jest.fn().mockReturnThis(),
     lean: jest.fn().mockReturnThis(),
     exec: jest.fn().mockResolvedValue(resolvedValue),
   };
@@ -134,6 +136,70 @@ describe('MongoDBRepository', () => {
       expect(queryMock.sort).toHaveBeenCalledWith({ value: -1 });
     });
 
+    it('should apply floored positive maxTimeMS and ignore non-positive or non-finite values', async () => {
+      const queryMock = createQueryMock(testEntities);
+      mockModel.find.mockReturnValue(queryMock);
+
+      await repository.find({}, { maxTimeMS: 1234.9 });
+      expect(queryMock.maxTimeMS).toHaveBeenCalledWith(1234);
+
+      for (const badMaxTime of [0, -100, Number.NaN, Number.POSITIVE_INFINITY]) {
+        jest.clearAllMocks();
+        const badQueryMock = createQueryMock(testEntities);
+        mockModel.find.mockReturnValue(badQueryMock);
+        await repository.find({}, { maxTimeMS: badMaxTime });
+        expect(badQueryMock.maxTimeMS).not.toHaveBeenCalled();
+      }
+    });
+
+    it('should return empty array without executing query for non-positive or sub-1 fractional limits', async () => {
+      for (const badLimit of [
+        0,
+        0.5,
+        -1,
+        Number.NaN,
+        Number.POSITIVE_INFINITY,
+        Number.NEGATIVE_INFINITY,
+      ]) {
+        const queryMock = createQueryMock(testEntities);
+        mockModel.find.mockReturnValue(queryMock);
+
+        const result = await repository.find({}, { limit: badLimit });
+
+        expect(result).toEqual([]);
+        expect(queryMock.limit).not.toHaveBeenCalled();
+        expect(queryMock.exec).not.toHaveBeenCalled();
+        jest.clearAllMocks();
+      }
+    });
+
+    it('should coerce finite numeric string limit and skip while returning empty array for invalid string limits', async () => {
+      const validMock = createQueryMock(testEntities.slice(0, 2));
+      mockModel.find.mockReturnValue(validMock);
+
+      const res = await repository.find(
+        {},
+        {
+          skip: '3' as unknown as number,
+          limit: ' 2 ' as unknown as number,
+        },
+      );
+
+      expect(res).toEqual(testEntities.slice(0, 2));
+      expect(validMock.skip).toHaveBeenCalledWith(3);
+      expect(validMock.limit).toHaveBeenCalledWith(2);
+
+      for (const badStringLimit of ['', '   ', 'abc', '0', '-2']) {
+        jest.clearAllMocks();
+        const badMock = createQueryMock(testEntities);
+        mockModel.find.mockReturnValue(badMock);
+        const badRes = await repository.find({}, { limit: badStringLimit as unknown as number });
+        expect(badRes).toEqual([]);
+        expect(badMock.limit).not.toHaveBeenCalled();
+        expect(badMock.exec).not.toHaveBeenCalled();
+      }
+    });
+
     it('should throw and log error on failure', async () => {
       const error = new Error('Find failed');
       const queryMock = createQueryMock();
@@ -193,6 +259,23 @@ describe('MongoDBRepository', () => {
       const result = await repository.findOne({ name: 'Nonexistent' });
 
       expect(result).toBeNull();
+    });
+
+    it('should apply floored positive maxTimeMS and ignore invalid values on findOne', async () => {
+      const queryMock = createQueryMock(testEntity);
+      mockModel.findOne.mockReturnValue(queryMock);
+
+      await repository.findOne({ name: 'Test Entity' }, { maxTimeMS: 456.7, lean: true });
+      expect(queryMock.maxTimeMS).toHaveBeenCalledWith(456);
+      expect(queryMock.lean).toHaveBeenCalled();
+
+      for (const badMaxTime of [0, -5, Number.NaN, Number.NEGATIVE_INFINITY]) {
+        jest.clearAllMocks();
+        const badQueryMock = createQueryMock(testEntity);
+        mockModel.findOne.mockReturnValue(badQueryMock);
+        await repository.findOne({ name: 'Test Entity' }, { maxTimeMS: badMaxTime });
+        expect(badQueryMock.maxTimeMS).not.toHaveBeenCalled();
+      }
     });
 
     it('should throw and log error on failure', async () => {

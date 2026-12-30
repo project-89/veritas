@@ -38,4 +38,6 @@ export interface SignalAdapter {
     endDate: string;
     signal?: AbortSignal;
   }): Promise<ExternalSignal[]>;
+  /** Optional cleanup hook invoked when GlobalEventAggregationService shuts down. */
+  dispose?(): void;
 }

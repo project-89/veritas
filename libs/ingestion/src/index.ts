@@ -19,6 +19,8 @@ export {
 } from './lib/config/rss-feed-catalog';
 // Controllers
 export * from './lib/controllers/ingestion.controller';
+export { FoldJournalController } from './lib/controllers/fold-journal.controller';
+export { InvestigationController } from './lib/controllers/investigation.controller';
 // Main module
 export * from './lib/ingestion.module';
 // Interfaces
@@ -43,10 +45,38 @@ export { AnalysisJobRepository } from './lib/repositories/analysis-job.repositor
 // Embedding cache
 export { EmbeddingCacheRepository, hashText } from './lib/repositories/embedding-cache.repository';
 export type { GlobalEventQueryOptions } from './lib/repositories/global-event.repository';
-export { GlobalEventRepository } from './lib/repositories/global-event.repository';
+export {
+  DEFAULT_MAX_RECENT_HYDRATED_BYTES,
+  EventMetadataTooDeepError,
+  EventPayloadTooLargeError,
+  GlobalEventRepository,
+  InvalidEventPayloadError,
+  MAX_EVENT_ID_BYTES,
+  MAX_EVENT_LOCATION_COUNTRY_BYTES,
+  MAX_EVENT_LOCATION_LABEL_BYTES,
+  MAX_EVENT_LOCATION_REGION_BYTES,
+  MAX_EVENT_SOURCE_BYTES,
+  MAX_EVENT_TITLE_BYTES,
+  MAX_PERSISTED_EVENT_BSON_BYTES,
+  MAX_PERSISTED_METADATA_NODES,
+  RecentEventsReadError,
+  RecentEventsTimeoutError,
+  ZoneAggregationReadError,
+  ZoneAggregationTimeoutError,
+} from './lib/repositories/global-event.repository';
 // Identity records
 export { IdentityRecordRepository } from './lib/repositories/identity-record.repository';
-export { InvestigationRepository } from './lib/repositories/investigation.repository';
+export {
+  DEFAULT_MAX_PERSISTED_INVESTIGATION_BYTES,
+  InvestigationConcurrentModificationError,
+  InvestigationNotFoundError,
+  InvestigationPayloadTooLargeError,
+  InvestigationRepository,
+  measurePersistedBsonBytes,
+  toPlainInvestigationDoc,
+} from './lib/repositories/investigation.repository';
+export { InvestigationEvidenceService } from './lib/services/investigation-evidence.service';
+export { InvestigationModel } from './lib/schemas/investigation.schema';
 // Repositories
 export * from './lib/repositories/narrative-insight.repository';
 // RSS cache
@@ -94,9 +124,31 @@ export * from './types/social-media.types';
 
 export { FoldJournalRepository } from './lib/repositories/fold-journal.repository';
 export type { FoldCursor, FoldReadOptions } from './lib/repositories/fold-journal.repository';
+export {
+  GlobalEventClosureModel,
+  GlobalEventClosureSchema,
+  GlobalEventFoldOutboxModel,
+  GlobalEventFoldOutboxSchema,
+  type GlobalEventClosureDoc,
+  type GlobalEventFoldOutboxDoc,
+  type GlobalEventFoldOutboxStatus,
+} from './lib/schemas/global-event-history.schema';
+export {
+  FoldJournalCursorModel,
+  FoldJournalCursorSchema,
+  FoldJournalModel,
+  type FoldJournalCursorDoc,
+} from './lib/schemas/fold-journal.schema';
 
 export { BaseRateRepository } from './lib/repositories/base-rate.repository';
 export {
+  MAX_PERSISTED_INVESTIGATION_BYTES,
+  MAX_SIDECAR_BATCH_BYTES,
+  MAX_SIDECAR_EVENT_BYTES,
+  MAX_SIDECAR_HEARTBEAT_METRICS_BYTES,
+  MAX_SIDECAR_METADATA_BYTES,
+  MAX_SIDECAR_METADATA_NODES,
+  MAX_SIDECAR_SEED_ENTITIES,
   SIDECAR_NODES_CONFIG,
   SidecarIngestService,
   sidecarEventItemSchema,

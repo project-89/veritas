@@ -1214,12 +1214,52 @@ export async function fetchSurgeZones(): Promise<SurgeZone[]> {
   return request<SurgeZone[]>('/api/events/surge');
 }
 
-export async function fetchRecentEventsApi(limit = 500): Promise<GlobalEvent[]> {
-  const data = await request<unknown>(`/api/events/recent?limit=${limit}`);
+export interface FetchRecentEventsOptions {
+  limit?: number;
+  category?: string;
+  since?: string;
+  fresh?: boolean;
+  signal?: AbortSignal;
+  timeoutMs?: number;
+}
+
+export async function fetchRecentEventsApi(
+  limitOrOptions: number | FetchRecentEventsOptions = 500,
+): Promise<GlobalEvent[]> {
+  const options: FetchRecentEventsOptions =
+    typeof limitOrOptions === 'number' ? { limit: limitOrOptions } : limitOrOptions;
+  const params = new URLSearchParams();
+  params.set('limit', String(options.limit ?? 500));
+  if (options.category) params.set('category', options.category);
+  if (options.since) params.set('since', options.since);
+  if (options.fresh) params.set('fresh', '1');
+
+  const data = await request<unknown>(`/api/events/recent?${params.toString()}`, {
+    signal: options.signal,
+    timeoutMs: options.timeoutMs,
+  });
   if (!Array.isArray(data)) {
     throw new ApiError('Unexpected non-array response from /api/events/recent', 502);
   }
   return data as GlobalEvent[];
+}
+
+export async function fetchEventByIdApi(
+  id: string,
+  signal?: AbortSignal,
+): Promise<GlobalEvent | null> {
+  try {
+    const data = await request<unknown>(`/api/events/${encodeURIComponent(id)}`, { signal });
+    if (!data || typeof data !== 'object' || Array.isArray(data)) {
+      throw new ApiError('Unexpected response from /api/events/:id', 502);
+    }
+    return data as GlobalEvent;
+  } catch (err) {
+    if (err instanceof ApiError && err.status === 404) {
+      return null;
+    }
+    throw err;
+  }
 }
 
 export type PerspectiveClass =
@@ -1914,7 +1954,7 @@ export interface EvidenceItem {
 
 export interface EvidenceSource {
   source: string;
-  sourceType: 'on-chain' | 'financial' | 'social' | 'journalistic' | 'governmental';
+  sourceType: 'on-chain' | 'financial' | 'social' | 'journalistic' | 'governmental' | 'network';
   credibilityScore: number;
   url?: string;
   data: Record<string, unknown>;

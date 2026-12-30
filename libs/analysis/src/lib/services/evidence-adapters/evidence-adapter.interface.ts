@@ -1,6 +1,6 @@
 export interface EvidenceSource {
   source: string;
-  sourceType: 'on-chain' | 'financial' | 'social' | 'journalistic' | 'governmental';
+  sourceType: 'on-chain' | 'financial' | 'social' | 'journalistic' | 'governmental' | 'network';
   credibilityScore: number;
   url?: string;
   data: Record<string, unknown>;
@@ -20,6 +20,7 @@ export interface EvidenceAdapter {
     claim: string;
     entities: string[];
     timeRange?: { start: string; end: string };
+    signal?: AbortSignal;
   }): Promise<EvidenceSource[]>;
 }
 

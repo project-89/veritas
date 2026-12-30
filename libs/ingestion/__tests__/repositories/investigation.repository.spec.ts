@@ -341,6 +341,71 @@ describe('InvestigationRepository', () => {
         }),
       );
     });
+
+    it('retries with jittered backoff so concurrent atomic CAS appends all succeed', async () => {
+      const store: Record<string, unknown> = {
+        ...mockInvestigation,
+        __v: 0,
+        evidenceSeeds: [],
+        updatedAt: new Date('2026-04-06T00:00:00.000Z'),
+      };
+      mockInvestigationRepo.findById.mockImplementation(async (id: string) =>
+        id === 'inv-1'
+          ? {
+              ...store,
+              evidenceSeeds: [...(store['evidenceSeeds'] as unknown[])],
+              updatedAt: new Date((store['updatedAt'] as Date).getTime()),
+            }
+          : null,
+      );
+      mockInvestigationRepo.updateMany.mockImplementation(
+        async (filter: Record<string, unknown>, update: Record<string, unknown>) => {
+          // Yield once so concurrent callers read the same version before the winner advances __v.
+          await Promise.resolve();
+          if (filter['_id'] !== store['_id'] || filter['__v'] !== store['__v']) {
+            return 0;
+          }
+          const push = (update['$push'] as Record<string, unknown> | undefined) ?? {};
+          const set = (update['$set'] as Record<string, unknown> | undefined) ?? {};
+          const inc = (update['$inc'] as Record<string, number> | undefined) ?? {};
+          if ('evidenceSeeds' in set) {
+            store['evidenceSeeds'] = [...(set['evidenceSeeds'] as unknown[])];
+          }
+          if ('evidenceSeeds' in push) {
+            store['evidenceSeeds'] = [
+              ...(store['evidenceSeeds'] as unknown[]),
+              push['evidenceSeeds'],
+            ];
+          }
+          if ('updatedAt' in set) {
+            store['updatedAt'] = set['updatedAt'];
+          }
+          if (typeof inc['__v'] === 'number') {
+            store['__v'] = (store['__v'] as number) + inc['__v'];
+          }
+          return 1;
+        },
+      );
+
+      const seeds = Array.from({ length: 16 }, (_, i) => ({
+        id: `seed-c-${i}`,
+        kind: 'youtube' as const,
+        value: `https://www.youtube.com/watch?v=${i}`,
+        label: `Seed ${i}`,
+        status: 'pending' as const,
+        notes: null,
+        metadata: {},
+        extractedEntities: [],
+        createdAt: new Date('2026-04-06T00:00:00.000Z'),
+        updatedAt: new Date('2026-04-06T00:00:00.000Z'),
+      }));
+
+      await Promise.all(seeds.map((s) => repository.addEvidenceSeed('inv-1', s as never)));
+      expect((store['evidenceSeeds'] as Array<{ id: string }>).map((s) => s.id).sort()).toEqual(
+        seeds.map((s) => s.id).sort(),
+      );
+      expect(store['__v']).toBe(16);
+    });
   });
 
   describe('addSnapshot', () => {

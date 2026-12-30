@@ -53,9 +53,15 @@ export class FoldJournalController {
         ? { t: parsedT, eventId: afterId }
         : undefined;
 
+    const parsedLimit = limit === undefined ? undefined : Number(limit);
+    const boundedLimit =
+      parsedLimit !== undefined && Number.isFinite(parsedLimit) && parsedLimit > 0
+        ? Math.min(Math.max(Math.floor(parsedLimit), 1), 1000)
+        : undefined;
+
     const entries = await this.journal.read({
       ...(after ? { after } : {}),
-      ...(limit ? { limit: Number(limit) } : {}),
+      ...(boundedLimit !== undefined ? { limit: boundedLimit } : {}),
       ...(workspace ? { workspace } : {}),
       ...(space ? { space } : {}),
       ...(kind ? { kind } : {}),

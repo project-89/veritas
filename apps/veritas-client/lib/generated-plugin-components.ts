@@ -1,6 +1,7 @@
 /* eslint-disable @nx/enforce-module-boundaries -- generated plugin imports are intentionally resolved from installed plugin packages */
 import { AtlasPage as pluginRoute0_0 } from "@veritas/plugin-atlas";
 import { AtlasInvestigationPanel as pluginInvestigationPanel0_0 } from "@veritas/plugin-atlas";
+import { NetOpsGlobeLayer as pluginGlobeLayer1_0 } from "@veritas/plugin-netops";
 
 import type { ComponentProps, ComponentType } from 'react';
 import type {
@@ -50,7 +51,7 @@ export const GENERATED_IDENTITY_PANEL_COMPONENTS: Record<string, ComponentType<G
 };
 
 export const GENERATED_GLOBE_LAYER_COMPONENTS: Record<string, ComponentType<VeritasPluginGlobeLayerSlotProps>> = {
-
+  ["netops-outages"]: pluginGlobeLayer1_0 as ComponentType<VeritasPluginGlobeLayerSlotProps>,
 };
 
 export const GENERATED_RESULTS_TAB_COMPONENTS: Record<string, ComponentType<VeritasPluginResultsTabSlotProps>> = {

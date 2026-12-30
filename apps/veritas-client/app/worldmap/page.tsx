@@ -14,6 +14,7 @@ import { VesselDetailFlyout } from '../../components/nerv/vessel-detail-flyout';
 import {
   fetchCapabilities,
   fetchMaritimeVessels,
+  fetchRecentEventsApi,
   type SystemCapabilities,
   type VesselRecord,
 } from '../../lib/api';
@@ -32,6 +33,16 @@ import {
 } from '../../lib/global-event.types';
 import { useEventStream } from '../../lib/use-event-stream';
 import { VESSEL_COLORS } from '../../lib/vessel-globe-math';
+import {
+  applyFiltersToEventBackedLayer,
+  collectRenderedOverlayObjectIds,
+  isEventActiveAtCutoff,
+  excludeOverlayOwnedEvents,
+  reconcileEventBackedLayerWithEvents,
+  reconcileEventsWithPluginLayers,
+  resolveLiveEventSelection,
+  resolveLiveObjectSelection,
+} from '../../lib/worldmap-layer-sync';
 
 const CATEGORY_CHIPS: ReadonlyArray<{ key: EventCategory; label: string }> = [
   { key: 'environmental', label: 'ENV' },
@@ -65,6 +76,7 @@ const ALL_SEVERITIES = new Set<EventSeverity>(['low', 'medium', 'high', 'critica
 const VESSEL_POLL_MS = 60_000;
 const VESSEL_FETCH_LIMIT = 500;
 const EMPTY_VESSELS: VesselRecord[] = [];
+const PLUGIN_GLOBE_LAYER_ENTRIES = Object.entries(GENERATED_GLOBE_LAYER_COMPONENTS);
 
 function isWorldMapEvent(event: GlobalEvent): boolean {
   if (event.source === 'CoinGecko') return false;
@@ -78,8 +90,8 @@ function isWorldMapEvent(event: GlobalEvent): boolean {
 }
 
 export default function WorldMapPage() {
-  const { events, connected, error } = useEventStream();
-  const [selectedEvent, setSelectedEvent] = useState<GlobalEvent | null>(null);
+  const { events, knownRevisions, recordOverlayRevisions, connected, error } = useEventStream();
+  const [selectedEventSnapshot, setSelectedEventSnapshot] = useState<GlobalEvent | null>(null);
   const [selectedVesselSnapshot, setSelectedVesselSnapshot] = useState<VesselRecord | null>(null);
   const [selectedObject, setSelectedObject] = useState<GlobeObjectSelection | null>(null);
   const [capabilitiesSnapshot, setCapabilitiesSnapshot] = useState<SystemCapabilities | null>(null);
@@ -107,6 +119,27 @@ export default function WorldMapPage() {
   });
   const [search, setSearch] = useState('');
   const [focus, setFocus] = useState<{ lat: number; lng: number } | null>(null);
+  const [clockMs, setClockMs] = useState(() => Date.now());
+
+  useEffect(() => {
+    const overlayEvents: GlobalEvent[] = [];
+    for (const layer of Object.values(pluginLayers)) {
+      if (!Array.isArray(layer.points)) continue;
+      for (const pt of layer.points) {
+        if (pt?.data && typeof pt.data === 'object' && 'id' in pt.data && 'timestamp' in pt.data) {
+          overlayEvents.push(pt.data as GlobalEvent);
+        }
+      }
+    }
+    if (overlayEvents.length > 0) {
+      recordOverlayRevisions(overlayEvents);
+    }
+  }, [pluginLayers, recordOverlayRevisions]);
+
+  useEffect(() => {
+    const id = setInterval(() => setClockMs(Date.now()), 30_000);
+    return () => clearInterval(id);
+  }, []);
 
   const liveSelectedVessel = useMemo(
     () =>
@@ -240,19 +273,33 @@ export default function WorldMapPage() {
     }
   }, []);
 
-  // Apply filters client-side
+  const effectiveNowMs = useMemo(
+    () => Math.max(clockMs, Date.now()),
+    [clockMs, events, pluginLayers, filters.timeRange, search],
+  );
+  const filterCutoffMs = effectiveNowMs - (TIME_RANGE_MS[filters.timeRange] ?? 86400000);
+
+  // Reconcile revisions across base stream and overlays BEFORE filtering so
+  // hiding a newer low-severity revision in an overlay never resurrects a stale marker.
+  const reconciledEvents = useMemo(
+    () => reconcileEventsWithPluginLayers(events, Object.values(pluginLayers)),
+    [events, pluginLayers],
+  );
+
+  const selectedEvent = useMemo(
+    () => resolveLiveEventSelection(selectedEventSnapshot, reconciledEvents, knownRevisions),
+    [selectedEventSnapshot, reconciledEvents, knownRevisions],
+  );
+
+  // Apply filters client-side using one shared cutoff across base events and overlays.
   const filteredEvents = useMemo(() => {
-    const now = Date.now();
-    const rangeMs = TIME_RANGE_MS[filters.timeRange] ?? 86400000;
-    const cutoff = now - rangeMs;
     const q = search.trim().toLowerCase();
 
-    return events.filter((ev) => {
+    return reconciledEvents.filter((ev) => {
       if (!isWorldMapEvent(ev)) return false;
       if (!filters.categories.has(ev.category)) return false;
       if (!filters.severities.has(ev.severity)) return false;
-      const ts = new Date(ev.timestamp).getTime();
-      if (ts < cutoff) return false;
+      if (!isEventActiveAtCutoff(ev, filterCutoffMs)) return false;
       if (
         q &&
         !ev.title.toLowerCase().includes(q) &&
@@ -262,11 +309,10 @@ export default function WorldMapPage() {
       }
       return true;
     });
-  }, [events, filters, search]);
+  }, [reconciledEvents, filterCutoffMs, filters, search]);
 
   // Live per-category counts (everything but the category filter) for the chip bar.
   const categoryCounts = useMemo(() => {
-    const cutoff = Date.now() - (TIME_RANGE_MS[filters.timeRange] ?? 86400000);
     const counts: Record<EventCategory, number> = {
       environmental: 0,
       political: 0,
@@ -279,14 +325,14 @@ export default function WorldMapPage() {
       orbital: 0,
       'rf-comms': 0,
     };
-    for (const ev of events) {
+    for (const ev of reconciledEvents) {
       if (!isWorldMapEvent(ev)) continue;
       if (!filters.severities.has(ev.severity)) continue;
-      if (new Date(ev.timestamp).getTime() < cutoff) continue;
+      if (!isEventActiveAtCutoff(ev, filterCutoffMs)) continue;
       if (counts[ev.category] !== undefined) counts[ev.category] += 1;
     }
     return counts;
-  }, [events, filters.timeRange, filters.severities]);
+  }, [reconciledEvents, filterCutoffMs, filters.severities]);
 
   const toggleCategory = useCallback((cat: EventCategory) => {
     setFilters((f) => {
@@ -325,11 +371,11 @@ export default function WorldMapPage() {
   const handleEventClick = useCallback((event: GlobalEvent) => {
     setSelectedVesselSnapshot(null);
     setSelectedObject(null);
-    setSelectedEvent(event);
+    setSelectedEventSnapshot(event);
   }, []);
 
   const handleVesselClick = useCallback((vessel: VesselRecord) => {
-    setSelectedEvent(null);
+    setSelectedEventSnapshot(null);
     setSelectedObject(null);
     setSelectedVesselSnapshot(vessel);
   }, []);
@@ -340,7 +386,7 @@ export default function WorldMapPage() {
         handleVesselClick(selection.data as VesselRecord);
         return;
       }
-      setSelectedEvent(null);
+      setSelectedEventSnapshot(null);
       setSelectedVesselSnapshot(null);
       setSelectedObject(selection);
     },
@@ -349,23 +395,37 @@ export default function WorldMapPage() {
 
   const handleTickerClick = useCallback(
     (id: string) => {
-      const ev = events.find((event) => event.id === id);
+      const ev = reconciledEvents.find((event) => event.id === id);
       if (ev) {
         setSelectedVesselSnapshot(null);
         setSelectedObject(null);
-        setSelectedEvent(ev);
+        setSelectedEventSnapshot(ev);
       }
     },
-    [events],
+    [reconciledEvents],
   );
 
-  const handleRegisterPluginLayer = useCallback((layer: GlobeLayerDefinition | null) => {
-    if (!layer) return;
-    setPluginLayers((prev) => {
-      if (prev[layer.id] === layer) return prev;
-      return { ...prev, [layer.id]: layer };
-    });
-  }, []);
+  const handleFetchPluginEvents = useCallback(
+    (params: { category?: string; limit?: number; since?: string; signal?: AbortSignal }) =>
+      fetchRecentEventsApi({ ...params, timeoutMs: 15_000 }),
+    [],
+  );
+
+  const handleRegisterPluginLayer = useCallback(
+    (slotKey: string, layer: GlobeLayerDefinition | null) => {
+      setPluginLayers((prev) => {
+        if (!layer) {
+          if (!(slotKey in prev)) return prev;
+          const next = { ...prev };
+          delete next[slotKey];
+          return next;
+        }
+        if (prev[slotKey] === layer) return prev;
+        return { ...prev, [slotKey]: layer };
+      });
+    },
+    [],
+  );
 
   const globeLayers = useMemo<GlobeLayerDefinition[]>(() => {
     const maritimeLayer = createMaritimeVesselsLayerDefinition({
@@ -380,12 +440,26 @@ export default function WorldMapPage() {
     });
     const combined: GlobeLayerDefinition[] = [maritimeLayer];
     const seenIds = new Set<string>([maritimeLayer.id]);
+    const normalizedSearch = search.trim().toLowerCase();
 
     for (const layer of Object.values(pluginLayers)) {
       if (seenIds.has(layer.id)) continue;
       seenIds.add(layer.id);
       const override = layerEnabledOverrides[layer.id];
-      combined.push(override === undefined ? layer : { ...layer, enabled: override });
+      const withEnabled = override === undefined ? layer : { ...layer, enabled: override };
+      const reconciled = reconcileEventBackedLayerWithEvents(
+        withEnabled,
+        reconciledEvents,
+        knownRevisions,
+      );
+      combined.push(
+        applyFiltersToEventBackedLayer(reconciled, {
+          categories: filters.categories,
+          severities: filters.severities,
+          cutoffMs: filterCutoffMs,
+          search: normalizedSearch,
+        }),
+      );
     }
 
     for (const layer of derivePluginUnavailableLayers(capabilitiesSnapshot)) {
@@ -397,10 +471,16 @@ export default function WorldMapPage() {
     return combined;
   }, [
     capabilitiesSnapshot,
+    reconciledEvents,
+    knownRevisions,
+    filterCutoffMs,
+    filters.categories,
+    filters.severities,
     layerEnabledOverrides,
     maritimeSource,
     maritimeStatus,
     pluginLayers,
+    search,
     showVessels,
     vessels,
     vesselsCapped,
@@ -408,6 +488,24 @@ export default function WorldMapPage() {
     vesselsLoading,
     vesselsUpdatedAt,
   ]);
+
+  const renderedOverlayIds = useMemo(
+    () => collectRenderedOverlayObjectIds(globeLayers, fpsInfo.scale),
+    [fpsInfo.scale, globeLayers],
+  );
+
+  const baseGlobeEvents = useMemo(
+    () => excludeOverlayOwnedEvents(filteredEvents, globeLayers, fpsInfo.scale),
+    [filteredEvents, fpsInfo.scale, globeLayers],
+  );
+
+  useEffect(() => {
+    if (!selectedObject) return;
+    const visibleIds = renderedOverlayIds.get(selectedObject.layerId);
+    if (!visibleIds || !visibleIds.has(selectedObject.objectId)) {
+      setSelectedObject(null);
+    }
+  }, [renderedOverlayIds, selectedObject]);
 
   const handleToggleLayer = useCallback(
     (layerId: string) => {
@@ -431,10 +529,26 @@ export default function WorldMapPage() {
   const selectedObjectInspection = useMemo(() => {
     if (!selectedObject) return null;
     const ownerLayer = globeLayers.find((l) => l.id === selectedObject.layerId);
-    return buildDefaultObjectInspection(selectedObject, ownerLayer);
+    const liveSelection = resolveLiveObjectSelection(selectedObject, ownerLayer);
+    return buildDefaultObjectInspection(liveSelection, ownerLayer);
   }, [globeLayers, selectedObject]);
 
-  const pluginGlobeLayerEntries = Object.entries(GENERATED_GLOBE_LAYER_COMPONENTS);
+  const handlePluginSelectObject = useCallback(
+    (item: unknown) => {
+      if (item && typeof item === 'object' && 'layerId' in item && 'objectId' in item) {
+        handleObjectClick(item as GlobeObjectSelection);
+      }
+    },
+    [handleObjectClick],
+  );
+
+  const pluginLayerRegistrars = useMemo(() => {
+    const map: Record<string, (layer: GlobeLayerDefinition | null) => void> = {};
+    for (const [slotKey] of PLUGIN_GLOBE_LAYER_ENTRIES) {
+      map[slotKey] = (layer) => handleRegisterPluginLayer(slotKey, layer);
+    }
+    return map;
+  }, [handleRegisterPluginLayer]);
 
   return (
     <div className="flex flex-col h-[calc(100vh-49px)] bg-nerv-bg">
@@ -446,7 +560,7 @@ export default function WorldMapPage() {
         {/* Center: Globe */}
         <div className="flex-1 relative min-w-0">
           <EventGlobe
-            events={filteredEvents}
+            events={baseGlobeEvents}
             onEventClick={handleEventClick}
             layers={globeLayers}
             onObjectClick={handleObjectClick}
@@ -455,19 +569,16 @@ export default function WorldMapPage() {
             onVesselClick={handleVesselClick}
             focusLocation={focus}
           />
-          {pluginGlobeLayerEntries.length > 0 && (
+          {PLUGIN_GLOBE_LAYER_ENTRIES.length > 0 && (
             <div className="hidden" aria-hidden="true">
-              {pluginGlobeLayerEntries.map(([slotKey, LayerComponent]) => (
+              {PLUGIN_GLOBE_LAYER_ENTRIES.map(([slotKey, LayerComponent]) => (
                 <LayerComponent
                   key={slotKey}
                   capabilities={capabilitiesSnapshot?.plugins}
-                  active={layerEnabledOverrides[slotKey] ?? true}
-                  onSelectObject={(item) => {
-                    if (item && typeof item === 'object' && 'layerId' in item && 'objectId' in item) {
-                      handleObjectClick(item as GlobeObjectSelection);
-                    }
-                  }}
-                  onRegisterLayer={handleRegisterPluginLayer}
+                  active={layerEnabledOverrides[pluginLayers[slotKey]?.id ?? slotKey] ?? false}
+                  onSelectObject={handlePluginSelectObject}
+                  onRegisterLayer={pluginLayerRegistrars[slotKey]}
+                  fetchEvents={handleFetchPluginEvents}
                 />
               ))}
             </div>
@@ -670,7 +781,7 @@ export default function WorldMapPage() {
 
         {/* Right: Detail flyout (mutually exclusive) */}
         {selectedEvent ? (
-          <EventDetailFlyout event={selectedEvent} onClose={() => setSelectedEvent(null)} />
+          <EventDetailFlyout event={selectedEvent} onClose={() => setSelectedEventSnapshot(null)} />
         ) : selectedVessel ? (
           <VesselDetailFlyout
             vessel={selectedVessel}

@@ -8,6 +8,12 @@ export interface FindOptions {
   limit?: number;
   /** Sort order for results */
   sort?: Record<string, 1 | -1>;
+  /** Optional field projection (1 to include, 0 to exclude). */
+  projection?: Record<string, 0 | 1>;
+  /** Optional lean read returning plain objects without schema hydration defaults. */
+  lean?: boolean;
+  /** Maximum server-side execution time in milliseconds. */
+  maxTimeMS?: number;
 }
 
 /**
@@ -28,6 +34,11 @@ export interface VectorSearchResult<T> {
   item: T;
   /** Similarity score (0-1) */
   score: number;
+}
+
+export interface AggregateOptions {
+  /** Maximum server-side execution time in milliseconds. */
+  maxTimeMS?: number;
 }
 
 /**
@@ -59,7 +70,10 @@ export interface Repository<T> {
    * @param filter Filter criteria
    * @returns The first matching entity or null if none found
    */
-  findOne(filter: FilterQuery<T>): Promise<T | null>;
+  findOne(
+    filter: FilterQuery<T>,
+    options?: Pick<FindOptions, 'lean' | 'projection' | 'maxTimeMS'>,
+  ): Promise<T | null>;
 
   /**
    * Count entities matching the given filter
@@ -75,7 +89,13 @@ export interface Repository<T> {
    * week of events) run IN the database instead of fetching thousands of
    * documents to count them in application memory.
    */
-  aggregate?<R>(pipeline: Record<string, unknown>[]): Promise<R[]>;
+  aggregate?<R>(pipeline: Record<string, unknown>[], options?: AggregateOptions): Promise<R[]>;
+
+  /**
+   * Ensure schema-declared indexes (including unique constraints) are built on the backend
+   * before concurrent writes begin.
+   */
+  ensureIndexes?(): Promise<void>;
 
   /**
    * Create a new entity

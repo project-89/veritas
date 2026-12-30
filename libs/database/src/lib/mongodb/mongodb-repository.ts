@@ -1,6 +1,6 @@
 import { Injectable, Logger } from '@nestjs/common';
 import { Document, FilterQuery, Model, UpdateQuery, UpdateWithAggregationPipeline } from 'mongoose';
-import { FindOptions, Repository } from '../interfaces/repository.interface';
+import { AggregateOptions, FindOptions, Repository } from '../interfaces/repository.interface';
 
 /**
  * Vector similarity search options
@@ -32,6 +32,14 @@ export interface VectorSearchResult<T> {
   score: number;
 }
 
+const SAFE_FIELDS_AS_RAW: Record<string, boolean> = Object.freeze(
+  Object.fromEntries(
+    Object.getOwnPropertyNames(Object.prototype)
+      .filter((k) => k !== '__proto__')
+      .map((k) => [k, false]),
+  ),
+);
+
 /**
  * MongoDB implementation of the Repository interface
  */
@@ -58,18 +66,90 @@ export class MongoDBRepository<T> implements Repository<T> {
    */
   async find(filter: FilterQuery<T> = {}, options?: FindOptions): Promise<T[]> {
     try {
+      const coerceFiniteNumber = (raw: unknown): number => {
+        if (typeof raw === 'number') return raw;
+        if (typeof raw === 'string' && raw.trim().length > 0) return Number(raw.trim());
+        return Number.NaN;
+      };
+
+      let safeSkip: number | undefined;
+      if (options?.skip !== undefined) {
+        const parsedSkip = coerceFiniteNumber(options.skip);
+        if (Number.isFinite(parsedSkip) && parsedSkip > 0) {
+          safeSkip = Math.floor(parsedSkip);
+        }
+      }
+
+      let safeLimit: number | undefined;
+      if (options?.limit !== undefined) {
+        const parsedLimit = coerceFiniteNumber(options.limit);
+        if (!Number.isFinite(parsedLimit)) {
+          return [];
+        }
+        safeLimit = Math.floor(parsedLimit);
+        if (safeLimit <= 0) {
+          return [];
+        }
+      }
+
+      const safeMaxTimeMS =
+        typeof options?.maxTimeMS === 'number' &&
+        Number.isFinite(options.maxTimeMS) &&
+        options.maxTimeMS > 0
+          ? Math.floor(options.maxTimeMS)
+          : undefined;
+
+      if (
+        options?.lean === true &&
+        this.model.collection &&
+        typeof this.model.collection.find === 'function'
+      ) {
+        const q = this.model.find(filter);
+        if (typeof q.cast === 'function') {
+          q.cast(this.model);
+        }
+        const castFilter = typeof q.getFilter === 'function' ? q.getFilter() : filter;
+        const findOpts: Record<string, unknown> = { fieldsAsRaw: Object.create(null) };
+        if (options.projection) {
+          findOpts['projection'] = options.projection;
+        }
+        if (safeMaxTimeMS !== undefined) {
+          findOpts['maxTimeMS'] = safeMaxTimeMS;
+        }
+        let cursor = this.model.collection.find(castFilter, findOpts);
+        if (safeSkip !== undefined) {
+          cursor = cursor.skip(safeSkip);
+        }
+        if (safeLimit !== undefined) {
+          cursor = cursor.limit(safeLimit);
+        }
+        if (options.sort) {
+          cursor = cursor.sort(options.sort);
+        }
+        return (await cursor.toArray()) as T[];
+      }
+
       let query = this.model.find(filter);
-
-      if (options?.skip) {
-        query = query.skip(options.skip);
+      if (typeof query.setOptions === 'function') {
+        query = query.setOptions({ fieldsAsRaw: SAFE_FIELDS_AS_RAW });
       }
-
-      if (options?.limit) {
-        query = query.limit(options.limit);
+      if (safeSkip !== undefined) {
+        query = query.skip(safeSkip);
       }
-
+      if (safeLimit !== undefined) {
+        query = query.limit(safeLimit);
+      }
       if (options?.sort) {
         query = query.sort(options.sort);
+      }
+      if (options?.projection) {
+        query = query.select(options.projection);
+      }
+      if (safeMaxTimeMS !== undefined) {
+        query = query.maxTimeMS(safeMaxTimeMS);
+      }
+      if (options?.lean) {
+        return (await query.lean().exec()) as T[];
       }
 
       return await query.exec();
@@ -85,7 +165,11 @@ export class MongoDBRepository<T> implements Repository<T> {
    */
   async findById(id: string): Promise<T | null> {
     try {
-      return await this.model.findById(id).exec();
+      let query = this.model.findById(id);
+      if (typeof query.setOptions === 'function') {
+        query = query.setOptions({ fieldsAsRaw: SAFE_FIELDS_AS_RAW });
+      }
+      return await query.exec();
     } catch (error: unknown) {
       const err = error as Error;
       this.logger.error(`Error finding document by ID: ${err.message}`, err.stack);
@@ -96,9 +180,52 @@ export class MongoDBRepository<T> implements Repository<T> {
   /**
    * Find a single entity matching the given filter
    */
-  async findOne(filter: FilterQuery<T>): Promise<T | null> {
+  async findOne(
+    filter: FilterQuery<T>,
+    options?: Pick<FindOptions, 'lean' | 'projection' | 'maxTimeMS'>,
+  ): Promise<T | null> {
     try {
-      return await this.model.findOne(filter).exec();
+      const safeMaxTimeMS =
+        typeof options?.maxTimeMS === 'number' &&
+        Number.isFinite(options.maxTimeMS) &&
+        options.maxTimeMS > 0
+          ? Math.floor(options.maxTimeMS)
+          : undefined;
+
+      if (
+        options?.lean === true &&
+        this.model.collection &&
+        typeof this.model.collection.findOne === 'function'
+      ) {
+        const q = this.model.findOne(filter);
+        if (typeof q.cast === 'function') {
+          q.cast(this.model);
+        }
+        const castFilter = typeof q.getFilter === 'function' ? q.getFilter() : filter;
+        const findOpts: Record<string, unknown> = { fieldsAsRaw: Object.create(null) };
+        if (options.projection) {
+          findOpts['projection'] = options.projection;
+        }
+        if (safeMaxTimeMS !== undefined) {
+          findOpts['maxTimeMS'] = safeMaxTimeMS;
+        }
+        return (await this.model.collection.findOne(castFilter, findOpts)) as T | null;
+      }
+
+      let query = this.model.findOne(filter);
+      if (typeof query.setOptions === 'function') {
+        query = query.setOptions({ fieldsAsRaw: SAFE_FIELDS_AS_RAW });
+      }
+      if (options?.projection) {
+        query = query.select(options.projection);
+      }
+      if (safeMaxTimeMS !== undefined) {
+        query = query.maxTimeMS(safeMaxTimeMS);
+      }
+      if (options?.lean) {
+        return (await query.lean().exec()) as T | null;
+      }
+      return await query.exec();
     } catch (error: unknown) {
       const err = error as Error;
       this.logger.error(`Error finding document: ${err.message}`, err.stack);
@@ -122,14 +249,48 @@ export class MongoDBRepository<T> implements Repository<T> {
   /**
    * Run an aggregation pipeline database-side (see Repository.aggregate).
    */
-  async aggregate<R>(pipeline: Record<string, unknown>[]): Promise<R[]> {
+  async aggregate<R>(
+    pipeline: Record<string, unknown>[],
+    options?: AggregateOptions,
+  ): Promise<R[]> {
     try {
-      return await this.model.aggregate<R>(pipeline as unknown as Parameters<typeof this.model.aggregate>[0]).exec();
+      const safeMaxTimeMS =
+        typeof options?.maxTimeMS === 'number' &&
+        Number.isFinite(options.maxTimeMS) &&
+        options.maxTimeMS > 0
+          ? Math.floor(options.maxTimeMS)
+          : undefined;
+
+      if (this.model.collection && typeof this.model.collection.aggregate === 'function') {
+        const aggOpts: Record<string, unknown> = { fieldsAsRaw: Object.create(null) };
+        if (safeMaxTimeMS !== undefined) {
+          aggOpts['maxTimeMS'] = safeMaxTimeMS;
+        }
+        return (await this.model.collection.aggregate(pipeline, aggOpts).toArray()) as R[];
+      }
+
+      const agg = this.model.aggregate<R>(
+        pipeline as unknown as Parameters<typeof this.model.aggregate>[0],
+      );
+      if (typeof agg.option === 'function') {
+        agg.option({ fieldsAsRaw: SAFE_FIELDS_AS_RAW });
+      }
+      if (safeMaxTimeMS !== undefined) {
+        agg.option({ maxTimeMS: safeMaxTimeMS });
+      }
+      return await agg.exec();
     } catch (error: unknown) {
       const err = error as Error;
       this.logger.error(`Error running aggregation: ${err.message}`, err.stack);
       throw error;
     }
+  }
+
+  /**
+   * Ensure schema-declared indexes (including unique constraints) are built on MongoDB.
+   */
+  async ensureIndexes(): Promise<void> {
+    await this.model.createIndexes();
   }
 
   /**
@@ -328,12 +489,7 @@ export class MongoDBRepository<T> implements Repository<T> {
     const filter: Record<string, unknown> = {};
     filter[field] = { $exists: true };
 
-    const documents = await this.model
-      .find(filter)
-      .sort({ _id: -1 })
-      .limit(MAX_SCAN)
-      .lean()
-      .exec();
+    const documents = await this.model.find(filter).sort({ _id: -1 }).limit(MAX_SCAN).lean().exec();
     if (documents.length === MAX_SCAN) {
       this.logger.warn(
         `In-memory vector search hit its ${MAX_SCAN}-document scan cap — results are partial. Use Atlas Vector Search for this collection.`,

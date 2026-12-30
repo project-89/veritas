@@ -1,5 +1,6 @@
 import { Injectable, Logger, OnModuleInit } from '@nestjs/common';
 import { DatabaseService, Repository } from '@veritas/database';
+import { mongo } from 'mongoose';
 import {
   EvidenceSeed,
   Investigation,
@@ -9,6 +10,110 @@ import {
   SnapshotModel,
   SnapshotSummary,
 } from '../schemas/investigation.schema';
+
+export const DEFAULT_MAX_PERSISTED_INVESTIGATION_BYTES = 12 * 1024 * 1024;
+const HARD_MAX_PERSISTED_INVESTIGATION_BYTES = 15 * 1024 * 1024;
+const MAX_CAS_ATTEMPTS = 20;
+const MAX_CAS_BACKOFF_MS = 40;
+const MAX_SMALL_METADATA_PATCH_BYTES = 2048;
+const SMALL_METADATA_PATCH_KEYS = new Set([
+  'name',
+  'status',
+  'linkedProjectDossierId',
+  'lastScanId',
+  'lastSnapshotId',
+  'settings',
+]);
+
+function isBoundedSmallMetadataPatch(patch: Partial<Investigation>): boolean {
+  const keys = Object.keys(patch);
+  if (keys.length === 0) return false;
+  for (const key of keys) {
+    if (!SMALL_METADATA_PATCH_KEYS.has(key)) return false;
+  }
+  try {
+    const serialized = JSON.stringify(patch);
+    return (
+      typeof serialized === 'string' &&
+      Buffer.byteLength(serialized, 'utf8') <= MAX_SMALL_METADATA_PATCH_BYTES
+    );
+  } catch {
+    return false;
+  }
+}
+
+export class InvestigationPayloadTooLargeError extends Error {
+  readonly isPermanentValidationError = true;
+
+  constructor(
+    readonly investigationId: string,
+    readonly measuredBytes: number,
+    readonly maxBytes: number,
+    detail?: string,
+  ) {
+    super(
+      detail
+        ? `Investigation ${investigationId}: ${detail}`
+        : `Investigation ${investigationId} would exceed maximum persisted BSON size (${measuredBytes} > ${maxBytes} bytes)`,
+    );
+    this.name = 'InvestigationPayloadTooLargeError';
+  }
+}
+
+export class InvestigationConcurrentModificationError extends Error {
+  readonly isRetryableConflict = true;
+
+  constructor(
+    readonly investigationId: string,
+    action = 'updating',
+  ) {
+    super(
+      `Concurrent modification conflict ${action} investigation ${investigationId}; retry required`,
+    );
+    this.name = 'InvestigationConcurrentModificationError';
+  }
+}
+
+export class InvestigationNotFoundError extends Error {
+  constructor(readonly investigationId: string) {
+    super(`Investigation not found: ${investigationId}`);
+    this.name = 'InvestigationNotFoundError';
+  }
+}
+
+export function toPlainInvestigationDoc(doc: unknown): Record<string, unknown> | null {
+  if (!doc || typeof doc !== 'object') return null;
+  try {
+    const maybeMongoose = doc as {
+      toObject?: (opts?: Record<string, unknown>) => unknown;
+    };
+    const plain =
+      typeof maybeMongoose.toObject === 'function'
+        ? maybeMongoose.toObject({
+            depopulate: true,
+            virtuals: false,
+            versionKey: true,
+            minimize: false,
+          })
+        : doc;
+    if (!plain || typeof plain !== 'object' || Array.isArray(plain)) {
+      return null;
+    }
+    return plain as Record<string, unknown>;
+  } catch {
+    return null;
+  }
+}
+
+export function measurePersistedBsonBytes(doc: unknown): number | null {
+  const plain = toPlainInvestigationDoc(doc);
+  if (!plain) return null;
+  try {
+    return mongo.BSON.calculateObjectSize(plain);
+  } catch {
+    return null;
+  }
+}
 
 /**
  * Repository for managing investigations and their snapshots.
@@ -200,15 +305,120 @@ export class InvestigationRepository implements OnModuleInit {
     }
   }
 
+  private async updateVersionedChecked(
+    id: string,
+    patch: Partial<Investigation>,
+    maxPersistedBsonBytes?: number,
+    options?: { allowSmallMetadataOverSoftCap?: boolean },
+  ): Promise<Investigation | null> {
+    const sanitizedPatch = { ...(patch as Record<string, unknown>) };
+    delete sanitizedPatch['__v'];
+    delete sanitizedPatch['_id'];
+    delete sanitizedPatch['id'];
+    delete sanitizedPatch['updatedAt'];
+    delete sanitizedPatch['createdAt'];
+    const cleanPatch = sanitizedPatch as Partial<Investigation>;
+    for (let attempt = 0; attempt < MAX_CAS_ATTEMPTS; attempt++) {
+      const existing = await this.findById(id);
+      if (!existing) {
+        return null;
+      }
+      const plain = toPlainInvestigationDoc(existing);
+      if (maxPersistedBsonBytes !== undefined && !plain) {
+        throw new InvestigationPayloadTooLargeError(
+          id,
+          -1,
+          maxPersistedBsonBytes,
+          'Unable to normalize persisted investigation document for BSON sizing',
+        );
+      }
+      const baseDoc = plain ?? (existing as unknown as Record<string, unknown>);
+      if (maxPersistedBsonBytes !== undefined) {
+        const currentBytes = measurePersistedBsonBytes(baseDoc);
+        const candidateBytes = measurePersistedBsonBytes({ ...baseDoc, ...cleanPatch });
+        if (currentBytes === null || candidateBytes === null) {
+          throw new InvestigationPayloadTooLargeError(
+            id,
+            -1,
+            maxPersistedBsonBytes,
+            'Unable to measure persisted BSON size',
+          );
+        }
+        if (candidateBytes > maxPersistedBsonBytes) {
+          const isNonGrowing = candidateBytes <= currentBytes;
+          const isAllowedSmallMetadata =
+            options?.allowSmallMetadataOverSoftCap === true &&
+            isBoundedSmallMetadataPatch(cleanPatch) &&
+            candidateBytes <= HARD_MAX_PERSISTED_INVESTIGATION_BYTES;
+          if (!isNonGrowing && !isAllowedSmallMetadata) {
+            throw new InvestigationPayloadTooLargeError(id, candidateBytes, maxPersistedBsonBytes);
+          }
+        }
+      }
+      if (typeof this.investigationRepo.updateMany === 'function') {
+        const rawVersion = baseDoc['__v'];
+        const prevUpdatedAt = baseDoc['updatedAt'] instanceof Date ? baseDoc['updatedAt'] : null;
+        const nextUpdatedAt = new Date(
+          Math.max(Date.now(), (prevUpdatedAt ? prevUpdatedAt.getTime() : 0) + 1),
+        );
+        const condFilter: Record<string, unknown> = {
+          _id: baseDoc['_id'] ?? id,
+          __v: typeof rawVersion === 'number' ? rawVersion : null,
+        };
+        const modified = await this.investigationRepo.updateMany(
+          condFilter as Record<string, unknown>,
+          {
+            $set: { ...cleanPatch, updatedAt: nextUpdatedAt },
+            $inc: { __v: 1 },
+          } as unknown as Partial<Investigation>,
+        );
+        if (typeof modified !== 'number') {
+          return this.investigationRepo.updateById(id, cleanPatch);
+        }
+        if (modified === 1) {
+          try {
+            const fresh = await this.findById(id);
+            if (fresh) return fresh;
+          } catch (readErr) {
+            this.logger.warn(
+              `Readback after update failed for investigation ${id}: ${String(readErr)}`,
+            );
+          }
+          return {
+            ...baseDoc,
+            ...cleanPatch,
+            __v: typeof rawVersion === 'number' ? rawVersion + 1 : 1,
+            updatedAt: nextUpdatedAt,
+          } as unknown as Investigation;
+        }
+        if (attempt + 1 < MAX_CAS_ATTEMPTS) {
+          await this.sleepCasBackoff(attempt);
+        }
+        continue;
+      }
+      return this.investigationRepo.updateById(id, cleanPatch);
+    }
+    throw new InvestigationConcurrentModificationError(id, 'updating');
+  }
+
   /**
    * Update an investigation (name, status, settings, etc.).
    */
-  async update(id: string, data: Partial<Investigation>): Promise<Investigation> {
+  async update(
+    id: string,
+    data: Partial<Investigation>,
+    options?: { maxPersistedBsonBytes?: number },
+  ): Promise<Investigation> {
     this.ensureInitialized();
     try {
-      const updated = await this.investigationRepo.updateById(id, data);
+      const updated = await this.updateVersionedChecked(
+        id,
+        data,
+        options?.maxPersistedBsonBytes ?? DEFAULT_MAX_PERSISTED_INVESTIGATION_BYTES,
+        { allowSmallMetadataOverSoftCap: options?.maxPersistedBsonBytes === undefined },
+      );
       if (!updated) {
-        throw new Error(`Investigation not found: ${id}`);
+        throw new InvestigationNotFoundError(id);
       }
       this.logger.debug(`Updated investigation: ${id}`);
       return updated;
@@ -222,13 +432,26 @@ export class InvestigationRepository implements OnModuleInit {
   /**
    * Save UI session state for an investigation (centerMode, selections, panel widths).
    */
-  async saveSessionState(id: string, sessionState: Record<string, unknown>): Promise<void> {
+  async saveSessionState(
+    id: string,
+    sessionState: Record<string, unknown>,
+    options?: { maxPersistedBsonBytes?: number },
+  ): Promise<void> {
     this.ensureInitialized();
     try {
-      await this.investigationRepo.updateById(id, { sessionState } as Partial<Investigation>);
+      const updated = await this.updateVersionedChecked(
+        id,
+        { sessionState } as Partial<Investigation>,
+        options?.maxPersistedBsonBytes ?? DEFAULT_MAX_PERSISTED_INVESTIGATION_BYTES,
+        { allowSmallMetadataOverSoftCap: options?.maxPersistedBsonBytes === undefined },
+      );
+      if (!updated) {
+        throw new InvestigationNotFoundError(id);
+      }
     } catch (error: unknown) {
       const err = error as Error;
       this.logger.error(`Error saving session state: ${err.message}`);
+      throw error;
     }
   }
 
@@ -238,9 +461,14 @@ export class InvestigationRepository implements OnModuleInit {
   async setLastScanId(id: string, scanId: string): Promise<void> {
     this.ensureInitialized();
     try {
-      await this.investigationRepo.updateById(id, {
-        lastScanId: scanId,
-      } as Partial<Investigation>);
+      const updated = await this.updateVersionedChecked(
+        id,
+        { lastScanId: scanId } as Partial<Investigation>,
+        undefined,
+      );
+      if (!updated) {
+        throw new InvestigationNotFoundError(id);
+      }
     } catch (error: unknown) {
       const err = error as Error;
       this.logger.error(`Error setting lastScanId: ${err.message}`, err.stack);
@@ -249,17 +477,143 @@ export class InvestigationRepository implements OnModuleInit {
   }
 
   /**
-   * Append a new evidence seed to an investigation.
+   * Append a new evidence seed to an investigation using optimistic version CAS
+   * and optional persisted BSON size enforcement.
    */
-  async addEvidenceSeed(id: string, seed: EvidenceSeed): Promise<Investigation> {
+  async addEvidenceSeed(
+    id: string,
+    seed: EvidenceSeed,
+    options?: { maxPersistedBsonBytes?: number; onAlreadyPresent?: () => void },
+  ): Promise<Investigation> {
     this.ensureInitialized();
-    const investigation = await this.findById(id);
-    if (!investigation) {
-      throw new Error(`Investigation not found: ${id}`);
+    const hasExplicitMaxBytes = options?.maxPersistedBsonBytes !== undefined;
+    const maxBytes = options?.maxPersistedBsonBytes ?? DEFAULT_MAX_PERSISTED_INVESTIGATION_BYTES;
+    for (let attempt = 0; attempt < MAX_CAS_ATTEMPTS; attempt++) {
+      const investigation = await this.findById(id);
+      if (!investigation) {
+        throw new InvestigationNotFoundError(id);
+      }
+      const plain = toPlainInvestigationDoc(investigation);
+      if (!plain) {
+        throw new InvestigationPayloadTooLargeError(
+          id,
+          -1,
+          maxBytes,
+          'Unable to normalize persisted investigation document for BSON sizing',
+        );
+      }
+      const baseDoc = plain;
+      const prevSeeds = Array.isArray(baseDoc['evidenceSeeds'])
+        ? (baseDoc['evidenceSeeds'] as unknown[])
+        : [];
+      if (
+        prevSeeds.some((s) => s && typeof s === 'object' && (s as { id?: unknown }).id === seed.id)
+      ) {
+        options?.onAlreadyPresent?.();
+        return investigation;
+      }
+      const nextSeeds = [...prevSeeds, seed];
+
+      const candidateBytes = measurePersistedBsonBytes({
+        ...baseDoc,
+        evidenceSeeds: nextSeeds,
+      });
+      if (candidateBytes === null) {
+        throw new InvestigationPayloadTooLargeError(
+          id,
+          -1,
+          maxBytes,
+          'Unable to measure persisted BSON size',
+        );
+      }
+      if (candidateBytes > maxBytes) {
+        throw new InvestigationPayloadTooLargeError(id, candidateBytes, maxBytes);
+      }
+
+      if (typeof this.investigationRepo.updateMany === 'function') {
+        const rawVersion = baseDoc['__v'];
+        const prevUpdatedAt = baseDoc['updatedAt'] instanceof Date ? baseDoc['updatedAt'] : null;
+        const nextUpdatedAt = new Date(
+          Math.max(Date.now(), (prevUpdatedAt ? prevUpdatedAt.getTime() : 0) + 1),
+        );
+        const condFilter: Record<string, unknown> =
+          prevSeeds.length === 0
+            ? {
+                _id: baseDoc['_id'] ?? id,
+                __v: typeof rawVersion === 'number' ? rawVersion : null,
+                $or: [
+                  { evidenceSeeds: { $size: 0 } },
+                  { evidenceSeeds: { $exists: false } },
+                  { evidenceSeeds: null },
+                ],
+                'evidenceSeeds.id': { $ne: seed.id },
+              }
+            : {
+                _id: baseDoc['_id'] ?? id,
+                __v: typeof rawVersion === 'number' ? rawVersion : null,
+                evidenceSeeds: { $size: prevSeeds.length },
+                'evidenceSeeds.id': { $ne: seed.id },
+              };
+        const updateDoc =
+          prevSeeds.length === 0
+            ? {
+                $set: { evidenceSeeds: [seed], updatedAt: nextUpdatedAt },
+                $inc: { __v: 1 },
+              }
+            : {
+                $push: { evidenceSeeds: seed },
+                $inc: { __v: 1 },
+                $set: { updatedAt: nextUpdatedAt },
+              };
+        const modified = await this.investigationRepo.updateMany(
+          condFilter as Record<string, unknown>,
+          updateDoc as unknown as Partial<Investigation>,
+        );
+        if (typeof modified !== 'number') {
+          if (hasExplicitMaxBytes) {
+            throw new Error(
+              `Atomic updateMany is required for bounded seed append on investigation ${id}`,
+            );
+          }
+          return this.update(id, { evidenceSeeds: nextSeeds } as Partial<Investigation>);
+        }
+        if (modified === 1) {
+          const fallback = {
+            ...baseDoc,
+            __v: typeof rawVersion === 'number' ? rawVersion + 1 : 1,
+            updatedAt: nextUpdatedAt,
+            evidenceSeeds: nextSeeds,
+          } as unknown as Investigation;
+          try {
+            return (await this.findById(id)) ?? fallback;
+          } catch (readErr) {
+            this.logger.warn(
+              `Readback after seed append failed for investigation ${id}: ${String(readErr)}`,
+            );
+            return fallback;
+          }
+        }
+        if (attempt + 1 < MAX_CAS_ATTEMPTS) {
+          await this.sleepCasBackoff(attempt);
+        }
+        continue;
+      }
+
+      if (hasExplicitMaxBytes) {
+        throw new Error(
+          `Atomic updateMany is required for bounded seed append on investigation ${id}`,
+        );
+      }
+      return this.update(id, { evidenceSeeds: nextSeeds } as Partial<Investigation>);
     }
 
-    const evidenceSeeds = [...(investigation.evidenceSeeds ?? []), seed];
-    return this.update(id, { evidenceSeeds } as Partial<Investigation>);
+    throw new InvestigationConcurrentModificationError(id, 'appending evidence seed to');
+  }
+
+  private async sleepCasBackoff(attempt: number): Promise<void> {
+    const capMs = Math.min(MAX_CAS_BACKOFF_MS, 2 * Math.pow(2, Math.min(attempt, 4)));
+    const delayMs = Math.floor(Math.random() * capMs) + 1;
+    await new Promise<void>((resolve) => setTimeout(resolve, delayMs));
   }
 
   /**
@@ -268,9 +622,14 @@ export class InvestigationRepository implements OnModuleInit {
   async archive(id: string): Promise<void> {
     this.ensureInitialized();
     try {
-      await this.investigationRepo.updateById(id, {
-        status: 'archived',
-      } as Partial<Investigation>);
+      const updated = await this.updateVersionedChecked(
+        id,
+        { status: 'archived' } as Partial<Investigation>,
+        undefined,
+      );
+      if (!updated) {
+        throw new InvestigationNotFoundError(id);
+      }
       this.logger.log(`Archived investigation: ${id}`);
     } catch (error: unknown) {
       const err = error as Error;

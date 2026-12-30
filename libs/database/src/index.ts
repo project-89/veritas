@@ -10,6 +10,7 @@ export type {
   DatabaseProviderOptions,
 } from './lib/interfaces/database-provider.interface';
 export type {
+  AggregateOptions,
   FilterQuery,
   FindOptions,
   Repository,

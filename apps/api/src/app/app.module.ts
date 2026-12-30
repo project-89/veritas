@@ -133,6 +133,7 @@ import { SchedulerService } from './services/scheduler.service';
     AnalysisModule.forRoot({
       rssFeeds: getAllFeeds(),
       pluginSignalAdapters: GENERATED_PLUGIN_SIGNAL_ADAPTERS,
+      pluginEvidenceAdapters: GENERATED_PLUGIN_EVIDENCE_ADAPTERS,
     }),
     ContentClassificationModule.forRoot(),
   ],

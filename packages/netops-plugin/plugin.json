@@ -1,0 +1,23 @@
+{
+  "id": "veritas.plugin.netops",
+  "manifest": {
+    "entry": "src/manifest.ts",
+    "symbol": "netopsPluginManifest"
+  },
+  "client": {
+    "globeLayers": [
+      {
+        "id": "netops-outages",
+        "capability": "netops-ioda",
+        "entry": "src/index.ts",
+        "symbol": "NetOpsGlobeLayer"
+      }
+    ]
+  },
+  "backend": {
+    "entry": "src/backend/index.ts",
+    "signalAdaptersSymbol": "NETOPS_SIGNAL_ADAPTERS",
+    "evidenceAdaptersSymbol": "NETOPS_EVIDENCE_ADAPTERS",
+    "capabilityProviderSymbol": "NETOPS_CAPABILITY_PROVIDER"
+  }
+}

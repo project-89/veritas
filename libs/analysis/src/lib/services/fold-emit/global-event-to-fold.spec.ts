@@ -101,4 +101,70 @@ describe('globalEventToFold', () => {
     // must be able to tell that apart from a successful translation.
     expect(mark?.provenance?.basis).toBe('estimated');
   });
+
+  it('emits x.veritas.ongoing=false when endDate closes an event without explicit ongoing flag', () => {
+    const endDate = '2026-07-02T00:00:00.000Z';
+    const out = globalEventToFold(
+      makeEvent({
+        timestamp: '2026-07-01T00:00:00.000Z',
+        metadata: { endDate },
+      }),
+    );
+    const ongoingChange = out.changes.find(
+      (c) => 'component' in c && c.component === 'x.veritas.ongoing',
+    ) as { value?: unknown } | undefined;
+    const endDateChange = out.changes.find(
+      (c) => 'component' in c && c.component === 'x.veritas.end-date',
+    ) as { value?: unknown } | undefined;
+
+    expect(ongoingChange?.value).toBe(false);
+    expect(endDateChange?.value).toBe(endDate);
+  });
+
+  it('omits invalid or backward endDate and preserves x.veritas.ongoing=true', () => {
+    for (const badEnd of ['not-a-time', '2026-06-30T00:00:00.000Z']) {
+      const out = globalEventToFold(
+        makeEvent({
+          timestamp: '2026-07-01T00:00:00.000Z',
+          metadata: { ongoing: true, endDate: badEnd },
+        }),
+      );
+      const ongoingChange = out.changes.find(
+        (c) => 'component' in c && c.component === 'x.veritas.ongoing',
+      ) as { value?: unknown } | undefined;
+      const endDateChange = out.changes.find(
+        (c) => 'component' in c && c.component === 'x.veritas.end-date',
+      );
+      expect(ongoingChange?.value).toBe(true);
+      expect(endDateChange).toBeUndefined();
+    }
+  });
+
+  it('produces disjoint revision IDs when a source event ID embeds :rev: segments', () => {
+    const rev2OfBase = globalEventToFold(makeEvent({ id: 'sidecar:n:evt' }), {
+      revisionSeq: 2,
+      revisionHash: '123456789abc',
+    });
+    const rev1OfCollidingId = globalEventToFold(
+      makeEvent({ id: 'sidecar:n:evt:rev:2:123456789abc' }),
+    );
+    expect(rev2OfBase.id).not.toBe(rev1OfCollidingId.id);
+    expect(rev2OfBase.id).toContain('urn:veritas:event-rev:');
+    expect(rev2OfBase.id).toContain('sidecar%3An%3Aevt');
+    expect(rev1OfCollidingId.id).toBe('urn:veritas:event:sidecar:n:evt:rev:2:123456789abc');
+  });
+
+  it('does not throw URIError when event id or revisionHash contains lone surrogates', () => {
+    expect(() =>
+      globalEventToFold(makeEvent({ id: 'bad\uD800id' }), {
+        revisionSeq: 2,
+        revisionHash: 'h\uD83D',
+      }),
+    ).not.toThrow();
+    const out = globalEventToFold(makeEvent({ id: 'bad\uD800id' }), {
+      revisionSeq: 2,
+      revisionHash: 'h\uD83D',
+    });
+    expect(out.id).toContain(encodeURIComponent('\uFFFD'));
+  });
 });
