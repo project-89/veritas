@@ -59,29 +59,45 @@ const ONLINE_THRESHOLD_MS = 5 * 60 * 1000;
 const REPLAY_TTL_MS = 24 * 60 * 60 * 1000;
 const MAX_REPLAY_KEYS = 50_000;
 export const MAX_SIDECAR_METADATA_BYTES = 256 * 1024;
+export const MAX_SIDECAR_METADATA_NODES = 20_000;
+export const MAX_SIDECAR_BATCH_BYTES = 2 * 1024 * 1024;
 export const MAX_SIDECAR_EVENT_BYTES = 260 * 1024;
 export const MAX_SIDECAR_SEED_ENTITIES = 200;
 export const MAX_PERSISTED_INVESTIGATION_BYTES = 12 * 1024 * 1024;
 export const MAX_SIDECAR_HEARTBEAT_METRICS_BYTES = 64 * 1024;
 const MAX_SIDECAR_METADATA_DEPTH = 12;
+const RESERVED_SIDECAR_KEYS = new Set(['_bsontype', 'prototype', '__proto__', 'constructor']);
 
-function measureSerializedUtf8Bytes(value: unknown, maxDepth: number): number | null {
+function measureSerializedUtf8Bytes(
+  value: unknown,
+  maxDepth: number,
+  maxNodes = MAX_SIDECAR_METADATA_NODES,
+): number | null {
+  let nodes = 0;
   const seen = new WeakSet<object>();
   const checkDepth = (node: unknown, depth: number): boolean => {
+    nodes += 1;
+    if (nodes > maxNodes) return false;
     if (node === null || typeof node !== 'object') return true;
     if (depth > maxDepth) return false;
     if (seen.has(node)) return false;
     seen.add(node);
-    if (Array.isArray(node)) {
-      for (const item of node) {
-        if (!checkDepth(item, depth + 1)) return false;
+    try {
+      if (Array.isArray(node)) {
+        for (let i = 0; i < node.length; i += 1) {
+          if (!checkDepth(node[i], depth + 1)) return false;
+        }
+        return true;
+      }
+      const rec = node as Record<string, unknown>;
+      for (const k in rec) {
+        if (!Object.prototype.hasOwnProperty.call(rec, k)) continue;
+        if (!checkDepth(rec[k], depth + 1)) return false;
       }
       return true;
+    } finally {
+      seen.delete(node);
     }
-    for (const v of Object.values(node as Record<string, unknown>)) {
-      if (!checkDepth(v, depth + 1)) return false;
-    }
-    return true;
   };
   if (!checkDepth(value, 0)) return null;
   try {
@@ -101,30 +117,33 @@ function containsInvalidBsonKey(value: unknown, maxDepth: number, depth = 0): bo
     return value.some((item) => containsInvalidBsonKey(item, maxDepth, depth + 1));
   }
   for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
-    if (k.includes('\0') || k.startsWith('$') || containsInvalidBsonKey(v, maxDepth, depth + 1)) {
+    if (
+      k.includes('\0') ||
+      k.startsWith('$') ||
+      RESERVED_SIDECAR_KEYS.has(k) ||
+      containsInvalidBsonKey(v, maxDepth, depth + 1)
+    ) {
       return true;
     }
   }
   return false;
 }
 
-function boundedSidecarMetadataSchema(
-  maxBytes: number,
-  maxDepth = MAX_SIDECAR_METADATA_DEPTH,
-) {
+function boundedSidecarMetadataSchema(maxBytes: number, maxDepth = MAX_SIDECAR_METADATA_DEPTH) {
   return z
     .record(z.string(), z.unknown())
     .refine(
       (val) => {
-        const size = measureSerializedUtf8Bytes(val, maxDepth);
+        const size = measureSerializedUtf8Bytes(val, maxDepth, MAX_SIDECAR_METADATA_NODES);
         return size !== null && size <= maxBytes;
       },
       {
-        message: `Object must be JSON-serializable, nesting <= ${maxDepth}, and serialized UTF-8 size <= ${maxBytes} bytes`,
+        message: `Object must be JSON-serializable, nesting <= ${maxDepth}, structural nodes <= ${MAX_SIDECAR_METADATA_NODES}, and serialized UTF-8 size <= ${maxBytes} bytes`,
       },
     )
     .refine((val) => !containsInvalidBsonKey(val, maxDepth), {
-      message: 'Metadata contains BSON-incompatible key (null byte or leading "$")',
+      message:
+        'Metadata contains unsupported or BSON-incompatible key (null byte, leading "$", or reserved property)',
     });
 }
 
@@ -144,8 +163,7 @@ export const sidecarGeoSchema = z
   })
   .strict();
 
-const LONE_SURROGATE_RE =
-  /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/;
+const LONE_SURROGATE_RE = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/;
 
 function containsLoneSurrogate(value: unknown, maxDepth: number, depth = 0): boolean {
   if (typeof value === 'string') return LONE_SURROGATE_RE.test(value);
@@ -220,11 +238,15 @@ export const sidecarEventItemSchema = z
         });
       }
     }
-    const totalBytes = measureSerializedUtf8Bytes(item, MAX_SIDECAR_METADATA_DEPTH + 4);
+    const totalBytes = measureSerializedUtf8Bytes(
+      item,
+      MAX_SIDECAR_METADATA_DEPTH + 4,
+      MAX_SIDECAR_METADATA_NODES + 256,
+    );
     if (totalBytes === null || totalBytes > MAX_SIDECAR_EVENT_BYTES) {
       ctx.addIssue({
         code: z.ZodIssueCode.custom,
-        message: `Sidecar event item exceeds maximum serialized UTF-8 size of ${MAX_SIDECAR_EVENT_BYTES} bytes or nesting depth`,
+        message: `Sidecar event item exceeds maximum serialized UTF-8 size of ${MAX_SIDECAR_EVENT_BYTES} bytes, structural node cap, or nesting depth`,
       });
     }
     if (containsLoneSurrogate(item, MAX_SIDECAR_METADATA_DEPTH + 4)) {
@@ -243,14 +265,30 @@ export const sidecarEventsBatchSchema = z
   })
   .strict()
   .superRefine((batch, ctx) => {
-    if (
-      containsLoneSurrogate(batch.batchId, 1) ||
-      containsLoneSurrogate(batch.collectorGeo, 4)
-    ) {
+    if (containsLoneSurrogate(batch.batchId, 1) || containsLoneSurrogate(batch.collectorGeo, 4)) {
       ctx.addIssue({
         code: z.ZodIssueCode.custom,
         message: 'Payload contains ill-formed UTF-16 lone surrogate',
       });
+    }
+    let totalBatchBytes = 0;
+    for (const item of batch.events) {
+      const itemBytes = measureSerializedUtf8Bytes(
+        item,
+        MAX_SIDECAR_METADATA_DEPTH + 4,
+        MAX_SIDECAR_METADATA_NODES + 256,
+      );
+      if (itemBytes === null) {
+        return;
+      }
+      totalBatchBytes += itemBytes;
+      if (totalBatchBytes > MAX_SIDECAR_BATCH_BYTES) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message: `Sidecar events batch exceeds maximum serialized UTF-8 size of ${MAX_SIDECAR_BATCH_BYTES} bytes`,
+        });
+        return;
+      }
     }
   });
 
@@ -279,11 +317,15 @@ export const sidecarEvidenceSeedItemSchema = z
   })
   .strict()
   .superRefine((item, ctx) => {
-    const totalBytes = measureSerializedUtf8Bytes(item, MAX_SIDECAR_METADATA_DEPTH + 4);
+    const totalBytes = measureSerializedUtf8Bytes(
+      item,
+      MAX_SIDECAR_METADATA_DEPTH + 4,
+      MAX_SIDECAR_METADATA_NODES + 256,
+    );
     if (totalBytes === null || totalBytes > MAX_SIDECAR_EVENT_BYTES) {
       ctx.addIssue({
         code: z.ZodIssueCode.custom,
-        message: `Sidecar evidence seed item exceeds maximum serialized UTF-8 size of ${MAX_SIDECAR_EVENT_BYTES} bytes or nesting depth`,
+        message: `Sidecar evidence seed item exceeds maximum serialized UTF-8 size of ${MAX_SIDECAR_EVENT_BYTES} bytes, structural node cap, or nesting depth`,
       });
     }
     if (containsLoneSurrogate(item, MAX_SIDECAR_METADATA_DEPTH + 4)) {
@@ -301,7 +343,28 @@ export const sidecarEvidenceSeedsBatchSchema = z
     collectorGeo: sidecarGeoSchema.optional(),
     seeds: z.array(sidecarEvidenceSeedItemSchema).min(1).max(50),
   })
-  .strict();
+  .strict()
+  .superRefine((batch, ctx) => {
+    let totalBatchBytes = 0;
+    for (const item of batch.seeds) {
+      const itemBytes = measureSerializedUtf8Bytes(
+        item,
+        MAX_SIDECAR_METADATA_DEPTH + 4,
+        MAX_SIDECAR_METADATA_NODES + 256,
+      );
+      if (itemBytes === null) {
+        return;
+      }
+      totalBatchBytes += itemBytes;
+      if (totalBatchBytes > MAX_SIDECAR_BATCH_BYTES) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message: `Sidecar evidence seeds batch exceeds maximum serialized UTF-8 size of ${MAX_SIDECAR_BATCH_BYTES} bytes`,
+        });
+        return;
+      }
+    }
+  });
 
 export const sidecarHeartbeatSchema = z
   .object({
@@ -393,7 +456,9 @@ export class SidecarIngestService {
         this.logger.warn('VERITAS_SIDECAR_NODES must be a JSON array');
         return [];
       }
-      return parsed.filter((item): item is SidecarNodeConfig => Boolean(item && typeof item === 'object'));
+      return parsed.filter((item): item is SidecarNodeConfig =>
+        Boolean(item && typeof item === 'object'),
+      );
     } catch (err) {
       this.logger.warn(
         `Failed to parse VERITAS_SIDECAR_NODES: ${err instanceof Error ? err.message : 'invalid JSON'}`,
@@ -407,7 +472,9 @@ export class SidecarIngestService {
     const token = typeof cfg.token === 'string' ? cfg.token.trim() : '';
     const collectorType = typeof cfg.collectorType === 'string' ? cfg.collectorType.trim() : '';
     if (!nodeId || !token || !collectorType) {
-      this.logger.warn('Skipping invalid sidecar node config (missing nodeId, token, or collectorType)');
+      this.logger.warn(
+        'Skipping invalid sidecar node config (missing nodeId, token, or collectorType)',
+      );
       return;
     }
 
@@ -563,9 +630,7 @@ export class SidecarIngestService {
   async ingestEvents(
     nodeId: string,
     rawBody: unknown,
-    emitFn: (
-      events: GlobalEvent[],
-    ) => Promise<{
+    emitFn: (events: GlobalEvent[]) => Promise<{
       accepted: number;
       deduplicated: number;
       acceptedEventIds?: string[];
@@ -576,7 +641,9 @@ export class SidecarIngestService {
     const node = this.getNodeOrThrow(nodeId);
     const parsedResult = sidecarEventsBatchSchema.safeParse(rawBody);
     if (!parsedResult.success) {
-      throw new BadRequestException(`Invalid events payload: ${formatZodIssues(parsedResult.error)}`);
+      throw new BadRequestException(
+        `Invalid events payload: ${formatZodIssues(parsedResult.error)}`,
+      );
     }
 
     const batch = parsedResult.data;
@@ -614,7 +681,10 @@ export class SidecarIngestService {
     for (const item of batch.events) {
       const collectorGeo = item.collectorGeo ?? batch.collectorGeo ?? node.collectorGeo;
       const privacyScope: PrivacyScope =
-        item.privacyScope ?? item.provenance?.privacyScope ?? node.defaultPrivacyScope ?? 'local-only';
+        item.privacyScope ??
+        item.provenance?.privacyScope ??
+        node.defaultPrivacyScope ??
+        'local-only';
       const source = item.source ?? node.name;
       const canonicalTimestamp = normalizeIsoTimestamp(item.timestamp) ?? nowIso;
       const canonicalExpiresAt =
@@ -847,8 +917,7 @@ export class SidecarIngestService {
     }
 
     for (const item of batch.seeds) {
-      const dedupSuffix =
-        item.idempotencyKey ?? sha256Hex(`${item.kind}|${item.value.trim()}`);
+      const dedupSuffix = item.idempotencyKey ?? sha256Hex(`${item.kind}|${item.value.trim()}`);
       const itemKey = `${node.nodeId}:seed:${batch.investigationId}:${dedupSuffix}`;
       if (this.replayKeys.has(itemKey) || seenInBatch.has(itemKey)) {
         deduplicated += 1;
@@ -858,7 +927,10 @@ export class SidecarIngestService {
 
       const collectorGeo = item.collectorGeo ?? batch.collectorGeo ?? node.collectorGeo;
       const privacyScope: PrivacyScope =
-        item.privacyScope ?? item.provenance?.privacyScope ?? node.defaultPrivacyScope ?? 'local-only';
+        item.privacyScope ??
+        item.provenance?.privacyScope ??
+        node.defaultPrivacyScope ??
+        'local-only';
       const observedAt =
         (item.provenance?.observedAt ? normalizeIsoTimestamp(item.provenance.observedAt) : null) ??
         nowIso;

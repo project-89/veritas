@@ -42,8 +42,11 @@ import {
   MAX_EVENT_TITLE_BYTES,
   MAX_PERSISTED_EVENT_BSON_BYTES,
   MAX_PERSISTED_INVESTIGATION_BYTES,
+  MAX_PERSISTED_METADATA_NODES,
+  MAX_SIDECAR_BATCH_BYTES,
   MAX_SIDECAR_EVENT_BYTES,
   MAX_SIDECAR_METADATA_BYTES,
+  MAX_SIDECAR_METADATA_NODES,
   MAX_SIDECAR_SEED_ENTITIES,
   measurePersistedBsonBytes,
   RecentEventsReadError,
@@ -21639,6 +21642,7 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
                   if (bt === 'Int32') return 'int';
                   if (bt === 'Double') return 'double';
                   if (bt === 'ObjectId') return 'objectId';
+                  if (bt === 'BSONSymbol' || bt === 'Symbol') return 'symbol';
                   return bt.toLowerCase();
                 }
                 if (typeof v === 'boolean') return 'bool';
@@ -21860,14 +21864,46 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
                 const [a, b] = op[ck] as [unknown, unknown];
                 const av = evalFilterExpr(a, vars);
                 const bv = evalFilterExpr(b, vars);
-                if (typeof av === 'number' && typeof bv === 'number') {
+                const toCmpBigOrNum = (
+                  x: unknown,
+                ): { kind: 'big'; v: bigint } | { kind: 'num'; v: number } | null => {
+                  if (typeof x === 'number') return { kind: 'num', v: x };
+                  if (x && typeof x === 'object' && '_bsontype' in (x as Record<string, unknown>)) {
+                    const bt = x as {
+                      _bsontype: unknown;
+                      valueOf?: () => unknown;
+                      toString?: () => string;
+                    };
+                    if (bt._bsontype === 'Int32' || bt._bsontype === 'Double') {
+                      return { kind: 'num', v: Number(bt.valueOf?.()) };
+                    }
+                    if (bt._bsontype === 'Long' && typeof bt.toString === 'function') {
+                      return { kind: 'big', v: BigInt(bt.toString()) };
+                    }
+                  }
+                  return null;
+                };
+                const an = toCmpBigOrNum(av);
+                const bn = toCmpBigOrNum(bv);
+                if (an && bn) {
+                  if (an.kind === 'big' && bn.kind === 'big') {
+                    return ck === '$gt'
+                      ? an.v > bn.v
+                      : ck === '$gte'
+                        ? an.v >= bn.v
+                        : ck === '$lt'
+                          ? an.v < bn.v
+                          : an.v <= bn.v;
+                  }
+                  const xn = Number(an.v);
+                  const yn = Number(bn.v);
                   return ck === '$gt'
-                    ? av > bv
+                    ? xn > yn
                     : ck === '$gte'
-                      ? av >= bv
+                      ? xn >= yn
                       : ck === '$lt'
-                        ? av < bv
-                        : av <= bv;
+                        ? xn < yn
+                        : xn <= yn;
                 }
                 if (typeof av === 'string' && typeof bv === 'string') {
                   return ck === '$gt'
@@ -28002,6 +28038,7 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
                   if (bt === 'Int32') return 'int';
                   if (bt === 'Double') return 'double';
                   if (bt === 'ObjectId') return 'objectId';
+                  if (bt === 'BSONSymbol' || bt === 'Symbol') return 'symbol';
                   return bt.toLowerCase();
                 }
                 if (typeof v === 'boolean') return 'bool';
@@ -28258,32 +28295,49 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
                 const [a, b] = op[cmpKey] as [unknown, unknown];
                 const av = evalFilterExpr(a, vars);
                 const bv = evalFilterExpr(b, vars);
-                const toNum = (x: unknown): number | null => {
-                  if (typeof x === 'number') return x;
+                const toCmpBigOrNum = (
+                  x: unknown,
+                ): { kind: 'big'; v: bigint } | { kind: 'num'; v: number } | null => {
+                  if (typeof x === 'number') return { kind: 'num', v: x };
                   if (x && typeof x === 'object' && '_bsontype' in (x as Record<string, unknown>)) {
                     const bt = x as {
                       _bsontype: unknown;
                       valueOf?: () => unknown;
-                      toNumber?: () => number;
                       toString?: () => string;
                     };
-                    if (bt._bsontype === 'Int32' || bt._bsontype === 'Double')
-                      return Number(bt.valueOf?.());
-                    if (bt._bsontype === 'Long') return bt.toNumber?.() ?? null;
-                    if (bt._bsontype === 'Decimal128') return Number(bt.toString?.());
+                    if (bt._bsontype === 'Int32' || bt._bsontype === 'Double') {
+                      return { kind: 'num', v: Number(bt.valueOf?.()) };
+                    }
+                    if (bt._bsontype === 'Long' && typeof bt.toString === 'function') {
+                      return { kind: 'big', v: BigInt(bt.toString()) };
+                    }
+                    if (bt._bsontype === 'Decimal128') {
+                      return { kind: 'num', v: Number(bt.toString?.()) };
+                    }
                   }
                   return null;
                 };
-                const an = toNum(av);
-                const bn = toNum(bv);
-                if (an !== null && bn !== null) {
+                const an = toCmpBigOrNum(av);
+                const bn = toCmpBigOrNum(bv);
+                if (an && bn) {
+                  if (an.kind === 'big' && bn.kind === 'big') {
+                    return cmpKey === '$gt'
+                      ? an.v > bn.v
+                      : cmpKey === '$gte'
+                        ? an.v >= bn.v
+                        : cmpKey === '$lt'
+                          ? an.v < bn.v
+                          : an.v <= bn.v;
+                  }
+                  const xn = Number(an.v);
+                  const yn = Number(bn.v);
                   return cmpKey === '$gt'
-                    ? an > bn
+                    ? xn > yn
                     : cmpKey === '$gte'
-                      ? an >= bn
+                      ? xn >= yn
                       : cmpKey === '$lt'
-                        ? an < bn
-                        : an <= bn;
+                        ? xn < yn
+                        : xn <= yn;
                 }
                 if (typeof av === 'string' && typeof bv === 'string') {
                   return cmpKey === '$gt'
@@ -46882,6 +46936,175 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
           }),
         ).toBe(false);
       }
+    });
+
+    it('rejects hostile RDAP self links in linear time, bounds sidecar node/batch sizes, and blocks reserved/non-plain metadata before allocation', async () => {
+      // 1. Hostile RDAP self links must be rejected fast without quadratic regex backtracking.
+      for (const hostileHref of [
+        `https://rdap.arin.net/registry/ip/1${'/'.repeat(80_000)}x`,
+        `https://rdap.arin.net/registry/ip/a${'%20'.repeat(80_000)}b`,
+      ]) {
+        const fetchFn = (async (input: RequestInfo | URL) => {
+          const url = String(input);
+          if (url.includes('/ip/8.8.8.8')) {
+            return jsonResponse({
+              objectClassName: 'ip network',
+              handle: '8.8.8.0/24',
+              startAddress: '8.8.8.0',
+              endAddress: '8.8.8.255',
+              links: [{ rel: 'self', href: hostileHref }],
+            });
+          }
+          return jsonResponse({}, 404);
+        }) as unknown as typeof fetch;
+        const adapter = new InfraPivotEvidenceAdapter({
+          http: new NetOpsHttpClient({ fetchFn, rateLimiter: fastLimiter() }),
+          nowFn: () => Date.parse('2026-12-28T05:40:00.000Z'),
+        });
+        const t0 = Date.now();
+        const ev = await adapter.fetchEvidence({ claim: 'Check 8.8.8.8', entities: [] });
+        expect(Date.now() - t0).toBeLessThan(250);
+        expect(ev.some((item) => /rdap/i.test(String(item.url ?? '')))).toBe(false);
+      }
+
+      // Valid RDAP IP self links (root /ip/, nested /registry/ip/, and sub-2048 long-whitespace range) continue to pass in linear time.
+      for (const validHref of [
+        'https://rdap.org/ip/8.8.8.0%20-%208.8.8.255/',
+        'https://rdap.arin.net/registry/ip/8.8.8.0/24',
+        `https://rdap.arin.net/registry/ip/8.8.8.0${'%20'.repeat(500)}-8.8.8.255`,
+      ]) {
+        const validFetchFn = (async (input: RequestInfo | URL) => {
+          const url = String(input);
+          if (url.includes('/ip/8.8.8.8')) {
+            return jsonResponse({
+              objectClassName: 'ip network',
+              handle: '8.8.8.0/24',
+              startAddress: '8.8.8.0',
+              endAddress: '8.8.8.255',
+              links: [{ rel: 'self', href: validHref }],
+            });
+          }
+          return jsonResponse({}, 404);
+        }) as unknown as typeof fetch;
+        const validAdapter = new InfraPivotEvidenceAdapter({
+          http: new NetOpsHttpClient({ fetchFn: validFetchFn, rateLimiter: fastLimiter() }),
+          nowFn: () => Date.parse('2026-12-28T05:40:00.000Z'),
+        });
+        const t0 = Date.now();
+        const validEv = await validAdapter.fetchEvidence({ claim: 'Check 8.8.8.8', entities: [] });
+        expect(Date.now() - t0).toBeLessThan(250);
+        expect(validEv.length).toBeGreaterThan(0);
+      }
+
+      // 2. Sidecar rejects reserved keys, excessive metadata nodes, and oversized batches.
+      const sidecar = new SidecarIngestService(undefined, undefined, [
+        {
+          nodeId: 'guard-node',
+          name: 'Guard Node',
+          token: 'guard-secret-token',
+          collectorType: 'mesh-gateway',
+          defaultPrivacyScope: 'local-only',
+        },
+      ]);
+      const tsIso = new Date(Date.now() - 30_000).toISOString();
+      const baseSidecarEv = {
+        id: 'guard-evt',
+        category: 'network' as const,
+        severity: 'high' as const,
+        title: 'Guard Event',
+        timestamp: tsIso,
+        location: { lat: 32, lng: 53, label: 'Tehran', countryCode: 'IR' },
+      };
+      for (const badKey of ['_bsontype', 'prototype', '__proto__', 'constructor']) {
+        const badMeta = Object.create(null) as Record<string, unknown>;
+        badMeta[badKey] = badKey === '_bsontype' ? null : 'x';
+        await expect(
+          sidecar.ingestEvents(
+            'guard-node',
+            { events: [{ ...baseSidecarEv, metadata: { x: badMeta } }] },
+            async () => ({ accepted: 0, deduplicated: 0 }),
+          ),
+        ).rejects.toBeInstanceOf(BadRequestException);
+      }
+      const tooManySidecarNodes: Record<string, number> = {};
+      for (let i = 0; i < MAX_SIDECAR_METADATA_NODES + 5; i += 1) {
+        tooManySidecarNodes[`k${i}`] = i;
+      }
+      await expect(
+        sidecar.ingestEvents(
+          'guard-node',
+          { events: [{ ...baseSidecarEv, metadata: tooManySidecarNodes }] },
+          async () => ({ accepted: 0, deduplicated: 0 }),
+        ),
+      ).rejects.toBeInstanceOf(BadRequestException);
+
+      const bigBlob = 'a'.repeat(Math.floor(MAX_SIDECAR_METADATA_BYTES * 0.9));
+      const overBatchCount = Math.ceil(MAX_SIDECAR_BATCH_BYTES / bigBlob.length) + 1;
+      await expect(
+        sidecar.ingestEvents(
+          'guard-node',
+          {
+            events: Array.from({ length: overBatchCount }, (_, idx) => ({
+              ...baseSidecarEv,
+              id: `batch-evt-${idx}`,
+              metadata: { blob: bigBlob },
+            })),
+          },
+          async () => ({ accepted: 0, deduplicated: 0 }),
+        ),
+      ).rejects.toBeInstanceOf(BadRequestException);
+
+      // 3. GlobalEventRepository rejects reserved keys, non-plain values, non-finite numbers, and excessive nodes before mutating ledger/outbox.
+      const { docs, closures, outboxRows, dbService } = makeR72HydratedDb();
+      const repo = new GlobalEventRepository(dbService as never);
+      await repo.onModuleInit();
+      const mkBaseEv = (id: string, metadata: Record<string, unknown>) => ({
+        id,
+        source: 'Cloudflare Radar',
+        category: 'network' as const,
+        severity: 'high' as const,
+        title: 'Guard Repo',
+        description: 'guard',
+        timestamp: tsIso,
+        location: { lat: 32, lng: 53, label: 'Tehran', countryCode: 'IR', region: 'me' },
+        magnitude: 0.5,
+        metadata,
+        expiresAt: new Date(Date.now() + 86_400_000).toISOString(),
+      });
+      const protoMeta = Object.create(null) as Record<string, unknown>;
+      protoMeta['prototype'] = 'xx';
+      const dunderMeta = Object.create(null) as Record<string, unknown>;
+      dunderMeta['__proto__'] = 'xx';
+      const ctorMeta = Object.create(null) as Record<string, unknown>;
+      ctorMeta['constructor'] = 'xx';
+      const wideMeta: Record<string, number> = {};
+      for (let i = 0; i < MAX_PERSISTED_METADATA_NODES + 10; i += 1) {
+        wideMeta[`w${i}`] = i;
+      }
+      for (const badMeta of [
+        { x: { _bsontype: null, v: 1 } },
+        { x: protoMeta },
+        { x: dunderMeta },
+        { x: ctorMeta },
+        { x: Buffer.from('hi') },
+        wideMeta,
+      ]) {
+        await expect(repo.upsertEvent(mkBaseEv('guard-reject', badMeta))).rejects.toBeInstanceOf(
+          InvalidEventPayloadError,
+        );
+      }
+      expect(docs).toHaveLength(0);
+      expect(closures).toHaveLength(0);
+      expect(outboxRows).toHaveLength(0);
+
+      // Non-finite metadata numbers normalize to null instead of stranding staging promotion.
+      const nonFiniteRes = await repo.upsertEvent(
+        mkBaseEv('guard-nonfinite', { x: Number.NaN, y: Number.POSITIVE_INFINITY }),
+      );
+      expect(nonFiniteRes.accepted).toBe(true);
+      const nonFiniteDoc = docs.find((d) => d['eventId'] === 'guard-nonfinite');
+      expect((nonFiniteDoc?.['metadata'] as Record<string, unknown>)?.['x']).toBeNull();
+      expect((nonFiniteDoc?.['metadata'] as Record<string, unknown>)?.['y']).toBeNull();
     });
   });
 });

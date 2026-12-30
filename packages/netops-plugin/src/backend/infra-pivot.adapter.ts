@@ -30,6 +30,7 @@ const PIVOT_CACHE_TTL_MS = 60 * 60 * 1000;
 const CRTSH_MAX_BYTES = 2 * 1024 * 1024;
 const MAX_SUBDOMAINS = 25;
 const MAX_ISSUERS = 10;
+const MAX_RDAP_SELF_URL_LENGTH = 2048;
 const DNS_LABEL_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
 
 export interface CrtShRecord {
@@ -96,12 +97,19 @@ function normalizeDateIso(raw: unknown): string | null {
   return parseStrictIsoDate(raw);
 }
 
-function extractSelfLinkUrl(record: RdapRecord): URL | null {
-  const rawSelf = Array.isArray(record.links)
+function extractRawSelfLinkHref(record: RdapRecord): string | null {
+  return Array.isArray(record.links)
     ? (record.links.find(
         (l) => l && typeof l === 'object' && l.rel === 'self' && typeof l.href === 'string',
       )?.href ?? null)
     : null;
+}
+
+function extractValidatedSelfLinkUrl(record: RdapRecord, label: string): URL | null {
+  const rawSelf = extractRawSelfLinkHref(record);
+  if (rawSelf !== null && rawSelf.trim().length > MAX_RDAP_SELF_URL_LENGTH) {
+    throw new NetOpsHttpError(`RDAP self URL exceeds maximum length for ${label}`, 200, 'rdap');
+  }
   const safe = safeHttpsSelfUrl(rawSelf);
   if (!safe) return null;
   try {
@@ -109,6 +117,12 @@ function extractSelfLinkUrl(record: RdapRecord): URL | null {
   } catch {
     return null;
   }
+}
+
+function trimTrailingSlashes(value: string): string {
+  let end = value.length;
+  while (end > 0 && value[end - 1] === '/') end--;
+  return end === value.length ? value : value.slice(0, end);
 }
 
 function isValidMatchingHostname(raw: string, baseDomain: string): boolean {
@@ -121,9 +135,11 @@ function isValidMatchingHostname(raw: string, baseDomain: string): boolean {
 }
 
 function safeHttpsSelfUrl(href: unknown): string | null {
-  if (typeof href !== 'string' || !href.trim()) return null;
+  if (typeof href !== 'string') return null;
+  const trimmed = href.trim();
+  if (!trimmed || trimmed.length > MAX_RDAP_SELF_URL_LENGTH) return null;
   try {
-    return assertSafeHttpsUrl(href.trim()).toString();
+    return assertSafeHttpsUrl(trimmed).toString();
   } catch {
     return null;
   }
@@ -208,7 +224,7 @@ function validateRdapDomainRecord(payload: unknown, expectedDomain: string): voi
       );
     }
   }
-  const selfUrl = extractSelfLinkUrl(r);
+  const selfUrl = extractValidatedSelfLinkUrl(r, expectedDomain);
   if (selfUrl) {
     const domMatch = /(?:^|\/)domain\/([^/?#]+)/i.exec(selfUrl.pathname);
     if (domMatch && domMatch[1]) {
@@ -291,23 +307,33 @@ function validateRdapIpRecord(payload: unknown, expectedIp: string): void {
       'rdap',
     );
   }
-  const selfUrl = extractSelfLinkUrl(r);
+  const selfUrl = extractValidatedSelfLinkUrl(r, expectedIp);
   if (selfUrl) {
-    const ipMatch = /(?:^|\/)ip\/(.+)$/i.exec(selfUrl.pathname);
-    if (ipMatch && ipMatch[1]) {
-      let target = ipMatch[1];
+    const lowerPath = selfUrl.pathname.toLowerCase();
+    const ipPrefixOffset = lowerPath.startsWith('ip/')
+      ? 3
+      : (() => {
+          const idx = lowerPath.indexOf('/ip/');
+          return idx >= 0 ? idx + 4 : -1;
+        })();
+    const rawTarget = ipPrefixOffset >= 0 ? selfUrl.pathname.slice(ipPrefixOffset) : '';
+    if (rawTarget) {
+      let target = rawTarget;
       try {
         target = decodeURIComponent(target);
       } catch {
         // leave raw target
       }
-      target = target.replace(/\/+$/, '').trim();
+      target = trimTrailingSlashes(target).trim();
       if (target) {
         const expectedCanon = canonicalizeIp(expectedIp);
-        const rangeMatch = /^(.+?)\s*-\s*(.+)$/.exec(target);
+        const dashIdx = target.indexOf('-');
+        const rangeStart = dashIdx > 0 ? target.slice(0, dashIdx).trim() : '';
+        const rangeEnd =
+          dashIdx > 0 && dashIdx < target.length - 1 ? target.slice(dashIdx + 1).trim() : '';
         let selfMatches = false;
-        if (rangeMatch && rangeMatch[1] && rangeMatch[2]) {
-          selfMatches = ipInRange(expectedIp, rangeMatch[1].trim(), rangeMatch[2].trim());
+        if (rangeStart && rangeEnd) {
+          selfMatches = ipInRange(expectedIp, rangeStart, rangeEnd);
         } else if (target.includes('/')) {
           selfMatches = ipInCidr(expectedIp, target);
         } else {
@@ -384,7 +410,7 @@ function validateRdapAutnumRecord(payload: unknown, expectedAsn: string): void {
       );
     }
   }
-  const selfUrl = extractSelfLinkUrl(r);
+  const selfUrl = extractValidatedSelfLinkUrl(r, `AS${expectedAsn}`);
   if (selfUrl) {
     const asMatch = /(?:^|\/)autnum\/([^/?#]+)/i.exec(selfUrl.pathname);
     if (asMatch && asMatch[1]) {

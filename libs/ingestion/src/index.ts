@@ -58,6 +58,7 @@ export {
   MAX_EVENT_SOURCE_BYTES,
   MAX_EVENT_TITLE_BYTES,
   MAX_PERSISTED_EVENT_BSON_BYTES,
+  MAX_PERSISTED_METADATA_NODES,
   RecentEventsReadError,
   RecentEventsTimeoutError,
   ZoneAggregationReadError,
@@ -142,9 +143,11 @@ export {
 export { BaseRateRepository } from './lib/repositories/base-rate.repository';
 export {
   MAX_PERSISTED_INVESTIGATION_BYTES,
+  MAX_SIDECAR_BATCH_BYTES,
   MAX_SIDECAR_EVENT_BYTES,
   MAX_SIDECAR_HEARTBEAT_METRICS_BYTES,
   MAX_SIDECAR_METADATA_BYTES,
+  MAX_SIDECAR_METADATA_NODES,
   MAX_SIDECAR_SEED_ENTITIES,
   SIDECAR_NODES_CONFIG,
   SidecarIngestService,

@@ -8,6 +8,8 @@ import {
   GlobalEventFoldOutboxModel,
   GlobalEventModel,
   GlobalEventRepository,
+  InvalidEventPayloadError,
+  MAX_PERSISTED_METADATA_NODES,
   ZoneAggregationReadError,
 } from '@veritas/ingestion';
 import mongoose from 'mongoose';
@@ -4369,6 +4371,148 @@ describeMongo('GlobalEventRepository real MongoDB integration', () => {
           { $set: { 'event.metadata.a': '1' } },
         );
         expect(await repo.reconcileStagingOutboxRow(eidStr, strRow as never)).toBe('committed');
+      }
+
+      // 17. Preflight rejects reserved/non-plain/over-wide metadata before allocation, raw reserved-key staging rows reconcile via Map CAS, and unsafe Long / BSONSymbol are rejected.
+      {
+        await clearAll();
+
+        // 17a. Reserved keys, non-plain values, and > MAX_PERSISTED_METADATA_NODES fail fast with zero durable mutations.
+        const eidPreflight = 'mongo-preflight-reject';
+        const protoObj = Object.create(null) as Record<string, unknown>;
+        protoObj['prototype'] = 'xx';
+        protoObj['v'] = 1;
+        const ctorObj = Object.create(null) as Record<string, unknown>;
+        ctorObj['constructor'] = 'c';
+        ctorObj['v'] = 1;
+        const dunderObj = Object.create(null) as Record<string, unknown>;
+        dunderObj['__proto__'] = 'p';
+        dunderObj['v'] = 1;
+        const wideMeta: Record<string, number> = {};
+        for (let i = 0; i < MAX_PERSISTED_METADATA_NODES + 50; i += 1) {
+          wideMeta[`k${i}`] = i;
+        }
+        for (const badMeta of [
+          { x: { _bsontype: null, v: 1 } },
+          { x: protoObj },
+          { x: ctorObj },
+          { x: dunderObj },
+          { x: { buf: Buffer.from('hi') } },
+          wideMeta,
+        ]) {
+          const t0 = Date.now();
+          await expect(
+            repo.upsertEvent(mkEv(eidPreflight, 'Rejected', nowMs - 20_000, { metadata: badMeta })),
+          ).rejects.toBeInstanceOf(InvalidEventPayloadError);
+          expect(Date.now() - t0).toBeLessThan(500);
+        }
+        expect(await EventModel.findOne({ eventId: eidPreflight }).lean()).toBeNull();
+        expect(await ClosureModel.findOne({ eventId: eidPreflight }).lean()).toBeNull();
+        expect(await OutboxModel.findOne({ eventId: eidPreflight }).lean()).toBeNull();
+
+        const validAfterReject = await repo.upsertEvent(
+          mkEv(eidPreflight, 'Valid After Reject', nowMs - 10_000, { metadata: { ok: true } }),
+        );
+        expect(validAfterReject.accepted).toBe(true);
+        expect(
+          (await OutboxModel.findOne({ outboxKey: `${eidPreflight}#1` }).lean())?.['status'],
+        ).toBe('committed');
+
+        // 17b. Raw pre-existing staging row with metadata.provenance.prototype and metadata.provenance._bsontype: null
+        // reconciles unchanged via ordered Map literal and rejects removal tamper.
+        const eidRawProto = 'mongo-raw-proto-map';
+        await repo.upsertEvent(
+          mkEv(eidRawProto, 'Raw Proto', nowMs - 20_000, { metadata: { ok: 1 } }),
+        );
+        await OutboxModel.updateOne(
+          { outboxKey: `${eidRawProto}#1` },
+          { $set: { status: 'staging' } },
+        );
+        const rawBaseRow = await OutboxModel.findOne({ outboxKey: `${eidRawProto}#1` }).lean();
+        const rawBaseMeta = (rawBaseRow!['event'] as Record<string, unknown>)['metadata'] as Record<
+          string,
+          unknown
+        >;
+        const rawProvMap = new Map<string, unknown>([
+          ['prototype', 'xx'],
+          ['_bsontype', null],
+          ['source', 'legacy-raw'],
+        ]);
+        const rawMetaMap = new Map<string, unknown>(Object.entries(rawBaseMeta));
+        rawMetaMap.set('provenance', rawProvMap);
+        await OutboxModel.collection.updateOne(
+          { outboxKey: `${eidRawProto}#1` },
+          { $set: { 'event.metadata': rawMetaMap } },
+        );
+        const rawProtoRow = await OutboxModel.findOne({ outboxKey: `${eidRawProto}#1` }).lean();
+        // Tamper by dropping prototype key from DB before reconciliation -> must fail closed ('in_flight').
+        const rawProvMissingProto = new Map<string, unknown>([
+          ['_bsontype', null],
+          ['source', 'legacy-raw'],
+        ]);
+        const rawMetaTampered = new Map<string, unknown>(Object.entries(rawBaseMeta));
+        rawMetaTampered.set('provenance', rawProvMissingProto);
+        await OutboxModel.collection.updateOne(
+          { outboxKey: `${eidRawProto}#1` },
+          { $set: { 'event.metadata': rawMetaTampered } },
+        );
+        expect(await repo.reconcileStagingOutboxRow(eidRawProto, rawProtoRow as never)).toBe(
+          'in_flight',
+        );
+        // Restore exact raw staging row -> must commit cleanly via Map literal CAS.
+        await OutboxModel.collection.updateOne(
+          { outboxKey: `${eidRawProto}#1` },
+          { $set: { 'event.metadata': rawMetaMap } },
+        );
+        expect(await repo.reconcileStagingOutboxRow(eidRawProto, rawProtoRow as never)).toBe(
+          'committed',
+        );
+
+        // 17c. Unsafe Long (2**54) and BSONSymbol are rejected while Double(2**54) and safe Long commit.
+        const eidTypes = 'mongo-leaf-allowlist';
+        await repo.upsertEvent(
+          mkEv(eidTypes, 'Leaf Types', nowMs - 20_000, {
+            metadata: { big: 2 ** 54, safe: 9007199254740991, label: 'hello' },
+          }),
+        );
+        await OutboxModel.updateOne(
+          { outboxKey: `${eidTypes}#1` },
+          { $set: { status: 'staging' } },
+        );
+        const typesRow = await OutboxModel.findOne({ outboxKey: `${eidTypes}#1` }).lean();
+
+        await OutboxModel.collection.updateOne(
+          { outboxKey: `${eidTypes}#1` },
+          {
+            $set: {
+              'event.metadata.big': mongoose.mongo.Long.fromString('18014398509481984'),
+            },
+          },
+        );
+        expect(await repo.reconcileStagingOutboxRow(eidTypes, typesRow as never)).toBe('in_flight');
+
+        await OutboxModel.collection.updateOne(
+          { outboxKey: `${eidTypes}#1` },
+          {
+            $set: {
+              'event.metadata.big': new mongoose.mongo.Double(2 ** 54),
+              'event.metadata.label': new mongoose.mongo.BSONSymbol('hello'),
+            },
+          },
+        );
+        expect(await repo.reconcileStagingOutboxRow(eidTypes, typesRow as never)).toBe('in_flight');
+
+        await OutboxModel.collection.updateOne(
+          { outboxKey: `${eidTypes}#1` },
+          {
+            $set: {
+              'event.metadata.big': new mongoose.mongo.Double(2 ** 54),
+              'event.metadata.safe': mongoose.mongo.Long.fromNumber(9007199254740991),
+              'event.metadata.label': 'hello',
+            },
+          },
+        );
+        expect(await repo.reconcileStagingOutboxRow(eidTypes, typesRow as never)).toBe('committed');
       }
     } finally {
       restoreAll();

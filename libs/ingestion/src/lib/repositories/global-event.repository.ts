@@ -10,7 +10,6 @@ import {
   isRevisionAwareEvent,
   MAX_CANONICAL_METADATA_DEPTH,
   MAX_INGESTED_AT_FUTURE_SKEW_MS,
-  measureObjectNestingDepth,
   normalizeEventLifecycleMetadata,
   normalizeIsoTimestamp,
   ONGOING_EVENT_STALE_WINDOW_MS,
@@ -128,29 +127,101 @@ function toWellFormedUnicode(value: string): string {
   return LONE_SURROGATE_RE.test(value) ? value.replace(LONE_SURROGATE_GLOBAL_RE, '\uFFFD') : value;
 }
 
+const RESERVED_METADATA_KEYS = new Set(['_bsontype', 'prototype', '__proto__', 'constructor']);
+
+function checkMetadataDepthAndNodes(
+  value: unknown,
+  maxDepth: number,
+  maxNodes: number,
+): { tooDeep: boolean; tooManyNodes: boolean } {
+  let nodes = 0;
+  const seen = new WeakSet<object>();
+  const walk = (node: unknown, depth: number): 'ok' | 'depth' | 'nodes' => {
+    nodes += 1;
+    if (nodes > maxNodes) return 'nodes';
+    if (node === null || typeof node !== 'object' || node instanceof Date) return 'ok';
+    if (depth > maxDepth) return 'depth';
+    if (seen.has(node)) return 'depth';
+    seen.add(node);
+    try {
+      if (Array.isArray(node)) {
+        for (let i = 0; i < node.length; i += 1) {
+          const res = walk(node[i], depth + 1);
+          if (res !== 'ok') return res;
+        }
+        return 'ok';
+      }
+      const rec = node as Record<string, unknown>;
+      for (const k in rec) {
+        if (!Object.prototype.hasOwnProperty.call(rec, k)) continue;
+        const res = walk(rec[k], depth + 1);
+        if (res !== 'ok') return res;
+      }
+      return 'ok';
+    } finally {
+      seen.delete(node);
+    }
+  };
+  const outcome = walk(value, 0);
+  return { tooDeep: outcome === 'depth', tooManyNodes: outcome === 'nodes' };
+}
+
 function sanitizeWellFormedValue(
   value: unknown,
   maxDepth: number,
   eventId: string,
   depth = 0,
   seen = new WeakSet<object>(),
+  nodeBudget = { remaining: MAX_PERSISTED_METADATA_NODES },
 ): unknown {
+  nodeBudget.remaining -= 1;
+  if (nodeBudget.remaining < 0) {
+    throw new InvalidEventPayloadError(
+      eventId,
+      `Metadata exceeds maximum structural node count (${MAX_PERSISTED_METADATA_NODES})`,
+    );
+  }
+  if (value === null || value === undefined) return value;
   if (typeof value === 'string') return toWellFormedUnicode(value);
-  if (!value || typeof value !== 'object' || value instanceof Date || depth > maxDepth) {
+  if (typeof value === 'boolean') return value;
+  if (typeof value === 'number') {
+    return Number.isFinite(value) ? value : null;
+  }
+  if (typeof value !== 'object') {
+    throw new InvalidEventPayloadError(eventId, 'Metadata contains unsupported non-JSON value');
+  }
+  if (value instanceof Date) {
+    if (Number.isNaN(value.getTime())) {
+      throw new InvalidEventPayloadError(eventId, 'Metadata contains invalid Date');
+    }
+    return value;
+  }
+  if (depth > maxDepth) {
     return value;
   }
   if (seen.has(value)) {
-    return value;
+    throw new EventMetadataTooDeepError(eventId, maxDepth);
+  }
+  if (!Array.isArray(value)) {
+    const proto = Object.getPrototypeOf(value);
+    if (proto !== Object.prototype && proto !== null) {
+      throw new InvalidEventPayloadError(
+        eventId,
+        'Metadata contains unsupported non-plain object value',
+      );
+    }
   }
   seen.add(value);
   try {
     if (Array.isArray(value)) {
       let changed = false;
-      const mapped = value.map((item) => {
-        const next = sanitizeWellFormedValue(item, maxDepth, eventId, depth + 1, seen);
+      const mapped = new Array<unknown>(value.length);
+      for (let i = 0; i < value.length; i += 1) {
+        const item = value[i];
+        const next = sanitizeWellFormedValue(item, maxDepth, eventId, depth + 1, seen, nodeBudget);
         if (next !== item) changed = true;
-        return next;
-      });
+        mapped[i] = next;
+      }
       return changed ? mapped : value;
     }
     const rec = value as Record<string, unknown>;
@@ -159,10 +230,14 @@ function sanitizeWellFormedValue(
     const seenKeys = new Set<string>();
     for (const [k, v] of Object.entries(rec)) {
       const safeKey = toWellFormedUnicode(k);
-      if (safeKey.includes('\0') || safeKey.startsWith('$')) {
+      if (
+        safeKey.includes('\0') ||
+        safeKey.startsWith('$') ||
+        RESERVED_METADATA_KEYS.has(safeKey)
+      ) {
         throw new InvalidEventPayloadError(
           eventId,
-          'Metadata contains BSON-incompatible key (null byte or leading "$")',
+          'Metadata contains unsupported or BSON-incompatible key (null byte, leading "$", or reserved property)',
         );
       }
       if (seenKeys.has(safeKey)) {
@@ -172,7 +247,7 @@ function sanitizeWellFormedValue(
         );
       }
       seenKeys.add(safeKey);
-      const safeVal = sanitizeWellFormedValue(v, maxDepth, eventId, depth + 1, seen);
+      const safeVal = sanitizeWellFormedValue(v, maxDepth, eventId, depth + 1, seen, nodeBudget);
       if (safeKey !== k || safeVal !== v) changed = true;
       out[safeKey] = safeVal;
     }
@@ -558,6 +633,7 @@ export interface GlobalEventQueryOptions {
 }
 
 export const MAX_PERSISTED_EVENT_BSON_BYTES = 12 * 1024 * 1024;
+export const MAX_PERSISTED_METADATA_NODES = 32_768;
 export const DEFAULT_MAX_RECENT_HYDRATED_BYTES = 8 * 1024 * 1024;
 const PAYLOAD_BYTES_VERSION = 2;
 export const MAX_EVENT_ID_BYTES = 1024;
@@ -1160,6 +1236,12 @@ export interface GlobalEventUpsertResult {
 const MAX_UNPUBLISHED_SNAPSHOTS = 1000;
 const MAX_TRACKED_ABANDONED_SEQS = 64;
 
+/**
+ * Persists and queries GlobalEvent records with durable lifecycle/outbox CAS guarantees.
+ *
+ * Requires MongoDB 5.2+ (staging promotion CAS uses `$sortArray` and bounded zone
+ * aggregation uses `$topN`).
+ */
 @Injectable()
 export class GlobalEventRepository implements OnModuleInit {
   private readonly logger = new Logger(GlobalEventRepository.name);
@@ -4448,7 +4530,7 @@ export class GlobalEventRepository implements OnModuleInit {
     };
 
     const canonLevels: Array<{ hasArr: boolean; hasObj: boolean }> = [];
-    const numLevels: Array<{ hasArr: boolean; hasObj: boolean }> = [];
+    const guardLevels: Array<{ hasArr: boolean; hasObj: boolean }> = [];
     const ensureLevel = (
       levels: Array<{ hasArr: boolean; hasObj: boolean }>,
       depth: number,
@@ -4463,39 +4545,40 @@ export class GlobalEventRepository implements OnModuleInit {
     const analyzeAndCanonicalize = (
       node: unknown,
       depth: number,
-    ): { literal: unknown; hasObj: boolean; hasNum: boolean } | null => {
+    ): { literal: unknown; hasObj: boolean } | null => {
       if (depth > maxStrictDepth) {
         return null;
       }
       if (node === null || node === undefined) {
-        return { literal: null, hasObj: false, hasNum: false };
+        return { literal: null, hasObj: false };
       }
       if (typeof node === 'string' || typeof node === 'boolean') {
-        return { literal: node, hasObj: false, hasNum: false };
+        return { literal: node, hasObj: false };
       }
       if (typeof node === 'number') {
-        return Number.isFinite(node) ? { literal: node, hasObj: false, hasNum: true } : null;
+        return Number.isFinite(node) ? { literal: node, hasObj: false } : null;
       }
       if (node instanceof Date) {
         const ms = node.getTime();
-        return Number.isNaN(ms) ? null : { literal: new Date(ms), hasObj: false, hasNum: false };
+        return Number.isNaN(ms) ? null : { literal: new Date(ms), hasObj: false };
       }
       if (typeof node !== 'object') {
         return null;
       }
-      if ('_bsontype' in (node as Record<string, unknown>)) {
+      const nodeRec = node as Record<string, unknown>;
+      if (typeof nodeRec['_bsontype'] === 'string') {
         const bsonVal = node as {
-          _bsontype: unknown;
+          _bsontype: string;
           valueOf?: () => unknown;
           toNumber?: () => number;
         };
         if (bsonVal._bsontype === 'Int32' || bsonVal._bsontype === 'Double') {
           const n = typeof bsonVal.valueOf === 'function' ? Number(bsonVal.valueOf()) : Number.NaN;
-          return Number.isFinite(n) ? { literal: node, hasObj: false, hasNum: true } : null;
+          return Number.isFinite(n) ? { literal: node, hasObj: false } : null;
         }
         if (bsonVal._bsontype === 'Long') {
           const n = typeof bsonVal.toNumber === 'function' ? bsonVal.toNumber() : Number.NaN;
-          return Number.isSafeInteger(n) ? { literal: node, hasObj: false, hasNum: true } : null;
+          return Number.isSafeInteger(n) ? { literal: node, hasObj: false } : null;
         }
         return null;
       }
@@ -4507,44 +4590,40 @@ export class GlobalEventRepository implements OnModuleInit {
         if (Array.isArray(node)) {
           const out: unknown[] = new Array(node.length);
           let hasObj = false;
-          let hasNum = false;
           for (let i = 0; i < node.length; i += 1) {
             const elem = node[i];
             const sub = analyzeAndCanonicalize(elem === undefined ? null : elem, depth + 1);
             if (!sub) return null;
             out[i] = sub.literal;
             if (sub.hasObj) hasObj = true;
-            if (sub.hasNum) hasNum = true;
           }
           if (hasObj) {
             ensureLevel(canonLevels, depth).hasArr = true;
           }
-          if (hasNum) {
-            ensureLevel(numLevels, depth).hasArr = true;
-          }
-          return { literal: out, hasObj, hasNum };
+          ensureLevel(guardLevels, depth).hasArr = true;
+          return { literal: out, hasObj };
         }
-        if (this.isPlainDocumentObject(node)) {
-          const keys = Object.keys(node)
-            .filter((k) => node[k] !== undefined)
+        const proto = Object.getPrototypeOf(node);
+        const isCanonicalPlainObj =
+          (proto === Object.prototype || proto === null) &&
+          typeof nodeRec['_bsontype'] !== 'string';
+        if (isCanonicalPlainObj) {
+          const keys = Object.keys(nodeRec)
+            .filter((k) => nodeRec[k] !== undefined)
             .sort(compareUtf8Keys);
-          let hasNum = false;
           let useMap = false;
           const entries: Array<[string, unknown]> = new Array(keys.length);
           for (let i = 0; i < keys.length; i += 1) {
             const k = keys[i]!;
-            if (k === '__proto__' || k.startsWith('$') || k.includes('.')) {
+            if (RESERVED_METADATA_KEYS.has(k) || k.startsWith('$') || k.includes('.')) {
               useMap = true;
             }
-            const sub = analyzeAndCanonicalize(node[k], depth + 1);
+            const sub = analyzeAndCanonicalize(nodeRec[k], depth + 1);
             if (!sub) return null;
             entries[i] = [k, sub.literal];
-            if (sub.hasNum) hasNum = true;
           }
           ensureLevel(canonLevels, depth).hasObj = true;
-          if (hasNum) {
-            ensureLevel(numLevels, depth).hasObj = true;
-          }
+          ensureLevel(guardLevels, depth).hasObj = true;
           if (!useMap) {
             const plain: Record<string, unknown> = {};
             for (const [k, val] of entries) {
@@ -4561,10 +4640,10 @@ export class GlobalEventRepository implements OnModuleInit {
               }
             }
             if (sameOrder) {
-              return { literal: plain, hasObj: true, hasNum };
+              return { literal: plain, hasObj: true };
             }
           }
-          return { literal: new Map<string, unknown>(entries), hasObj: true, hasNum };
+          return { literal: new Map<string, unknown>(entries), hasObj: true };
         }
         return null;
       } finally {
@@ -4655,13 +4734,28 @@ export class GlobalEventRepository implements OnModuleInit {
       };
     };
 
-    const buildNoDecimalExpr = (ref: string, idx: number): Record<string, unknown> => {
-      if (idx >= numLevels.length) {
-        return { $ne: [{ $type: ref }, 'decimal'] };
+    const minSafeLong = mongo.Long.fromNumber(Number.MIN_SAFE_INTEGER);
+    const maxSafeLong = mongo.Long.fromNumber(Number.MAX_SAFE_INTEGER);
+    const makeLeafGuard = (ref: string): Record<string, unknown> => ({
+      $or: [
+        { $in: [{ $type: ref }, ['null', 'string', 'bool', 'date', 'int', 'double']] },
+        {
+          $and: [
+            { $eq: [{ $type: ref }, 'long'] },
+            { $gte: [ref, { $literal: minSafeLong }] },
+            { $lte: [ref, { $literal: maxSafeLong }] },
+          ],
+        },
+      ],
+    });
+
+    const buildStrictLeafTypeGuardExpr = (ref: string, idx: number): Record<string, unknown> => {
+      if (idx >= guardLevels.length) {
+        return makeLeafGuard(ref);
       }
-      const { hasArr, hasObj } = numLevels[idx]!;
+      const { hasArr, hasObj } = guardLevels[idx]!;
       if (!hasArr && !hasObj) {
-        return { $ne: [{ $type: ref }, 'decimal'] };
+        return makeLeafGuard(ref);
       }
       const ve = `d${idx}`;
       if (hasArr && !hasObj) {
@@ -4673,11 +4767,11 @@ export class GlobalEventRepository implements OnModuleInit {
                 $map: {
                   input: ref,
                   as: ve,
-                  in: buildNoDecimalExpr(`$$${ve}`, idx + 1),
+                  in: buildStrictLeafTypeGuardExpr(`$$${ve}`, idx + 1),
                 },
               },
             },
-            { $ne: [{ $type: ref }, 'decimal'] },
+            makeLeafGuard(ref),
           ],
         };
       }
@@ -4690,11 +4784,11 @@ export class GlobalEventRepository implements OnModuleInit {
                 $map: {
                   input: { $objectToArray: ref },
                   as: ve,
-                  in: buildNoDecimalExpr(`$$${ve}.v`, idx + 1),
+                  in: buildStrictLeafTypeGuardExpr(`$$${ve}.v`, idx + 1),
                 },
               },
             },
-            { $ne: [{ $type: ref }, 'decimal'] },
+            makeLeafGuard(ref),
           ],
         };
       }
@@ -4712,22 +4806,22 @@ export class GlobalEventRepository implements OnModuleInit {
                   ],
                 },
                 as: ve,
-                in: buildNoDecimalExpr(`$$${ve}`, idx + 1),
+                in: buildStrictLeafTypeGuardExpr(`$$${ve}`, idx + 1),
               },
             },
           },
-          { $ne: [{ $type: ref }, 'decimal'] },
+          makeLeafGuard(ref),
         ],
       };
     };
 
     const canonExpr = buildCanonicalizeExpr(fieldPath, 0);
-    const noDecExpr = analyzed.hasNum ? buildNoDecimalExpr(fieldPath, 0) : null;
+    const leafGuardExpr = buildStrictLeafTypeGuardExpr(fieldPath, 0);
     const eqClause = { $eq: [canonExpr, { $literal: analyzed.literal }] };
     const stubEqClause = { $eq: [canonExpr, { $literal: {} }] };
     return {
-      expr: noDecExpr ? { $and: [eqClause, noDecExpr] } : eqClause,
-      astStub: noDecExpr ? { $and: [stubEqClause, noDecExpr] } : stubEqClause,
+      expr: { $and: [eqClause, leafGuardExpr] },
+      astStub: { $and: [stubEqClause, leafGuardExpr] },
     };
   }
 
@@ -5878,17 +5972,60 @@ export class GlobalEventRepository implements OnModuleInit {
     canonicalEvent: GlobalEvent,
     doc: Partial<GlobalEventDoc>,
     candIngestedMs: number | null,
-  ): { persistedPayloadBytes: number; maxMeasuredBytes: number } {
-    const liveBsonBytes = this.measureBsonBytes({
-      ...doc,
+    cachedMeta?: {
+      metadataRef: Record<string, unknown>;
+      bsonBytes: number;
+      jsonBytes: number;
+      bsonValidated: boolean;
+    },
+  ): {
+    persistedPayloadBytes: number;
+    maxMeasuredBytes: number;
+    metaSizes: {
+      metadataRef: Record<string, unknown>;
+      bsonBytes: number;
+      jsonBytes: number;
+      bsonValidated: boolean;
+    };
+  } {
+    const metaObj = (doc.metadata ?? canonicalEvent.metadata ?? {}) as Record<string, unknown>;
+    const reuseMeta = cachedMeta !== undefined && cachedMeta.metadataRef === metaObj;
+    const metaBsonBytes = reuseMeta ? cachedMeta.bsonBytes : this.measureBsonBytes(metaObj);
+    let metaJsonBytes = reuseMeta ? cachedMeta.jsonBytes : metaBsonBytes;
+    let bsonValidated = reuseMeta ? cachedMeta.bsonValidated : false;
+    if (metaBsonBytes > MAX_PERSISTED_EVENT_BSON_BYTES) {
+      return {
+        persistedPayloadBytes: metaBsonBytes,
+        maxMeasuredBytes: metaBsonBytes,
+        metaSizes: {
+          metadataRef: metaObj,
+          bsonBytes: metaBsonBytes,
+          jsonBytes: metaJsonBytes,
+          bsonValidated,
+        },
+      };
+    }
+    if (!reuseMeta) {
+      try {
+        metaJsonBytes = Buffer.byteLength(JSON.stringify(metaObj), 'utf8');
+      } catch {
+        metaJsonBytes = metaBsonBytes;
+      }
+    }
+    const metaDeltaBson = metaBsonBytes - 5;
+    const headerDoc = { ...doc, metadata: {} };
+    const headerCanonicalEvent: GlobalEvent = { ...canonicalEvent, metadata: {} };
+    const liveHeaderBsonBytes = this.measureBsonBytes({
+      ...headerDoc,
       revisionSeq: 1,
       committedSeq: 1,
       livePayloadBytes: 0,
       payloadBytes: 0,
       payloadBytesVersion: PAYLOAD_BYTES_VERSION,
     } as Record<string, unknown>);
-    const previewLiveDoc: GlobalEventDoc = {
-      ...(doc as GlobalEventDoc),
+    const liveBsonBytes = liveHeaderBsonBytes + metaDeltaBson;
+    const previewHeaderLiveDoc: GlobalEventDoc = {
+      ...(headerDoc as GlobalEventDoc),
       _id: '',
       eventId: canonicalEvent.id,
       source: doc.source ?? canonicalEvent.source,
@@ -5899,7 +6036,7 @@ export class GlobalEventRepository implements OnModuleInit {
       timestamp: doc.timestamp ?? new Date(canonicalEvent.timestamp),
       location: doc.location ?? canonicalEvent.location,
       magnitude: doc.magnitude ?? canonicalEvent.magnitude ?? 0,
-      metadata: doc.metadata ?? canonicalEvent.metadata ?? {},
+      metadata: {},
       expiresAt: doc.expiresAt ?? new Date(canonicalEvent.expiresAt),
       createdAt: new Date(),
       revisionSeq: 1,
@@ -5908,33 +6045,35 @@ export class GlobalEventRepository implements OnModuleInit {
     };
     let liveJsonBytes = liveBsonBytes;
     try {
-      liveJsonBytes = Buffer.byteLength(
-        JSON.stringify(this.toGlobalEvent(previewLiveDoc, Date.now(), true)),
+      const headerJsonBytes = Buffer.byteLength(
+        JSON.stringify(this.toGlobalEvent(previewHeaderLiveDoc, Date.now(), true)),
         'utf8',
       );
+      liveJsonBytes = headerJsonBytes + metaJsonBytes;
     } catch {
       liveJsonBytes = liveBsonBytes;
     }
     const persistedPayloadBytes = Math.max(liveBsonBytes, liveJsonBytes);
-    const previewSnap = this.buildRevisionSnapshot(
-      canonicalEvent,
-      doc,
+    const previewHeaderSnap = this.buildRevisionSnapshot(
+      headerCanonicalEvent,
+      headerDoc,
       999999,
       '0'.repeat(64),
       candIngestedMs,
     );
-    const outboxBsonBytes = this.measureBsonBytes({
+    const outboxHeaderBsonBytes = this.measureBsonBytes({
       outboxKey: `${canonicalEvent.id}#999999`,
       eventId: canonicalEvent.id,
       seq: 999999,
       fingerprint: '0'.repeat(64),
-      emitTs: previewSnap.emitTs,
-      event: previewSnap.event,
+      emitTs: previewHeaderSnap.emitTs,
+      event: previewHeaderSnap.event,
       payloadBytes: 0,
       status: 'staging',
       attemptCount: 0,
       nextAttemptAt: new Date(),
     });
+    const outboxBsonBytes = outboxHeaderBsonBytes + metaDeltaBson;
     // Conservative Fold journal BSON preflight mirroring globalEventToFold (which duplicates
     // title into x.veritas.headline and description into x.veritas.summary) + journal wrapper.
     const foldId = `urn:veritas:event-rev:${encodeURIComponent(toWellFormedUnicode(canonicalEvent.id))}:rev:999999:${'0'.repeat(12)}`;
@@ -5946,11 +6085,11 @@ export class GlobalEventRepository implements OnModuleInit {
       basis: 'derived',
       method: { kind: 'system', id: 'veritas.global-event-aggregation' },
     };
-    const foldBsonBytes = this.measureBsonBytes({
+    const foldHeaderBsonBytes = this.measureBsonBytes({
       workspace: 'veritas',
       eventId: foldId,
       kind: 'x.veritas.global-event',
-      atT: previewSnap.emitTs,
+      atT: previewHeaderSnap.emitTs,
       worldDate: '2026-01-01',
       authorId: `urn:veritas:connector:${canonicalEvent.source}`,
       event: {
@@ -5959,7 +6098,7 @@ export class GlobalEventRepository implements OnModuleInit {
         kind: 'x.veritas.global-event',
         title: canonicalEvent.title,
         description: canonicalEvent.description,
-        at: { t: previewSnap.emitTs, worldDate: '2026-01-01' },
+        at: { t: previewHeaderSnap.emitTs, worldDate: '2026-01-01' },
         location: canonicalEvent.location?.label ?? '',
         author: { kind: 'ingest', id: `urn:veritas:connector:${canonicalEvent.source}` },
         magnitude: { value: canonicalEvent.magnitude ?? 0, basis: 'estimated' },
@@ -6024,15 +6163,20 @@ export class GlobalEventRepository implements OnModuleInit {
           },
         ],
         tags: [canonicalEvent.category, canonicalEvent.severity, canonicalEvent.source],
-        extra: { metadata: doc.metadata ?? {} },
+        extra: { metadata: {} },
       },
       createdAt: new Date(),
     });
+    const foldBsonBytes = foldHeaderBsonBytes + metaDeltaBson;
     const maxMeasuredBytes = Math.max(liveBsonBytes, outboxBsonBytes, foldBsonBytes);
     if (maxMeasuredBytes <= MAX_PERSISTED_EVENT_BSON_BYTES) {
       try {
-        mongo.BSON.serialize(previewLiveDoc);
-        mongo.BSON.serialize(previewSnap);
+        if (!bsonValidated) {
+          mongo.BSON.serialize(metaObj);
+          bsonValidated = true;
+        }
+        mongo.BSON.serialize(previewHeaderLiveDoc);
+        mongo.BSON.serialize(previewHeaderSnap);
       } catch (err) {
         throw new InvalidEventPayloadError(
           canonicalEvent.id,
@@ -6043,6 +6187,12 @@ export class GlobalEventRepository implements OnModuleInit {
     return {
       persistedPayloadBytes,
       maxMeasuredBytes,
+      metaSizes: {
+        metadataRef: metaObj,
+        bsonBytes: metaBsonBytes,
+        jsonBytes: metaJsonBytes,
+        bsonValidated,
+      },
     };
   }
 
@@ -6519,12 +6669,21 @@ export class GlobalEventRepository implements OnModuleInit {
             'Event id contains ill-formed UTF-16 lone surrogate',
           );
         }
-        if (
-          event.metadata !== undefined &&
-          measureObjectNestingDepth(event.metadata, MAX_CANONICAL_METADATA_DEPTH) >
-            MAX_CANONICAL_METADATA_DEPTH
-        ) {
-          throw new EventMetadataTooDeepError(event.id, MAX_CANONICAL_METADATA_DEPTH);
+        if (event.metadata !== undefined) {
+          const metaCheck = checkMetadataDepthAndNodes(
+            event.metadata,
+            MAX_CANONICAL_METADATA_DEPTH,
+            MAX_PERSISTED_METADATA_NODES,
+          );
+          if (metaCheck.tooDeep) {
+            throw new EventMetadataTooDeepError(event.id, MAX_CANONICAL_METADATA_DEPTH);
+          }
+          if (metaCheck.tooManyNodes) {
+            throw new InvalidEventPayloadError(
+              event.id,
+              `Metadata exceeds maximum structural node count (${MAX_PERSISTED_METADATA_NODES})`,
+            );
+          }
         }
         const doc = this.toDocument(event);
         const canonicalEvent: GlobalEvent = {
@@ -6536,11 +6695,19 @@ export class GlobalEventRepository implements OnModuleInit {
           metadata: doc.metadata ?? event.metadata,
           ...(doc.provenance ? { provenance: doc.provenance as TelemetryProvenance } : {}),
         };
-        if (
-          measureObjectNestingDepth(doc.metadata, MAX_CANONICAL_METADATA_DEPTH) >
-          MAX_CANONICAL_METADATA_DEPTH
-        ) {
+        const docMetaCheck = checkMetadataDepthAndNodes(
+          doc.metadata,
+          MAX_CANONICAL_METADATA_DEPTH,
+          MAX_PERSISTED_METADATA_NODES,
+        );
+        if (docMetaCheck.tooDeep) {
           throw new EventMetadataTooDeepError(canonicalEvent.id, MAX_CANONICAL_METADATA_DEPTH);
+        }
+        if (docMetaCheck.tooManyNodes) {
+          throw new InvalidEventPayloadError(
+            canonicalEvent.id,
+            `Metadata exceeds maximum structural node count (${MAX_PERSISTED_METADATA_NODES})`,
+          );
         }
         const headerChecks: Array<[string | undefined, number]> = [
           [canonicalEvent.id, MAX_EVENT_ID_BYTES],
@@ -6577,7 +6744,7 @@ export class GlobalEventRepository implements OnModuleInit {
         const candCollectorOrderMs = Number.isFinite(rawCandCollectorMs)
           ? rawCandCollectorMs
           : null;
-        const { persistedPayloadBytes, maxMeasuredBytes } = this.computeEventSizeMetrics(
+        const { persistedPayloadBytes, maxMeasuredBytes, metaSizes } = this.computeEventSizeMetrics(
           canonicalEvent,
           doc,
           candIngestedMs,
@@ -6989,6 +7156,7 @@ export class GlobalEventRepository implements OnModuleInit {
                 effectiveCanonicalEvent,
                 effectiveDoc,
                 this.readDocIngestedAtMs(effectiveDoc),
+                metaSizes,
               );
               if (effectiveSizing.maxMeasuredBytes > MAX_PERSISTED_EVENT_BSON_BYTES) {
                 throw new EventPayloadTooLargeError(
