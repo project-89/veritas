@@ -4430,58 +4430,284 @@ export class GlobalEventRepository implements OnModuleInit {
   private buildStrictBsonEqualsExpr(
     fieldExpr: unknown,
     expected: unknown,
-    budget: { remainingNodes: number },
+    budget: { remainingNodes: number; remainingBytes: number; nextVar: number },
   ): Record<string, unknown> | null {
     budget.remainingNodes -= 1;
-    if (budget.remainingNodes < 0) {
+    budget.remainingBytes -= 128;
+    if (budget.remainingNodes < 0 || budget.remainingBytes < 0) {
       return null;
     }
+    const isFlatPrimitive = (val: unknown): boolean =>
+      val === null ||
+      typeof val === 'string' ||
+      typeof val === 'boolean' ||
+      (typeof val === 'number' && Number.isFinite(val)) ||
+      (val instanceof Date && !Number.isNaN(val.getTime()));
+    const primitiveTypeTag = (val: unknown): string =>
+      val === null
+        ? 'null'
+        : typeof val === 'number'
+          ? 'num'
+          : typeof val === 'boolean'
+            ? 'bool'
+            : val instanceof Date
+              ? 'date'
+              : 'string';
+    const estimatePrimitiveBytes = (val: unknown): number =>
+      typeof val === 'string' ? Buffer.byteLength(val, 'utf8') + 16 : 24;
+    const withBoundRef = (
+      expr: unknown,
+      build: (ref: string) => Record<string, unknown>,
+    ): Record<string, unknown> => {
+      if (typeof expr === 'string') {
+        return build(expr);
+      }
+      const varName = `v${budget.nextVar}`;
+      budget.nextVar += 1;
+      return {
+        $let: {
+          vars: { [varName]: expr },
+          in: build(`$$${varName}`),
+        },
+      };
+    };
+
     if (expected === null || expected === undefined) {
       return { $eq: [{ $type: fieldExpr }, 'null'] };
     }
     if (typeof expected === 'string') {
-      return {
-        $and: [
-          { $eq: [{ $type: fieldExpr }, 'string'] },
-          { $eq: [fieldExpr, { $literal: expected }] },
-        ],
-      };
+      budget.remainingBytes -= estimatePrimitiveBytes(expected);
+      if (budget.remainingBytes < 0) return null;
+      return withBoundRef(fieldExpr, (ref) => ({
+        $and: [{ $eq: [{ $type: ref }, 'string'] }, { $eq: [ref, { $literal: expected }] }],
+      }));
     }
     if (typeof expected === 'boolean') {
-      return {
-        $and: [
-          { $eq: [{ $type: fieldExpr }, 'bool'] },
-          { $eq: [fieldExpr, { $literal: expected }] },
-        ],
-      };
+      budget.remainingBytes -= 24;
+      if (budget.remainingBytes < 0) return null;
+      return withBoundRef(fieldExpr, (ref) => ({
+        $and: [{ $eq: [{ $type: ref }, 'bool'] }, { $eq: [ref, { $literal: expected }] }],
+      }));
     }
     if (typeof expected === 'number') {
       if (!Number.isFinite(expected)) {
         return null;
       }
-      return {
+      budget.remainingBytes -= 24;
+      if (budget.remainingBytes < 0) return null;
+      return withBoundRef(fieldExpr, (ref) => ({
         $and: [
-          { $in: [{ $type: fieldExpr }, ['int', 'long', 'double']] },
-          { $eq: [fieldExpr, { $literal: expected }] },
+          { $in: [{ $type: ref }, ['int', 'long', 'double']] },
+          { $eq: [ref, { $literal: expected }] },
         ],
-      };
+      }));
     }
     if (expected instanceof Date) {
       if (Number.isNaN(expected.getTime())) {
         return null;
       }
-      return {
-        $and: [
-          { $eq: [{ $type: fieldExpr }, 'date'] },
-          { $eq: [fieldExpr, { $literal: expected }] },
-        ],
-      };
+      budget.remainingBytes -= 24;
+      if (budget.remainingBytes < 0) return null;
+      return withBoundRef(fieldExpr, (ref) => ({
+        $and: [{ $eq: [{ $type: ref }, 'date'] }, { $eq: [ref, { $literal: expected }] }],
+      }));
     }
     if (Array.isArray(expected)) {
+      if (expected.length === 0) {
+        return withBoundRef(fieldExpr, (ref) => ({
+          $cond: [{ $eq: [{ $type: ref }, 'array'] }, { $eq: [{ $size: ref }, 0] }, false],
+        }));
+      }
+      if (expected.every((el) => el === undefined || isFlatPrimitive(el))) {
+        const normArr = expected.map((el) => (el === undefined ? null : el));
+        for (const el of normArr) {
+          budget.remainingBytes -= estimatePrimitiveBytes(el);
+          if (budget.remainingBytes < 0) return null;
+        }
+        const firstTag = primitiveTypeTag(normArr[0]);
+        const uniformTag = normArr.every((el) => primitiveTypeTag(el) === firstTag);
+        let typeClause: Record<string, unknown>;
+        if (uniformTag) {
+          typeClause = {
+            $allElementsTrue: {
+              $map: {
+                input: '__REF__',
+                as: 'e',
+                in:
+                  firstTag === 'num'
+                    ? { $in: [{ $type: '$$e' }, ['int', 'long', 'double']] }
+                    : { $eq: [{ $type: '$$e' }, firstTag] },
+              },
+            },
+          };
+        } else {
+          const tags = normArr.map(primitiveTypeTag);
+          budget.remainingBytes -= tags.length * 16;
+          if (budget.remainingBytes < 0) return null;
+          typeClause = {
+            $eq: [
+              {
+                $map: {
+                  input: '__REF__',
+                  as: 'e',
+                  in: {
+                    $cond: [
+                      { $in: [{ $type: '$$e' }, ['int', 'long', 'double']] },
+                      'num',
+                      { $type: '$$e' },
+                    ],
+                  },
+                },
+              },
+              { $literal: tags },
+            ],
+          };
+        }
+        return withBoundRef(fieldExpr, (ref) => {
+          const boundTypeClause = uniformTag
+            ? {
+                $allElementsTrue: {
+                  $map: {
+                    input: ref,
+                    as: 'e',
+                    in:
+                      firstTag === 'num'
+                        ? { $in: [{ $type: '$$e' }, ['int', 'long', 'double']] }
+                        : { $eq: [{ $type: '$$e' }, firstTag] },
+                  },
+                },
+              }
+            : {
+                $eq: [
+                  {
+                    $map: {
+                      input: ref,
+                      as: 'e',
+                      in: {
+                        $cond: [
+                          { $in: [{ $type: '$$e' }, ['int', 'long', 'double']] },
+                          'num',
+                          { $type: '$$e' },
+                        ],
+                      },
+                    },
+                  },
+                  (typeClause['$eq'] as unknown[])[1],
+                ],
+              };
+          return {
+            $cond: [
+              { $eq: [{ $type: ref }, 'array'] },
+              {
+                $and: [
+                  { $eq: [{ $size: ref }, normArr.length] },
+                  { $eq: [ref, { $literal: normArr }] },
+                  boundTypeClause,
+                ],
+              },
+              false,
+            ],
+          };
+        });
+      }
+      if (
+        expected.every((el) => {
+          if (!this.isPlainDocumentObject(el)) return false;
+          return Object.entries(el).every(([, val]) => val === undefined || isFlatPrimitive(val));
+        })
+      ) {
+        const expectedRowTriples: Array<Array<{ k: string; t: string; v: unknown }>> = [];
+        for (const el of expected) {
+          const obj = el as Record<string, unknown>;
+          const rowTriples: Array<{ k: string; t: string; v: unknown }> = [];
+          for (const [k, val] of Object.entries(obj)) {
+            if (val === undefined) continue;
+            budget.remainingBytes -=
+              Buffer.byteLength(k, 'utf8') + estimatePrimitiveBytes(val) + 32;
+            if (budget.remainingBytes < 0) return null;
+            rowTriples.push({ k, t: primitiveTypeTag(val), v: val });
+          }
+          expectedRowTriples.push(rowTriples);
+        }
+        return withBoundRef(fieldExpr, (ref) => ({
+          $cond: [
+            { $eq: [{ $type: ref }, 'array'] },
+            {
+              $cond: [
+                { $eq: [{ $size: ref }, expected.length] },
+                {
+                  $allElementsTrue: {
+                    $map: {
+                      input: { $zip: { inputs: [ref, { $literal: expectedRowTriples }] } },
+                      as: 'pair',
+                      in: {
+                        $let: {
+                          vars: {
+                            actual: { $arrayElemAt: ['$$pair', 0] },
+                            exp: { $arrayElemAt: ['$$pair', 1] },
+                          },
+                          in: {
+                            $cond: [
+                              { $eq: [{ $type: '$$actual' }, 'object'] },
+                              {
+                                $and: [
+                                  {
+                                    $eq: [
+                                      { $size: { $objectToArray: '$$actual' } },
+                                      { $size: '$$exp' },
+                                    ],
+                                  },
+                                  {
+                                    $setEquals: [
+                                      {
+                                        $map: {
+                                          input: { $objectToArray: '$$actual' },
+                                          as: 'kv',
+                                          in: {
+                                            k: '$$kv.k',
+                                            t: {
+                                              $cond: [
+                                                {
+                                                  $in: [
+                                                    { $type: '$$kv.v' },
+                                                    ['int', 'long', 'double'],
+                                                  ],
+                                                },
+                                                'num',
+                                                { $type: '$$kv.v' },
+                                              ],
+                                            },
+                                            v: '$$kv.v',
+                                          },
+                                        },
+                                      },
+                                      '$$exp',
+                                    ],
+                                  },
+                                ],
+                              },
+                              false,
+                            ],
+                          },
+                        },
+                      },
+                    },
+                  },
+                },
+                false,
+              ],
+            },
+            false,
+          ],
+        }));
+      }
+      const varName = `v${budget.nextVar}`;
+      budget.nextVar += 1;
+      const ref = `$$${varName}`;
       const elemExprs: Array<Record<string, unknown>> = [];
       for (let i = 0; i < expected.length; i += 1) {
         const sub = this.buildStrictBsonEqualsExpr(
-          { $arrayElemAt: [fieldExpr, i] },
+          { $arrayElemAt: [ref, i] },
           expected[i] === undefined ? null : expected[i],
           budget,
         );
@@ -4489,58 +4715,49 @@ export class GlobalEventRepository implements OnModuleInit {
         elemExprs.push(sub);
       }
       return {
-        $cond: [
-          { $eq: [{ $type: fieldExpr }, 'array'] },
-          {
-            $and: [{ $eq: [{ $size: fieldExpr }, expected.length] }, ...elemExprs],
+        $let: {
+          vars: { [varName]: fieldExpr },
+          in: {
+            $cond: [
+              { $eq: [{ $type: ref }, 'array'] },
+              {
+                $and: [{ $eq: [{ $size: ref }, expected.length] }, ...elemExprs],
+              },
+              false,
+            ],
           },
-          false,
-        ],
+        },
       };
     }
     if (this.isPlainDocumentObject(expected)) {
       const entries = Object.entries(expected).filter(([, v]) => v !== undefined);
       if (entries.length === 0) {
-        return {
+        return withBoundRef(fieldExpr, (ref) => ({
           $cond: [
-            { $eq: [{ $type: fieldExpr }, 'object'] },
-            { $eq: [{ $size: { $objectToArray: fieldExpr } }, 0] },
+            { $eq: [{ $type: ref }, 'object'] },
+            { $eq: [{ $size: { $objectToArray: ref } }, 0] },
             false,
           ],
-        };
-      }
-      const isFlatPrimitive = (val: unknown): boolean =>
-        val === null ||
-        typeof val === 'string' ||
-        typeof val === 'boolean' ||
-        (typeof val === 'number' && Number.isFinite(val)) ||
-        (val instanceof Date && !Number.isNaN(val.getTime()));
-      if (entries.length > 24 && entries.every(([, v]) => isFlatPrimitive(v))) {
-        const expectedTriples = entries.map(([k, v]) => ({
-          k,
-          t:
-            v === null
-              ? 'null'
-              : typeof v === 'number'
-                ? 'num'
-                : typeof v === 'boolean'
-                  ? 'bool'
-                  : v instanceof Date
-                    ? 'date'
-                    : 'string',
-          v,
         }));
-        return {
+      }
+      if (entries.length > 8 && entries.every(([, v]) => isFlatPrimitive(v))) {
+        const expectedTriples: Array<{ k: string; t: string; v: unknown }> = [];
+        for (const [k, v] of entries) {
+          budget.remainingBytes -= Buffer.byteLength(k, 'utf8') + estimatePrimitiveBytes(v) + 32;
+          if (budget.remainingBytes < 0) return null;
+          expectedTriples.push({ k, t: primitiveTypeTag(v), v });
+        }
+        return withBoundRef(fieldExpr, (ref) => ({
           $cond: [
-            { $eq: [{ $type: fieldExpr }, 'object'] },
+            { $eq: [{ $type: ref }, 'object'] },
             {
               $and: [
-                { $eq: [{ $size: { $objectToArray: fieldExpr } }, entries.length] },
+                { $eq: [{ $size: { $objectToArray: ref } }, entries.length] },
                 {
                   $setEquals: [
                     {
                       $map: {
-                        input: { $objectToArray: fieldExpr },
+                        input: { $objectToArray: ref },
                         as: 'kv',
                         in: {
                           k: '$$kv.k',
@@ -4562,30 +4779,32 @@ export class GlobalEventRepository implements OnModuleInit {
             },
             false,
           ],
-        };
+        }));
       }
+      const bindObj = typeof fieldExpr !== 'string';
+      const varName = bindObj ? `v${budget.nextVar}` : '';
+      if (bindObj) budget.nextVar += 1;
+      const ref = bindObj ? `$$${varName}` : (fieldExpr as string);
       const entryExprs: Array<Record<string, unknown>> = [];
       for (const [k, v] of entries) {
         const sub = this.buildStrictBsonEqualsExpr(
-          { $getField: { field: { $literal: k }, input: fieldExpr } },
+          { $getField: { field: { $literal: k }, input: ref } },
           v,
           budget,
         );
         if (!sub) return null;
         entryExprs.push(sub);
       }
-      return {
+      const body: Record<string, unknown> = {
         $cond: [
-          { $eq: [{ $type: fieldExpr }, 'object'] },
+          { $eq: [{ $type: ref }, 'object'] },
           {
-            $and: [
-              { $eq: [{ $size: { $objectToArray: fieldExpr } }, entries.length] },
-              ...entryExprs,
-            ],
+            $and: [{ $eq: [{ $size: { $objectToArray: ref } }, entries.length] }, ...entryExprs],
           },
           false,
         ],
       };
+      return bindObj ? { $let: { vars: { [varName]: fieldExpr }, in: body } } : body;
     }
     return null;
   }
@@ -4654,32 +4873,14 @@ export class GlobalEventRepository implements OnModuleInit {
       const boundEvent = casBinding.event;
       const strictEventExpr = this.buildStrictBsonEqualsExpr('$event', boundEvent, {
         remainingNodes: 2500,
+        remainingBytes: 14 * 1024 * 1024,
+        nextVar: 0,
       });
       if (strictEventExpr && this.measureBsonBytes(strictEventExpr) <= 14 * 1024 * 1024) {
         exprs.push(strictEventExpr);
       } else {
-        const definedEntries = Object.entries(boundEvent).filter(([, v]) => v !== undefined);
-        const fallbackExprs: Array<Record<string, unknown>> = [
-          { $eq: [{ $size: { $objectToArray: '$event' } }, definedEntries.length] },
-          {
-            $eq: [{ $bsonSize: '$event' }, { $literal: this.measureBsonBytes(boundEvent) }],
-          },
-        ];
-        const scalarBudget = { remainingNodes: 1000 };
-        for (const [k, v] of definedEntries) {
-          if (k === 'metadata') continue;
-          const sub = this.buildStrictBsonEqualsExpr(
-            { $getField: { field: { $literal: k }, input: '$event' } },
-            v,
-            scalarBudget,
-          );
-          if (sub) {
-            fallbackExprs.push(sub);
-          }
-        }
-        exprs.push({
-          $cond: [{ $eq: [{ $type: '$event' }, 'object'] }, { $and: fallbackExprs }, false],
-        });
+        // Fail closed when the full payload cannot be strictly bound inside the $expr budget.
+        exprs.push({ $eq: [1, 0] });
       }
     }
     this.attachCasExprs(filter, exprs);
@@ -6139,11 +6340,53 @@ export class GlobalEventRepository implements OnModuleInit {
     const candMetaEq = (a: unknown, b: unknown): boolean => {
       if (a === undefined && b === undefined) return true;
       if (!this.isPlainDocumentObject(a) || !this.isPlainDocumentObject(b)) return false;
+      const dateKeys = new Set([
+        'collectorIngestedAt',
+        'metaProvenanceIngestedAt',
+        'metaProvenanceObservedAt',
+      ]);
+      const normCandMetaVal = (v: unknown, key?: string): unknown => {
+        if (key && dateKeys.has(key)) {
+          if (v === undefined || v === null) return null;
+          return tsMs(v) ?? v;
+        }
+        if (v === undefined || v === null) return null;
+        if (v instanceof Date) return Number.isFinite(v.getTime()) ? v.getTime() : null;
+        if (typeof v === 'number') return Object.is(v, -0) ? 0 : v;
+        if (Array.isArray(v)) return v.map((item) => normCandMetaVal(item));
+        if (this.isPlainDocumentObject(v)) {
+          const out: Record<string, unknown> = {};
+          for (const k of Object.keys(v).sort()) {
+            const normChild = normCandMetaVal(v[k], k);
+            if (normChild !== null && normChild !== undefined) {
+              out[k] = normChild;
+            }
+          }
+          return out;
+        }
+        return v;
+      };
+      const knownKeys: ReadonlyArray<keyof CandidateMetaDoc> = [
+        'hasExactCoordinates',
+        'mag',
+        'earthquakeLike',
+        'sourceEventId',
+        'asn',
+        'iodaDatasource',
+        'feedOwnership',
+        'feedAudience',
+        'collectorNodeId',
+        'collectorIngestedAt',
+        'metaProvenanceIngestedAt',
+        'metaProvenanceObservedAt',
+      ];
+      for (const k of knownKeys) {
+        if (JSON.stringify(normCandMetaVal(a[k], k)) !== JSON.stringify(normCandMetaVal(b[k], k))) {
+          return false;
+        }
+      }
       try {
-        return (
-          JSON.stringify(this.canonicalizeMetadata(a) ?? {}) ===
-          JSON.stringify(this.canonicalizeMetadata(b) ?? {})
-        );
+        return JSON.stringify(normCandMetaVal(a)) === JSON.stringify(normCandMetaVal(b));
       } catch {
         return false;
       }
@@ -6228,6 +6471,7 @@ export class GlobalEventRepository implements OnModuleInit {
           options.projectedFallbackDoc &&
           !this.matchesProjectedFallbackSnapshot(options.projectedFallbackDoc, loadedSnap)
         ) {
+          options.onCoarseFallbackStaleOrCleared?.();
           return false;
         }
         return true;
@@ -6648,6 +6892,35 @@ export class GlobalEventRepository implements OnModuleInit {
                     });
                 }
               };
+              const checkPriorAbandonmentStatus = async (): Promise<
+                'truly_abandoned' | 'authorized_legacy' | 'not_abandoned'
+              > => {
+                const freshLedger =
+                  this.closureRepo && typeof this.closureRepo.findOne === 'function'
+                    ? await this.closureRepo.findOne(
+                        { eventId: canonicalEvent.id } as Partial<GlobalEventClosureDoc> &
+                          Record<string, unknown>,
+                        { lean: true },
+                      )
+                    : existingLifecycle;
+                if (!freshLedger) {
+                  return 'not_abandoned';
+                }
+                if (this.isSeqDefinitivelyAbandonedInLedger(freshLedger, existingSeq)) {
+                  return 'truly_abandoned';
+                }
+                if (this.isSeqCoarselyAbandonedInLedger(freshLedger, existingSeq)) {
+                  return this.isLiveDocAuthorizedByLegacySnapshot(
+                    canonicalEvent.id,
+                    freshLedger,
+                    existingSeq,
+                    existing,
+                  )
+                    ? 'authorized_legacy'
+                    : 'truly_abandoned';
+                }
+                return 'not_abandoned';
+              };
               if (contentChanged) {
                 const promoteRes = await this.markRevisionLiveCommitted(
                   canonicalEvent.id,
@@ -6665,38 +6938,30 @@ export class GlobalEventRepository implements OnModuleInit {
                     { lean: true },
                   );
                   if (priorRow && priorRow.status === 'staging') {
-                    let priorAbandonedByPeer = promoteRes === 'abandoned_lost';
-                    if (
-                      !priorAbandonedByPeer &&
-                      this.closureRepo &&
-                      typeof this.closureRepo.findOne === 'function'
-                    ) {
-                      const freshLedger = await this.closureRepo.findOne(
-                        { eventId: canonicalEvent.id } as Partial<GlobalEventClosureDoc> &
-                          Record<string, unknown>,
-                        { lean: true },
-                      );
-                      priorAbandonedByPeer = Boolean(
-                        freshLedger &&
-                          (this.isSeqDefinitivelyAbandonedInLedger(freshLedger, existingSeq) ||
-                            (this.isSeqCoarselyAbandonedInLedger(freshLedger, existingSeq) &&
-                              !this.isLiveDocAuthorizedByLegacySnapshot(
-                                canonicalEvent.id,
-                                freshLedger,
-                                existingSeq,
-                                existing,
-                              ))),
-                      );
-                    }
-                    if (priorAbandonedByPeer) {
+                    const abandonStatus = await checkPriorAbandonmentStatus();
+                    if (abandonStatus === 'truly_abandoned') {
                       await tombstoneAbandonedPriorStaging();
                       allocatedByThisCallSeq = null;
                       needsReallocationAfterAbandon = true;
                       continue;
                     }
-                    throw new Error(
-                      `Cannot advance live event ${canonicalEvent.id} past unpromoted staging revision ${existingSeq}`,
-                    );
+                    if (abandonStatus === 'authorized_legacy') {
+                      const recStatus = await this.reconcileStagingOutboxRow(
+                        canonicalEvent.id,
+                        priorRow,
+                      );
+                      if (recStatus === 'committed') {
+                        existingPromotedCommitted = true;
+                      } else {
+                        throw new Error(
+                          `Cannot advance live event ${canonicalEvent.id} past unpromoted staging revision ${existingSeq}`,
+                        );
+                      }
+                    } else {
+                      throw new Error(
+                        `Cannot advance live event ${canonicalEvent.id} past unpromoted staging revision ${existingSeq}`,
+                      );
+                    }
                   }
                 }
               } else {
@@ -6708,10 +6973,34 @@ export class GlobalEventRepository implements OnModuleInit {
                 if (promoteRes === 'committed') {
                   existingPromotedCommitted = true;
                 } else if (promoteRes === 'abandoned_lost') {
-                  await tombstoneAbandonedPriorStaging();
-                  allocatedByThisCallSeq = null;
-                  needsReallocationAfterAbandon = true;
-                  continue;
+                  const abandonStatus = await checkPriorAbandonmentStatus();
+                  if (abandonStatus === 'truly_abandoned') {
+                    await tombstoneAbandonedPriorStaging();
+                    allocatedByThisCallSeq = null;
+                    needsReallocationAfterAbandon = true;
+                    continue;
+                  }
+                  if (
+                    abandonStatus === 'authorized_legacy' &&
+                    this.outboxRepo &&
+                    typeof this.outboxRepo.findOne === 'function'
+                  ) {
+                    const priorRow = await this.outboxRepo.findOne(
+                      {
+                        outboxKey: `${canonicalEvent.id}#${existingSeq}`,
+                      } as Partial<GlobalEventFoldOutboxDoc> & Record<string, unknown>,
+                      { lean: true },
+                    );
+                    if (priorRow && priorRow.status === 'staging') {
+                      const recStatus = await this.reconcileStagingOutboxRow(
+                        canonicalEvent.id,
+                        priorRow,
+                      );
+                      if (recStatus === 'committed') {
+                        existingPromotedCommitted = true;
+                      }
+                    }
+                  }
                 }
               }
             }
@@ -9085,19 +9374,23 @@ export class GlobalEventRepository implements OnModuleInit {
         this.outboxRepo &&
         typeof this.outboxRepo.updateMany === 'function'
       ) {
-        const preRowCasBinding =
-          preRow && preRow.status === 'staging'
-            ? this.buildStagingRowCasBinding(preRow)
-            : undefined;
-        const modified = await this.outboxRepo.updateMany(
-          this.buildValidStagingPromotionFilter(
-            eventId,
-            revisionSeq,
-            expectedFp,
-            preRowCasBinding,
-          ) as Partial<GlobalEventFoldOutboxDoc> & Record<string, unknown>,
-          { status: 'committed', nextAttemptAt: new Date() },
-        );
+        const hasOutboxFindOne = typeof this.outboxRepo.findOne === 'function';
+        let modified = 0;
+        if (!hasOutboxFindOne || (preRow && preRow.status === 'staging')) {
+          const preRowCasBinding =
+            preRow && preRow.status === 'staging'
+              ? this.buildStagingRowCasBinding(preRow)
+              : undefined;
+          modified = await this.outboxRepo.updateMany(
+            this.buildValidStagingPromotionFilter(
+              eventId,
+              revisionSeq,
+              expectedFp,
+              preRowCasBinding,
+            ) as Partial<GlobalEventFoldOutboxDoc> & Record<string, unknown>,
+            { status: 'committed', nextAttemptAt: new Date() },
+          );
+        }
         if (modified > 0) {
           outboxConfirmed = true;
         } else if (typeof this.outboxRepo.findOne === 'function') {
@@ -16266,8 +16559,24 @@ export class GlobalEventRepository implements OnModuleInit {
             }
           } else if (typeof this.repo.findOne === 'function') {
             try {
+              const metaFbBytes =
+                typeof metaDoc.fallbackPayloadBytes === 'number' &&
+                Number.isFinite(metaDoc.fallbackPayloadBytes) &&
+                metaDoc.fallbackPayloadBytes > 0
+                  ? Math.ceil(metaDoc.fallbackPayloadBytes)
+                  : null;
+              if (metaFbBytes !== null && metaFbBytes > remAfterLive) {
+                return null;
+              }
+              const findSnapFilter: Record<string, unknown> = {
+                ...idFilter,
+                $or: [
+                  { fallbackPayloadBytes: { $lte: remAfterLive } },
+                  { fallbackPayloadBytes: null },
+                ],
+              };
               const sr = await this.repo.findOne(
-                idFilter as Partial<GlobalEventDoc> & Record<string, unknown>,
+                findSnapFilter as Partial<GlobalEventDoc> & Record<string, unknown>,
                 {
                   projection: {
                     _id: 1,
@@ -16280,6 +16589,26 @@ export class GlobalEventRepository implements OnModuleInit {
                   maxTimeMS: remTimeMs(),
                 },
               );
+              if (!sr) {
+                const scalarCheck = await this.repo.findOne(
+                  idFilter as Partial<GlobalEventDoc> & Record<string, unknown>,
+                  {
+                    projection: { _id: 1, fallbackPayloadBytes: 1 },
+                    lean: true,
+                    maxTimeMS: remTimeMs(),
+                  },
+                );
+                const scalarFbBytes =
+                  scalarCheck &&
+                  typeof scalarCheck.fallbackPayloadBytes === 'number' &&
+                  Number.isFinite(scalarCheck.fallbackPayloadBytes) &&
+                  scalarCheck.fallbackPayloadBytes > 0
+                    ? Math.ceil(scalarCheck.fallbackPayloadBytes)
+                    : null;
+                if (scalarFbBytes !== null && scalarFbBytes > remAfterLive) {
+                  return null;
+                }
+              }
               const srSnapBytes =
                 sr?.lastCommittedSnapshot && typeof sr.lastCommittedSnapshot === 'object'
                   ? this.measureBsonBytes(sr.lastCommittedSnapshot as Record<string, unknown>)

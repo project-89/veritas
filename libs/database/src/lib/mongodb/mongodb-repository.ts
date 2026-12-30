@@ -1,10 +1,6 @@
 import { Injectable, Logger } from '@nestjs/common';
 import { Document, FilterQuery, Model, UpdateQuery, UpdateWithAggregationPipeline } from 'mongoose';
-import {
-  AggregateOptions,
-  FindOptions,
-  Repository,
-} from '../interfaces/repository.interface';
+import { AggregateOptions, FindOptions, Repository } from '../interfaces/repository.interface';
 
 /**
  * Vector similarity search options
@@ -64,15 +60,25 @@ export class MongoDBRepository<T> implements Repository<T> {
     try {
       let query = this.model.find(filter);
 
-      if (typeof options?.skip === 'number' && Number.isFinite(options.skip) && options.skip > 0) {
-        query = query.skip(Math.floor(options.skip));
+      const coerceFiniteNumber = (raw: unknown): number => {
+        if (typeof raw === 'number') return raw;
+        if (typeof raw === 'string' && raw.trim().length > 0) return Number(raw.trim());
+        return Number.NaN;
+      };
+
+      if (options?.skip !== undefined) {
+        const parsedSkip = coerceFiniteNumber(options.skip);
+        if (Number.isFinite(parsedSkip) && parsedSkip > 0) {
+          query = query.skip(Math.floor(parsedSkip));
+        }
       }
 
       if (options?.limit !== undefined) {
-        if (typeof options.limit !== 'number' || !Number.isFinite(options.limit)) {
+        const parsedLimit = coerceFiniteNumber(options.limit);
+        if (!Number.isFinite(parsedLimit)) {
           return [];
         }
-        const safeLimit = Math.floor(options.limit);
+        const safeLimit = Math.floor(parsedLimit);
         if (safeLimit <= 0) {
           return [];
         }
@@ -392,12 +398,7 @@ export class MongoDBRepository<T> implements Repository<T> {
     const filter: Record<string, unknown> = {};
     filter[field] = { $exists: true };
 
-    const documents = await this.model
-      .find(filter)
-      .sort({ _id: -1 })
-      .limit(MAX_SCAN)
-      .lean()
-      .exec();
+    const documents = await this.model.find(filter).sort({ _id: -1 }).limit(MAX_SCAN).lean().exec();
     if (documents.length === MAX_SCAN) {
       this.logger.warn(
         `In-memory vector search hit its ${MAX_SCAN}-document scan cap — results are partial. Use Atlas Vector Search for this collection.`,

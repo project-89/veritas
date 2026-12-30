@@ -21715,6 +21715,22 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
                   return Buffer.byteLength(JSON.stringify(v ?? null), 'utf8');
                 }
               }
+              if ('$allElementsTrue' in op) {
+                const arr = evalFilterExpr(op['$allElementsTrue'], vars);
+                return Array.isArray(arr) && arr.every(Boolean);
+              }
+              if ('$zip' in op) {
+                const spec = op['$zip'] as { inputs: unknown[] };
+                const inputs = spec.inputs.map((inp) => evalFilterExpr(inp, vars));
+                if (!inputs.every(Array.isArray)) return [];
+                const arrays = inputs as unknown[][];
+                const minLen = Math.min(...arrays.map((a) => a.length));
+                const out: unknown[][] = [];
+                for (let zi = 0; zi < minLen; zi += 1) {
+                  out.push(arrays.map((a) => a[zi]));
+                }
+                return out;
+              }
               if ('$in' in op) {
                 const [needle, arr] = op['$in'] as [unknown, unknown];
                 const av = evalFilterExpr(arr, vars);
@@ -21723,8 +21739,39 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
               if ('$eq' in op) {
                 const av = evalFilterExpr((op['$eq'] as [unknown, unknown])[0], vars);
                 const bv = evalFilterExpr((op['$eq'] as [unknown, unknown])[1], vars);
-                if (av instanceof Date && bv instanceof Date) return av.getTime() === bv.getTime();
-                return av === bv;
+                const eqVal = (a: unknown, b: unknown): boolean => {
+                  const toNum = (x: unknown): number | null => {
+                    if (typeof x === 'number') return x;
+                    if (
+                      x &&
+                      typeof x === 'object' &&
+                      '_bsontype' in (x as Record<string, unknown>)
+                    ) {
+                      const bt = x as {
+                        _bsontype: unknown;
+                        valueOf?: () => unknown;
+                        toNumber?: () => number;
+                        toString?: () => string;
+                      };
+                      if (bt._bsontype === 'Int32' || bt._bsontype === 'Double')
+                        return Number(bt.valueOf?.());
+                      if (bt._bsontype === 'Long') return bt.toNumber?.() ?? null;
+                      if (bt._bsontype === 'Decimal128') return Number(bt.toString?.());
+                    }
+                    return null;
+                  };
+                  const an = toNum(a);
+                  const bn = toNum(b);
+                  if (an !== null && bn !== null) {
+                    return (Number.isNaN(an) && Number.isNaN(bn)) || an === bn;
+                  }
+                  if (a instanceof Date && b instanceof Date) return a.getTime() === b.getTime();
+                  if (Array.isArray(a) && Array.isArray(b)) {
+                    return a.length === b.length && a.every((el, idx) => eqVal(el, b[idx]));
+                  }
+                  return a === b;
+                };
+                return eqVal(av, bv);
               }
               if ('$ne' in op)
                 return (
@@ -27953,6 +28000,22 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
                   return Buffer.byteLength(JSON.stringify(v ?? null), 'utf8');
                 }
               }
+              if ('$allElementsTrue' in op) {
+                const arr = evalFilterExpr(op['$allElementsTrue'], vars);
+                return Array.isArray(arr) && arr.every(Boolean);
+              }
+              if ('$zip' in op) {
+                const spec = op['$zip'] as { inputs: unknown[] };
+                const inputs = spec.inputs.map((inp) => evalFilterExpr(inp, vars));
+                if (!inputs.every(Array.isArray)) return [];
+                const arrays = inputs as unknown[][];
+                const minLen = Math.min(...arrays.map((a) => a.length));
+                const out: unknown[][] = [];
+                for (let zi = 0; zi < minLen; zi += 1) {
+                  out.push(arrays.map((a) => a[zi]));
+                }
+                return out;
+              }
               if ('$in' in op) {
                 const [needle, arr] = op['$in'] as [unknown, unknown];
                 const nv = evalFilterExpr(needle, vars);
@@ -27963,54 +28026,64 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
                 const [a, b] = op['$eq'] as [unknown, unknown];
                 const av = evalFilterExpr(a, vars);
                 const bv = evalFilterExpr(b, vars);
-                if (
-                  typeof av === 'number' &&
-                  typeof bv === 'number' &&
-                  Number.isNaN(av) &&
-                  Number.isNaN(bv)
-                ) {
-                  return true;
-                }
-                const toNum = (x: unknown): number | null => {
-                  if (typeof x === 'number') return x;
-                  if (x && typeof x === 'object' && '_bsontype' in (x as Record<string, unknown>)) {
-                    const bt = x as {
-                      _bsontype: unknown;
-                      valueOf?: () => unknown;
-                      toNumber?: () => number;
-                      toString?: () => string;
-                    };
-                    if (bt._bsontype === 'Int32' || bt._bsontype === 'Double')
-                      return Number(bt.valueOf?.());
-                    if (bt._bsontype === 'Long') return bt.toNumber?.() ?? null;
-                    if (bt._bsontype === 'Decimal128') return Number(bt.toString?.());
+                const eqVal = (x: unknown, y: unknown): boolean => {
+                  if (
+                    typeof x === 'number' &&
+                    typeof y === 'number' &&
+                    Number.isNaN(x) &&
+                    Number.isNaN(y)
+                  ) {
+                    return true;
                   }
-                  return null;
+                  const toNum = (z: unknown): number | null => {
+                    if (typeof z === 'number') return z;
+                    if (
+                      z &&
+                      typeof z === 'object' &&
+                      '_bsontype' in (z as Record<string, unknown>)
+                    ) {
+                      const bt = z as {
+                        _bsontype: unknown;
+                        valueOf?: () => unknown;
+                        toNumber?: () => number;
+                        toString?: () => string;
+                      };
+                      if (bt._bsontype === 'Int32' || bt._bsontype === 'Double')
+                        return Number(bt.valueOf?.());
+                      if (bt._bsontype === 'Long') return bt.toNumber?.() ?? null;
+                      if (bt._bsontype === 'Decimal128') return Number(bt.toString?.());
+                    }
+                    return null;
+                  };
+                  const an = toNum(x);
+                  const bn = toNum(y);
+                  if (an !== null && bn !== null) {
+                    return (Number.isNaN(an) && Number.isNaN(bn)) || an === bn;
+                  }
+                  if (
+                    x &&
+                    typeof x === 'object' &&
+                    y &&
+                    typeof y === 'object' &&
+                    '_bsontype' in (x as Record<string, unknown>) &&
+                    '_bsontype' in (y as Record<string, unknown>)
+                  ) {
+                    return (
+                      (x as { toString: () => string }).toString() ===
+                        (y as { toString: () => string }).toString() &&
+                      (x as { _bsontype: unknown })._bsontype ===
+                        (y as { _bsontype: unknown })._bsontype
+                    );
+                  }
+                  if (x instanceof Date && y instanceof Date) {
+                    return x.getTime() === y.getTime();
+                  }
+                  if (Array.isArray(x) && Array.isArray(y)) {
+                    return x.length === y.length && x.every((el, idx) => eqVal(el, y[idx]));
+                  }
+                  return x === y;
                 };
-                const an = toNum(av);
-                const bn = toNum(bv);
-                if (an !== null && bn !== null) {
-                  return (Number.isNaN(an) && Number.isNaN(bn)) || an === bn;
-                }
-                if (
-                  av &&
-                  typeof av === 'object' &&
-                  bv &&
-                  typeof bv === 'object' &&
-                  '_bsontype' in (av as Record<string, unknown>) &&
-                  '_bsontype' in (bv as Record<string, unknown>)
-                ) {
-                  return (
-                    (av as { toString: () => string }).toString() ===
-                      (bv as { toString: () => string }).toString() &&
-                    (av as { _bsontype: unknown })._bsontype ===
-                      (bv as { _bsontype: unknown })._bsontype
-                  );
-                }
-                if (av instanceof Date && bv instanceof Date) {
-                  return av.getTime() === bv.getTime();
-                }
-                return av === bv;
+                return eqVal(av, bv);
               }
               if ('$ne' in op) {
                 const [a, b] = op['$ne'] as [unknown, unknown];
@@ -46515,6 +46588,91 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         });
         expect(() => OutboxCastProbe.find(strictFilter).cast(OutboxCastProbe)).not.toThrow();
         expect(outbox.length).toBeGreaterThanOrEqual(1);
+
+        // Compact staging filter bounds for row arrays & deep primitive arrays, plus fail-closed overflow.
+        const rowsMeta = Array.from({ length: 100 }, (_, i) => ({
+          id: i,
+          name: `row-${i}`,
+          v: i * 1.5,
+        }));
+        const rowsFilter = filterFn('rows-ev', 1, 'b'.repeat(64), {
+          event: { id: 'rows-ev', title: 'Rows', metadata: { rows: rowsMeta } },
+        });
+        const rowsFilterBytes = mongoose.mongo.BSON.calculateObjectSize(rowsFilter);
+        expect(rowsFilterBytes).toBeLessThan(64 * 1024);
+        expect(() => OutboxCastProbe.find(rowsFilter).cast(OutboxCastProbe)).not.toThrow();
+
+        let deepArrNode: unknown = Array.from({ length: 2300 }, (_, i) => i % 7);
+        for (let d = 0; d < 9; d += 1) {
+          deepArrNode = { [`w${d}`]: deepArrNode };
+        }
+        const deepFilter = filterFn('deep-ev', 1, 'c'.repeat(64), {
+          event: { id: 'deep-ev', title: 'Deep', metadata: deepArrNode },
+        });
+        const deepFilterBytes = mongoose.mongo.BSON.calculateObjectSize(deepFilter);
+        expect(deepFilterBytes).toBeLessThan(64 * 1024);
+        expect(() => OutboxCastProbe.find(deepFilter).cast(OutboxCastProbe)).not.toThrow();
+
+        // Synthetic heterogeneous deeply-nested object exceeding node budget must fail closed with { $eq: [1, 0] }.
+        const hugeObj: Record<string, unknown> = {};
+        for (let i = 0; i < 700; i += 1) {
+          hugeObj[`h${i}`] = { nested: { a: i, b: `s${i}` } };
+        }
+        const overflowFilter = filterFn('ovf-ev', 1, 'd'.repeat(64), {
+          event: { id: 'ovf-ev', title: 'Ovf', metadata: hugeObj },
+        });
+        expect(JSON.stringify(overflowFilter)).toContain('{"$eq":[1,0]}');
+        expect(JSON.stringify(overflowFilter)).not.toContain('$bsonSize');
+
+        // Explicit candidateMeta comparison rejects collectorIngestedAt / metaProvenance* drift while matching Date vs ISO string.
+        const colMs = nowMs - 15_000;
+        const obsMs = nowMs - 25_000;
+        const snapWithCol = {
+          ...baseSnap,
+          candidateMeta: {
+            asn: '12345',
+            collectorNodeId: 'node-1',
+            collectorIngestedAt: new Date(colMs),
+            metaProvenanceIngestedAt: new Date(colMs),
+            metaProvenanceObservedAt: new Date(obsMs),
+          },
+        };
+        expect(
+          matchesFn(snapWithCol, {
+            ...snapWithCol,
+            candidateMeta: {
+              ...snapWithCol.candidateMeta,
+              collectorIngestedAt: new Date(colMs).toISOString(),
+            },
+          }),
+        ).toBe(true);
+        expect(
+          matchesFn(snapWithCol, {
+            ...snapWithCol,
+            candidateMeta: {
+              ...snapWithCol.candidateMeta,
+              collectorIngestedAt: new Date(colMs + 1),
+            },
+          }),
+        ).toBe(false);
+        expect(
+          matchesFn(snapWithCol, {
+            ...snapWithCol,
+            candidateMeta: {
+              ...snapWithCol.candidateMeta,
+              metaProvenanceIngestedAt: new Date(colMs + 10_000),
+            },
+          }),
+        ).toBe(false);
+        expect(
+          matchesFn(snapWithCol, {
+            ...snapWithCol,
+            candidateMeta: {
+              ...snapWithCol.candidateMeta,
+              metaProvenanceObservedAt: new Date(obsMs + 10_000),
+            },
+          }),
+        ).toBe(false);
       }
     });
   });

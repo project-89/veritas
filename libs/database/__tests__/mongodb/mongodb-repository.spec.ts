@@ -173,6 +173,33 @@ describe('MongoDBRepository', () => {
       }
     });
 
+    it('should coerce finite numeric string limit and skip while returning empty array for invalid string limits', async () => {
+      const validMock = createQueryMock(testEntities.slice(0, 2));
+      mockModel.find.mockReturnValue(validMock);
+
+      const res = await repository.find(
+        {},
+        {
+          skip: '3' as unknown as number,
+          limit: ' 2 ' as unknown as number,
+        },
+      );
+
+      expect(res).toEqual(testEntities.slice(0, 2));
+      expect(validMock.skip).toHaveBeenCalledWith(3);
+      expect(validMock.limit).toHaveBeenCalledWith(2);
+
+      for (const badStringLimit of ['', '   ', 'abc', '0', '-2']) {
+        jest.clearAllMocks();
+        const badMock = createQueryMock(testEntities);
+        mockModel.find.mockReturnValue(badMock);
+        const badRes = await repository.find({}, { limit: badStringLimit as unknown as number });
+        expect(badRes).toEqual([]);
+        expect(badMock.limit).not.toHaveBeenCalled();
+        expect(badMock.exec).not.toHaveBeenCalled();
+      }
+    });
+
     it('should throw and log error on failure', async () => {
       const error = new Error('Find failed');
       const queryMock = createQueryMock();
