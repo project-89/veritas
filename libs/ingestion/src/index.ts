@@ -70,6 +70,7 @@ export {
   measurePersistedBsonBytes,
   toPlainInvestigationDoc,
 } from './lib/repositories/investigation.repository';
+export { InvestigationEvidenceService } from './lib/services/investigation-evidence.service';
 export { InvestigationModel } from './lib/schemas/investigation.schema';
 // Repositories
 export * from './lib/repositories/narrative-insight.repository';

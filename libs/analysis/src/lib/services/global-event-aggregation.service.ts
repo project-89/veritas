@@ -333,6 +333,8 @@ interface EventRepository {
 const ONGOING_REFRESH_EMIT_INTERVAL_MS = 6 * 60 * 60 * 1000;
 const FOLD_OUTBOX_SWEEP_INTERVAL_MS = 30_000;
 const OUTBOX_DRAIN_PAGE_SIZE = 25;
+const MAX_FOLD_OFF_RECOVERY_PAGES = 4;
+const MAX_FOLD_OFF_CURSOR_ENTRIES = 5_000;
 const OUTBOX_DRAIN_BYTE_BUDGET = 4 * 1024 * 1024;
 const MAX_SEEN_ENTRIES = 5_000;
 const MAX_SEEN_BYTES = 16 * 1024 * 1024;
@@ -594,6 +596,7 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
   private readonly processStartedAtMs = Date.now();
   private readonly processStartedHrNs = process.hrtime.bigint();
   private readonly locallyBroadcastSeq = new Map<string, number>();
+  private readonly foldOffRecoveryCursor = new Map<string, number>();
 
   // Deduplication: eventId → last seen timestamp (ms), emitted/persisted/fold fingerprints, and latest accepted event
   private readonly seen = new Map<
@@ -1488,6 +1491,7 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
     this.pluginNamespaceKeys.clear();
     this.pluginInFlight.clear();
     this.pluginAvailabilityState.clear();
+    this.foldOffRecoveryCursor.clear();
     this.pluginInitialized = false;
     this.parsedPluginRegistrations = [];
     this.subject.complete();
@@ -2098,10 +2102,31 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
                 includeSnapshots: false,
               });
               if (!lifecycle) return;
-              const startSeq =
-                Math.max(lifecycle.foldPublishedSeq, lifecycle.outboxCompactedThroughSeq ?? 0) + 1;
               const targetSeq = lifecycle.revisionSeq;
-              if (startSeq > targetSeq) return;
+              const baseWatermark = Math.max(
+                lifecycle.foldPublishedSeq,
+                lifecycle.outboxCompactedThroughSeq ?? 0,
+                lifecycle.liveCommittedSeq ?? 0,
+              );
+              if (baseWatermark >= targetSeq) {
+                this.foldOffRecoveryCursor.delete(eventId);
+                return;
+              }
+              const setRecoveryCursor = (seq: number): void => {
+                if (seq >= targetSeq) {
+                  this.foldOffRecoveryCursor.delete(eventId);
+                  return;
+                }
+                if (this.foldOffRecoveryCursor.has(eventId)) {
+                  this.foldOffRecoveryCursor.delete(eventId);
+                } else if (this.foldOffRecoveryCursor.size >= MAX_FOLD_OFF_CURSOR_ENTRIES) {
+                  const oldestKey = this.foldOffRecoveryCursor.keys().next().value;
+                  if (oldestKey !== undefined) {
+                    this.foldOffRecoveryCursor.delete(oldestKey);
+                  }
+                }
+                this.foldOffRecoveryCursor.set(eventId, seq);
+              };
               type RepairRow = {
                 outboxKey: string;
                 eventId: string;
@@ -2115,60 +2140,135 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
                 nextAttemptAt?: Date;
                 createdAt?: Date;
               };
-              let rows: RepairRow[] = [];
-              if (typeof this.eventRepo?.getPendingFoldOutboxRows === 'function') {
-                rows = await this.eventRepo.getPendingFoldOutboxRows(eventId, startSeq - 1, {
-                  upToSeq: targetSeq,
-                  limit: OUTBOX_DRAIN_PAGE_SIZE,
-                });
-              } else if (
-                typeof this.eventRepo?.getPendingFoldOutboxIndex === 'function' &&
-                typeof this.eventRepo?.getFoldOutboxRowsByKeys === 'function'
-              ) {
-                const idx = await this.eventRepo.getPendingFoldOutboxIndex(eventId, startSeq - 1, {
-                  upToSeq: targetSeq,
-                  limit: OUTBOX_DRAIN_PAGE_SIZE,
-                });
-                const keys = idx.map((r) => r.outboxKey).filter((k) => typeof k === 'string' && k);
-                if (keys.length > 0) {
-                  rows = (await this.eventRepo.getFoldOutboxRowsByKeys(keys)) as RepairRow[];
+              const fetchRepairRows = async (afterSeq: number, upTo: number, rowLimit: number): Promise<RepairRow[]> => {
+                if (typeof this.eventRepo?.getPendingFoldOutboxRows === 'function') {
+                  const res = await this.eventRepo.getPendingFoldOutboxRows(eventId, afterSeq, {
+                    upToSeq: upTo,
+                    limit: rowLimit,
+                  });
+                  return Array.isArray(res) ? res : [];
                 }
-              }
-              if (!Array.isArray(rows)) rows = [];
-              const rowBySeq = new Map<number, RepairRow>();
-              for (const row of rows) {
-                const rowSeq = this.readSafePositiveInt(row?.seq);
-                if (rowSeq !== null && row.eventId === eventId) {
-                  rowBySeq.set(rowSeq, row);
+                if (
+                  typeof this.eventRepo?.getPendingFoldOutboxIndex === 'function' &&
+                  typeof this.eventRepo?.getFoldOutboxRowsByKeys === 'function'
+                ) {
+                  const idx = await this.eventRepo.getPendingFoldOutboxIndex(eventId, afterSeq, {
+                    upToSeq: upTo,
+                    limit: rowLimit,
+                  });
+                  const keys = idx.map((r) => r.outboxKey).filter((k) => typeof k === 'string' && k);
+                  if (keys.length > 0) {
+                    const res = (await this.eventRepo.getFoldOutboxRowsByKeys(keys)) as RepairRow[];
+                    return Array.isArray(res) ? res : [];
+                  }
                 }
-              }
+                return [];
+              };
+              const prevCursor = this.foldOffRecoveryCursor.get(eventId) ?? 0;
+              let nextStartSeq =
+                prevCursor >= baseWatermark && prevCursor < targetSeq
+                  ? prevCursor + 1
+                  : baseWatermark + 1;
+              let lastResolvedSeq = nextStartSeq - 1;
+              let lastCheckedSeq = nextStartSeq - 1;
+              let stoppedInFlight = false;
               for (
-                let expectedNext = startSeq, steps = 0;
-                expectedNext <= targetSeq && steps < OUTBOX_DRAIN_PAGE_SIZE;
-                expectedNext += 1, steps += 1
+                let page = 0;
+                page < MAX_FOLD_OFF_RECOVERY_PAGES && nextStartSeq <= targetSeq && !stoppedInFlight;
+                page += 1
               ) {
-                const row = rowBySeq.get(expectedNext);
-                if (!row) {
-                  if (typeof this.eventRepo?.reconcileOutboxGap !== 'function') break;
-                  let nextCreatedAt: Date | undefined;
-                  for (const [candSeq, candRow] of rowBySeq.entries()) {
-                    if (candSeq > expectedNext && candRow.createdAt instanceof Date) {
-                      nextCreatedAt = candRow.createdAt;
+                const rows = await fetchRepairRows(
+                  nextStartSeq - 1,
+                  targetSeq,
+                  OUTBOX_DRAIN_PAGE_SIZE,
+                );
+                const rowBySeq = new Map<number, RepairRow>();
+                for (const row of rows) {
+                  const rowSeq = this.readSafePositiveInt(row?.seq);
+                  if (rowSeq !== null && row.eventId === eventId) {
+                    rowBySeq.set(rowSeq, row);
+                  }
+                }
+                let pageAdvanced = false;
+                for (
+                  let expectedNext = nextStartSeq, steps = 0;
+                  expectedNext <= targetSeq && steps < OUTBOX_DRAIN_PAGE_SIZE;
+                  expectedNext += 1, steps += 1
+                ) {
+                  lastCheckedSeq = expectedNext;
+                  const row = rowBySeq.get(expectedNext);
+                  if (!row) {
+                    if (typeof this.eventRepo?.reconcileOutboxGap !== 'function') {
+                      stoppedInFlight = true;
+                      break;
+                    }
+                    let nextCreatedAt: Date | undefined;
+                    for (const [candSeq, candRow] of rowBySeq.entries()) {
+                      if (candSeq > expectedNext && candRow.createdAt instanceof Date) {
+                        nextCreatedAt = candRow.createdAt;
+                        break;
+                      }
+                    }
+                    const gapRes = await this.eventRepo.reconcileOutboxGap(
+                      eventId,
+                      expectedNext,
+                      nextCreatedAt,
+                    );
+                    if (gapRes === 'in_flight') {
+                      stoppedInFlight = true;
+                      break;
+                    }
+                    lastResolvedSeq = expectedNext;
+                    pageAdvanced = true;
+                    continue;
+                  }
+                  if (row.status === 'staging') {
+                    if (typeof this.eventRepo?.reconcileStagingOutboxRow !== 'function') {
+                      stoppedInFlight = true;
+                      break;
+                    }
+                    const recStatus = await this.eventRepo.reconcileStagingOutboxRow(eventId, row);
+                    if (recStatus === 'in_flight') {
+                      stoppedInFlight = true;
                       break;
                     }
                   }
-                  const gapRes = await this.eventRepo.reconcileOutboxGap(
-                    eventId,
-                    expectedNext,
-                    nextCreatedAt,
-                  );
-                  if (gapRes === 'in_flight') break;
-                  continue;
+                  lastResolvedSeq = expectedNext;
+                  pageAdvanced = true;
                 }
-                if (row.status === 'staging') {
-                  if (typeof this.eventRepo?.reconcileStagingOutboxRow !== 'function') break;
-                  const recStatus = await this.eventRepo.reconcileStagingOutboxRow(eventId, row);
-                  if (recStatus === 'in_flight') break;
+                if (lastResolvedSeq >= baseWatermark) {
+                  setRecoveryCursor(lastResolvedSeq);
+                }
+                if (!pageAdvanced || stoppedInFlight) break;
+                nextStartSeq = lastResolvedSeq + 1;
+              }
+              if (targetSeq > lastCheckedSeq) {
+                const tipKey = `${eventId}#${targetSeq}`;
+                let tipRow: RepairRow | undefined;
+                if (typeof this.eventRepo?.getFoldOutboxRowsByKeys === 'function') {
+                  const fetchedTip = (await this.eventRepo.getFoldOutboxRowsByKeys([
+                    tipKey,
+                  ])) as RepairRow[];
+                  if (Array.isArray(fetchedTip)) {
+                    tipRow = fetchedTip.find(
+                      (r) => r && r.eventId === eventId && this.readSafePositiveInt(r.seq) === targetSeq,
+                    );
+                  }
+                } else if (typeof this.eventRepo?.getPendingFoldOutboxRows === 'function') {
+                  const fetchedTip = await fetchRepairRows(targetSeq - 1, targetSeq, 1);
+                  tipRow = fetchedTip.find(
+                    (r) => r && r.eventId === eventId && this.readSafePositiveInt(r.seq) === targetSeq,
+                  );
+                }
+                if (tipRow) {
+                  if (
+                    tipRow.status === 'staging' &&
+                    typeof this.eventRepo?.reconcileStagingOutboxRow === 'function'
+                  ) {
+                    await this.eventRepo.reconcileStagingOutboxRow(eventId, tipRow);
+                  }
+                } else if (typeof this.eventRepo?.reconcileOutboxGap === 'function') {
+                  await this.eventRepo.reconcileOutboxGap(eventId, targetSeq);
                 }
               }
             } finally {

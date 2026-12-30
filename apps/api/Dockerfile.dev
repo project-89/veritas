@@ -5,7 +5,7 @@ WORKDIR /app
 RUN corepack enable && corepack prepare pnpm@10.8.1 --activate
 
 # Copy workspace manifests and lockfile first for layer caching
-COPY package.json pnpm-lock.yaml pnpm-workspace.yaml ./
+COPY .npmrc package.json pnpm-lock.yaml pnpm-workspace.yaml ./
 COPY libs/analysis/package.json ./libs/analysis/package.json
 COPY libs/content-classification/package.json ./libs/content-classification/package.json
 COPY libs/database/package.json ./libs/database/package.json

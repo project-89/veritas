@@ -4,12 +4,12 @@ import { Test } from '@nestjs/testing';
 import { GlobalEventAggregationService, type GlobalEvent } from '@veritas/analysis';
 import {
   IngestionService,
+  InvestigationEvidenceService,
   InvestigationRepository,
   SIDECAR_NODES_CONFIG,
   SidecarIngestService,
   WebSearchService,
 } from '@veritas/ingestion';
-import { InvestigationEvidenceService } from '../../../../libs/ingestion/src/lib/services/investigation-evidence.service';
 import {
   filterShareableRecords,
   isLocalOnlyRecord,
@@ -86,6 +86,7 @@ async function createSidecarTestApp(
     undefined,
     [],
   );
+  globalEvents.onModuleInit = jest.fn();
   const sub = globalEvents.events$.subscribe((ev) => emittedEvents.push(ev));
 
   const mockInvestigationRepo = {

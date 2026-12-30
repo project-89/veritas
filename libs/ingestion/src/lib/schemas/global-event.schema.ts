@@ -130,6 +130,10 @@ export class GlobalEventSchema {
   @Prop({ type: Number, required: false })
   payloadBytes?: number;
 
+  /** Live-only BSON/JSON size estimate excluding `lastCommittedSnapshot`. */
+  @Prop({ type: Number, required: false })
+  livePayloadBytes?: number;
+
   /** Version tag for `payloadBytes` semantics (2 = max(BSON bytes, serialized JSON bytes)). */
   @Prop({ type: Number, required: false })
   payloadBytesVersion?: number;
@@ -178,3 +182,10 @@ GlobalEventModel.index({ severity: 1, timestamp: -1 });
 GlobalEventModel.index({ 'location.region': 1, timestamp: -1 });
 GlobalEventModel.index({ ongoing: 1, ongoingUntil: 1 });
 GlobalEventModel.index({ endTimestamp: -1 });
+GlobalEventModel.index(
+  { 'lastCommittedSnapshot.timestamp': -1 },
+  {
+    name: 'last_committed_snapshot_ts_idx',
+    partialFilterExpression: { 'lastCommittedSnapshot.revisionSeq': { $gte: 1 } },
+  },
+);

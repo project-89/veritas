@@ -10393,7 +10393,8 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         );
         expect(res.accepted).toBe(true);
         expect(res.revisionSeq).toBe(2);
-        expect(eventCol.updateMany).toHaveBeenCalledTimes(1);
+        expect(eventCol.updateMany).toHaveBeenCalledTimes(2);
+        expect((eventCol.updateMany.mock.calls[1]?.[1] as { $unset?: Record<string, unknown> } | undefined)?.$unset?.['lastCommittedSnapshot']).toBe(1);
         expect(docs[0]!['title']).toBe('Closed headline');
         expect(closures).toHaveLength(1);
         expect(closures[0]!['closed']).toBe(true);
@@ -16834,7 +16835,7 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
       const phase2Calls = eventCol.find.mock.calls.filter(
         (c) => Boolean((c[0] as { eventId?: { $in?: unknown } } | undefined)?.eventId?.$in),
       );
-      expect(phase1Calls.length).toBe(3);
+      expect(phase1Calls.length).toBe(4);
       expect(phase2Calls.length).toBeGreaterThanOrEqual(1);
       const hydratedIds = phase2Calls.flatMap(
         (c) => ((c[0] as { eventId: { $in: string[] } }).eventId.$in),
@@ -20300,9 +20301,11 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
           const d1 = docs.find((d) => d['eventId'] === 'c1-grow')!;
           d1['metadata'] = { ongoing: true, endDate: null, blob: '1'.repeat(210_000) };
           d1['payloadBytes'] = 210_800;
+          d1['livePayloadBytes'] = 210_800;
           const d2 = docs.find((d) => d['eventId'] === 'c2-grow')!;
           d2['metadata'] = { ongoing: true, endDate: null, blob: '2'.repeat(115_000) };
           d2['payloadBytes'] = 115_800;
+          d2['livePayloadBytes'] = 115_800;
         }
         const rows = await origFind(filter, opts as never);
         if ((filter['eventId'] as { $in?: string[] } | undefined)?.$in) {
@@ -26018,6 +26021,14 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
           }
           return Array.from(v).length;
         }
+        if ('$substrCP' in opObj) {
+          const [sExpr, startExpr, countExpr] = opObj['$substrCP'] as [unknown, unknown, unknown];
+          const s = evalExpr(sExpr, doc, vars);
+          const start = Number(evalExpr(startExpr, doc, vars));
+          const count = Number(evalExpr(countExpr, doc, vars));
+          if (typeof s !== 'string') return '';
+          return Array.from(s).slice(start, start + count).join('');
+        }
         if ('$filter' in opObj) {
           const spec = opObj['$filter'] as { input: unknown; as: string; cond: unknown };
           const arr = evalExpr(spec.input, doc, vars);
@@ -26608,7 +26619,11 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
       }
 
       // Committed outbox fallback (liveCommittedSeq=1, outbox #2 committed) MUST remain visible.
-      docs.push(mkZoneDoc('committed-outbox-rev2', 'SourceA', nowMs - 30 * 60 * 1000, 2));
+      const committedOutboxDoc = mkZoneDoc('committed-outbox-rev2', 'SourceA', nowMs - 30 * 60 * 1000, 2);
+      docs.push(committedOutboxDoc);
+      const committedOutboxFp = (
+        repo as unknown as { computeSubstantiveFingerprint: (d: Record<string, unknown>) => string }
+      ).computeSubstantiveFingerprint(committedOutboxDoc);
       closures.push({
         _id: new mongoose.Types.ObjectId(),
         eventId: 'committed-outbox-rev2',
@@ -26625,20 +26640,32 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         outboxKey: 'committed-outbox-rev2#2',
         eventId: 'committed-outbox-rev2',
         seq: 2,
-        fingerprint: 'e'.repeat(64),
+        fingerprint: committedOutboxFp,
         emitTs: nowMs - 30 * 60 * 1000,
-        event: { id: 'committed-outbox-rev2' },
-        payloadBytes: 64,
+        event: {
+          ...committedOutboxDoc,
+          id: 'committed-outbox-rev2',
+        },
+        payloadBytes: 256,
         status: 'committed',
         attemptCount: 0,
         nextAttemptAt: new Date(nowMs),
       });
 
+      const assertOnlyPendingClosureLookups = () => {
+        for (const call of closureCol.find.mock.calls) {
+          const q = call[0] as { eventId?: { $in?: string[] } };
+          expect(q?.eventId?.$in).toBeDefined();
+          expect(Array.isArray(q.eventId!.$in)).toBe(true);
+          expect(q.eventId!.$in!.every((id) => !id.startsWith('historical-ledger-'))).toBe(true);
+        }
+      };
+
       capturedPipelines.length = 0;
       capturedOptions.length = 0;
       const zones = await repo.aggregateZoneActivity({ cellDeg: 6, sinceMs: 7 * dayMs, recentMs: dayMs });
       assertIndexedLookupShape(capturedPipelines[0]!, capturedOptions[0]);
-      expect(closureCol.find).not.toHaveBeenCalled();
+      assertOnlyPendingClosureLookups();
       expect(zones).toHaveLength(1);
       expect(zones[0]?.recent).toBe(4);
       expect(zones[0]?.prior).toBe(1);
@@ -26672,7 +26699,7 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
       capturedOptions.length = 0;
       const histZones = await repo.aggregateZoneActivity({ cellDeg: 6, sinceMs: 7 * dayMs, recentMs: dayMs });
       assertIndexedLookupShape(capturedPipelines[0]!, capturedOptions[0]);
-      expect(closureCol.find).not.toHaveBeenCalled();
+      assertOnlyPendingClosureLookups();
       expect(histZones).toHaveLength(1);
       expect(histZones[0]?.recent).toBe(5);
       expect(histZones[0]?.prior).toBe(1);
@@ -26696,7 +26723,7 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
       capturedOptions.length = 0;
       const overflowZones = await repo.aggregateZoneActivity({ cellDeg: 6, sinceMs: 7 * dayMs, recentMs: dayMs });
       assertIndexedLookupShape(capturedPipelines[0]!, capturedOptions[0]);
-      expect(closureCol.find).not.toHaveBeenCalled();
+      assertOnlyPendingClosureLookups();
       expect(overflowZones).toHaveLength(1);
       expect(overflowZones[0]?.recent).toBe(5);
       expect(overflowZones[0]?.prior).toBe(1);
@@ -29078,9 +29105,15 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
 
       (eventCol as unknown as { aggregate: jest.Mock }).aggregate = jest.fn(
         async (pipeline: Array<Record<string, unknown>>) => {
-          const projectStage = pipeline.find((s) => '$project' in s)?.['$project'] as
+          const rawProjectStage = pipeline.find((s) => '$project' in s)?.['$project'] as
             | Record<string, unknown>
             | undefined;
+          const projectStage =
+            rawProjectStage &&
+            Object.keys(rawProjectStage).length === 1 &&
+            rawProjectStage['lastCommittedSnapshot'] === 0
+              ? undefined
+              : rawProjectStage;
           if (!projectStage) {
             const idIn = (pipeline[0]?.['$match'] as { eventId?: { $in?: string[] } } | undefined)?.eventId?.$in;
             return idIn ? docs.filter((d) => idIn.includes(String(d['eventId']))) : [...docs];
@@ -34410,6 +34443,7 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
 
         releaseCommit();
         expect((await rev2Promise).accepted).toBe(true);
+        expect(docs[0]?.['lastCommittedSnapshot']).toBeUndefined();
         expect((await repo.getEventById(eid))?.title).toBe('Uncommitted Rev 2');
         expect((await repo.getRecentEvents({ limit: 10 })).find((e) => e.id === eid)?.title).toBe(
           'Uncommitted Rev 2',
@@ -34857,6 +34891,707 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         expect(appendNoLease).not.toHaveBeenCalled();
         expect(markNoLease).not.toHaveBeenCalled();
         await agg2.onModuleDestroy();
+      }
+    });
+
+    it('enforces substantive outbox parity, byte-bounded zone batching, fold-off cursor recovery, snapshot freshness, tombstone repair, and live payload sizing', async () => {
+      const nowMs = Date.now();
+      const startIso = new Date(nowMs - 120_000).toISOString();
+      const mkEv = (
+        id: string,
+        title: string,
+        overrides: Record<string, unknown> = {},
+      ) => ({
+        id,
+        source: 'Cloudflare Radar',
+        category: 'network' as const,
+        severity: 'high' as const,
+        title,
+        description: `desc-${title}`,
+        timestamp: startIso,
+        location: { lat: 32, lng: 53, label: 'Iran', countryCode: 'IR', region: 'me' },
+        magnitude: 0.8,
+        metadata: { ongoing: true, endDate: null },
+        expiresAt: new Date(nowMs + 86_400_000).toISOString(),
+        provenance: {
+          sourceTier: 'tier-1' as const,
+          observationType: 'sensor' as const,
+          observedAt: startIso,
+          ingestedAt: new Date(nowMs - 60_000).toISOString(),
+          degradedMode: false,
+        },
+        ...overrides,
+      });
+
+      // 1. Mismatched committed outbox payload/fingerprint is rejected identically across getEventById, getRecentEvents, and aggregateZoneActivity.
+      {
+        const { docs, closures, outboxRows, eventCol, dbService } = makeR72HydratedDb();
+        const repo = new GlobalEventRepository(dbService as never);
+        await repo.onModuleInit();
+        const eid = 'substantive-mismatch';
+        docs.push({
+          _id: `doc-${eid}`,
+          eventId: eid,
+          revisionSeq: 2,
+          source: 'Cloudflare Radar',
+          category: 'network',
+          severity: 'high',
+          title: 'Rev 2 Unverified',
+          description: 'desc',
+          timestamp: new Date(startIso),
+          ongoing: true,
+          endTimestamp: null,
+          location: { lat: 32, lng: 53, label: 'Iran', countryCode: 'IR', region: 'me' },
+          magnitude: 0.8,
+          metadata: { ongoing: true },
+          expiresAt: new Date(nowMs + 86_400_000),
+          lastCommittedSnapshot: {
+            eventId: eid,
+            revisionSeq: 1,
+            source: 'Cloudflare Radar',
+            category: 'network',
+            severity: 'high',
+            title: 'Rev 1 Valid',
+            description: 'desc',
+            timestamp: new Date(startIso),
+            ongoing: true,
+            endTimestamp: null,
+            location: { lat: 10, lng: 20, label: 'Area', countryCode: 'XX', region: 'af' },
+            magnitude: 0.5,
+            metadata: { ongoing: true },
+            expiresAt: new Date(nowMs + 86_400_000),
+          },
+        });
+        closures.push({
+          _id: new mongoose.Types.ObjectId(),
+          eventId: eid,
+          revisionSeq: 2,
+          liveCommittedSeq: 1,
+          foldPublishedSeq: 0,
+          outboxCompactedThroughSeq: 0,
+          lastAbandonedSeq: 0,
+          abandonedSeqs: [],
+          abandonedSeqsOverflowThroughSeq: 0,
+          contentFingerprint: 'f'.repeat(64),
+          source: 'Cloudflare Radar',
+        });
+        outboxRows.push({
+          _id: new mongoose.Types.ObjectId(),
+          outboxKey: `${eid}#2`,
+          eventId: eid,
+          seq: 2,
+          status: 'committed',
+          fingerprint: 'f'.repeat(64),
+          emitTs: nowMs - 60_000,
+          payloadBytes: 128,
+          event: { id: eid, source: 'Cloudflare Radar', title: 'Tampered', timestamp: startIso, metadata: {} },
+          attemptCount: 0,
+          nextAttemptAt: new Date(nowMs - 1000),
+        });
+        expect((await repo.getEventById(eid))?.title).toBe('Rev 1 Valid');
+        expect((await repo.getRecentEvents({ limit: 10 })).find((e) => e.id === eid)?.title).toBe('Rev 1 Valid');
+        (eventCol as unknown as { aggregate: jest.Mock }).aggregate = jest.fn(async () => [
+          {
+            _id: {
+              kind: 'pending',
+              row: 9,
+              col: 38,
+              eventId: eid,
+              liveSeq: 2,
+              liveEligible: true,
+              hasFallback: true,
+            },
+            recent: 1,
+            prior: 0,
+            recentSources: ['Cloudflare Radar'],
+            oldest: new Date(startIso),
+          },
+        ]);
+        const zones = await repo.aggregateZoneActivity({ cellDeg: 6, sinceMs: 24 * 3_600_000, recentMs: 6 * 3_600_000 });
+        expect(zones).toHaveLength(1);
+        expect(zones[0]?.row).toBe(Math.floor((90 - 10) / 6));
+        expect(zones[0]?.col).toBe(Math.floor((20 + 180) / 6));
+      }
+
+      // 2. Fold-unavailable recovery reconciles revision 26 past page 1 and checks tip directly beyond 100 revisions.
+      {
+        const eid = 'fold-off-page-26';
+        const reconciledKeys: string[] = [];
+        const fetchedAfterSeqs: number[] = [];
+        const rowsMap = new Map<number, Record<string, unknown>>();
+        for (let s = 1; s <= 25; s += 1) {
+          rowsMap.set(s, {
+            outboxKey: `${eid}#${s}`,
+            eventId: eid,
+            seq: s,
+            fingerprint: `fp-${s}`,
+            emitTs: nowMs - 60_000,
+            event: { id: eid },
+            status: 'committed',
+          });
+        }
+        rowsMap.set(26, {
+          outboxKey: `${eid}#26`,
+          eventId: eid,
+          seq: 26,
+          fingerprint: 'fp-26',
+          emitTs: nowMs - 10_000,
+          event: { id: eid },
+          status: 'staging',
+        });
+        const eventRepo: Record<string, unknown> = {
+          listPendingFoldOutboxEventIds: jest.fn(async () => [eid]),
+          getLifecycleState: jest.fn(async () => ({
+            revisionSeq: 26,
+            foldPublishedSeq: 0,
+            liveCommittedSeq: 25,
+            outboxCompactedThroughSeq: 0,
+            abandonedSeqs: [],
+            closed: false,
+            liveMatchesLedger: false,
+            liveEvent: null,
+            revisionSnapshots: [],
+          })),
+          getPendingFoldOutboxRows: jest.fn(async (_id: string, afterSeq: number, opts?: { limit?: number }) => {
+            fetchedAfterSeqs.push(afterSeq);
+            return Array.from(rowsMap.values())
+              .filter((r) => (r['seq'] as number) > afterSeq)
+              .sort((a, b) => (a['seq'] as number) - (b['seq'] as number))
+              .slice(0, opts?.limit ?? 25);
+          }),
+          getFoldOutboxRowsByKeys: jest.fn(async (keys: string[]) =>
+            keys
+              .map((k) => {
+                const seq = Number(k.split('#')[1]);
+                return rowsMap.get(seq);
+              })
+              .filter(Boolean),
+          ),
+          reconcileStagingOutboxRow: jest.fn(async (_id: string, row: Record<string, unknown>) => {
+            reconciledKeys.push(String(row['outboxKey']));
+            row['status'] = 'committed';
+            return 'committed';
+          }),
+          reconcileOutboxGap: jest.fn(async () => 'in_flight'),
+        };
+        const agg = new GlobalEventAggregationService(
+          { get: jest.fn() } as unknown as ModuleRef,
+          eventRepo as never,
+          { enabled: false, tryInitialize: jest.fn(async () => false) } as never,
+          [],
+          undefined,
+          [],
+        );
+        await agg.drainPendingFoldOutbox(10);
+        expect(fetchedAfterSeqs[0]).toBe(25);
+        expect(reconciledKeys).toContain(`${eid}#26`);
+        await agg.onModuleDestroy();
+
+        // Blocked older revision (in_flight) still checks and reconciles tip directly.
+        const eidTip = 'fold-off-direct-tip';
+        const tipReconciled: string[] = [];
+        const tipRows = new Map<number, Record<string, unknown>>([
+          [1, { outboxKey: `${eidTip}#1`, eventId: eidTip, seq: 1, fingerprint: 'fp-1', emitTs: nowMs - 60_000, event: { id: eidTip }, status: 'staging' }],
+          [130, { outboxKey: `${eidTip}#130`, eventId: eidTip, seq: 130, fingerprint: 'fp-130', emitTs: nowMs - 5_000, event: { id: eidTip }, status: 'staging' }],
+        ]);
+        const tipRepo: Record<string, unknown> = {
+          listPendingFoldOutboxEventIds: jest.fn(async () => [eidTip]),
+          getLifecycleState: jest.fn(async () => ({
+            revisionSeq: 130,
+            foldPublishedSeq: 0,
+            liveCommittedSeq: 0,
+            outboxCompactedThroughSeq: 0,
+            abandonedSeqs: [],
+            closed: false,
+            liveMatchesLedger: false,
+            liveEvent: null,
+            revisionSnapshots: [],
+          })),
+          getPendingFoldOutboxRows: jest.fn(async (_id: string, afterSeq: number, opts?: { limit?: number }) =>
+            Array.from(tipRows.values())
+              .filter((r) => (r['seq'] as number) > afterSeq)
+              .slice(0, opts?.limit ?? 25),
+          ),
+          getFoldOutboxRowsByKeys: jest.fn(async (keys: string[]) =>
+            keys.map((k) => tipRows.get(Number(k.split('#')[1]))).filter(Boolean),
+          ),
+          reconcileStagingOutboxRow: jest.fn(async (_id: string, row: Record<string, unknown>) => {
+            tipReconciled.push(String(row['outboxKey']));
+            return row['seq'] === 1 ? 'in_flight' : 'committed';
+          }),
+          reconcileOutboxGap: jest.fn(async () => 'in_flight'),
+        };
+        const aggTip = new GlobalEventAggregationService(
+          { get: jest.fn() } as unknown as ModuleRef,
+          tipRepo as never,
+          { enabled: false, tryInitialize: jest.fn(async () => false) } as never,
+          [],
+          undefined,
+          [],
+        );
+        await aggTip.drainPendingFoldOutbox(10);
+        expect(tipReconciled).toEqual([`${eidTip}#1`, `${eidTip}#130`]);
+        await aggTip.onModuleDestroy();
+      }
+
+      // 3. aggregateZoneActivity validates pending outbox rows in byte-bounded micro-batches using narrow projection first and batches fallbacks.
+      {
+        const { docs, closures, outboxRows, eventCol, outboxCol, dbService } = makeR72HydratedDb();
+        const repo = new GlobalEventRepository(dbService as never);
+        await repo.onModuleInit();
+        const fpFn = (
+          repo as unknown as { computeSubstantiveFingerprint: (d: Record<string, unknown>) => string }
+        ).computeSubstantiveFingerprint.bind(repo);
+        const pendingAggRows: Array<Record<string, unknown>> = [];
+        for (let i = 0; i < 3; i += 1) {
+          const eid = `byte-batch-${i}`;
+          const evDoc = {
+            _id: `d-${eid}`,
+            eventId: eid,
+            revisionSeq: 2,
+            source: 'Cloudflare Radar',
+            category: 'network',
+            severity: 'high',
+            title: `Pending ${i}`,
+            description: 'desc',
+            timestamp: new Date(startIso),
+            ongoing: true,
+            endTimestamp: null,
+            location: { lat: 32, lng: 53, label: 'Iran', countryCode: 'IR', region: 'me' },
+            magnitude: 0.8,
+            metadata: { ongoing: true },
+            expiresAt: new Date(nowMs + 86_400_000),
+            lastCommittedSnapshot: {
+              eventId: eid,
+              revisionSeq: 1,
+              source: 'FallbackSrc',
+              category: 'network',
+              severity: 'high',
+              title: `Fallback ${i}`,
+              description: 'desc',
+              timestamp: new Date(startIso),
+              ongoing: true,
+              endTimestamp: null,
+              location: { lat: 10, lng: 20, label: 'Area', countryCode: 'XX', region: 'af' },
+              magnitude: 0.5,
+              metadata: { ongoing: true },
+              expiresAt: new Date(nowMs + 86_400_000),
+            },
+          };
+          docs.push(evDoc);
+          closures.push({
+            _id: new mongoose.Types.ObjectId(),
+            eventId: eid,
+            revisionSeq: 2,
+            liveCommittedSeq: 1,
+            foldPublishedSeq: 0,
+            outboxCompactedThroughSeq: 0,
+            lastAbandonedSeq: 0,
+            abandonedSeqs: [],
+            abandonedSeqsOverflowThroughSeq: 0,
+            source: 'Cloudflare Radar',
+          });
+          outboxRows.push({
+            _id: new mongoose.Types.ObjectId(),
+            outboxKey: `${eid}#2`,
+            eventId: eid,
+            seq: 2,
+            status: 'committed',
+            fingerprint: i === 2 ? 'bad-fp' : fpFn(evDoc),
+            emitTs: nowMs - 10_000,
+            payloadBytes: 2_500_000,
+            event: { ...evDoc, id: eid },
+            attemptCount: 0,
+            nextAttemptAt: new Date(nowMs - 1000),
+          });
+          pendingAggRows.push({
+            _id: { kind: 'pending', row: 9, col: 38, eventId: eid, liveSeq: 2, liveEligible: true, hasFallback: true },
+            recent: 1,
+            prior: 0,
+            recentSources: ['Cloudflare Radar'],
+            oldest: new Date(startIso),
+          });
+        }
+        (eventCol as unknown as { aggregate: jest.Mock }).aggregate = jest.fn(async () => pendingAggRows);
+        const outboxFindSpy = outboxCol.find;
+        outboxFindSpy.mockClear();
+        const eventFindSpy = eventCol.find;
+        eventFindSpy.mockClear();
+        const zones = await repo.aggregateZoneActivity({ cellDeg: 6, sinceMs: 24 * 3_600_000, recentMs: 6 * 3_600_000 });
+        expect(zones).toHaveLength(2);
+        const metaCall = outboxFindSpy.mock.calls[0]!;
+        expect((metaCall[1]?.projection as Record<string, unknown>)?.['event']).toBeUndefined();
+        expect((metaCall[1]?.projection as Record<string, unknown>)?.['payloadBytes']).toBe(1);
+        const payloadCalls = outboxFindSpy.mock.calls.filter((c) => Boolean((c[1]?.projection as Record<string, unknown>)?.['event']));
+        // Three 2.5 MiB rows must be split across 3 micro-batches (<= 4 MiB each), rejecting the tampered payload substantively.
+        expect(payloadCalls.length).toBe(3);
+        expect(eventFindSpy).toHaveBeenCalledTimes(1);
+        expect(eventCol.findOne).not.toHaveBeenCalled();
+      }
+
+      // 4. Promoting crashed staging/live rev 2 during incoming rev 3 saves rev 2 (not rev 1) as lastCommittedSnapshot.
+      {
+        const { docs, closures, outboxRows, eventCol, dbService } = makeR72HydratedDb();
+        const repo = new GlobalEventRepository(dbService as never);
+        await repo.onModuleInit();
+        const eid = 'promote-rev2-snap';
+        expect((await repo.upsertEvent(mkEv(eid, 'Rev 1'))).accepted).toBe(true);
+        const origUpdate = eventCol.updateMany.getMockImplementation()!;
+        eventCol.updateMany.mockImplementationOnce(async (f: Record<string, unknown>, u: Record<string, unknown>) => {
+          await origUpdate(f, u);
+          throw new Error('crash before rev 2 commit');
+        });
+        await expect(
+          repo.upsertEvent(
+            mkEv(eid, 'Rev 2 Crashed', {
+              provenance: {
+                sourceTier: 'tier-1',
+                observationType: 'sensor',
+                observedAt: startIso,
+                ingestedAt: new Date(nowMs - 40_000).toISOString(),
+                degradedMode: false,
+              },
+            }),
+          ),
+        ).rejects.toThrow(/crash before rev 2 commit/);
+        expect(docs[0]?.['revisionSeq']).toBe(2);
+        expect(closures[0]?.['liveCommittedSeq']).toBe(1);
+        expect(outboxRows.find((r) => r['outboxKey'] === `${eid}#2`)?.['status']).toBe('staging');
+
+        eventCol.updateMany.mockImplementationOnce(async (f: Record<string, unknown>, u: Record<string, unknown>) => {
+          await origUpdate(f, u);
+          throw new Error('crash before rev 3 commit');
+        });
+        await expect(
+          repo.upsertEvent(
+            mkEv(eid, 'Rev 3 Crashed', {
+              provenance: {
+                sourceTier: 'tier-1',
+                observationType: 'sensor',
+                observedAt: startIso,
+                ingestedAt: new Date(nowMs - 20_000).toISOString(),
+                degradedMode: false,
+              },
+            }),
+          ),
+        ).rejects.toThrow(/crash before rev 3 commit/);
+        expect(closures[0]?.['liveCommittedSeq']).toBe(2);
+        expect((docs[0]?.['lastCommittedSnapshot'] as Record<string, unknown>)?.['revisionSeq']).toBe(2);
+        expect((await repo.getEventById(eid))?.title).toBe('Rev 2 Crashed');
+        expect((await repo.getRecentEvents({ limit: 10 })).find((e) => e.id === eid)?.title).toBe('Rev 2 Crashed');
+      }
+
+      // 5. Mutable-filter discovery serves high-severity rev 1 under uncommitted medium rev 2; RSS fallback obeys geocoding rule.
+      {
+        const { docs, closures, eventCol, dbService } = makeR72HydratedDb();
+        const repo = new GlobalEventRepository(dbService as never);
+        await repo.onModuleInit();
+        const eid = 'mutable-filter-zero-flicker';
+        expect((await repo.upsertEvent(mkEv(eid, 'High Rev 1', { severity: 'high' }))).accepted).toBe(true);
+        const origUpdate = eventCol.updateMany.getMockImplementation()!;
+        eventCol.updateMany.mockImplementationOnce(async (f: Record<string, unknown>, u: Record<string, unknown>) => {
+          await origUpdate(f, u);
+          throw new Error('pause uncommitted medium rev 2');
+        });
+        await expect(
+          repo.upsertEvent(
+            mkEv(eid, 'Medium Rev 2', {
+              severity: 'medium',
+              provenance: {
+                sourceTier: 'tier-1',
+                observationType: 'sensor',
+                observedAt: startIso,
+                ingestedAt: new Date(nowMs - 30_000).toISOString(),
+                degradedMode: false,
+              },
+            }),
+          ),
+        ).rejects.toThrow(/pause uncommitted medium rev 2/);
+        const projHigh = await repo.getRecentEvents({ limit: 10, severity: 'high', projectedOnly: true });
+        expect(projHigh.find((e) => e.id === eid)?.title).toBe('High Rev 1');
+        const fullHigh = await repo.getRecentEvents({ limit: 10, severity: 'high' });
+        expect(fullHigh.find((e) => e.id === eid)?.title).toBe('High Rev 1');
+        expect(docs[0]?.['severity']).toBe('medium');
+
+        // Uncommitted geocoded RSS rev 2 with non-geocoded RSS rev 1 fallback must NOT count in aggregateZoneActivity.
+        const rssEid = 'rss-fallback-nongeo';
+        docs.push({
+          _id: `d-${rssEid}`,
+          eventId: rssEid,
+          revisionSeq: 2,
+          source: 'RSS:TestFeed',
+          category: 'network',
+          severity: 'medium',
+          title: 'Geocoded RSS Rev 2',
+          description: 'desc',
+          timestamp: new Date(startIso),
+          location: { lat: 32, lng: 53, label: 'Iran', countryCode: 'IR', region: 'geocoded' },
+          magnitude: 0.5,
+          metadata: {},
+          expiresAt: new Date(nowMs + 86_400_000),
+          lastCommittedSnapshot: {
+            eventId: rssEid,
+            revisionSeq: 1,
+            source: 'RSS:TestFeed',
+            category: 'network',
+            severity: 'medium',
+            title: 'Non-Geocoded RSS Rev 1',
+            description: 'desc',
+            timestamp: new Date(startIso),
+            location: { lat: 51.5, lng: -0.1, label: 'London', countryCode: 'GB', region: 'eu' },
+            magnitude: 0.5,
+            metadata: {},
+            expiresAt: new Date(nowMs + 86_400_000),
+          },
+        });
+        closures.push({
+          _id: new mongoose.Types.ObjectId(),
+          eventId: rssEid,
+          revisionSeq: 2,
+          liveCommittedSeq: 1,
+          foldPublishedSeq: 0,
+          outboxCompactedThroughSeq: 0,
+          lastAbandonedSeq: 0,
+          abandonedSeqs: [],
+          abandonedSeqsOverflowThroughSeq: 0,
+          source: 'RSS:TestFeed',
+        });
+        (eventCol as unknown as { aggregate: jest.Mock }).aggregate = jest.fn(async () => [
+          {
+            _id: { kind: 'pending', row: 9, col: 38, eventId: rssEid, liveSeq: 2, liveEligible: true, hasFallback: true },
+            recent: 1,
+            prior: 0,
+            recentSources: ['RSS:TestFeed'],
+            oldest: new Date(startIso),
+          },
+        ]);
+        expect(
+          await repo.aggregateZoneActivity({ cellDeg: 6, sinceMs: 24 * 3_600_000, recentMs: 6 * 3_600_000 }),
+        ).toEqual([]);
+      }
+
+      // 6. Fast markFoldPublished clears hasUncommittedTip; stale closing-tip abandonment creates #3 tombstone and recovers missing tombstone.
+      {
+        const { docs, closures, outboxRows, dbService } = makeR72HydratedDb();
+        const repo = new GlobalEventRepository(dbService as never);
+        await repo.onModuleInit();
+        const eid = 'fast-publish-tip-clear';
+        expect((await repo.upsertEvent(mkEv(eid, 'Open Rev 1'))).accepted).toBe(true);
+        expect(
+          (
+            await repo.upsertEvent(
+              mkEv(eid, 'Open Rev 1', {
+                provenance: {
+                  sourceTier: 'tier-1',
+                  observationType: 'sensor',
+                  observedAt: startIso,
+                  ingestedAt: new Date(nowMs - 30_000).toISOString(),
+                  degradedMode: false,
+                },
+              }),
+            )
+          ).accepted,
+        ).toBe(true);
+        expect(closures[0]?.['hasUncommittedTip']).toBe(false);
+        expect(
+          await repo.markFoldPublished(eid, 1, { expectedPrevPublished: 0 }),
+        ).toBe(true);
+        expect(closures[0]?.['hasUncommittedTip']).toBe(false);
+
+        // Stale closing rev 3 rolled back with no #3 outbox row creates #3 abandoned tombstone and clears hasUncommittedTip.
+        const eidTomb = 'closing-tip-tombstone';
+        const fpFn = (
+          repo as unknown as { computeSubstantiveFingerprint: (d: Record<string, unknown>) => string }
+        ).computeSubstantiveFingerprint.bind(repo);
+        const live2 = {
+          _id: `live-${eidTomb}`,
+          eventId: eidTomb,
+          revisionSeq: 2,
+          source: 'Cloudflare Radar',
+          category: 'network',
+          severity: 'high',
+          title: 'Live Rev 2',
+          description: 'desc',
+          timestamp: new Date(startIso),
+          ongoing: true,
+          endTimestamp: null,
+          location: { lat: 32, lng: 53, label: 'Iran', countryCode: 'IR', region: 'me' },
+          magnitude: 0.8,
+          metadata: { ongoing: true },
+          expiresAt: new Date(nowMs + 86_400_000),
+        };
+        docs.push(live2);
+        closures.push({
+          _id: new mongoose.Types.ObjectId(),
+          eventId: eidTomb,
+          closed: true,
+          revisionSeq: 3,
+          liveCommittedSeq: 1,
+          foldPublishedSeq: 1,
+          outboxCompactedThroughSeq: 0,
+          lastAbandonedSeq: 0,
+          abandonedSeqs: [],
+          abandonedSeqsOverflowThroughSeq: 0,
+          abandonedCount: 0,
+          hasUncommittedTip: true,
+          contentFingerprint: 'fp-closing-3',
+          contentPersistedAt: new Date(nowMs - 120_000),
+          closedAt: new Date(nowMs - 120_000),
+          source: 'Cloudflare Radar',
+        });
+        const staged2 = {
+          _id: `outbox-${eidTomb}-2`,
+          outboxKey: `${eidTomb}#2`,
+          eventId: eidTomb,
+          seq: 2,
+          status: 'staging',
+          fingerprint: fpFn(live2),
+          emitTs: nowMs - 90_000,
+          payloadBytes: 128,
+          event: { ...live2, id: eidTomb },
+          createdAt: new Date(nowMs - 90_000),
+          nextAttemptAt: new Date(nowMs - 90_000),
+        };
+        outboxRows.push(staged2);
+        expect(await repo.reconcileStagingOutboxRow(eidTomb, staged2 as never, nowMs)).toBe('committed');
+        expect(outboxRows.find((r) => r['outboxKey'] === `${eidTomb}#3`)?.['status']).toBe('abandoned');
+        expect(closures[1]?.['hasUncommittedTip']).toBe(false);
+
+        // Simulate crash after ledger abandonment before tombstone creation: scanner discovers it and reconcileOutboxGap creates tombstone.
+        outboxRows.splice(
+          outboxRows.findIndex((r) => r['outboxKey'] === `${eidTomb}#3`),
+          1,
+        );
+        closures[1]!['hasUncommittedTip'] = true;
+        closures[1]!['foldPublishedSeq'] = 2;
+        expect(await repo.listPendingFoldOutboxEventIds(10, nowMs)).toContain(eidTomb);
+        expect(await repo.reconcileOutboxGap(eidTomb, 3, undefined, nowMs)).toBe('repaired_abandoned');
+        expect(outboxRows.find((r) => r['outboxKey'] === `${eidTomb}#3`)?.['status']).toBe('abandoned');
+        expect(closures[1]?.['hasUncommittedTip']).toBe(false);
+      }
+
+      // 7. Projected-only getRecentEvents rejects lastCommittedSnapshot carrying _bsontype.
+      {
+        const { docs, closures, dbService } = makeR72HydratedDb();
+        const repo = new GlobalEventRepository(dbService as never);
+        await repo.onModuleInit();
+        const eid = 'bson-spoof-snap';
+        docs.push({
+          _id: `doc-${eid}`,
+          eventId: eid,
+          revisionSeq: 2,
+          source: 'Cloudflare Radar',
+          category: 'network',
+          severity: 'high',
+          title: 'Uncommitted Rev 2',
+          description: 'desc',
+          timestamp: new Date(startIso),
+          location: { lat: 32, lng: 53, label: 'Iran', countryCode: 'IR', region: 'me' },
+          magnitude: 0.8,
+          metadata: {},
+          expiresAt: new Date(nowMs + 86_400_000),
+          lastCommittedSnapshot: {
+            _bsontype: 'ObjectId',
+            eventId: eid,
+            revisionSeq: 1,
+            source: 'Cloudflare Radar',
+            category: 'network',
+            severity: 'high',
+            title: 'Spoofed Rev 1',
+            description: 'desc',
+            timestamp: new Date(startIso),
+            location: { lat: 32, lng: 53, label: 'Iran', countryCode: 'IR', region: 'me' },
+            magnitude: 0.8,
+            metadata: {},
+            expiresAt: new Date(nowMs + 86_400_000),
+          },
+        });
+        closures.push({
+          _id: new mongoose.Types.ObjectId(),
+          eventId: eid,
+          revisionSeq: 2,
+          liveCommittedSeq: 1,
+          foldPublishedSeq: 0,
+          outboxCompactedThroughSeq: 0,
+          lastAbandonedSeq: 0,
+          abandonedSeqs: [],
+          abandonedSeqsOverflowThroughSeq: 0,
+          source: 'Cloudflare Radar',
+        });
+        expect(await repo.getEventById(eid)).toBeNull();
+        expect((await repo.getRecentEvents({ limit: 10, projectedOnly: true })).map((e) => e.id)).not.toContain(eid);
+        expect((await repo.getRecentEvents({ limit: 10 })).map((e) => e.id)).not.toContain(eid);
+      }
+
+      // 8. Same-revision refreshes never embed snapshot duplicates, and committed 4.3 MiB updates stay visible under default 8 MiB budget even if cleanup fails.
+      {
+        const { docs, eventCol, dbService } = makeR72HydratedDb();
+        const repo = new GlobalEventRepository(dbService as never);
+        await repo.onModuleInit();
+        const eid = 'refresh-no-double';
+        expect((await repo.upsertEvent(mkEv(eid, 'Base Event'))).accepted).toBe(true);
+        const initialBytes = docs[0]!['payloadBytes'] as number;
+        for (let i = 1; i <= 5; i += 1) {
+          await repo.upsertEvent(
+            mkEv(eid, 'Base Event', {
+              provenance: {
+                sourceTier: 'tier-1',
+                observationType: 'sensor',
+                observedAt: startIso,
+                ingestedAt: new Date(nowMs - 55_000 + i * 1000).toISOString(),
+                degradedMode: false,
+              },
+            }),
+          );
+        }
+        expect(docs[0]?.['lastCommittedSnapshot']).toBeNull();
+        expect(docs[0]?.['payloadBytes']).toBe(initialBytes);
+        expect(docs[0]?.['livePayloadBytes']).toBe(initialBytes);
+
+        // Two successive 4.3 MiB substantive revisions: simulate failed post-commit snapshot cleanup leaving ~8.6 MiB combined on disk.
+        const bigEid = 'big-two-revs';
+        const bigBlobA = 'a'.repeat(4_300_000);
+        const bigBlobB = 'b'.repeat(4_300_000);
+        expect(
+          (
+            await repo.upsertEvent(
+              mkEv(bigEid, 'Big Rev 1', {
+                metadata: { ongoing: true, endDate: null, blob: bigBlobA },
+              }),
+            )
+          ).accepted,
+        ).toBe(true);
+        const origUpdate = eventCol.updateMany.getMockImplementation()!;
+        let cleanupFailed = false;
+        eventCol.updateMany.mockImplementation(async (f: Record<string, unknown>, u: Record<string, unknown>) => {
+          if (!cleanupFailed && (u['$unset'] as Record<string, unknown> | undefined)?.['lastCommittedSnapshot']) {
+            cleanupFailed = true;
+            throw new Error('simulated post-commit cleanup failure');
+          }
+          return origUpdate(f, u);
+        });
+        expect(
+          (
+            await repo.upsertEvent(
+              mkEv(bigEid, 'Big Rev 2', {
+                metadata: { ongoing: true, endDate: null, blob: bigBlobB },
+                provenance: {
+                  sourceTier: 'tier-1',
+                  observationType: 'sensor',
+                  observedAt: startIso,
+                  ingestedAt: new Date(nowMs - 10_000).toISOString(),
+                  degradedMode: false,
+                },
+              }),
+            )
+          ).accepted,
+        ).toBe(true);
+        const bigDoc = docs.find((d) => d['eventId'] === bigEid)!;
+        expect(cleanupFailed).toBe(true);
+        expect(bigDoc['livePayloadBytes'] as number).toBeLessThan(5_000_000);
+        expect(bigDoc['payloadBytes'] as number).toBeGreaterThan(8_388_608);
+        const recent = await repo.getRecentEvents({ limit: 10 });
+        expect(recent.find((e) => e.id === bigEid)?.title).toBe('Big Rev 2');
       }
     });
   });

@@ -644,6 +644,8 @@ const parseTruncatedJsonSpan = (text: string, start: number): JsonSpan | null =>
   let exceededDepthLimit = false;
   let depthLimitEnd = n;
   let endedInTruncatedString = false;
+  let endedInTruncatedNumber = false;
+  let topArrayFirstStringCompleted = false;
 
   while (pos < n && stack.length > 0) {
     skipWs();
@@ -712,6 +714,9 @@ const parseTruncatedJsonSpan = (text: string, start: number): JsonSpan | null =>
         endedInTruncatedString = true;
         break;
       }
+      if (openCh === '[' && stack.length === 1 && completeLexemes === 0) {
+        topArrayFirstStringCompleted = true;
+      }
       completeLexemes += 1;
       top.expect = 'comma_or_end';
       continue;
@@ -743,7 +748,10 @@ const parseTruncatedJsonSpan = (text: string, start: number): JsonSpan | null =>
     if (ch === '-' || (ch >= '0' && ch <= '9')) {
       const nr = readNumber();
       if (nr === 'invalid') return null;
-      if (nr === 'eof') break;
+      if (nr === 'eof') {
+        endedInTruncatedNumber = true;
+        break;
+      }
       completeLexemes += 1;
       top.expect = 'comma_or_end';
       continue;
@@ -792,7 +800,8 @@ const parseTruncatedJsonSpan = (text: string, start: number): JsonSpan | null =>
   const validTruncated =
     (hasKeyValue && completeLexemes >= 1) ||
     (hasArrayComma && completeLexemes >= 1) ||
-    (openCh === '[' && endedInTruncatedString) ||
+    (openCh === '[' &&
+      (endedInTruncatedString || endedInTruncatedNumber || topArrayFirstStringCompleted)) ||
     (completeLexemes >= 2 && hasNestedContainer);
   if (!validTruncated) {
     return null;

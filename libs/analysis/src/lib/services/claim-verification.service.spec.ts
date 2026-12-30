@@ -12198,6 +12198,8 @@ describe('ClaimVerificationService', () => {
         ['["no outage","pending', 'no outage'],
         ['["no outage","pending', '"no outage"'],
         ['["confirmed false alarm', 'confirmed false'],
+        ['["service degraded"', 'service degraded'],
+        ['["service degraded"', '"service degraded"'],
         ['count was 12.', 'count was 12'],
       ];
       for (const [snip, ex] of extraMustAccept) {
@@ -12216,6 +12218,9 @@ describe('ClaimVerificationService', () => {
         ['{"count":12.', '12'],
         ['{"count":1.2e-', '"count":1.2'],
         ['{"count":1.2e-', '"count": 1.2'],
+        ['[12.', '12'],
+        ['[1.2e-', '1.2'],
+        ['["service degraded"', '"degraded"'],
       ];
       for (const [snip, ex] of truncatedArrayAndNumReject) {
         expect({ snip: snip.slice(0, 80), ex, status: (await runCase(snip, ex)).status }).toEqual({
