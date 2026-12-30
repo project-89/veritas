@@ -1,7 +1,7 @@
-import { createHash } from 'crypto';
 import { Logger } from '@nestjs/common';
 import type { ExternalSignal, SignalAdapter } from '@veritas/analysis';
 import type { TelemetryProvenance } from '@veritas/shared/types';
+import { createHash } from 'crypto';
 import { resolveCountryCentroid, WELL_KNOWN_ASN_COUNTRIES } from './country-centroids';
 import type { NetOpsAdapterHealth } from './ioda.adapter';
 import { isAbortError, NetOpsHttpClient, NetOpsHttpError, redactSecretToken } from './netops-http';

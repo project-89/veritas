@@ -1,4 +1,4 @@
-import { scanUrlSpans, safeDecodePercent, trimTrailingChars } from '@veritas/shared/utils';
+import { safeDecodePercent, scanUrlSpans, trimTrailingChars } from '@veritas/shared/utils';
 import { parse as parseDomain } from 'tldts';
 import { extractMentionedCountryCodes, resolveCountryCentroid } from './country-centroids';
 
@@ -26,13 +26,11 @@ function extractAsnsFromText(text: string, asns: Set<string>): void {
     const asn = normalizeAsn(match[1]);
     if (asn) asns.add(asn);
   }
-  ASN_SPACED_RE.lastIndex = 0;
-  let m: RegExpExecArray | null;
-  while ((m = ASN_SPACED_RE.exec(text)) !== null) {
+  for (const m of text.matchAll(ASN_SPACED_RE)) {
     const digits = m[1];
     const asn = normalizeAsn(digits);
     if (!asn) continue;
-    const matchStart = m.index;
+    const matchStart = m.index ?? 0;
     const matchEnd = matchStart + m[0].length;
     const afterText = text.slice(matchEnd, matchEnd + 40);
     if (/^(?:\.\d|[%kmb]\b)/i.test(afterText)) continue;

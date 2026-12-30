@@ -1,20 +1,20 @@
-import { Logger } from '@nestjs/common';
+import {
+  BadRequestException,
+  ConflictException,
+  Logger,
+  NotFoundException,
+  PayloadTooLargeException,
+  ServiceUnavailableException,
+} from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import type { ModuleRef } from '@nestjs/core';
 import { Test } from '@nestjs/testing';
 import {
   AnalysisModule,
   ClaimVerificationService,
-  GlobalEventAggregationService,
   type EvidenceAdapter,
+  GlobalEventAggregationService,
 } from '@veritas/analysis';
-import {
-  BadRequestException,
-  ConflictException,
-  NotFoundException,
-  PayloadTooLargeException,
-  ServiceUnavailableException,
-} from '@nestjs/common';
 import {
   DEFAULT_MAX_RECENT_HYDRATED_BYTES,
   EventMetadataTooDeepError,
@@ -49,15 +49,14 @@ import {
   RecentEventsReadError,
   RecentEventsTimeoutError,
   SIDECAR_NODES_CONFIG,
+  SidecarIngestService,
   sidecarEventItemSchema,
   sidecarEvidenceSeedItemSchema,
-  SidecarIngestService,
   WebSearchService,
   ZoneAggregationReadError,
   ZoneAggregationTimeoutError,
 } from '@veritas/ingestion';
 import {
-  ISO_COUNTRY_CENTROIDS,
   analyzeCountryRoutingHealth,
   assertSafeHttpsUrl,
   buildNetOpsCapabilities,
@@ -66,9 +65,10 @@ import {
   extractMentionedCountryCodes,
   extractNetOpsTargets,
   extractRegistrableDomain,
-  infraPivotEvidenceAdapter,
   InfraPivotEvidenceAdapter,
   IodaSignalAdapter,
+  ISO_COUNTRY_CENTROIDS,
+  infraPivotEvidenceAdapter,
   ipInCidr,
   ipInRange,
   isPublicIp,
@@ -85,10 +85,10 @@ import {
   netopsPluginManifest,
   normalizeAsn,
   normalizeDomain,
-  resolveCountryCentroid,
-  ripeStatEvidenceAdapter,
   RipeStatEvidenceAdapter,
   RipeStatSignalAdapter,
+  resolveCountryCentroid,
+  ripeStatEvidenceAdapter,
   selectActiveIodaAlerts,
   summarizeCrtShRecords,
   summarizeRdapRecord,
@@ -118,13 +118,13 @@ import {
 } from '../../src/app/controllers/capabilities.controller';
 import { EventsController } from '../../src/app/controllers/events.controller';
 import { SidecarIngestController } from '../../src/app/controllers/sidecar-ingest.controller';
-import { SidecarNodeAuthGuard } from '../../src/app/guards/sidecar-node-auth.guard';
-import { GlobalExceptionFilter } from '../../src/filters/global-exception.filter';
 import {
   GENERATED_PLUGIN_CAPABILITY_PROVIDERS,
   GENERATED_PLUGIN_EVIDENCE_ADAPTERS,
   GENERATED_PLUGIN_SIGNAL_ADAPTERS,
 } from '../../src/app/generated-plugin-backend';
+import { SidecarNodeAuthGuard } from '../../src/app/guards/sidecar-node-auth.guard';
+import { GlobalExceptionFilter } from '../../src/filters/global-exception.filter';
 
 const FIXED_NOW_MS = Date.parse('2026-12-28T05:40:00.000Z');
 const fixedNowFn = () => FIXED_NOW_MS;
@@ -25046,7 +25046,7 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         (p1Project['candidateMeta'] as Record<string, unknown>)['$ifNull'],
       );
       expect(eqExpr).toContain('earthquake|[^a-z0-9,-]seismic[^a-z0-9,-]');
-      const re = new RegExp('earthquake|[^a-z0-9,-]seismic[^a-z0-9,-]', 'i');
+      const re = /earthquake|[^a-z0-9,-]seismic[^a-z0-9,-]/i;
       expect(re.test('M 5.8 earthquake - 30km W of Santiago  ')).toBe(true);
       expect(re.test('Major seismic swarm  ')).toBe(true);
       expect(re.test('Volcano and seismicity alert raised to orange  ')).toBe(false);
@@ -29480,12 +29480,12 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
           sseEmitted.push({ title: ev.title, revisionSeq: ev.revisionSeq });
         }
       });
-      const staleWatermarkRefresh = mkR72Event(eventId, baseMs + 5_000, {
+      const staleWatermarkRefresh = mkR72Event(eventId, baseMs - 5_000, {
         title: 'Rev 1',
         timestamp: startIso,
         metadata: { ongoing: true, endDate: null },
       });
-      const staleContentUpdate = mkR72Event(eventId, baseMs + 6_000, {
+      const staleContentUpdate = mkR72Event(eventId, baseMs - 4_000, {
         title: 'Rev 1.5 Stale',
         timestamp: startIso,
         metadata: { ongoing: true, endDate: null },
@@ -29564,7 +29564,7 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         if (ev.id === closedId) closedSse.push(ev.title);
       });
       await agg.ingestExternalEventsDetailed([
-        mkR72Event(closedId, baseMs + 5_000, {
+        mkR72Event(closedId, baseMs - 5_000, {
           title: 'Open Rev 1',
           timestamp: startIso,
           metadata: { ongoing: true, endDate: null },
@@ -31613,7 +31613,7 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
                       }
                       out[ak] = total;
                     } else if ('$min' in acc) {
-                      let minVal: unknown = undefined;
+                      let minVal: unknown;
                       for (const d of g.docs) {
                         const v = evalExpr(acc['$min'], d, {});
                         if (v === null || v === undefined || v === REMOVE_SENTINEL) continue;
@@ -31621,7 +31621,7 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
                       }
                       out[ak] = minVal ?? null;
                     } else if ('$max' in acc) {
-                      let maxVal: unknown = undefined;
+                      let maxVal: unknown;
                       for (const d of g.docs) {
                         const v = evalExpr(acc['$max'], d, {});
                         if (v === null || v === undefined || v === REMOVE_SENTINEL) continue;
@@ -36630,61 +36630,57 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         const lc = await repo.getLifecycleState('stat-ev');
         expect(lc?.revisionSnapshots).toEqual([]);
       }
-
-      // 11. Persisted outbox rows cannot self-exempt via isLegacyInline or isSyntheticFallback.
-      {
-        for (const flag of ['isLegacyInline', 'isSyntheticFallback'] as const) {
-          const appendChecked = jest.fn(async () => ({ written: 1, duplicate: 0, failed: 0 }));
-          const eventRepo = {
-            getLifecycleState: jest.fn(async () => ({
-              revisionSeq: 1,
-              foldPublishedSeq: 0,
-              liveCommittedSeq: 1,
-              outboxCompactedThroughSeq: 0,
-              closed: false,
-              liveMatchesLedger: true,
-              liveEvent: baseEvent('A', 'ok'),
-              revisionSnapshots: [],
-            })),
-            getPendingFoldOutboxRows: jest.fn(async () => [
-              {
-                outboxKey: 'B#1',
-                eventId: 'B',
-                seq: 1,
-                fingerprint: 'x'.repeat(64),
-                emitTs: nowMs,
-                event: baseEvent('A', 'spoof'),
-                status: 'committed' as const,
-                [flag]: true,
-              },
-            ]),
-            deferFoldOutboxRetry: jest.fn(async () => undefined),
-          };
-          const agg = new GlobalEventAggregationService(
-            { get: jest.fn() } as unknown as ModuleRef,
-            eventRepo as never,
+      for (const flag of ['isLegacyInline', 'isSyntheticFallback'] as const) {
+        const appendChecked = jest.fn(async () => ({ written: 1, duplicate: 0, failed: 0 }));
+        const eventRepo = {
+          getLifecycleState: jest.fn(async () => ({
+            revisionSeq: 1,
+            foldPublishedSeq: 0,
+            liveCommittedSeq: 1,
+            outboxCompactedThroughSeq: 0,
+            closed: false,
+            liveMatchesLedger: true,
+            liveEvent: baseEvent('A', 'ok'),
+            revisionSnapshots: [],
+          })),
+          getPendingFoldOutboxRows: jest.fn(async () => [
             {
-              enabled: true,
-              tryInitialize: jest.fn(async () => true),
-              appendChecked,
-              append: jest.fn(),
-            } as never,
-            [],
-            undefined,
-            [],
-          );
-          const drainFn = (
-            agg as unknown as {
-              drainPendingFoldRevisionsDetailed: (
-                id: string,
-                upTo: number,
-              ) => Promise<{ highestSeq: number; publishedCount: number }>;
-            }
-          ).drainPendingFoldRevisionsDetailed.bind(agg);
-          const res = await drainFn('A', 1);
-          expect(res.publishedCount).toBe(0);
-          expect(appendChecked).not.toHaveBeenCalled();
-        }
+              outboxKey: 'B#1',
+              eventId: 'B',
+              seq: 1,
+              fingerprint: 'x'.repeat(64),
+              emitTs: nowMs,
+              event: baseEvent('A', 'spoof'),
+              status: 'committed' as const,
+              [flag]: true,
+            },
+          ]),
+          deferFoldOutboxRetry: jest.fn(async () => undefined),
+        };
+        const agg = new GlobalEventAggregationService(
+          { get: jest.fn() } as unknown as ModuleRef,
+          eventRepo as never,
+          {
+            enabled: true,
+            tryInitialize: jest.fn(async () => true),
+            appendChecked,
+            append: jest.fn(),
+          } as never,
+          [],
+          undefined,
+          [],
+        );
+        const drainFn = (
+          agg as unknown as {
+            drainPendingFoldRevisionsDetailed: (
+              id: string,
+              upTo: number,
+            ) => Promise<{ highestSeq: number; publishedCount: number }>;
+          }
+        ).drainPendingFoldRevisionsDetailed.bind(agg);
+        const res = await drainFn('A', 1);
+        expect(res.publishedCount).toBe(0);
+        expect(appendChecked).not.toHaveBeenCalled();
       }
 
       // 12. scanLegacySnapshots wraps dollar-prefixed cursor in $literal and casts in Mongoose.
@@ -46049,6 +46045,148 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         const resT3 = await repo.upsertEvent(mkEv(eid, 'T3', t3));
         expect(resT3.accepted).toBe(true);
         expect((await repo.getEventById(eid))?.title).toBe('T3');
+      }
+
+      // 6. Open-tip rollback when liveSeq === seq, superseded-commit preservation, and staging CAS binding.
+      {
+        const {
+          docs,
+          closures,
+          outboxRows: outbox,
+          eventCol,
+          closureCol,
+          dbService,
+        } = makeR72HydratedDb();
+        const repo = new GlobalEventRepository(dbService as never);
+        await repo.onModuleInit();
+        const eid = 'open-tip-live-seq-unit';
+        const t1 = new Date(nowMs - 100_000).toISOString();
+        const t3 = new Date(nowMs - 50_000).toISOString();
+        const t5 = new Date(nowMs - 10_000).toISOString();
+        await repo.upsertEvent(mkEv(eid, 'Live T1', t1));
+        const origEvUpd = eventCol.updateMany.getMockImplementation()!;
+        const origClUpd = closureCol.updateMany.getMockImplementation()!;
+        const origEvFindOne = eventCol.findOne.getMockImplementation()!;
+        let pausedBeforeWrite!: () => void;
+        let releaseWrite!: () => void;
+        const pWrite = new Promise<void>((r) => {
+          pausedBeforeWrite = r;
+        });
+        const gWrite = new Promise<void>((r) => {
+          releaseWrite = r;
+        });
+        let pausedOnce = false;
+        eventCol.updateMany.mockImplementation(async (f, u) => {
+          if (!pausedOnce && (u as Record<string, unknown>)['revisionSeq'] === 2) {
+            pausedOnce = true;
+            pausedBeforeWrite();
+            await gWrite;
+          }
+          return origEvUpd(f, u);
+        });
+        closureCol.updateMany.mockImplementation(async (f, u) => {
+          if ((u as Record<string, unknown>)['liveCommittedSeq'] === 2) {
+            throw new Error('crash after live write');
+          }
+          return origClUpd(f, u);
+        });
+        const writerRepo = new GlobalEventRepository(dbService as never);
+        await writerRepo.onModuleInit();
+        const w5 = writerRepo.upsertEvent(mkEv(eid, 'Live T5', t5));
+        await pWrite;
+        const oldDate = new Date(nowMs - 120_000);
+        outbox.find((o) => o['outboxKey'] === `${eid}#2`)!['createdAt'] = oldDate;
+        closures.find((x) => x['eventId'] === eid)!['contentPersistedAt'] = oldDate;
+        const row2 = outbox.find((o) => o['outboxKey'] === `${eid}#2`)!;
+        let sawInitialT1 = false;
+        eventCol.findOne.mockImplementation(async (f) => {
+          const hit = await origEvFindOne(f);
+          if (!sawInitialT1 && (f as Record<string, unknown>)['eventId'] === eid) {
+            sawInitialT1 = true;
+            releaseWrite();
+            await expect(w5).rejects.toThrow('crash after live write');
+          }
+          return hit;
+        });
+        expect(await repo.reconcileStagingOutboxRow(eid, { ...row2 } as never)).toBe('abandoned');
+        eventCol.updateMany.mockImplementation(origEvUpd);
+        closureCol.updateMany.mockImplementation(origClUpd);
+        eventCol.findOne.mockImplementation(origEvFindOne);
+        expect((closures.find((x) => x['eventId'] === eid)!['ingestedAt'] as Date).getTime()).toBe(
+          new Date(t1).getTime(),
+        );
+        expect((await repo.getEventById(eid))?.title).toBe('Live T1');
+        const resT3 = await repo.upsertEvent(mkEv(eid, 'Live T3', t3));
+        expect(resT3.accepted).toBe(true);
+        expect((await repo.getEventById(eid))?.title).toBe('Live T3');
+        expect(docs.find((d) => d['eventId'] === eid)?.['title']).toBe('Live T3');
+
+        // Superseded-commit preservation: claimDurableAbandonment returns 'committed' -> no rollback/delete.
+        const eidSup = 'superseded-committed-unit';
+        const peer = new GlobalEventRepository(dbService as never);
+        await peer.onModuleInit();
+        await repo.upsertEvent(mkEv(eidSup, 'Sup V1', t1));
+        closures.find((x) => x['eventId'] === eidSup)!['revisionSeq'] = 2;
+        closures.find((x) => x['eventId'] === eidSup)!['liveCommittedSeq'] = 2;
+        const outSup2 = {
+          outboxKey: `${eidSup}#2`,
+          eventId: eidSup,
+          seq: 2,
+          fingerprint: 'fp-sup-2',
+          emitTs: nowMs,
+          event: { id: eidSup, title: 'Sup V2' },
+          status: 'staging',
+          payloadBytes: 120,
+          createdAt: new Date(nowMs),
+        };
+        outbox.push(outSup2);
+        const origClaim = (
+          repo as unknown as {
+            claimDurableLiveCommit: (...args: unknown[]) => Promise<string>;
+            claimDurableAbandonment: (...args: unknown[]) => Promise<string>;
+          }
+        ).claimDurableLiveCommit.bind(repo);
+        jest
+          .spyOn(
+            repo as unknown as {
+              claimDurableLiveCommit: (...args: unknown[]) => Promise<string>;
+            },
+            'claimDurableLiveCommit',
+          )
+          .mockResolvedValueOnce('superseded_lost');
+        jest
+          .spyOn(
+            repo as unknown as {
+              claimDurableAbandonment: (...args: unknown[]) => Promise<string>;
+            },
+            'claimDurableAbandonment',
+          )
+          .mockResolvedValueOnce('committed');
+        const markRes = await (
+          repo as unknown as {
+            markRevisionLiveCommitted: (
+              eventId: string,
+              seq: number,
+              opts: Record<string, unknown>,
+            ) => Promise<string>;
+          }
+        ).markRevisionLiveCommitted(eidSup, 2, {
+          requireOutbox: true,
+          verifyLiveOwnership: true,
+          expectUnclosed: true,
+        });
+        expect(markRes).toBe('committed');
+        expect(typeof origClaim).toBe('function');
+
+        // Staging promotion CAS requires non-empty fingerprint and binds payload.
+        const eidCas = 'stage-cas-unit';
+        await repo.upsertEvent(mkEv(eidCas, 'Cas Unit 1', t1));
+        const casRow = { ...outbox.find((o) => o['outboxKey'] === `${eidCas}#1`)! };
+        casRow['status'] = 'staging';
+        outbox.find((o) => o['outboxKey'] === `${eidCas}#1`)!['status'] = 'staging';
+        outbox.find((o) => o['outboxKey'] === `${eidCas}#1`)!['fingerprint'] = 'different-fp';
+        expect(await repo.reconcileStagingOutboxRow(eidCas, casRow as never)).toBe('in_flight');
+        expect(outbox.find((o) => o['outboxKey'] === `${eidCas}#1`)!['status']).toBe('staging');
       }
     });
   });

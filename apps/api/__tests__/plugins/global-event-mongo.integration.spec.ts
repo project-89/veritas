@@ -1,4 +1,3 @@
-import mongoose from 'mongoose';
 import type { ModuleRef } from '@nestjs/core';
 import { GlobalEventAggregationService } from '@veritas/analysis';
 import {
@@ -11,6 +10,7 @@ import {
   GlobalEventRepository,
   ZoneAggregationReadError,
 } from '@veritas/ingestion';
+import mongoose from 'mongoose';
 import { EventsController } from '../../src/app/controllers/events.controller';
 
 const MONGO_URI = process.env['MONGODB_TEST_URI'];
@@ -2121,4 +2121,735 @@ describeMongo('GlobalEventRepository real MongoDB integration', () => {
       }
     }
   }, 60_000);
+
+  it('recovers consecutive-commit snapshot replacements, rolls back abandoned open tips after live write, validates coarse fallbacks, binds staging promotion CAS, and preserves revisions committed during superseded-writer races', async () => {
+    const nowMs = Date.now();
+    const recentDate = new Date(nowMs - 60_000);
+    const expiresDate = new Date(nowMs + 86_400_000);
+
+    const FoldEntryModel = conn.model(
+      'FoldJournal',
+      FoldJournalModel as unknown as mongoose.Schema,
+      'fold_journal',
+    );
+    const FoldJournalModelRef = conn.model(
+      'FoldJournalCursor',
+      FoldJournalCursorModel as unknown as mongoose.Schema,
+      'fold_journal_cursors',
+    );
+    const foldDbService = {
+      registerModel: () => undefined,
+      getRepository: (name: string) =>
+        name === 'FoldJournal'
+          ? wrapModel(FoldEntryModel)
+          : name === 'FoldJournalCursor'
+            ? wrapModel(FoldJournalModelRef)
+            : repos[name],
+    };
+    const foldRepo = new FoldJournalRepository(foldDbService as never);
+    await foldRepo.onModuleInit();
+    await foldRepo.initializeAsync();
+    const mkEv = (
+      id: string,
+      title: string,
+      tsMs: number,
+      overrides: Record<string, unknown> = {},
+    ) => ({
+      id,
+      source: 'Cloudflare Radar',
+      category: 'network' as const,
+      severity: 'high' as const,
+      title,
+      description: `desc-${title}`,
+      timestamp: new Date(tsMs).toISOString(),
+      location: { lat: 32, lng: 53, label: `Place-${title}`, region: 'me' },
+      magnitude: 0.7,
+      metadata: { ongoing: true, endDate: null },
+      expiresAt: expiresDate.toISOString(),
+      ...overrides,
+    });
+    const clearAll = () =>
+      Promise.all([
+        EventModel.deleteMany({}),
+        ClosureModel.deleteMany({}),
+        OutboxModel.deleteMany({}),
+        FoldEntryModel.deleteMany({}),
+        FoldJournalModelRef.deleteMany({}),
+      ]);
+
+    const origEvFind = repos['GlobalEvent']!.find;
+    const origEvFindOne = repos['GlobalEvent']!.findOne;
+    const origEvAggregate = repos['GlobalEvent']!.aggregate;
+    const origEvUpdateMany = repos['GlobalEvent']!.updateMany;
+    const origClosureUpdateMany = repos['GlobalEventClosure']!.updateMany;
+    const origClosureFindOne = repos['GlobalEventClosure']!.findOne;
+    const restoreAll = () => {
+      repos['GlobalEvent']!.find = origEvFind;
+      repos['GlobalEvent']!.findOne = origEvFindOne;
+      repos['GlobalEvent']!.aggregate = origEvAggregate;
+      repos['GlobalEvent']!.updateMany = origEvUpdateMany;
+      repos['GlobalEventClosure']!.updateMany = origClosureUpdateMany;
+      repos['GlobalEventClosure']!.findOne = origClosureFindOne;
+    };
+
+    try {
+      // 1. Consecutive commits mid-read (rev 2 commits & rev 3 writes live during fallback lookup).
+      const runConsecutiveRead = async (
+        mode: 'phase1' | 'phase2' | 'zone' | 'getById',
+      ): Promise<void> => {
+        await clearAll();
+        const eid = `mongo-consec-${mode}`;
+        const repoB = new GlobalEventRepository({
+          registerModel: () => undefined,
+          getRepository: (name: string) =>
+            wrapModel(
+              name === 'GlobalEvent'
+                ? EventModel
+                : name === 'GlobalEventClosure'
+                  ? ClosureModel
+                  : OutboxModel,
+            ),
+        } as never);
+        await repoB.onModuleInit();
+        await repo.upsertEvent(mkEv(eid, 'Consec Rev 1', nowMs - 30_000));
+
+        let paused2!: () => void;
+        let release2!: () => void;
+        let paused3!: () => void;
+        let release3!: () => void;
+        const p2 = new Promise<void>((r) => {
+          paused2 = r;
+        });
+        const g2 = new Promise<void>((r) => {
+          release2 = r;
+        });
+        const p3 = new Promise<void>((r) => {
+          paused3 = r;
+        });
+        const g3 = new Promise<void>((r) => {
+          release3 = r;
+        });
+
+        let w2Gate = true;
+        let w3Gate = true;
+        const origBClosureUpd = (
+          repoB as unknown as {
+            closureRepo: { updateMany: typeof origClosureUpdateMany };
+          }
+        ).closureRepo.updateMany;
+        (
+          repoB as unknown as {
+            closureRepo: { updateMany: typeof origClosureUpdateMany };
+          }
+        ).closureRepo.updateMany = async (f, u) => {
+          const rec = u as Record<string, unknown>;
+          if (w2Gate && rec['liveCommittedSeq'] === 2) {
+            w2Gate = false;
+            paused2();
+            await g2;
+          }
+          if (w3Gate && rec['liveCommittedSeq'] === 3) {
+            w3Gate = false;
+            paused3();
+            await g3;
+          }
+          return origBClosureUpd(f, u);
+        };
+
+        const w2 = repoB.upsertEvent(mkEv(eid, 'Consec Rev 2', nowMs - 20_000));
+        await p2;
+
+        let swappedOnce = false;
+        const triggerSwap = async () => {
+          if (swappedOnce) return;
+          swappedOnce = true;
+          release2();
+          await w2;
+          const w3 = repoB.upsertEvent(mkEv(eid, 'Consec Rev 3', nowMs - 10_000));
+          await p3;
+          pendingW3 = w3;
+        };
+        let pendingW3: Promise<unknown> | null = null;
+
+        repos['GlobalEvent']!.find = async (f, o) => {
+          if (
+            (mode === 'phase1' || mode === 'zone') &&
+            (f as Record<string, unknown>)['eventId'] &&
+            o?.projection?.['lastCommittedSnapshot.eventId'] === 1
+          ) {
+            await triggerSwap();
+          }
+          return origEvFind(f, o);
+        };
+        repos['GlobalEvent']!.aggregate = async (pipe, opts) => {
+          const projStr = JSON.stringify(pipe);
+          if (mode === 'phase2' && projStr.includes('lastCommittedSnapshot')) {
+            await triggerSwap();
+          }
+          return origEvAggregate(pipe, opts);
+        };
+        repos['GlobalEvent']!.findOne = async (f, o) => {
+          if (
+            mode === 'phase2' &&
+            (f as Record<string, unknown>)['eventId'] === eid &&
+            o?.projection?.['lastCommittedSnapshot'] === 1
+          ) {
+            await triggerSwap();
+          }
+          return origEvFindOne(f, o);
+        };
+
+        let incomplete = false;
+        if (mode === 'phase1') {
+          const res = await repo.getRecentEvents({
+            limit: 10,
+            projectedOnly: true,
+            onIncompleteRead: () => {
+              incomplete = true;
+            },
+          });
+          expect(incomplete).toBe(false);
+          expect(res.map((e) => e.title)).toEqual(['Consec Rev 2']);
+        } else if (mode === 'phase2') {
+          const res = await repo.getRecentEvents({
+            limit: 10,
+            onIncompleteRead: () => {
+              incomplete = true;
+            },
+          });
+          expect(incomplete).toBe(false);
+          expect(res.map((e) => e.title)).toEqual(['Consec Rev 2']);
+        } else if (mode === 'zone') {
+          const zones = await repo.aggregateZoneActivity({
+            cellDeg: 6,
+            sinceMs: 24 * 3_600_000,
+            recentMs: 6 * 3_600_000,
+            throwOnReadError: true,
+          });
+          expect(zones.reduce((s, z) => s + z.recent + z.prior, 0)).toBe(1);
+        } else {
+          await triggerSwap();
+          expect((await repo.getEventById(eid))?.title).toBe('Consec Rev 2');
+        }
+        restoreAll();
+        release3();
+        await pendingW3;
+      };
+
+      await runConsecutiveRead('phase1');
+      await runConsecutiveRead('phase2');
+      await runConsecutiveRead('zone');
+      await runConsecutiveRead('getById');
+
+      // Repeated mutation mid-recovery signals onIncompleteRead / ZoneAggregationReadError.
+      {
+        await clearAll();
+        const eid = 'mongo-consec-repeat-fail';
+        await repo.upsertEvent(mkEv(eid, 'Repeat R1', nowMs - 30_000));
+        await repo.upsertEvent(mkEv(eid, 'Repeat R2', nowMs - 20_000));
+        await ClosureModel.updateOne({ eventId: eid }, { $set: { liveCommittedSeq: 1 } });
+        await OutboxModel.updateOne({ outboxKey: `${eid}#2` }, { $set: { status: 'staging' } });
+        await EventModel.updateOne(
+          { eventId: eid },
+          {
+            $set: {
+              committedSeq: 0,
+              lastCommittedSnapshot: {
+                eventId: eid,
+                revisionSeq: 1,
+                source: 'Cloudflare Radar',
+                category: 'network',
+                severity: 'high',
+                title: 'Repeat R1',
+                timestamp: recentDate,
+                location: { lat: 32, lng: 53, label: 'Place-Repeat R1', region: 'me' },
+                expiresAt: expiresDate,
+              },
+            },
+          },
+        );
+        // Simulate rev 3 replacing snapshot during recovery read with uncommitted live rev 3.
+        await EventModel.updateOne(
+          { eventId: eid },
+          {
+            $set: {
+              revisionSeq: 2,
+              committedSeq: 0,
+            },
+          },
+        );
+        repos['GlobalEvent']!.find = async (f, o) => {
+          if (
+            (f as Record<string, unknown>)['eventId'] &&
+            o?.projection?.['lastCommittedSnapshot.eventId'] === 1
+          ) {
+            await EventModel.updateOne(
+              { eventId: eid },
+              {
+                $set: {
+                  revisionSeq: 3,
+                  committedSeq: 0,
+                  lastCommittedSnapshot: {
+                    eventId: eid,
+                    revisionSeq: 2,
+                    source: 'Cloudflare Radar',
+                    category: 'network',
+                    severity: 'high',
+                    title: 'Repeat R2',
+                    timestamp: recentDate,
+                    location: { lat: 32, lng: 53, label: 'Place-Repeat R2', region: 'me' },
+                    expiresAt: expiresDate,
+                  },
+                },
+              },
+            );
+          }
+          return origEvFind(f, o);
+        };
+        let incomplete = false;
+        await repo.getRecentEvents({
+          limit: 10,
+          projectedOnly: true,
+          onIncompleteRead: () => {
+            incomplete = true;
+          },
+        });
+        expect(incomplete).toBe(true);
+        await EventModel.updateOne(
+          { eventId: eid },
+          {
+            $set: {
+              revisionSeq: 2,
+              committedSeq: 0,
+              lastCommittedSnapshot: {
+                eventId: eid,
+                revisionSeq: 1,
+                source: 'Cloudflare Radar',
+                category: 'network',
+                severity: 'high',
+                title: 'Repeat R1',
+                timestamp: recentDate,
+                location: { lat: 32, lng: 53, label: 'Place-Repeat R1', region: 'me' },
+                expiresAt: expiresDate,
+              },
+            },
+          },
+        );
+        await expect(
+          repo.aggregateZoneActivity({
+            cellDeg: 6,
+            sinceMs: 24 * 3_600_000,
+            recentMs: 6 * 3_600_000,
+            throwOnReadError: true,
+          }),
+        ).rejects.toBeInstanceOf(ZoneAggregationReadError);
+        restoreAll();
+      }
+
+      // 2. Abandoned open tip where T5's live write completes before abandonment rolls back watermark.
+      for (const deleteLiveBeforeT3 of [false, true] as const) {
+        await clearAll();
+        const eid = deleteLiveBeforeT3
+          ? 'mongo-open-tip-live-race-ttl'
+          : 'mongo-open-tip-live-race';
+        const t1 = nowMs - 100_000;
+        const t3 = nowMs - 50_000;
+        const t5 = nowMs - 10_000;
+        const mkProv = (ms: number) => ({
+          sourceTier: 'tier-1',
+          observationType: 'sensor',
+          observedAt: new Date(ms).toISOString(),
+          ingestedAt: new Date(ms).toISOString(),
+          degradedMode: false,
+        });
+        await repo.upsertEvent(mkEv(eid, 'Race T1', t1, { provenance: mkProv(t1) }));
+        const writerDb = {
+          registerModel: () => undefined,
+          getRepository: (name: string) =>
+            wrapModel(
+              name === 'GlobalEvent'
+                ? EventModel
+                : name === 'GlobalEventClosure'
+                  ? ClosureModel
+                  : OutboxModel,
+            ),
+        };
+        const repoWriter = new GlobalEventRepository(writerDb as never);
+        await repoWriter.onModuleInit();
+        const writerEv = (
+          repoWriter as unknown as { repo: { updateMany: typeof origEvUpdateMany } }
+        ).repo;
+        const writerCl = (
+          repoWriter as unknown as { closureRepo: { updateMany: typeof origClosureUpdateMany } }
+        ).closureRepo;
+        const origWUpd = writerEv.updateMany;
+        const origWClUpd = writerCl.updateMany;
+        let pausedBeforeWrite!: () => void;
+        let releaseWrite!: () => void;
+        const pWrite = new Promise<void>((r) => {
+          pausedBeforeWrite = r;
+        });
+        const gWrite = new Promise<void>((r) => {
+          releaseWrite = r;
+        });
+        let pausedOnce = false;
+        writerEv.updateMany = async (f, u) => {
+          if (!pausedOnce && (u as Record<string, unknown>)['revisionSeq'] === 2) {
+            pausedOnce = true;
+            pausedBeforeWrite();
+            await gWrite;
+          }
+          return origWUpd(f, u);
+        };
+        writerCl.updateMany = async (f, u) => {
+          if ((u as Record<string, unknown>)['liveCommittedSeq'] === 2) {
+            throw new Error('crash after live write before commit');
+          }
+          return origWClUpd(f, u);
+        };
+        const w5 = repoWriter.upsertEvent(mkEv(eid, 'Race T5', t5, { provenance: mkProv(t5) }));
+        await pWrite;
+
+        const oldCreated = new Date(nowMs - 120_000);
+        await OutboxModel.collection.updateOne(
+          { outboxKey: `${eid}#2` },
+          { $set: { createdAt: oldCreated } },
+        );
+        await ClosureModel.collection.updateOne(
+          { eventId: eid },
+          { $set: { contentPersistedAt: oldCreated } },
+        );
+        const out2 = await OutboxModel.findOne({ outboxKey: `${eid}#2` }).lean();
+        let sawInitialT1 = false;
+        repos['GlobalEvent']!.findOne = async (f, o) => {
+          const hit = await origEvFindOne(f, o);
+          if (!sawInitialT1 && (f as Record<string, unknown>)['eventId'] === eid) {
+            sawInitialT1 = true;
+            releaseWrite();
+            await expect(w5).rejects.toThrow('crash after live write before commit');
+          }
+          return hit;
+        };
+        expect(await repo.reconcileStagingOutboxRow(eid, out2 as never)).toBe('abandoned');
+        repos['GlobalEvent']!.findOne = origEvFindOne;
+        const lcAfter = await ClosureModel.findOne({ eventId: eid }).lean();
+        expect((lcAfter?.['ingestedAt'] as Date).getTime()).toBe(t1);
+        expect((await repo.getEventById(eid))?.title).toBe('Race T1');
+
+        if (deleteLiveBeforeT3) {
+          await EventModel.deleteMany({ eventId: eid });
+        }
+        const resT3 = await repo.upsertEvent(
+          mkEv(eid, deleteLiveBeforeT3 ? 'Race T3 TTL' : 'Race T3 Live', t3, {
+            provenance: mkProv(t3),
+          }),
+        );
+        expect(resT3.accepted).toBe(true);
+        expect((await repo.getEventById(eid))?.title).toBe(
+          deleteLiveBeforeT3 ? 'Race T3 TTL' : 'Race T3 Live',
+        );
+      }
+
+      // 3. Coarse-abandonment fallbacks: valid counted in zone agg + projectedOnly; conflicting rejected everywhere.
+      for (const mode of ['legacy', 'overflow-live2'] as const) {
+        await clearAll();
+        const eid = `mongo-coarse-fb-${mode}`;
+        for (let r = 1; r <= 4; r += 1) {
+          await repo.upsertEvent(mkEv(eid, `Coarse Rev ${r}`, nowMs - (100 - r) * 1_000));
+        }
+        const row1 = await OutboxModel.findOne({ outboxKey: `${eid}#1` }).lean();
+        const row1Ev = row1!['event'] as Record<string, unknown>;
+        const snap1Legacy = {
+          seq: 1,
+          fingerprint: row1!['fingerprint'],
+          emitTs: row1!['emitTs'],
+          event: row1Ev,
+        };
+        const validFbSnap = {
+          eventId: eid,
+          revisionSeq: 1,
+          source: row1Ev['source'],
+          category: row1Ev['category'],
+          severity: row1Ev['severity'],
+          title: row1Ev['title'],
+          description: row1Ev['description'],
+          timestamp: new Date(String(row1Ev['timestamp'])),
+          ongoing:
+            (row1Ev['metadata'] as Record<string, unknown> | undefined)?.['ongoing'] === true,
+          location: row1Ev['location'],
+          magnitude: row1Ev['magnitude'],
+          metadata: row1Ev['metadata'],
+          expiresAt: new Date(String(row1Ev['expiresAt'])),
+        };
+        await ClosureModel.updateOne(
+          { eventId: eid },
+          mode === 'legacy'
+            ? {
+                $set: {
+                  foldPublishedSeq: 0,
+                  lastAbandonedSeq: 3,
+                  revisionSnapshots: [snap1Legacy],
+                },
+                $unset: {
+                  abandonedSeqs: '',
+                  abandonedSeqsOverflowThroughSeq: '',
+                  liveCommittedSeq: '',
+                },
+              }
+            : {
+                $set: {
+                  liveCommittedSeq: 2,
+                  foldPublishedSeq: 0,
+                  abandonedSeqsOverflowThroughSeq: 3,
+                  abandonedSeqs: [],
+                  lastAbandonedSeq: 3,
+                  revisionSnapshots: [snap1Legacy],
+                },
+              },
+        );
+        await OutboxModel.deleteMany({ eventId: eid });
+        await EventModel.updateOne(
+          { eventId: eid },
+          { $set: { revisionSeq: 4, committedSeq: 0, lastCommittedSnapshot: validFbSnap } },
+        );
+
+        const zonesOk = await repo.aggregateZoneActivity({
+          cellDeg: 6,
+          sinceMs: 24 * 3_600_000,
+          recentMs: 6 * 3_600_000,
+          throwOnReadError: true,
+        });
+        expect(zonesOk.reduce((s, z) => s + z.recent + z.prior, 0)).toBe(1);
+        const projOk = await repo.getRecentEvents({ limit: 10, projectedOnly: true });
+        expect(projOk.map((e) => e.title)).toEqual(['Coarse Rev 1']);
+
+        // Tamper snapshot title -> must be rejected across ALL read paths including projectedOnly.
+        await EventModel.updateOne(
+          { eventId: eid },
+          { $set: { 'lastCommittedSnapshot.title': 'conflict' } },
+        );
+        expect(await repo.getEventById(eid)).toBeNull();
+        expect(await repo.getRecentEvents({ limit: 10 })).toEqual([]);
+        expect(await repo.getRecentEvents({ limit: 10, projectedOnly: true })).toEqual([]);
+        const zonesBad = await repo.aggregateZoneActivity({
+          cellDeg: 6,
+          sinceMs: 24 * 3_600_000,
+          recentMs: 6 * 3_600_000,
+          throwOnReadError: true,
+        });
+        expect(zonesBad.reduce((s, z) => s + z.recent + z.prior, 0)).toBe(0);
+      }
+
+      // 4. Staging promotion CAS rejects payload+fingerprint replacement and payload-only replacement.
+      {
+        await clearAll();
+        const eid = 'mongo-stage-cas-bind';
+        await repo.upsertEvent(mkEv(eid, 'Cas Rev 1', nowMs - 20_000));
+        await repo.upsertEvent(mkEv(eid, 'Cas Rev 2', nowMs - 10_000));
+        const r1 = await OutboxModel.findOne({ outboxKey: `${eid}#1` }).lean();
+        const r2 = await OutboxModel.findOne({ outboxKey: `${eid}#2` }).lean();
+        const snap1 = {
+          seq: 1,
+          fingerprint: r1!['fingerprint'],
+          emitTs: r1!['emitTs'],
+          event: r1!['event'],
+        };
+        await ClosureModel.updateOne(
+          { eventId: eid },
+          {
+            $set: {
+              liveCommittedSeq: 2,
+              abandonedSeqsOverflowThroughSeq: 1,
+              abandonedSeqs: [],
+              lastAbandonedSeq: 1,
+              revisionSnapshots: [snap1],
+            },
+          },
+        );
+        await OutboxModel.updateOne({ outboxKey: `${eid}#1` }, { $set: { status: 'staging' } });
+        const retained = await OutboxModel.findOne({ outboxKey: `${eid}#1` }).lean();
+
+        // Replace BOTH payload and fingerprint in DB with rev 2's valid payload.
+        await OutboxModel.updateOne(
+          { outboxKey: `${eid}#1` },
+          { $set: { fingerprint: r2!['fingerprint'], event: r2!['event'] } },
+        );
+        expect(await repo.reconcileStagingOutboxRow(eid, retained as never)).toBe('in_flight');
+        expect((await OutboxModel.findOne({ outboxKey: `${eid}#1` }).lean())?.['status']).toBe(
+          'staging',
+        );
+
+        // Replace ONLY payload (keep original matching fingerprint).
+        await OutboxModel.updateOne(
+          { outboxKey: `${eid}#1` },
+          { $set: { fingerprint: r1!['fingerprint'], event: r2!['event'] } },
+        );
+        expect(await repo.reconcileStagingOutboxRow(eid, retained as never)).toBe('in_flight');
+        expect((await OutboxModel.findOne({ outboxKey: `${eid}#1` }).lean())?.['status']).toBe(
+          'staging',
+        );
+      }
+
+      // 5. Superseded writer vs outbox sweep commit race (update crash + first-write crash + error propagation).
+      for (const path of ['update', 'first_write'] as const) {
+        await clearAll();
+        const eid = `mongo-superseded-race-${path}`;
+        const makePeer = () =>
+          new GlobalEventRepository({
+            registerModel: () => undefined,
+            getRepository: (name: string) =>
+              wrapModel(
+                name === 'GlobalEvent'
+                  ? EventModel
+                  : name === 'GlobalEventClosure'
+                    ? ClosureModel
+                    : OutboxModel,
+              ),
+          } as never);
+        const repoA = makePeer();
+        const repoB = makePeer();
+        await repoA.onModuleInit();
+        await repoB.onModuleInit();
+        if (path === 'update') {
+          await repoA.upsertEvent(mkEv(eid, 'Base V1', nowMs - 30_000));
+        }
+        const targetSeq = path === 'update' ? 2 : 1;
+        const aTitle = path === 'update' ? 'Writer A V2' : 'Writer A V1';
+        const bTitle = path === 'update' ? 'Writer B V3' : 'Writer B V2';
+        void bTitle;
+        let aPaused!: () => void;
+        let aRelease!: () => void;
+        const pA = new Promise<void>((r) => {
+          aPaused = r;
+        });
+        const gA = new Promise<void>((r) => {
+          aRelease = r;
+        });
+        const aCl = (
+          repoA as unknown as {
+            closureRepo: { updateMany: typeof origClosureUpdateMany };
+          }
+        ).closureRepo;
+        const origAClosureUpdateMany = aCl.updateMany;
+        let pausedOnce = false;
+        aCl.updateMany = async (f, u) => {
+          if (!pausedOnce && (u as Record<string, unknown>)['liveCommittedSeq'] === targetSeq) {
+            pausedOnce = true;
+            aPaused();
+            await gA;
+          }
+          return origAClosureUpdateMany(f, u);
+        };
+        const origClaimAbandon = (
+          repoA as unknown as {
+            claimDurableAbandonment: (
+              eventId: string,
+              seq: number,
+            ) => Promise<'claimed' | 'already_abandoned' | 'committed'>;
+          }
+        ).claimDurableAbandonment.bind(repoA);
+        let sweepRan = false;
+        (
+          repoA as unknown as {
+            claimDurableAbandonment: (
+              eventId: string,
+              seq: number,
+            ) => Promise<'claimed' | 'already_abandoned' | 'committed'>;
+          }
+        ).claimDurableAbandonment = async (eventId, seq) => {
+          if (!sweepRan && eventId === eid && seq === targetSeq) {
+            sweepRan = true;
+            const stagedRow = await OutboxModel.findOne({
+              outboxKey: `${eid}#${targetSeq}`,
+            }).lean();
+            expect(await repoB.reconcileStagingOutboxRow(eid, stagedRow as never)).toBe(
+              'committed',
+            );
+          }
+          return origClaimAbandon(eventId, seq);
+        };
+        const writeA = repoA.upsertEvent(mkEv(eid, aTitle, nowMs - 20_000));
+        await pA;
+
+        // Instance B has allocated targetSeq + 1 while targetSeq is still uncommitted (liveCommittedSeq < targetSeq).
+        await ClosureModel.updateOne(
+          { eventId: eid },
+          { $set: { revisionSeq: targetSeq + 1, hasUncommittedTip: true } },
+        );
+
+        aRelease();
+        const resA = await writeA;
+        expect(sweepRan).toBe(true);
+        expect(resA.accepted).toBe(true);
+        const liveAfter = await EventModel.findOne({ eventId: eid }).lean();
+        expect(liveAfter).toBeTruthy();
+        expect((await repo.getEventById(eid))?.title).toBe(aTitle);
+        aCl.updateMany = origAClosureUpdateMany;
+      }
+
+      // Unknown abandonment error must propagate and NEVER delete the live document.
+      {
+        await clearAll();
+        const eid = 'mongo-abandon-err-prop';
+        const makePeer = () =>
+          new GlobalEventRepository({
+            registerModel: () => undefined,
+            getRepository: (name: string) =>
+              wrapModel(
+                name === 'GlobalEvent'
+                  ? EventModel
+                  : name === 'GlobalEventClosure'
+                    ? ClosureModel
+                    : OutboxModel,
+              ),
+          } as never);
+        const repoA = makePeer();
+        const repoB = makePeer();
+        await repoA.onModuleInit();
+        await repoB.onModuleInit();
+        let paused!: () => void;
+        let release!: () => void;
+        const p = new Promise<void>((r) => {
+          paused = r;
+        });
+        const g = new Promise<void>((r) => {
+          release = r;
+        });
+        const aCl = (
+          repoA as unknown as {
+            closureRepo: { updateMany: typeof origClosureUpdateMany };
+          }
+        ).closureRepo;
+        const origAClosureUpdateMany = aCl.updateMany;
+        let pausedOnce = false;
+        aCl.updateMany = async (f, u) => {
+          if (!pausedOnce && (u as Record<string, unknown>)['liveCommittedSeq'] === 1) {
+            pausedOnce = true;
+            paused();
+            await g;
+          }
+          return origAClosureUpdateMany(f, u);
+        };
+        (
+          repoA as unknown as {
+            claimDurableAbandonment: () => Promise<never>;
+          }
+        ).claimDurableAbandonment = async () => {
+          throw new Error('simulated abandon ledger outage');
+        };
+        const writeA = repoA.upsertEvent(mkEv(eid, 'Keep Me V1', nowMs - 20_000));
+        await p;
+        await ClosureModel.updateOne(
+          { eventId: eid },
+          { $set: { revisionSeq: 2, hasUncommittedTip: true } },
+        );
+        release();
+        await expect(writeA).rejects.toThrow('simulated abandon ledger outage');
+        expect(await EventModel.exists({ eventId: eid })).toBeTruthy();
+        aCl.updateMany = origAClosureUpdateMany;
+      }
+    } finally {
+      restoreAll();
+    }
+  }, 90_000);
 });

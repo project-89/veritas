@@ -1,11 +1,11 @@
 'use client';
 
 import {
-  isOngoingEventActive,
   type GlobeLayerDefinition,
   type GlobeObjectInspection,
   type GlobeObjectSelection,
   type GlobePointObject,
+  isOngoingEventActive,
   type TelemetryProvenance,
   type VeritasPluginGlobeLayerSlotProps,
 } from '@veritas/shared/types';

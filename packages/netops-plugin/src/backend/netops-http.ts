@@ -1,7 +1,7 @@
 import { lookup as dnsLookup } from 'node:dns/promises';
 import { isIP } from 'node:net';
-import { Agent as UndiciAgent } from 'undici';
 import { SourceRateLimiter } from '@veritas/shared/utils';
+import { Agent as UndiciAgent } from 'undici';
 import { assertPublicIpAddress, assertSafeHttpsUrl } from './netops-validation';
 
 export type NetOpsPlatform = 'ioda' | 'cloudflare-radar' | 'ripestat' | 'crtsh' | 'rdap';
