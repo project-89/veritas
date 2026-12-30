@@ -138,6 +138,10 @@ export class GlobalEventSchema {
   @Prop({ type: CandidateMetaEmbed, required: false })
   candidateMeta?: CandidateMetaEmbed;
 
+  /** Previous durably committed live document snapshot served during an uncommitted tip write. */
+  @Prop({ type: Object, required: false })
+  lastCommittedSnapshot?: Record<string, unknown> | null;
+
   @Prop({ type: GeoLocationEmbed, required: true })
   location!: GeoLocationEmbed;
 

@@ -2,14 +2,26 @@ FROM node:20-alpine
 
 WORKDIR /app
 
-# Copy package files
-COPY package.json package-lock.json ./
+RUN corepack enable && corepack prepare pnpm@10.8.1 --activate
 
-# Install dependencies
-RUN npm install
+# Copy workspace manifests and lockfile first for layer caching
+COPY package.json pnpm-lock.yaml pnpm-workspace.yaml ./
+COPY libs/analysis/package.json ./libs/analysis/package.json
+COPY libs/content-classification/package.json ./libs/content-classification/package.json
+COPY libs/database/package.json ./libs/database/package.json
+COPY libs/ingestion/package.json ./libs/ingestion/package.json
+COPY libs/shared/types/package.json ./libs/shared/types/package.json
+COPY libs/shared/utils/package.json ./libs/shared/utils/package.json
+COPY packages/atlas-plugin/package.json ./packages/atlas-plugin/package.json
+COPY packages/netops-plugin/package.json ./packages/netops-plugin/package.json
+
+# Install dependencies without running postinstall before repo sources exist
+RUN pnpm install --frozen-lockfile --ignore-scripts
 
 # Copy the rest of the application
 COPY . .
+
+RUN pnpm run bootstrap
 
 # Expose the API port
 EXPOSE 4000
@@ -17,12 +29,11 @@ EXPOSE 4000
 # Expose the debug port
 EXPOSE 9229
 
-# Set Node options to fix crypto issues
-ENV NODE_OPTIONS="--no-experimental-fetch"
+# Set Node options to fix crypto issues while keeping native fetch enabled
 ENV VITE_CJS_IGNORE_WARNING=true
 ENV VITE_CJS_LEGACY_DEV=true
 ENV NODE_ENV=development
 ENV OPENSSL_CONF=/dev/null
 
 # Command to run the application in development mode
-CMD ["npm", "run", "serve:api"] 
+CMD ["pnpm", "run", "serve:api"]

@@ -201,6 +201,10 @@ export class GlobalEventClosureSchema {
   @Prop({ type: Boolean, default: false, index: true })
   hasPendingFoldSnapshots?: boolean;
 
+  /** Indexed marker for ledgers whose allocated revisionSeq has not yet committed to live or been abandoned. */
+  @Prop({ type: Boolean, default: false })
+  hasUncommittedTip?: boolean;
+
   /** Highest revisionSeq evicted from the bounded outbox snapshot queue under sustained outage. */
   @Prop({ type: Number, default: 0 })
   outboxCompactedThroughSeq?: number;
@@ -271,6 +275,13 @@ GlobalEventClosureModel.index(
     partialFilterExpression: { abandonedSeqs: { $gt: 0 } },
   },
 );
+GlobalEventClosureModel.index(
+  { eventId: 1, _id: 1 },
+  {
+    name: 'uncommitted_tip_eventId_idx',
+    partialFilterExpression: { hasUncommittedTip: true },
+  },
+);
 
 export interface GlobalEventClosureDoc {
   _id?: string;
@@ -293,6 +304,7 @@ export interface GlobalEventClosureDoc {
   abandonedCount?: number;
   liveCommittedSeq?: number;
   hasPendingFoldSnapshots?: boolean;
+  hasUncommittedTip?: boolean;
   outboxCompactedThroughSeq?: number;
   drainLeaseOwner?: string | null;
   drainLeaseExpiresAt?: number;

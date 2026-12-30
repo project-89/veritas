@@ -34,6 +34,11 @@ export interface VectorSearchResult<T> {
   score: number;
 }
 
+export interface AggregateOptions {
+  /** Maximum server-side execution time in milliseconds. */
+  maxTimeMS?: number;
+}
+
 /**
  * Filter query type for repository operations
  */
@@ -82,7 +87,7 @@ export interface Repository<T> {
    * week of events) run IN the database instead of fetching thousands of
    * documents to count them in application memory.
    */
-  aggregate?<R>(pipeline: Record<string, unknown>[]): Promise<R[]>;
+  aggregate?<R>(pipeline: Record<string, unknown>[], options?: AggregateOptions): Promise<R[]>;
 
   /**
    * Ensure schema-declared indexes (including unique constraints) are built on the backend

@@ -186,6 +186,7 @@ interface EventRepository {
       event: Record<string, unknown>;
     }>;
   } | null>;
+  matchesContentFingerprint?(event: GlobalEvent, expectedFingerprint: string): boolean;
   markFoldPublished?(
     eventId: string,
     revisionSeq: number,
@@ -2030,6 +2031,7 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
     let publishedRevisions = 0;
     try {
       if (!(await this.ensureFoldJournalInitialized())) {
+        await this.reconcilePendingLiveCommitsWithoutFold(limit);
         return { drainedEvents: 0, publishedRevisions: 0 };
       }
       if (this.destroyed || typeof this.eventRepo?.listPendingFoldOutboxEventIds !== 'function') {
@@ -2067,6 +2069,122 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
       this.foldOutboxSweepInFlight = false;
     }
     return { drainedEvents, publishedRevisions };
+  }
+
+  private async reconcilePendingLiveCommitsWithoutFold(limit: number): Promise<void> {
+    if (this.destroyed || typeof this.eventRepo?.listPendingFoldOutboxEventIds !== 'function') {
+      return;
+    }
+    try {
+      const eventIds = await this.eventRepo.listPendingFoldOutboxEventIds(limit);
+      for (const eventId of eventIds) {
+        if (this.destroyed) break;
+        try {
+          await this.withIngestLock(eventId, async () => {
+            if (this.destroyed) return;
+            const useLease = typeof this.eventRepo?.acquireFoldDrainLease === 'function';
+            let lease: { owner: string; epoch: number; expiresAt?: number } | null = null;
+            if (useLease) {
+              const acquired = await this.eventRepo!.acquireFoldDrainLease!(eventId);
+              if (acquired === 'missing') {
+                await this.eventRepo?.repairOrDeferMissingLedgerOutbox?.(eventId).catch(() => undefined);
+                return;
+              }
+              if (!acquired) return;
+              lease = acquired;
+            }
+            try {
+              const lifecycle = await this.eventRepo?.getLifecycleState?.(eventId, {
+                includeSnapshots: false,
+              });
+              if (!lifecycle) return;
+              const startSeq =
+                Math.max(lifecycle.foldPublishedSeq, lifecycle.outboxCompactedThroughSeq ?? 0) + 1;
+              const targetSeq = lifecycle.revisionSeq;
+              if (startSeq > targetSeq) return;
+              type RepairRow = {
+                outboxKey: string;
+                eventId: string;
+                seq: number;
+                fingerprint: string;
+                emitTs: number;
+                event: Record<string, unknown>;
+                payloadBytes?: number;
+                status: 'staging' | 'committed' | 'abandoned';
+                attemptCount?: number;
+                nextAttemptAt?: Date;
+                createdAt?: Date;
+              };
+              let rows: RepairRow[] = [];
+              if (typeof this.eventRepo?.getPendingFoldOutboxRows === 'function') {
+                rows = await this.eventRepo.getPendingFoldOutboxRows(eventId, startSeq - 1, {
+                  upToSeq: targetSeq,
+                  limit: OUTBOX_DRAIN_PAGE_SIZE,
+                });
+              } else if (
+                typeof this.eventRepo?.getPendingFoldOutboxIndex === 'function' &&
+                typeof this.eventRepo?.getFoldOutboxRowsByKeys === 'function'
+              ) {
+                const idx = await this.eventRepo.getPendingFoldOutboxIndex(eventId, startSeq - 1, {
+                  upToSeq: targetSeq,
+                  limit: OUTBOX_DRAIN_PAGE_SIZE,
+                });
+                const keys = idx.map((r) => r.outboxKey).filter((k) => typeof k === 'string' && k);
+                if (keys.length > 0) {
+                  rows = (await this.eventRepo.getFoldOutboxRowsByKeys(keys)) as RepairRow[];
+                }
+              }
+              if (!Array.isArray(rows)) rows = [];
+              const rowBySeq = new Map<number, RepairRow>();
+              for (const row of rows) {
+                const rowSeq = this.readSafePositiveInt(row?.seq);
+                if (rowSeq !== null && row.eventId === eventId) {
+                  rowBySeq.set(rowSeq, row);
+                }
+              }
+              for (
+                let expectedNext = startSeq, steps = 0;
+                expectedNext <= targetSeq && steps < OUTBOX_DRAIN_PAGE_SIZE;
+                expectedNext += 1, steps += 1
+              ) {
+                const row = rowBySeq.get(expectedNext);
+                if (!row) {
+                  if (typeof this.eventRepo?.reconcileOutboxGap !== 'function') break;
+                  let nextCreatedAt: Date | undefined;
+                  for (const [candSeq, candRow] of rowBySeq.entries()) {
+                    if (candSeq > expectedNext && candRow.createdAt instanceof Date) {
+                      nextCreatedAt = candRow.createdAt;
+                      break;
+                    }
+                  }
+                  const gapRes = await this.eventRepo.reconcileOutboxGap(
+                    eventId,
+                    expectedNext,
+                    nextCreatedAt,
+                  );
+                  if (gapRes === 'in_flight') break;
+                  continue;
+                }
+                if (row.status === 'staging') {
+                  if (typeof this.eventRepo?.reconcileStagingOutboxRow !== 'function') break;
+                  const recStatus = await this.eventRepo.reconcileStagingOutboxRow(eventId, row);
+                  if (recStatus === 'in_flight') break;
+                }
+              }
+            } finally {
+              if (lease && typeof this.eventRepo?.releaseFoldDrainLease === 'function') {
+                await this.eventRepo.releaseFoldDrainLease(eventId, lease).catch(() => undefined);
+              }
+            }
+          });
+        } catch (err) {
+          this.logger.warn(`Live-commit repair failed for ${eventId}: ${err}`);
+          await this.eventRepo.deferFoldOutboxRetry?.(eventId).catch(() => undefined);
+        }
+      }
+    } catch (err) {
+      this.logger.warn(`Live-commit repair sweep failed: ${err}`);
+    }
   }
 
   private async drainPendingFoldRevisions(
@@ -2483,6 +2601,15 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
               lifecycle.liveCommittedSeq === undefined ||
               lifecycle.liveCommittedSeqPersisted === false ||
               (Boolean(fallback) && lifecycle.liveCommittedSeq >= fallback!.seq);
+            const fallbackContentFpOk =
+              !lifecycle.contentFingerprint ||
+              (Boolean(fallback) &&
+                (typeof this.eventRepo.matchesContentFingerprint === 'function'
+                  ? this.eventRepo.matchesContentFingerprint(
+                      fallback!.event,
+                      lifecycle.contentFingerprint,
+                    )
+                  : fallback!.fingerprint === lifecycle.contentFingerprint));
             const fallbackAllowed = Boolean(
               fallback &&
                 lifecycle.liveMatchesLedger === true &&
@@ -2490,6 +2617,7 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
                 !isAbandonedFallback &&
                 !isCompactedFallback &&
                 fallbackCommittedOk &&
+                fallbackContentFpOk &&
                 (!lifecycle.liveEvent ||
                   this.eventUpdateFingerprint(lifecycle.liveEvent) ===
                     this.eventUpdateFingerprint(fallback.event)),
@@ -2851,11 +2979,9 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
       }
       const hasOutboxReadMethods = this.hasOutboxReadCapability();
       if (
-        useLease &&
-        (!lease ||
-          leaseMissingLedger ||
-          typeof this.eventRepo?.getLifecycleState === 'function' ||
-          hasOutboxReadMethods)
+        (useLease && (!lease || leaseMissingLedger)) ||
+        typeof this.eventRepo?.getLifecycleState === 'function' ||
+        hasOutboxReadMethods
       ) {
         return { highestSeq: -1, publishedCount: 0 };
       }

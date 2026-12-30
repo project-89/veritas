@@ -1,6 +1,10 @@
 import { Injectable, Logger } from '@nestjs/common';
 import { Document, FilterQuery, Model, UpdateQuery, UpdateWithAggregationPipeline } from 'mongoose';
-import { FindOptions, Repository } from '../interfaces/repository.interface';
+import {
+  AggregateOptions,
+  FindOptions,
+  Repository,
+} from '../interfaces/repository.interface';
 
 /**
  * Vector similarity search options
@@ -147,9 +151,22 @@ export class MongoDBRepository<T> implements Repository<T> {
   /**
    * Run an aggregation pipeline database-side (see Repository.aggregate).
    */
-  async aggregate<R>(pipeline: Record<string, unknown>[]): Promise<R[]> {
+  async aggregate<R>(
+    pipeline: Record<string, unknown>[],
+    options?: AggregateOptions,
+  ): Promise<R[]> {
     try {
-      return await this.model.aggregate<R>(pipeline as unknown as Parameters<typeof this.model.aggregate>[0]).exec();
+      const agg = this.model.aggregate<R>(
+        pipeline as unknown as Parameters<typeof this.model.aggregate>[0],
+      );
+      if (
+        typeof options?.maxTimeMS === 'number' &&
+        Number.isFinite(options.maxTimeMS) &&
+        options.maxTimeMS > 0
+      ) {
+        agg.option({ maxTimeMS: Math.floor(options.maxTimeMS) });
+      }
+      return await agg.exec();
     } catch (error: unknown) {
       const err = error as Error;
       this.logger.error(`Error running aggregation: ${err.message}`, err.stack);

@@ -12195,12 +12195,33 @@ describe('ClaimVerificationService', () => {
         ['Alert ["",""] {} seen', '{} seen'],
         ['Alert {} ["",""] seen', 'Alert {} ["",""]'],
         ['{"status":"confirmed false alarm', '"status":"confirmed false alarm'],
+        ['["no outage","pending', 'no outage'],
+        ['["no outage","pending', '"no outage"'],
+        ['["confirmed false alarm', 'confirmed false'],
+        ['count was 12.', 'count was 12'],
       ];
       for (const [snip, ex] of extraMustAccept) {
         expect({ snip: snip.slice(0, 80), ex, status: (await runCase(snip, ex)).status }).toEqual({
           snip: snip.slice(0, 80),
           ex,
           status: 'verified',
+        });
+      }
+
+      const truncatedArrayAndNumReject: ReadonlyArray<[string, string]> = [
+        ['["no outage","pending', '"outage"'],
+        ['["confirmed false alarm', '"confirmed"'],
+        ['{"count":12.', '"count":12'],
+        ['{"count":12.', '"count": 12'],
+        ['{"count":12.', '12'],
+        ['{"count":1.2e-', '"count":1.2'],
+        ['{"count":1.2e-', '"count": 1.2'],
+      ];
+      for (const [snip, ex] of truncatedArrayAndNumReject) {
+        expect({ snip: snip.slice(0, 80), ex, status: (await runCase(snip, ex)).status }).toEqual({
+          snip: snip.slice(0, 80),
+          ex,
+          status: 'unverified',
         });
       }
     });
@@ -12277,6 +12298,29 @@ describe('ClaimVerificationService', () => {
       const deepElapsedMs = Date.now() - t1;
       expect(deepRes.status).toBe('unverified');
       expect(deepElapsedMs).toBeLessThan(500);
+
+      // 3. Large array with repeated nested empty containers charges budget without quadratic pre-filtering.
+      const nestedSvc = new ClaimVerificationService(
+        makeConfigService('test-key'),
+        undefined,
+        undefined,
+        makeAdapters([`[${'{},1,'.repeat(1500)}2]`]),
+      );
+      installMockLlm(nestedSvc, {
+        status: 'verified',
+        confidence: 0.9,
+        supporting: [{ source: 'Perf0', excerpt: '[] 1', credibility: 'high' as const }],
+        contradicting: [],
+        reasoning: 'Nested tokenless container budget benchmark',
+        caveats: [],
+      });
+      const t2 = Date.now();
+      const nestedRes = await nestedSvc.verifySingleClaim(
+        makeClaim({ claim: 'Nested tokenless container budget benchmark' }),
+      );
+      const nestedElapsedMs = Date.now() - t2;
+      expect(nestedRes.status).toBe('unverified');
+      expect(nestedElapsedMs).toBeLessThan(150);
     });
   });
 });
