@@ -58,6 +58,7 @@ export {
   MAX_EVENT_SOURCE_BYTES,
   MAX_EVENT_TITLE_BYTES,
   MAX_PERSISTED_EVENT_BSON_BYTES,
+  RecentEventsReadError,
   RecentEventsTimeoutError,
   ZoneAggregationReadError,
   ZoneAggregationTimeoutError,
@@ -134,6 +135,7 @@ export {
 export {
   FoldJournalCursorModel,
   FoldJournalCursorSchema,
+  FoldJournalModel,
   type FoldJournalCursorDoc,
 } from './lib/schemas/fold-journal.schema';
 

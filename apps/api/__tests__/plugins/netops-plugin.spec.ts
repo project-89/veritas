@@ -46,6 +46,7 @@ import {
   MAX_SIDECAR_METADATA_BYTES,
   MAX_SIDECAR_SEED_ENTITIES,
   measurePersistedBsonBytes,
+  RecentEventsReadError,
   RecentEventsTimeoutError,
   SIDECAR_NODES_CONFIG,
   sidecarEventItemSchema,
@@ -39025,6 +39026,331 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         await expect(divCtrl.getDivergence('10', '48')).rejects.toMatchObject({ status: 503 });
         expect(await divCtrl.getDivergence('10', '48')).toEqual([]);
         expect(divSpy).toHaveBeenCalledTimes(2);
+      }
+    });
+
+    it('unconditionally refuses abandoning committed revisions, surfaces transient read errors without caching, validates matched ledger identity, guards unstringifiable _id keys, and preserves unpublished committed revisions across abandonment overflow', async () => {
+      const nowMs = Date.now();
+      const startIso = new Date(nowMs - 60_000).toISOString();
+
+      // 1. Contradictory { liveCommittedSeq: 1, abandonedSeqs: [1] } still refuses abandonment and preserves outbox row (committed or abandoned).
+      for (const outboxStatus of ['committed', 'abandoned'] as const) {
+        const { docs, closures, outboxRows, dbService } = makeR72HydratedDb();
+        const repo = new GlobalEventRepository(dbService as never);
+        await repo.onModuleInit();
+        const eid = `contradict-${outboxStatus}`;
+        const up = await repo.upsertEvent(mkR72Event(eid, nowMs - 10_000, { title: 'Committed 1', timestamp: startIso, metadata: { ongoing: true, endDate: null } }));
+        expect(up.accepted).toBe(true);
+        expect(docs).toHaveLength(1);
+        closures[0]!['abandonedSeqs'] = [1];
+        closures[0]!['lastAbandonedSeq'] = 1;
+        closures[0]!['abandonedCount'] = 1;
+        outboxRows[0]!['status'] = outboxStatus;
+        expect(await repo.markFoldPublished(eid, 1, { abandoned: true })).toBe(false);
+        expect(closures[0]!['foldPublishedSeq'] ?? 0).toBe(0);
+        expect(outboxRows.filter((r) => r['outboxKey'] === `${eid}#1`)).toHaveLength(1);
+      }
+
+      // 2. Transient closure/outbox MongoNetworkError yields uncached 503 (or uncached partial 200) on /events/recent and /events/divergence; readable malformed closure stays isolated.
+      {
+        const { docs, closures, outboxRows, eventCol, closureCol, outboxCol, dbService } = makeR72HydratedDb();
+        const repo = new GlobalEventRepository(dbService as never);
+        await repo.onModuleInit();
+        await repo.upsertEvent(mkR72Event('net-a', nowMs - 5_000, { source: 'RSS:BBC', title: 'Summit Talks Open', timestamp: startIso, metadata: { perspective: 'public-broadcaster' } }));
+        await repo.upsertEvent(mkR72Event('net-b', nowMs - 4_000, { source: 'RSS:AlJazeera', title: 'Trade Accord Signed', timestamp: startIso, metadata: { perspective: 'state-international' } }));
+        const netErr = () => Object.assign(new Error('connection reset'), { name: 'MongoNetworkError' });
+        const origClosureFind = closureCol.find.getMockImplementation()!;
+        const origClosureFindOne = closureCol.findOne.getMockImplementation()!;
+        const origOutboxFind = outboxCol.find.getMockImplementation()!;
+        const origOutboxFindOne = outboxCol.findOne.getMockImplementation()!;
+
+        // 2a. Total closure failure -> 503 uncached on both recent and divergence, immediate recovery.
+        const ctrlRecent = new EventsController({} as never, repo as never);
+        const ctrlDiv = new EventsController({} as never, repo as never);
+        closureCol.find.mockRejectedValue(netErr());
+        closureCol.findOne.mockRejectedValue(netErr());
+        await expect(ctrlRecent.getRecent('10')).rejects.toMatchObject({ status: 503 });
+        await expect(ctrlDiv.getDivergence('10', '48')).rejects.toMatchObject({ status: 503 });
+        closureCol.find.mockImplementation(origClosureFind);
+        closureCol.findOne.mockImplementation(origClosureFindOne);
+        expect(await ctrlRecent.getRecent('10')).toHaveLength(2);
+        const recoveredDiv = await ctrlDiv.getDivergence('10', '48');
+        expect(recoveredDiv.length).toBeGreaterThanOrEqual(0);
+
+        // 2b. Partial outbox failure (net-b lacks liveCommittedSeq) -> recent returns [net-a] uncached, recovery returns both.
+        delete closures.find((c) => c['eventId'] === 'net-b')!['liveCommittedSeq'];
+        outboxCol.find.mockRejectedValue(netErr());
+        outboxCol.findOne.mockRejectedValue(netErr());
+        const ctrlPartial = new EventsController({} as never, repo as never);
+        const partialRes = await ctrlPartial.getRecent('10');
+        expect(partialRes.map((e) => e.id)).toEqual(['net-a']);
+        outboxCol.find.mockImplementation(origOutboxFind);
+        outboxCol.findOne.mockImplementation(origOutboxFindOne);
+        const afterPartialRes = await ctrlPartial.getRecent('10');
+        expect(afterPartialRes.map((e) => e.id).sort()).toEqual(['net-a', 'net-b']);
+        expect(outboxRows.length).toBeGreaterThanOrEqual(2);
+
+        // 2c. Readable malformed closure doc (no throw) still isolates only that event without RecentEventsReadError or onIncompleteRead.
+        closureCol.find.mockResolvedValue([
+          closures.find((c) => c['eventId'] === 'net-a')!,
+          { eventId: 'wrong-other', liveCommittedSeq: 1 },
+        ]);
+        closureCol.findOne.mockImplementation(
+          async (
+            q: Record<string, unknown>,
+            opts?: { lean?: boolean; projection?: Record<string, 0 | 1> },
+          ) => {
+            if (q['eventId'] === 'net-b') {
+              return { eventId: 'wrong-other', liveCommittedSeq: 1 };
+            }
+            return origClosureFindOne(q, opts);
+          },
+        );
+        let incompleteCalled = false;
+        const malformedRes = await repo.getRecentEvents({
+          limit: 10,
+          throwOnReadError: true,
+          onIncompleteRead: () => {
+            incompleteCalled = true;
+          },
+        });
+        expect(malformedRes.map((e) => e.id)).toEqual(['net-a']);
+        expect(incompleteCalled).toBe(false);
+        closureCol.find.mockImplementation(origClosureFind);
+        closureCol.findOne.mockImplementation(origClosureFindOne);
+        expect(docs).toHaveLength(2);
+        expect(eventCol.find).toHaveBeenCalled();
+      }
+
+      // 3. Initial aggregateZoneActivity non-timeout error throws ZoneAggregationReadError -> HTTP 503 uncached on /events/surge.
+      {
+        const { eventCol, dbService } = makeR72HydratedDb();
+        const repo = new GlobalEventRepository(dbService as never);
+        await repo.onModuleInit();
+        const aggMock = jest
+          .fn()
+          .mockRejectedValueOnce(Object.assign(new Error('connection reset'), { name: 'MongoNetworkError' }))
+          .mockRejectedValueOnce(Object.assign(new Error('connection reset'), { name: 'MongoNetworkError' }))
+          .mockResolvedValueOnce([
+            {
+              _id: { kind: 'zone', row: 9, col: 38 },
+              recent: 6,
+              prior: 2,
+              oldest: new Date(nowMs - 5 * 86_400_000),
+              recentSources: ['Cloudflare Radar', 'IODA'],
+            },
+          ]);
+        (eventCol as unknown as { aggregate: jest.Mock }).aggregate = aggMock;
+        const surgeCtrl = new EventsController({} as never, repo as never);
+        await expect(
+          repo.aggregateZoneActivity({
+            cellDeg: 6,
+            sinceMs: 7 * 86_400_000,
+            recentMs: 86_400_000,
+            throwOnReadError: true,
+          }),
+        ).rejects.toBeInstanceOf(ZoneAggregationReadError);
+        await expect(surgeCtrl.getSurgeZones()).rejects.toMatchObject({ status: 503 });
+        expect(await surgeCtrl.getSurgeZones()).toHaveLength(1);
+      }
+
+      // 4. aggregateZoneActivity pipeline AST rejects present $_l whose eventId is not a string equal to $eventId.
+      {
+        const { eventCol, dbService } = makeR72HydratedDb();
+        const repo = new GlobalEventRepository(dbService as never);
+        await repo.onModuleInit();
+        let capturedPipeline: Array<Record<string, unknown>> = [];
+        (eventCol as unknown as { aggregate: jest.Mock }).aggregate = jest.fn(async (p: Array<Record<string, unknown>>) => {
+          capturedPipeline = p;
+          return [];
+        });
+        await repo.aggregateZoneActivity({ cellDeg: 6, sinceMs: 86_400_000, recentMs: 3_600_000 });
+        const visStage = capturedPipeline.find((s) => {
+          const af = s['$addFields'] as Record<string, unknown> | undefined;
+          return af && '_visState' in af;
+        });
+        expect(visStage).toBeDefined();
+        const serialized = JSON.stringify(visStage);
+        expect(serialized).toContain('{"$type":"$_l.eventId"}');
+        expect(serialized).toContain('{"$eq":["$_l.eventId","$eventId"]}');
+      }
+
+      // 5. Unstringifiable _id: { toString: 7 } on truncated-ID doc isolates bad doc in aggregate, find-only, no-ledger, and zone pending paths.
+      {
+        const badId = { toString: 7 } as unknown;
+        const truncId = `trunc-${'x'.repeat(1200)}`;
+        const mkHealthy = () => ({
+          _id: 'healthy-id',
+          eventId: 'healthy-ev',
+          revisionSeq: 1,
+          source: 'Cloudflare Radar',
+          category: 'network',
+          severity: 'high',
+          title: 'Healthy Event',
+          description: 'ok',
+          timestamp: new Date(startIso),
+          location: { lat: 32, lng: 53, label: 'Iran', countryCode: 'IR', region: 'me' },
+          magnitude: 0.7,
+          metadata: {},
+          expiresAt: new Date(nowMs + 86_400_000),
+        });
+        const mkBad = () => ({
+          ...mkHealthy(),
+          _id: badId,
+          eventId: truncId,
+          title: 'Bad Id Event',
+        });
+
+        // 5a. Aggregate mode with closure ledger.
+        const { docs, closures, eventCol, dbService } = makeR72HydratedDb();
+        docs.push(mkHealthy(), mkBad());
+        closures.push(
+          { eventId: 'healthy-ev', revisionSeq: 1, liveCommittedSeq: 1, lastAbandonedSeq: 0, abandonedSeqs: [] },
+          { eventId: truncId, revisionSeq: 1, liveCommittedSeq: 1, lastAbandonedSeq: 0, abandonedSeqs: [] },
+        );
+        (eventCol as unknown as { aggregate: jest.Mock }).aggregate = jest.fn(async (p: Array<Record<string, unknown>>) => {
+          const match = (p[0]?.['$match'] ?? {}) as Record<string, unknown>;
+          if (match['eventId'] && typeof match['eventId'] === 'object' && '$in' in (match['eventId'] as Record<string, unknown>)) {
+            return docs.filter((d) =>
+              ((match['eventId'] as { $in: unknown[] }).$in).includes(d['eventId']),
+            );
+          }
+          if (match['ongoing'] || match['endTimestamp'] || match['lastCommittedSnapshot.revisionSeq']) {
+            return [];
+          }
+          return [
+            { ...mkHealthy(), eventIdTruncated: false },
+            { ...mkBad(), eventId: `${truncId.slice(0, 984)}#`, eventIdTruncated: true },
+          ];
+        });
+        const repoAgg = new GlobalEventRepository(dbService as never);
+        await repoAgg.onModuleInit();
+        const ctrlAgg = new EventsController({} as never, repoAgg as never);
+        expect((await ctrlAgg.getRecent('10')).map((e) => e.id)).toEqual(['healthy-ev']);
+
+        // 5b. Find-only mode with and without closure ledger.
+        const findOnlyDb = makeR72HydratedDb();
+        findOnlyDb.docs.push(mkHealthy(), mkBad());
+        findOnlyDb.closures.push({ eventId: 'healthy-ev', revisionSeq: 1, liveCommittedSeq: 1, lastAbandonedSeq: 0, abandonedSeqs: [] });
+        const repoFind = new GlobalEventRepository(findOnlyDb.dbService as never);
+        await repoFind.onModuleInit();
+        expect((await repoFind.getRecentEvents({ limit: 10 })).map((e) => e.id)).toEqual(['healthy-ev']);
+
+        const repoNoLedger = new GlobalEventRepository({
+          registerModel: jest.fn(),
+          getRepository: (name: string) => (name === 'GlobalEvent' ? findOnlyDb.eventCol : undefined),
+        } as never);
+        await repoNoLedger.onModuleInit();
+        expect((await repoNoLedger.getRecentEvents({ limit: 10 })).map((e) => e.id)).toEqual(['healthy-ev']);
+
+        // 5c. aggregateZoneActivity pending oversized eventId with docId: { toString: 7 } does not throw.
+        const zoneDb = makeR72HydratedDb();
+        (zoneDb.eventCol as unknown as { aggregate: jest.Mock }).aggregate = jest.fn(async () => [
+          {
+            _id: { kind: 'pending_bucket' },
+            recent: 0,
+            prior: 0,
+            oldest: null,
+            pendingTotal: 1,
+            pendingItems: [
+              {
+                docId: badId,
+                eventId: null,
+                liveSeq: 1,
+                liveEligible: true,
+                row: 9,
+                col: 38,
+                isRecent: true,
+                source: 'Cloudflare Radar',
+                timestamp: new Date(startIso),
+              },
+            ],
+          },
+        ]);
+        const repoZone = new GlobalEventRepository(zoneDb.dbService as never);
+        await repoZone.onModuleInit();
+        expect(
+          await repoZone.aggregateZoneActivity({ cellDeg: 6, sinceMs: 86_400_000, recentMs: 3_600_000 }),
+        ).toEqual([]);
+      }
+
+      // 6. Abandonment overflow (>64 abandoned writes above committed rev 1) does not drop rev 1 from Fold journal; explicit abandonedSeqs entry still wins.
+      {
+        const { docs, closures, outboxRows, eventCol, dbService } = makeR72HydratedDb();
+        const repo = new GlobalEventRepository(dbService as never);
+        await repo.onModuleInit();
+        const foldRepo = new FoldJournalRepository(dbService as never);
+        await foldRepo.onModuleInit();
+        const agg = new GlobalEventAggregationService(
+          { get: jest.fn() } as unknown as ModuleRef,
+          repo as never,
+          foldRepo,
+          [],
+          undefined,
+          [],
+        );
+        const eid = 'overflow-keep-rev1';
+        const up1 = await repo.upsertEvent(
+          mkR72Event(eid, nowMs - 80_000, { title: 'Committed Rev 1', timestamp: startIso, metadata: { ongoing: true, endDate: null } }),
+        );
+        expect(up1.accepted).toBe(true);
+        expect(up1.revisionSeq).toBe(1);
+
+        const origUpdateMany = eventCol.updateMany.getMockImplementation()!;
+        for (let i = 1; i <= 70; i += 1) {
+          eventCol.updateMany.mockRejectedValueOnce(new Error(`injected write fail ${i}`));
+          await expect(
+            repo.upsertEvent(
+              mkR72Event(eid, nowMs - 80_000 + i * 100, {
+                title: `Failed Write ${i}`,
+                timestamp: startIso,
+                metadata: { ongoing: true, endDate: null },
+              }),
+            ),
+          ).rejects.toThrow(`injected write fail ${i}`);
+        }
+        eventCol.updateMany.mockImplementation(origUpdateMany);
+
+        const upFinal = await repo.upsertEvent(
+          mkR72Event(eid, nowMs - 1_000, {
+            title: 'Committed Final',
+            timestamp: startIso,
+            metadata: { ongoing: true, endDate: null },
+          }),
+        );
+        expect(upFinal.accepted).toBe(true);
+        expect(upFinal.revisionSeq).toBe(72);
+        expect(Number(closures[0]?.['abandonedSeqsOverflowThroughSeq'] ?? 0)).toBeGreaterThanOrEqual(1);
+
+        let totalPublished = 0;
+        for (let pass = 0; pass < 5; pass += 1) {
+          const sweep = await agg.drainPendingFoldOutbox();
+          totalPublished += sweep.publishedRevisions;
+          if (outboxRows.length === 0) break;
+        }
+        const entries = await foldRepo.read({ limit: 10 });
+        const emittedSeqs = entries.map((e) =>
+          e.eventId.includes(':rev:') ? Number(e.eventId.split(':rev:')[1]!.split(':')[0]) : 1,
+        );
+        expect(emittedSeqs).toEqual([1, 72]);
+        expect(totalPublished).toBe(2);
+        expect(closures[0]?.['foldPublishedSeq']).toBe(72);
+        expect(outboxRows).toHaveLength(0);
+        expect(docs).toHaveLength(1);
+
+        // Explicit abandonedSeqs membership still wins over a stray committed outbox row.
+        const expId = 'explicit-ab-wins';
+        await repo.upsertEvent(
+          mkR72Event(expId, nowMs - 10_000, { title: 'Explicit Ab', timestamp: startIso, metadata: { ongoing: true, endDate: null } }),
+        );
+        const expClosure = closures.find((c) => c['eventId'] === expId)!;
+        expClosure['abandonedSeqs'] = [1];
+        const expRow = outboxRows.find((r) => r['outboxKey'] === `${expId}#1`)!;
+        expect(
+          await repo.validateOutboxRowForPublish(expId, expRow as never),
+        ).toBe('abandoned');
+        expect(RecentEventsReadError).toBeDefined();
+        await agg.onModuleDestroy();
       }
     });
   });

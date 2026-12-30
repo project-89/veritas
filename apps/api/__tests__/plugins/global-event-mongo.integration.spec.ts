@@ -1,10 +1,17 @@
 import mongoose from 'mongoose';
+import type { ModuleRef } from '@nestjs/core';
+import { GlobalEventAggregationService } from '@veritas/analysis';
 import {
+  FoldJournalCursorModel,
+  FoldJournalModel,
+  FoldJournalRepository,
   GlobalEventClosureModel,
   GlobalEventFoldOutboxModel,
   GlobalEventModel,
   GlobalEventRepository,
+  ZoneAggregationReadError,
 } from '@veritas/ingestion';
+import { EventsController } from '../../src/app/controllers/events.controller';
 
 const MONGO_URI = process.env['MONGODB_TEST_URI'];
 const describeMongo = MONGO_URI ? describe : describe.skip;
@@ -783,5 +790,279 @@ describeMongo('GlobalEventRepository real MongoDB integration', () => {
       expiresAt: expiresDate.toISOString(),
     });
     expect(reopen4.accepted).toBe(false);
+  }, 60_000);
+
+  it('rejects array-valued ledger IDs, isolates unstringifiable truncated _id, refuses abandoning committed rev 1, preserves rev 1 across abandonment overflow, and avoids caching transient read errors', async () => {
+    const nowMs = Date.now();
+    const recentDate = new Date(nowMs - 60_000);
+    const expiresDate = new Date(nowMs + 86_400_000);
+
+    // 1. Array-valued closure { eventId: ['aaa-arr-ledger'] } is rejected by aggregateZoneActivity (matching getEventById/getRecentEvents).
+    await EventModel.collection.insertMany([
+      {
+        eventId: 'aaa-arr-ledger',
+        revisionSeq: 1,
+        source: 'Cloudflare Radar',
+        category: 'network',
+        severity: 'high',
+        title: 'Array Ledger Event',
+        description: 'd',
+        timestamp: recentDate,
+        location: { lat: 32, lng: 53, label: 'Tehran', region: 'me' },
+        magnitude: 0.7,
+        metadata: {},
+        expiresAt: expiresDate,
+      },
+      {
+        eventId: 'healthy-missing-ledger',
+        revisionSeq: 1,
+        source: 'IODA',
+        category: 'network',
+        severity: 'high',
+        title: 'Healthy Missing Ledger',
+        description: 'd',
+        timestamp: recentDate,
+        location: { lat: 32, lng: 53, label: 'Tehran', region: 'me' },
+        magnitude: 0.7,
+        metadata: {},
+        expiresAt: expiresDate,
+      },
+    ]);
+    await ClosureModel.collection.insertOne({
+      eventId: ['aaa-arr-ledger'],
+      revisionSeq: 1,
+      liveCommittedSeq: 1,
+    });
+    expect(await repo.getEventById('aaa-arr-ledger')).toBeNull();
+    expect((await repo.getRecentEvents({ limit: 10 })).map((e) => e.id)).toEqual([
+      'healthy-missing-ledger',
+    ]);
+    const arrZones = await repo.aggregateZoneActivity({
+      cellDeg: 6,
+      sinceMs: 24 * 3_600_000,
+      recentMs: 6 * 3_600_000,
+    });
+    expect(arrZones).toHaveLength(1);
+    expect(arrZones[0]!.recent).toBe(1);
+    expect(arrZones[0]!.recentSources).toEqual(['IODA']);
+
+    // 2. Unstringifiable BSON _id: { toString: 7 } on truncated 1,200-char eventId is isolated cleanly.
+    await Promise.all([EventModel.deleteMany({}), ClosureModel.deleteMany({})]);
+    await EventModel.collection.insertMany([
+      {
+        _id: 'healthy-trunc-sibling' as unknown as mongoose.Types.ObjectId,
+        eventId: 'healthy-trunc-sibling',
+        revisionSeq: 1,
+        source: 'Cloudflare Radar',
+        category: 'network',
+        severity: 'high',
+        title: 'Healthy Sibling',
+        description: 'ok',
+        timestamp: recentDate,
+        location: { lat: 32, lng: 53, label: 'Tehran', region: 'me' },
+        magnitude: 0.7,
+        metadata: {},
+        expiresAt: expiresDate,
+      },
+      {
+        _id: { toString: 7 } as unknown as mongoose.Types.ObjectId,
+        eventId: `bad-${'x'.repeat(1200)}`,
+        revisionSeq: 1,
+        source: 'Cloudflare Radar',
+        category: 'network',
+        severity: 'high',
+        title: 'Bad Id Trunc',
+        description: 'bad',
+        timestamp: recentDate,
+        location: { lat: 32, lng: 53, label: 'Tehran', region: 'me' },
+        magnitude: 0.7,
+        metadata: {},
+        expiresAt: expiresDate,
+      },
+    ]);
+    const ctrl = new EventsController({} as never, repo as never);
+    expect((await ctrl.getRecent('10')).map((e) => e.id)).toEqual(['healthy-trunc-sibling']);
+
+    // 3. Contradictory { liveCommittedSeq: 1, abandonedSeqs: [1] } refuses abandonment and preserves outbox row.
+    await Promise.all([EventModel.deleteMany({}), ClosureModel.deleteMany({}), OutboxModel.deleteMany({})]);
+    const eid3 = 'mongo-contradict-ab';
+    await repo.upsertEvent({
+      id: eid3,
+      source: 'Cloudflare Radar',
+      category: 'network',
+      severity: 'high',
+      title: 'Committed 1',
+      description: 'd',
+      timestamp: recentDate.toISOString(),
+      location: { lat: 32, lng: 53, label: 'Tehran', region: 'me' },
+      magnitude: 0.8,
+      metadata: { ongoing: true, endDate: null },
+      expiresAt: expiresDate.toISOString(),
+    });
+    await ClosureModel.updateOne(
+      { eventId: eid3 },
+      { $set: { abandonedSeqs: [1], lastAbandonedSeq: 1, abandonedCount: 1 } },
+    );
+    expect(await repo.markFoldPublished(eid3, 1, { abandoned: true })).toBe(false);
+    expect(await OutboxModel.countDocuments({ outboxKey: `${eid3}#1` })).toBe(1);
+    expect((await ClosureModel.findOne({ eventId: eid3 }).lean())?.['foldPublishedSeq'] ?? 0).toBe(0);
+
+    // 4. Committed rev 1 + 70 abandoned failed writes + committed rev 72 drains BOTH [1, 72] into Fold journal.
+    await Promise.all([EventModel.deleteMany({}), ClosureModel.deleteMany({}), OutboxModel.deleteMany({})]);
+    const FoldEntryModel = conn.model(
+      'FoldJournal',
+      FoldJournalModel as unknown as mongoose.Schema,
+      'fold_journal',
+    );
+    const FoldJournalModelRef = conn.model(
+      'FoldJournalCursor',
+      FoldJournalCursorModel as unknown as mongoose.Schema,
+      'fold_journal_cursors',
+    );
+    const foldEntryWrapped = wrapModel(FoldEntryModel);
+    const foldWrapped = wrapModel(FoldJournalModelRef);
+    await Promise.all([FoldEntryModel.deleteMany({}), FoldJournalModelRef.deleteMany({})]);
+    const foldDbService = {
+      registerModel: () => undefined,
+      getRepository: (name: string) =>
+        name === 'FoldJournal'
+          ? foldEntryWrapped
+          : name === 'FoldJournalCursor'
+            ? foldWrapped
+            : repos[name],
+    };
+    const foldRepo = new FoldJournalRepository(foldDbService as never);
+    await foldRepo.onModuleInit();
+    expect(await foldRepo.initializeAsync()).toBe(true);
+    const agg = new GlobalEventAggregationService(
+      { get: jest.fn() } as unknown as ModuleRef,
+      repo as never,
+      foldRepo,
+      [],
+      undefined,
+      [],
+    );
+    const eid4 = 'mongo-overflow-rev1';
+    await repo.upsertEvent({
+      id: eid4,
+      source: 'Cloudflare Radar',
+      category: 'network',
+      severity: 'high',
+      title: 'Rev 1 Durable',
+      description: 'd1',
+      timestamp: new Date(nowMs - 80_000).toISOString(),
+      location: { lat: 32, lng: 53, label: 'Tehran', region: 'me' },
+      magnitude: 0.7,
+      metadata: { ongoing: true, endDate: null },
+      expiresAt: expiresDate.toISOString(),
+    });
+    const origUpdateMany = repos['GlobalEvent']!.updateMany;
+    for (let i = 1; i <= 70; i += 1) {
+      repos['GlobalEvent']!.updateMany = async () => {
+        throw new Error(`write fail ${i}`);
+      };
+      await expect(
+        repo.upsertEvent({
+          id: eid4,
+          source: 'Cloudflare Radar',
+          category: 'network',
+          severity: 'high',
+          title: `Failed ${i}`,
+          description: `d-${i}`,
+          timestamp: new Date(nowMs - 80_000 + i * 100).toISOString(),
+          location: { lat: 32, lng: 53, label: 'Tehran', region: 'me' },
+          magnitude: 0.7,
+          metadata: { ongoing: true, endDate: null },
+          expiresAt: expiresDate.toISOString(),
+        }),
+      ).rejects.toThrow(`write fail ${i}`);
+    }
+    repos['GlobalEvent']!.updateMany = origUpdateMany;
+    const finalUp = await repo.upsertEvent({
+      id: eid4,
+      source: 'Cloudflare Radar',
+      category: 'network',
+      severity: 'high',
+      title: 'Rev 72 Durable',
+      description: 'd72',
+      timestamp: recentDate.toISOString(),
+      location: { lat: 32, lng: 53, label: 'Tehran', region: 'me' },
+      magnitude: 0.8,
+      metadata: { ongoing: true, endDate: null },
+      expiresAt: expiresDate.toISOString(),
+    });
+    expect(finalUp.revisionSeq).toBe(72);
+    const ledgerAfterFinal = await ClosureModel.findOne({ eventId: eid4 }).lean();
+    expect(Number(ledgerAfterFinal?.['abandonedSeqsOverflowThroughSeq'] ?? 0)).toBeGreaterThanOrEqual(1);
+    for (let p = 0; p < 5; p += 1) {
+      await agg.drainPendingFoldOutbox();
+      if ((await OutboxModel.countDocuments({ eventId: eid4 })) === 0) break;
+    }
+    const journalDocs = await FoldEntryModel.find({ drainEventId: eid4 })
+      .sort({ drainSeq: 1 })
+      .lean();
+    expect(journalDocs.map((d) => d['drainSeq'])).toEqual([1, 72]);
+    expect(await foldRepo.read({ limit: 10 })).toHaveLength(2);
+    expect((await ClosureModel.findOne({ eventId: eid4 }).lean())?.['foldPublishedSeq']).toBe(72);
+    expect(await OutboxModel.countDocuments({ eventId: eid4 })).toBe(0);
+    await agg.onModuleDestroy();
+
+    // 5. Fault-injected MongoNetworkError on closureRepo, outboxRepo, and initial GlobalEvent.aggregate returns uncached 503 / partial 200 and recovers immediately.
+    await Promise.all([EventModel.deleteMany({}), ClosureModel.deleteMany({}), OutboxModel.deleteMany({})]);
+    for (const id of ['fault-ev-1', 'fault-ev-2']) {
+      await repo.upsertEvent({
+        id,
+        source: id === 'fault-ev-1' ? 'RSS:BBC' : 'RSS:AlJazeera',
+        category: 'network',
+        severity: 'high',
+        title: id === 'fault-ev-1' ? 'Summit Talks Open' : 'Trade Accord Signed',
+        description: 'd',
+        timestamp: recentDate.toISOString(),
+        location: { lat: 32, lng: 53, label: 'Tehran', region: 'me' },
+        magnitude: 0.7,
+        metadata: {},
+        expiresAt: expiresDate.toISOString(),
+      });
+    }
+    const netErr = () => Object.assign(new Error('connection reset'), { name: 'MongoNetworkError' });
+    const origClFind = repos['GlobalEventClosure']!.find;
+    const origClFindOne = repos['GlobalEventClosure']!.findOne;
+    const origObFind = repos['GlobalEventFoldOutbox']!.find;
+    const origObFindOne = repos['GlobalEventFoldOutbox']!.findOne;
+    const origObAgg = repos['GlobalEventFoldOutbox']!.aggregate;
+    const origEvAgg = repos['GlobalEvent']!.aggregate;
+
+    const faultCtrl = new EventsController({} as never, repo as never);
+    repos['GlobalEventClosure']!.find = async () => { throw netErr(); };
+    repos['GlobalEventClosure']!.findOne = async () => { throw netErr(); };
+    await expect(faultCtrl.getRecent('10')).rejects.toMatchObject({ status: 503 });
+    await expect(faultCtrl.getDivergence('10', '48')).rejects.toMatchObject({ status: 503 });
+    repos['GlobalEventClosure']!.find = origClFind;
+    repos['GlobalEventClosure']!.findOne = origClFindOne;
+    expect(await faultCtrl.getRecent('10')).toHaveLength(2);
+
+    await ClosureModel.updateOne({ eventId: 'fault-ev-2' }, { $unset: { liveCommittedSeq: 1 } });
+    repos['GlobalEventFoldOutbox']!.find = async () => { throw netErr(); };
+    repos['GlobalEventFoldOutbox']!.findOne = async () => { throw netErr(); };
+    repos['GlobalEventFoldOutbox']!.aggregate = async () => { throw netErr(); };
+    const partialCtrl = new EventsController({} as never, repo as never);
+    expect((await partialCtrl.getRecent('10')).map((e) => e.id)).toEqual(['fault-ev-1']);
+    repos['GlobalEventFoldOutbox']!.find = origObFind;
+    repos['GlobalEventFoldOutbox']!.findOne = origObFindOne;
+    repos['GlobalEventFoldOutbox']!.aggregate = origObAgg;
+    expect((await partialCtrl.getRecent('10')).map((e) => e.id).sort()).toEqual(['fault-ev-1', 'fault-ev-2']);
+
+    repos['GlobalEvent']!.aggregate = async () => { throw netErr(); };
+    await expect(
+      repo.aggregateZoneActivity({
+        cellDeg: 6,
+        sinceMs: 7 * 86_400_000,
+        recentMs: 86_400_000,
+        throwOnReadError: true,
+      }),
+    ).rejects.toBeInstanceOf(ZoneAggregationReadError);
+    await expect(faultCtrl.getSurgeZones()).rejects.toMatchObject({ status: 503 });
+    repos['GlobalEvent']!.aggregate = origEvAgg;
+    expect(await faultCtrl.getSurgeZones()).toBeDefined();
   }, 60_000);
 });

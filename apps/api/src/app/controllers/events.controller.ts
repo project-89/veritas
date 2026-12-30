@@ -20,6 +20,7 @@ import {
 } from '@veritas/analysis';
 import {
   GlobalEventRepository,
+  RecentEventsReadError,
   RecentEventsTimeoutError,
   ZoneAggregationReadError,
   ZoneAggregationTimeoutError,
@@ -333,6 +334,7 @@ export class EventsController implements OnModuleInit, OnModuleDestroy {
             severity: severity || undefined,
             since: normalizedSince,
             throwOnCandidateTimeout: true,
+            throwOnReadError: true,
             onIncompleteRead: () => {
               incomplete = true;
             },
@@ -355,6 +357,12 @@ export class EventsController implements OnModuleInit, OnModuleDestroy {
         (err as { code?: unknown } | null)?.code === 'RECENT_EVENTS_TIMEOUT'
       ) {
         throw new ServiceUnavailableException('Recent events query timed out');
+      }
+      if (
+        err instanceof RecentEventsReadError ||
+        (err as { code?: unknown } | null)?.code === 'RECENT_EVENTS_READ_ERROR'
+      ) {
+        throw new ServiceUnavailableException('Recent events query failed due to a transient read error');
       }
       throw err;
     }
@@ -397,6 +405,7 @@ export class EventsController implements OnModuleInit, OnModuleDestroy {
             limit: 2000,
             since,
             throwOnCandidateTimeout: true,
+            throwOnReadError: true,
             onIncompleteRead: () => {
               incomplete = true;
             },
@@ -425,6 +434,14 @@ export class EventsController implements OnModuleInit, OnModuleDestroy {
         (err as { code?: unknown } | null)?.code === 'RECENT_EVENTS_TIMEOUT'
       ) {
         throw new ServiceUnavailableException('Divergence events query timed out');
+      }
+      if (
+        err instanceof RecentEventsReadError ||
+        (err as { code?: unknown } | null)?.code === 'RECENT_EVENTS_READ_ERROR'
+      ) {
+        throw new ServiceUnavailableException(
+          'Divergence events query failed due to a transient read error',
+        );
       }
       throw err;
     }
