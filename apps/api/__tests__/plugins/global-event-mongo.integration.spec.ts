@@ -2281,9 +2281,21 @@ describeMongo('GlobalEventRepository real MongoDB integration', () => {
           }
           return origEvFind(f, o);
         };
+        let phase2AggHookFired = false;
         repos['GlobalEvent']!.aggregate = async (pipe, opts) => {
-          const projStr = JSON.stringify(pipe);
-          if (mode === 'phase2' && projStr.includes('lastCommittedSnapshot')) {
+          const isPhase2FallbackAgg =
+            Array.isArray(pipe) &&
+            pipe.some((stage) => {
+              const proj = (stage as Record<string, unknown>)?.['$project'] as
+                | Record<string, unknown>
+                | undefined;
+              const lcs = proj?.['lastCommittedSnapshot'];
+              return Boolean(
+                lcs && typeof lcs === 'object' && '$cond' in (lcs as Record<string, unknown>),
+              );
+            });
+          if (mode === 'phase2' && isPhase2FallbackAgg) {
+            phase2AggHookFired = true;
             await triggerSwap();
           }
           return origEvAggregate(pipe, opts);
@@ -2317,6 +2329,7 @@ describeMongo('GlobalEventRepository real MongoDB integration', () => {
               incomplete = true;
             },
           });
+          expect(phase2AggHookFired).toBe(true);
           expect(incomplete).toBe(false);
           expect(res.map((e) => e.title)).toEqual(['Consec Rev 2']);
         } else if (mode === 'zone') {
@@ -2847,6 +2860,730 @@ describeMongo('GlobalEventRepository real MongoDB integration', () => {
         await expect(writeA).rejects.toThrow('simulated abandon ledger outage');
         expect(await EventModel.exists({ eventId: eid })).toBeTruthy();
         aCl.updateMany = origAClosureUpdateMany;
+      }
+
+      // 6. Forced reallocation keeps allocatedByThisCallSeq synchronized on update and create paths.
+      {
+        const makePeer = () =>
+          new GlobalEventRepository({
+            registerModel: () => undefined,
+            getRepository: (name: string) =>
+              wrapModel(
+                name === 'GlobalEvent'
+                  ? EventModel
+                  : name === 'GlobalEventClosure'
+                    ? ClosureModel
+                    : OutboxModel,
+              ),
+          } as never);
+
+        // Mode A (update path): writer allocates seq 2, abandons & reallocates seq 3, misses live CAS once, retries -> accepted.
+        await clearAll();
+        const eidA = 'mongo-realloc-mode-a';
+        const peerA = makePeer();
+        await peerA.onModuleInit();
+        await peerA.upsertEvent(mkEv(eidA, 'ModeA V1', nowMs - 60_000));
+        await peerA.upsertEvent(mkEv(eidA, 'ModeA V2', nowMs - 50_000));
+        await ClosureModel.updateOne(
+          { eventId: eidA },
+          {
+            $set: {
+              liveCommittedSeq: 1,
+              abandonedSeqs: [2],
+              lastAbandonedSeq: 2,
+              abandonedCount: 1,
+            },
+          },
+        );
+        await OutboxModel.updateOne({ outboxKey: `${eidA}#2` }, { $set: { status: 'staging' } });
+        const peerAEv = (
+          peerA as unknown as {
+            repo: { updateMany: typeof origEvUpdateMany };
+          }
+        ).repo;
+        const origAUpd = peerAEv.updateMany;
+        let missedOnce = false;
+        peerAEv.updateMany = async (f, u) => {
+          if (!missedOnce && (u as Record<string, unknown>)['revisionSeq'] === 3) {
+            missedOnce = true;
+            // Simulate a concurrent live update that still has seq 2 abandoned before retry.
+            await EventModel.updateOne({ eventId: eidA }, { $set: { title: 'ModeA V2 touched' } });
+            return 0;
+          }
+          return origAUpd(f, u);
+        };
+        const resA = await peerA.upsertEvent(mkEv(eidA, 'ModeA V3 Newest', nowMs - 10_000));
+        peerAEv.updateMany = origAUpd;
+        expect(resA.accepted).toBe(true);
+        expect((await repo.getEventById(eidA))?.title).toBe('ModeA V3 Newest');
+
+        // Mode B (create path): first-sight writer allocates seq 1, loses & reallocates seq 2; competitor bumps tip to seq 3 before commit -> seq 2 stays committed (live doc not deleted).
+        await clearAll();
+        const eidB = 'mongo-realloc-mode-b';
+        const peerB = makePeer();
+        await peerB.onModuleInit();
+        const peerBCl = (
+          peerB as unknown as {
+            closureRepo: { updateMany: typeof origClosureUpdateMany };
+          }
+        ).closureRepo;
+        const origBClUpd = peerBCl.updateMany;
+        let forcedOnce = false;
+        let bumpedTip = false;
+        peerBCl.updateMany = async (f, u) => {
+          const rec = u as Record<string, unknown>;
+          if (!forcedOnce && rec['liveCommittedSeq'] === 1) {
+            forcedOnce = true;
+            await ClosureModel.updateOne(
+              { eventId: eidB },
+              {
+                $set: {
+                  revisionSeq: 1,
+                  abandonedSeqs: [1],
+                  lastAbandonedSeq: 1,
+                  abandonedCount: 1,
+                },
+              },
+            );
+            await OutboxModel.updateOne(
+              { outboxKey: `${eidB}#1` },
+              { $set: { status: 'abandoned' } },
+            );
+            return 0;
+          }
+          if (!bumpedTip && rec['liveCommittedSeq'] === 2) {
+            bumpedTip = true;
+            await ClosureModel.updateOne(
+              { eventId: eidB },
+              { $set: { revisionSeq: 3, hasUncommittedTip: true } },
+            );
+          }
+          return origBClUpd(f, u);
+        };
+        const resB = await peerB.upsertEvent(mkEv(eidB, 'ModeB First Sight', nowMs - 10_000));
+        peerBCl.updateMany = origBClUpd;
+        expect(resB.accepted).toBe(true);
+        expect(await EventModel.exists({ eventId: eidB })).toBeTruthy();
+        expect((await repo.getEventById(eidB))?.title).toBe('ModeB First Sight');
+      }
+
+      // 7. Peer abandonment window: ledger already abandoned seq 2 while outbox #2 is still staging.
+      {
+        await clearAll();
+        const eid = 'mongo-peer-abandon-window';
+        await repo.upsertEvent(mkEv(eid, 'PeerWin V1', nowMs - 40_000));
+        await repo.upsertEvent(mkEv(eid, 'PeerWin V2', nowMs - 30_000));
+        await ClosureModel.updateOne(
+          { eventId: eid },
+          {
+            $set: {
+              liveCommittedSeq: 1,
+              abandonedSeqs: [2],
+              lastAbandonedSeq: 2,
+              abandonedCount: 1,
+            },
+          },
+        );
+        await OutboxModel.updateOne({ outboxKey: `${eid}#2` }, { $set: { status: 'staging' } });
+        const res = await repo.upsertEvent(mkEv(eid, 'PeerWin V3', nowMs - 10_000));
+        expect(res.accepted).toBe(true);
+        expect((await OutboxModel.findOne({ outboxKey: `${eid}#2` }).lean())?.['status']).toBe(
+          'abandoned',
+        );
+        expect((await repo.getEventById(eid))?.title).toBe('PeerWin V3');
+      }
+
+      // 8. Staging promotion CAS binds stageOutboxRow & ensureCommittedStagingOutboxPromoted and handles Decimal128 / integer-like metadata keys / tampered non-object location.
+      {
+        const makePeer = () =>
+          new GlobalEventRepository({
+            registerModel: () => undefined,
+            getRepository: (name: string) =>
+              wrapModel(
+                name === 'GlobalEvent'
+                  ? EventModel
+                  : name === 'GlobalEventClosure'
+                    ? ClosureModel
+                    : OutboxModel,
+              ),
+          } as never);
+
+        // 8a. stageOutboxRow(..., 'committed') rejects title mutation between validation and updateMany.
+        await clearAll();
+        const eidStage = 'mongo-stage-outbox-cas';
+        await repo.upsertEvent(mkEv(eidStage, 'Stage Orig', nowMs - 20_000));
+        await OutboxModel.updateOne(
+          { outboxKey: `${eidStage}#1` },
+          { $set: { status: 'staging' } },
+        );
+        const rStage1 = await OutboxModel.findOne({ outboxKey: `${eidStage}#1` }).lean();
+        const peerStage = makePeer();
+        await peerStage.onModuleInit();
+        const peerStageOut = (
+          peerStage as unknown as {
+            outboxRepo: {
+              findOne: (
+                f: Record<string, unknown>,
+                o?: Record<string, unknown>,
+              ) => Promise<unknown>;
+            };
+          }
+        ).outboxRepo;
+        const origSFindOne = peerStageOut.findOne;
+        let mutatedStageOnce = false;
+        peerStageOut.findOne = async (f, o) => {
+          const hit = await origSFindOne(f, o);
+          if (
+            !mutatedStageOnce &&
+            (f as Record<string, unknown>)['outboxKey'] === `${eidStage}#1`
+          ) {
+            mutatedStageOnce = true;
+            await OutboxModel.updateOne(
+              { outboxKey: `${eidStage}#1` },
+              { $set: { 'event.title': 'Tampered Stage Title' } },
+            );
+          }
+          return hit;
+        };
+        const stageEv = mkEv(eidStage, 'Stage Orig', nowMs - 20_000);
+        const stageDoc = await EventModel.findOne({ eventId: eidStage }).lean();
+        await expect(
+          (
+            peerStage as unknown as {
+              stageOutboxRow: (
+                e: unknown,
+                d: unknown,
+                s: number,
+                fp: string,
+                ing: number | null,
+                st: 'staging' | 'committed',
+              ) => Promise<void>;
+            }
+          ).stageOutboxRow(
+            stageEv,
+            stageDoc,
+            1,
+            String(rStage1!['fingerprint']),
+            nowMs - 20_000,
+            'committed',
+          ),
+        ).rejects.toThrow(/Failed to establish committed outbox row/);
+        expect((await OutboxModel.findOne({ outboxKey: `${eidStage}#1` }).lean())?.['status']).toBe(
+          'staging',
+        );
+
+        // 8b. ensureCommittedStagingOutboxPromoted rejects post-validation mutation (expectedFp defined AND undefined) and rejects corrupt preRow when expectedFp is undefined.
+        for (const withExpectedFp of [true, false] as const) {
+          await clearAll();
+          const eidEns = `mongo-ensure-cas-${withExpectedFp ? 'fp' : 'nofp'}`;
+          await repo.upsertEvent(mkEv(eidEns, 'Ensure Orig', nowMs - 20_000));
+          if (!withExpectedFp) {
+            await repo.upsertEvent(mkEv(eidEns, 'Ensure Rev2', nowMs - 10_000));
+          }
+          await OutboxModel.updateOne(
+            { outboxKey: `${eidEns}#1` },
+            { $set: { status: 'staging' } },
+          );
+          const ledgerEns = await ClosureModel.findOne({ eventId: eidEns }).lean();
+          const peerEns = makePeer();
+          await peerEns.onModuleInit();
+          const peerEnsOut = (
+            peerEns as unknown as {
+              outboxRepo: {
+                findOne: (
+                  f: Record<string, unknown>,
+                  o?: Record<string, unknown>,
+                ) => Promise<unknown>;
+              };
+            }
+          ).outboxRepo;
+          const origEFindOne = peerEnsOut.findOne;
+          let mutatedEnsOnce = false;
+          peerEnsOut.findOne = async (f, o) => {
+            const hit = await origEFindOne(f, o);
+            if (!mutatedEnsOnce && (f as Record<string, unknown>)['outboxKey'] === `${eidEns}#1`) {
+              mutatedEnsOnce = true;
+              await OutboxModel.updateOne(
+                { outboxKey: `${eidEns}#1` },
+                { $set: { 'event.title': 'Tampered Ensure Title' } },
+              );
+            }
+            return hit;
+          };
+          await expect(
+            (
+              peerEns as unknown as {
+                ensureCommittedStagingOutboxPromoted: (
+                  eid: string,
+                  seq: number,
+                  l: unknown,
+                ) => Promise<void>;
+              }
+            ).ensureCommittedStagingOutboxPromoted(eidEns, 1, ledgerEns),
+          ).rejects.toThrow(/Cannot advance post-TTL event/);
+          expect((await OutboxModel.findOne({ outboxKey: `${eidEns}#1` }).lean())?.['status']).toBe(
+            'staging',
+          );
+        }
+        // Corrupt preRow when expectedFp is undefined must fail before updateMany.
+        await expect(
+          (
+            repo as unknown as {
+              ensureCommittedStagingOutboxPromoted: (
+                eid: string,
+                seq: number,
+                l: unknown,
+              ) => Promise<void>;
+            }
+          ).ensureCommittedStagingOutboxPromoted(
+            'mongo-ensure-cas-nofp',
+            1,
+            await ClosureModel.findOne({ eventId: 'mongo-ensure-cas-nofp' }).lean(),
+          ),
+        ).rejects.toThrow(/Cannot advance post-TTL event/);
+
+        // 8c. Decimal128('32') numeric substitution on event.location.lat rejected; non-object location fails cleanly without Mongo execution error.
+        await clearAll();
+        const eidDec = 'mongo-decimal-cas';
+        await repo.upsertEvent(mkEv(eidDec, 'Dec Orig', nowMs - 20_000));
+        await OutboxModel.updateOne({ outboxKey: `${eidDec}#1` }, { $set: { status: 'staging' } });
+        const retainedDec = await OutboxModel.findOne({ outboxKey: `${eidDec}#1` }).lean();
+        await OutboxModel.collection.updateOne(
+          { outboxKey: `${eidDec}#1` },
+          { $set: { 'event.location.lat': mongoose.mongo.Decimal128.fromString('32') } },
+        );
+        expect(await repo.reconcileStagingOutboxRow(eidDec, retainedDec as never)).toBe(
+          'in_flight',
+        );
+        expect((await OutboxModel.findOne({ outboxKey: `${eidDec}#1` }).lean())?.['status']).toBe(
+          'staging',
+        );
+        await OutboxModel.collection.updateOne(
+          { outboxKey: `${eidDec}#1` },
+          { $set: { 'event.location': 'bad' } },
+        );
+        expect(await repo.reconcileStagingOutboxRow(eidDec, retainedDec as never)).toBe(
+          'in_flight',
+        );
+        expect((await OutboxModel.findOne({ outboxKey: `${eidDec}#1` }).lean())?.['status']).toBe(
+          'staging',
+        );
+
+        // 8d. Valid staging row with integer-like metadata keys in non-JS BSON key order (nested + >25 flat keys) promotes on first attempt, while Decimal128 inside >25 flat keys is rejected.
+        await clearAll();
+        const eidKeys = 'mongo-int-keys-cas';
+        const flatMeta: Record<string, unknown> = { z: 'first', '123': 42, a: 'last' };
+        for (let i = 0; i < 26; i += 1) {
+          flatMeta[`k${i}`] = i % 2 === 0 ? `v${i}` : i;
+        }
+        await repo.upsertEvent(
+          mkEv(eidKeys, 'IntKeys Orig', nowMs - 20_000, {
+            metadata: { nested: { beta: 1, '0': 'zero' }, ...flatMeta },
+          }),
+        );
+        const origKeyRow = await OutboxModel.findOne({ outboxKey: `${eidKeys}#1` }).lean();
+        const origEvObj = origKeyRow!['event'] as Record<string, unknown>;
+        const reorderedMeta = new Map<string, unknown>([
+          ['z', 'first'],
+          ['a', 'last'],
+          ['123', 42],
+          [
+            'nested',
+            new Map<string, unknown>([
+              ['beta', 1],
+              ['0', 'zero'],
+            ]),
+          ],
+        ]);
+        for (let i = 0; i < 26; i += 1) {
+          reorderedMeta.set(`k${i}`, i % 2 === 0 ? `v${i}` : i);
+        }
+        await OutboxModel.collection.updateOne(
+          { outboxKey: `${eidKeys}#1` },
+          {
+            $set: {
+              status: 'staging',
+              event: { ...origEvObj, metadata: reorderedMeta },
+            },
+          },
+        );
+        const loadedKeyRow = await OutboxModel.findOne({ outboxKey: `${eidKeys}#1` }).lean();
+        expect(await repo.reconcileStagingOutboxRow(eidKeys, loadedKeyRow as never)).toBe(
+          'committed',
+        );
+        expect((await OutboxModel.findOne({ outboxKey: `${eidKeys}#1` }).lean())?.['status']).toBe(
+          'committed',
+        );
+
+        // Flat >25-key object: valid promotion succeeds; Decimal128 substitution rejected.
+        await clearAll();
+        const eidFlat = 'mongo-flat-meta-cas';
+        await repo.upsertEvent(
+          mkEv(eidFlat, 'FlatMeta Orig', nowMs - 20_000, { metadata: flatMeta }),
+        );
+        await OutboxModel.updateOne({ outboxKey: `${eidFlat}#1` }, { $set: { status: 'staging' } });
+        const flatRetained = await OutboxModel.findOne({ outboxKey: `${eidFlat}#1` }).lean();
+        await OutboxModel.collection.updateOne(
+          { outboxKey: `${eidFlat}#1` },
+          { $set: { 'event.metadata.123': mongoose.mongo.Decimal128.fromString('42') } },
+        );
+        expect(await repo.reconcileStagingOutboxRow(eidFlat, flatRetained as never)).toBe(
+          'in_flight',
+        );
+        await OutboxModel.collection.updateOne(
+          { outboxKey: `${eidFlat}#1` },
+          { $set: { 'event.metadata.123': 42 } },
+        );
+        expect(await repo.reconcileStagingOutboxRow(eidFlat, flatRetained as never)).toBe(
+          'committed',
+        );
+      }
+
+      // 9. Coarse verification snapshot clearance recovers committed rev 4 (or signals incomplete/error when replaced by uncommitted rev 5), and lifecycle/expiry drift is rejected.
+      for (const mode of ['legacy', 'overflow-live2'] as const) {
+        await clearAll();
+        const eid = `mongo-coarse-clear-${mode}`;
+        for (let r = 1; r <= 4; r += 1) {
+          await repo.upsertEvent(mkEv(eid, `CoarseClr Rev ${r}`, nowMs - (100 - r) * 1_000));
+        }
+        const row1 = await OutboxModel.findOne({ outboxKey: `${eid}#1` }).lean();
+        const row1Ev = row1!['event'] as Record<string, unknown>;
+        const snap1Legacy = {
+          seq: 1,
+          fingerprint: row1!['fingerprint'],
+          emitTs: row1!['emitTs'],
+          event: row1Ev,
+        };
+        const validFbSnap = {
+          eventId: eid,
+          revisionSeq: 1,
+          source: row1Ev['source'],
+          category: row1Ev['category'],
+          severity: row1Ev['severity'],
+          title: row1Ev['title'],
+          description: row1Ev['description'],
+          timestamp: new Date(String(row1Ev['timestamp'])),
+          ongoing:
+            (row1Ev['metadata'] as Record<string, unknown> | undefined)?.['ongoing'] === true,
+          ongoingUntil: null,
+          location: row1Ev['location'],
+          magnitude: row1Ev['magnitude'],
+          metadata: row1Ev['metadata'],
+          expiresAt: new Date(String(row1Ev['expiresAt'])),
+        };
+        const resetFixture = async () => {
+          await ClosureModel.updateOne(
+            { eventId: eid },
+            mode === 'legacy'
+              ? {
+                  $set: {
+                    revisionSeq: 4,
+                    foldPublishedSeq: 0,
+                    lastAbandonedSeq: 3,
+                    revisionSnapshots: [snap1Legacy],
+                  },
+                  $unset: {
+                    abandonedSeqs: '',
+                    abandonedSeqsOverflowThroughSeq: '',
+                    liveCommittedSeq: '',
+                  },
+                }
+              : {
+                  $set: {
+                    revisionSeq: 4,
+                    liveCommittedSeq: 2,
+                    foldPublishedSeq: 0,
+                    abandonedSeqsOverflowThroughSeq: 3,
+                    abandonedSeqs: [],
+                    lastAbandonedSeq: 3,
+                    revisionSnapshots: [snap1Legacy],
+                  },
+                },
+          );
+          await OutboxModel.updateOne({ outboxKey: `${eid}#4` }, { $set: { status: 'staging' } });
+          await EventModel.updateOne(
+            { eventId: eid },
+            { $set: { revisionSeq: 4, committedSeq: 0, lastCommittedSnapshot: validFbSnap } },
+          );
+        };
+        const installClearHook = (commitRev4: boolean): (() => boolean) => {
+          let clearedOnce = false;
+          const maybeClear = async () => {
+            if (clearedOnce) return;
+            clearedOnce = true;
+            if (commitRev4) {
+              await OutboxModel.updateOne(
+                { outboxKey: `${eid}#4` },
+                { $set: { status: 'committed' } },
+              );
+              await ClosureModel.updateOne({ eventId: eid }, { $set: { liveCommittedSeq: 4 } });
+              await EventModel.updateOne(
+                { eventId: eid },
+                { $set: { committedSeq: 4, lastCommittedSnapshot: null } },
+              );
+            } else {
+              await EventModel.updateOne(
+                { eventId: eid },
+                { $set: { revisionSeq: 5, committedSeq: 0, lastCommittedSnapshot: null } },
+              );
+              await ClosureModel.updateOne(
+                { eventId: eid },
+                { $set: { revisionSeq: 5, hasUncommittedTip: true } },
+              );
+            }
+          };
+          repos['GlobalEvent']!.aggregate = async (pipe, opts) => {
+            const isCoarseLoad =
+              Array.isArray(pipe) &&
+              pipe.some(
+                (st) =>
+                  (
+                    (st as Record<string, unknown>)?.['$match'] as
+                      | Record<string, unknown>
+                      | undefined
+                  )?.['eventId'] === eid,
+              ) &&
+              pipe.some((st) => {
+                const p = (st as Record<string, unknown>)?.['$project'] as
+                  | Record<string, unknown>
+                  | undefined;
+                const lcs = p?.['lastCommittedSnapshot'];
+                return Boolean(
+                  lcs && typeof lcs === 'object' && '$cond' in (lcs as Record<string, unknown>),
+                );
+              });
+            if (isCoarseLoad) {
+              await maybeClear();
+            }
+            return origEvAggregate(pipe, opts);
+          };
+          repos['GlobalEvent']!.findOne = async (f, o) => {
+            if (
+              (f as Record<string, unknown>)['eventId'] === eid &&
+              o?.projection?.['lastCommittedSnapshot'] === 1
+            ) {
+              await maybeClear();
+            }
+            return origEvFindOne(f, o);
+          };
+          return () => clearedOnce;
+        };
+
+        // 9a. Committed rev 4 + cleared snapshot recovers in zone agg, projectedOnly, and hydrated.
+        await resetFixture();
+        let didClear = installClearHook(true);
+        const zOk = await repo.aggregateZoneActivity({
+          cellDeg: 6,
+          sinceMs: 24 * 3_600_000,
+          recentMs: 6 * 3_600_000,
+          throwOnReadError: true,
+        });
+        expect(didClear()).toBe(true);
+        expect(zOk.reduce((s, z) => s + z.recent + z.prior, 0)).toBe(1);
+        restoreAll();
+
+        await resetFixture();
+        didClear = installClearHook(true);
+        let incProj = false;
+        const pOk = await repo.getRecentEvents({
+          limit: 10,
+          projectedOnly: true,
+          onIncompleteRead: () => {
+            incProj = true;
+          },
+        });
+        expect(didClear()).toBe(true);
+        expect(incProj).toBe(false);
+        expect(pOk.map((e) => e.title)).toEqual(['CoarseClr Rev 4']);
+        restoreAll();
+
+        await resetFixture();
+        didClear = installClearHook(true);
+        let incHyd = false;
+        const hOk = await repo.getRecentEvents({
+          limit: 10,
+          onIncompleteRead: () => {
+            incHyd = true;
+          },
+        });
+        expect(didClear()).toBe(true);
+        expect(incHyd).toBe(false);
+        expect(hOk.map((e) => e.title)).toEqual(['CoarseClr Rev 4']);
+        restoreAll();
+
+        // 9b. Uncommitted rev 5 + cleared snapshot throws ZoneAggregationReadError and signals onIncompleteRead.
+        await resetFixture();
+        didClear = installClearHook(false);
+        await expect(
+          repo.aggregateZoneActivity({
+            cellDeg: 6,
+            sinceMs: 24 * 3_600_000,
+            recentMs: 6 * 3_600_000,
+            throwOnReadError: true,
+          }),
+        ).rejects.toBeInstanceOf(ZoneAggregationReadError);
+        expect(didClear()).toBe(true);
+        restoreAll();
+
+        await resetFixture();
+        didClear = installClearHook(false);
+        let incFail = false;
+        await repo.getRecentEvents({
+          limit: 10,
+          projectedOnly: true,
+          onIncompleteRead: () => {
+            incFail = true;
+          },
+        });
+        expect(didClear()).toBe(true);
+        expect(incFail).toBe(true);
+        restoreAll();
+
+        // 9c. Stale projected expiresAt drift rejected by matchesProjectedFallbackSnapshot.
+        await resetFixture();
+        let mutatedExpOnce = false;
+        repos['GlobalEvent']!.aggregate = async (pipe, opts) => {
+          const isCoarseLoad =
+            Array.isArray(pipe) &&
+            pipe.some(
+              (st) =>
+                (
+                  (st as Record<string, unknown>)?.['$match'] as Record<string, unknown> | undefined
+                )?.['eventId'] === eid,
+            ) &&
+            pipe.some((st) => {
+              const p = (st as Record<string, unknown>)?.['$project'] as
+                | Record<string, unknown>
+                | undefined;
+              const lcs = p?.['lastCommittedSnapshot'];
+              return Boolean(
+                lcs && typeof lcs === 'object' && '$cond' in (lcs as Record<string, unknown>),
+              );
+            });
+          if (!mutatedExpOnce && isCoarseLoad) {
+            mutatedExpOnce = true;
+            await EventModel.updateOne(
+              { eventId: eid },
+              {
+                $set: {
+                  'lastCommittedSnapshot.expiresAt': new Date(
+                    validFbSnap.expiresAt.getTime() + 5_000,
+                  ),
+                },
+              },
+            );
+          }
+          return origEvAggregate(pipe, opts);
+        };
+        const drifted = await repo.getRecentEvents({ limit: 10, projectedOnly: true });
+        expect(mutatedExpOnce).toBe(true);
+        expect(drifted).toEqual([]);
+        restoreAll();
+      }
+
+      // 10. Phase 2 recoverClearedFallbackLiveDoc precharges rejected/mismatched snapshots against maxHydratedBytes.
+      {
+        await clearAll();
+        const pad = 'x'.repeat(3000);
+        for (let i = 0; i < 6; i += 1) {
+          const eid = `mongo-budget-precharge-${i}`;
+          await repo.upsertEvent(
+            mkEv(eid, `Budget R1 ${i}`, nowMs - (60 - i) * 1_000, { description: pad }),
+          );
+          const docR1 = await EventModel.findOne({ eventId: eid }).lean();
+          const snapR1 = (
+            repo as unknown as {
+              buildLastCommittedLiveSnapshot: (d: unknown, s: number) => Record<string, unknown>;
+            }
+          ).buildLastCommittedLiveSnapshot(docR1, 1);
+          const snapBytes = (
+            repo as unknown as {
+              measureSnapshotPayloadBytes: (s: Record<string, unknown>) => number;
+            }
+          ).measureSnapshotPayloadBytes(snapR1);
+          await repo.upsertEvent(
+            mkEv(eid, `Budget R2 ${i}`, nowMs - (40 - i) * 1_000, { description: 'short' }),
+          );
+          await ClosureModel.updateOne({ eventId: eid }, { $set: { liveCommittedSeq: 1 } });
+          await OutboxModel.updateOne({ outboxKey: `${eid}#2` }, { $set: { status: 'staging' } });
+          await EventModel.updateOne(
+            { eventId: eid },
+            {
+              $set: {
+                committedSeq: 0,
+                lastCommittedSnapshot: snapR1,
+                fallbackPayloadBytes: snapBytes,
+                payloadBytesVersion: 2,
+              },
+            },
+          );
+        }
+        let recoverySnapCalls = 0;
+        let totalRecoveredSnapBytes = 0;
+        repos['GlobalEvent']!.aggregate = async (pipe, opts) => {
+          const isFallbackCond =
+            Array.isArray(pipe) &&
+            pipe.some((st) => {
+              const p = (st as Record<string, unknown>)?.['$project'] as
+                | Record<string, unknown>
+                | undefined;
+              const lcs = p?.['lastCommittedSnapshot'];
+              return Boolean(
+                lcs && typeof lcs === 'object' && '$cond' in (lcs as Record<string, unknown>),
+              );
+            });
+          const isSingleEventMatch =
+            Array.isArray(pipe) &&
+            pipe.some(
+              (st) =>
+                typeof (
+                  (st as Record<string, unknown>)?.['$match'] as Record<string, unknown> | undefined
+                )?.['eventId'] === 'string',
+            );
+          const rows = await origEvAggregate(pipe, opts);
+          if (isFallbackCond && !isSingleEventMatch) {
+            // Simulate cleared snapshot on batch read so every event enters recoverClearedFallbackLiveDoc.
+            return rows.map((r) => {
+              const next = { ...(r as Record<string, unknown>) };
+              delete next['lastCommittedSnapshot'];
+              next['hasLastCommittedSnapshot'] = false;
+              return next;
+            });
+          }
+          if (
+            isFallbackCond &&
+            isSingleEventMatch &&
+            rows.length > 0 &&
+            (rows[0] as Record<string, unknown>)['lastCommittedSnapshot']
+          ) {
+            recoverySnapCalls += 1;
+            const r = rows[0] as Record<string, unknown>;
+            totalRecoveredSnapBytes += mongoose.mongo.BSON.calculateObjectSize(
+              r['lastCommittedSnapshot'] as Record<string, unknown>,
+            );
+            return [
+              {
+                ...r,
+                revisionSeq: Number(r['revisionSeq'] ?? 2) + 1,
+              },
+            ];
+          }
+          return rows;
+        };
+        let incompleteBudget = false;
+        await repo.getRecentEvents({
+          limit: 6,
+          maxHydratedBytes: 12_000,
+          onIncompleteRead: () => {
+            incompleteBudget = true;
+          },
+        });
+        restoreAll();
+        expect(incompleteBudget).toBe(true);
+        // Each R1 snapshot is ~3.3 KiB and live R2 is ~0.4 KiB; precharging must halt recovery at <= 12 KiB (far below all 6 events / ~20 KiB).
+        expect(recoverySnapCalls).toBeGreaterThan(0);
+        expect(recoverySnapCalls).toBeLessThanOrEqual(3);
+        expect(totalRecoveredSnapBytes).toBeLessThanOrEqual(12_000);
       }
     } finally {
       restoreAll();

@@ -3311,22 +3311,30 @@ export class GlobalEventRepository implements OnModuleInit {
               freshSnapSeq >= 1 &&
               this.isSeqCoarselyAbandonedInLedger(freshLedger, freshSnapSeq)
             ) {
-              const fullSnapRow = await this.loadBoundedFallbackSnapshotDoc(
+              const fullSnapRes = await this.loadBoundedFallbackSnapshotDoc(
                 p.eventId,
                 MAX_PERSISTED_EVENT_BSON_BYTES,
                 { deadlineMs, onTimeout: () => (deadlineExceeded = true) },
               );
-              if (fullSnapRow) {
-                const fullSnapSeq = this.readValidLiveRevisionSeq(fullSnapRow);
-                if (fullSnapSeq < 1 || freshLiveSeq < 1 || fullSnapSeq === freshLiveSeq) {
-                  freshFbSource = {
-                    ...freshLive,
-                    lastCommittedSnapshot: fullSnapRow.lastCommittedSnapshot,
-                    fallbackPayloadBytes:
-                      fullSnapRow.fallbackPayloadBytes ?? freshLive.fallbackPayloadBytes,
-                  };
-                }
+              if (fullSnapRes.status === 'cleared_or_missing') {
+                transientReadError = true;
+                return false;
               }
+              if (fullSnapRes.status === 'oversized') {
+                return false;
+              }
+              const fullSnapRow = fullSnapRes.doc;
+              const fullSnapSeq = this.readValidLiveRevisionSeq(fullSnapRow);
+              if (fullSnapSeq >= 1 && freshLiveSeq >= 1 && fullSnapSeq !== freshLiveSeq) {
+                transientReadError = true;
+                return false;
+              }
+              freshFbSource = {
+                ...freshLive,
+                lastCommittedSnapshot: fullSnapRow.lastCommittedSnapshot,
+                fallbackPayloadBytes:
+                  fullSnapRow.fallbackPayloadBytes ?? freshLive.fallbackPayloadBytes,
+              };
             }
             const freshFb = await this.resolveVisibleFallbackDoc(
               freshFbSource,
@@ -3434,9 +3442,9 @@ export class GlobalEventRepository implements OnModuleInit {
             fbSnapSeq >= 1 &&
             this.isSeqCoarselyAbandonedInLedger(fbLedger, fbSnapSeq)
           ) {
-            let fullSnapRow: GlobalEventDoc | null = null;
+            let fullSnapRes: Awaited<ReturnType<typeof this.loadBoundedFallbackSnapshotDoc>>;
             try {
-              fullSnapRow = await this.loadBoundedFallbackSnapshotDoc(
+              fullSnapRes = await this.loadBoundedFallbackSnapshotDoc(
                 p.eventId,
                 MAX_PERSISTED_EVENT_BSON_BYTES,
                 { deadlineMs, onTimeout: () => (deadlineExceeded = true) },
@@ -3453,7 +3461,16 @@ export class GlobalEventRepository implements OnModuleInit {
               continue;
             }
             if (deadlineExceeded) break;
-            if (!fullSnapRow) continue;
+            if (fullSnapRes.status === 'cleared_or_missing') {
+              if (await recoverFreshZoneEvent(p, fbLedger)) {
+                break;
+              }
+              continue;
+            }
+            if (fullSnapRes.status === 'oversized') {
+              continue;
+            }
+            const fullSnapRow = fullSnapRes.doc;
             const fullSnapRowSeq = this.readValidLiveRevisionSeq(fullSnapRow);
             const fullSnapParsed = this.parseLastCommittedLiveSnapshot(
               fullSnapRow.lastCommittedSnapshot,
@@ -4392,6 +4409,187 @@ export class GlobalEventRepository implements OnModuleInit {
     }
   }
 
+  private buildStagingRowCasBinding(row: GlobalEventFoldOutboxDoc): {
+    id?: unknown;
+    emitTs?: number;
+    payloadBytes?: number;
+    createdAt?: Date;
+    event?: Record<string, unknown>;
+  } {
+    return {
+      ...(row._id !== undefined ? { id: row._id } : {}),
+      ...(row.emitTs !== undefined ? { emitTs: row.emitTs } : {}),
+      ...(row.payloadBytes !== undefined ? { payloadBytes: row.payloadBytes } : {}),
+      ...(row.createdAt instanceof Date ? { createdAt: row.createdAt } : {}),
+      ...(this.isPlainDocumentObject(row.event)
+        ? { event: row.event as Record<string, unknown> }
+        : {}),
+    };
+  }
+
+  private buildStrictBsonEqualsExpr(
+    fieldExpr: unknown,
+    expected: unknown,
+    budget: { remainingNodes: number },
+  ): Record<string, unknown> | null {
+    budget.remainingNodes -= 1;
+    if (budget.remainingNodes < 0) {
+      return null;
+    }
+    if (expected === null || expected === undefined) {
+      return { $eq: [{ $type: fieldExpr }, 'null'] };
+    }
+    if (typeof expected === 'string') {
+      return {
+        $and: [
+          { $eq: [{ $type: fieldExpr }, 'string'] },
+          { $eq: [fieldExpr, { $literal: expected }] },
+        ],
+      };
+    }
+    if (typeof expected === 'boolean') {
+      return {
+        $and: [
+          { $eq: [{ $type: fieldExpr }, 'bool'] },
+          { $eq: [fieldExpr, { $literal: expected }] },
+        ],
+      };
+    }
+    if (typeof expected === 'number') {
+      if (!Number.isFinite(expected)) {
+        return null;
+      }
+      return {
+        $and: [
+          { $in: [{ $type: fieldExpr }, ['int', 'long', 'double']] },
+          { $eq: [fieldExpr, { $literal: expected }] },
+        ],
+      };
+    }
+    if (expected instanceof Date) {
+      if (Number.isNaN(expected.getTime())) {
+        return null;
+      }
+      return {
+        $and: [
+          { $eq: [{ $type: fieldExpr }, 'date'] },
+          { $eq: [fieldExpr, { $literal: expected }] },
+        ],
+      };
+    }
+    if (Array.isArray(expected)) {
+      const elemExprs: Array<Record<string, unknown>> = [];
+      for (let i = 0; i < expected.length; i += 1) {
+        const sub = this.buildStrictBsonEqualsExpr(
+          { $arrayElemAt: [fieldExpr, i] },
+          expected[i] === undefined ? null : expected[i],
+          budget,
+        );
+        if (!sub) return null;
+        elemExprs.push(sub);
+      }
+      return {
+        $cond: [
+          { $eq: [{ $type: fieldExpr }, 'array'] },
+          {
+            $and: [{ $eq: [{ $size: fieldExpr }, expected.length] }, ...elemExprs],
+          },
+          false,
+        ],
+      };
+    }
+    if (this.isPlainDocumentObject(expected)) {
+      const entries = Object.entries(expected).filter(([, v]) => v !== undefined);
+      if (entries.length === 0) {
+        return {
+          $cond: [
+            { $eq: [{ $type: fieldExpr }, 'object'] },
+            { $eq: [{ $size: { $objectToArray: fieldExpr } }, 0] },
+            false,
+          ],
+        };
+      }
+      const isFlatPrimitive = (val: unknown): boolean =>
+        val === null ||
+        typeof val === 'string' ||
+        typeof val === 'boolean' ||
+        (typeof val === 'number' && Number.isFinite(val)) ||
+        (val instanceof Date && !Number.isNaN(val.getTime()));
+      if (entries.length > 24 && entries.every(([, v]) => isFlatPrimitive(v))) {
+        const expectedTriples = entries.map(([k, v]) => ({
+          k,
+          t:
+            v === null
+              ? 'null'
+              : typeof v === 'number'
+                ? 'num'
+                : typeof v === 'boolean'
+                  ? 'bool'
+                  : v instanceof Date
+                    ? 'date'
+                    : 'string',
+          v,
+        }));
+        return {
+          $cond: [
+            { $eq: [{ $type: fieldExpr }, 'object'] },
+            {
+              $and: [
+                { $eq: [{ $size: { $objectToArray: fieldExpr } }, entries.length] },
+                {
+                  $setEquals: [
+                    {
+                      $map: {
+                        input: { $objectToArray: fieldExpr },
+                        as: 'kv',
+                        in: {
+                          k: '$$kv.k',
+                          t: {
+                            $cond: [
+                              { $in: [{ $type: '$$kv.v' }, ['int', 'long', 'double']] },
+                              'num',
+                              { $type: '$$kv.v' },
+                            ],
+                          },
+                          v: '$$kv.v',
+                        },
+                      },
+                    },
+                    { $literal: expectedTriples },
+                  ],
+                },
+              ],
+            },
+            false,
+          ],
+        };
+      }
+      const entryExprs: Array<Record<string, unknown>> = [];
+      for (const [k, v] of entries) {
+        const sub = this.buildStrictBsonEqualsExpr(
+          { $getField: { field: { $literal: k }, input: fieldExpr } },
+          v,
+          budget,
+        );
+        if (!sub) return null;
+        entryExprs.push(sub);
+      }
+      return {
+        $cond: [
+          { $eq: [{ $type: fieldExpr }, 'object'] },
+          {
+            $and: [
+              { $eq: [{ $size: { $objectToArray: fieldExpr } }, entries.length] },
+              ...entryExprs,
+            ],
+          },
+          false,
+        ],
+      };
+    }
+    return null;
+  }
+
   private buildValidStagingPromotionFilter(
     eventId: string,
     revisionSeq: number,
@@ -4453,7 +4651,36 @@ export class GlobalEventRepository implements OnModuleInit {
       exprs.push({ $eq: ['$createdAt', { $literal: casBinding.createdAt }] });
     }
     if (casBinding && this.isPlainDocumentObject(casBinding.event)) {
-      exprs.push({ $eq: ['$event', { $literal: casBinding.event }] });
+      const boundEvent = casBinding.event;
+      const strictEventExpr = this.buildStrictBsonEqualsExpr('$event', boundEvent, {
+        remainingNodes: 2500,
+      });
+      if (strictEventExpr && this.measureBsonBytes(strictEventExpr) <= 14 * 1024 * 1024) {
+        exprs.push(strictEventExpr);
+      } else {
+        const definedEntries = Object.entries(boundEvent).filter(([, v]) => v !== undefined);
+        const fallbackExprs: Array<Record<string, unknown>> = [
+          { $eq: [{ $size: { $objectToArray: '$event' } }, definedEntries.length] },
+          {
+            $eq: [{ $bsonSize: '$event' }, { $literal: this.measureBsonBytes(boundEvent) }],
+          },
+        ];
+        const scalarBudget = { remainingNodes: 1000 };
+        for (const [k, v] of definedEntries) {
+          if (k === 'metadata') continue;
+          const sub = this.buildStrictBsonEqualsExpr(
+            { $getField: { field: { $literal: k }, input: '$event' } },
+            v,
+            scalarBudget,
+          );
+          if (sub) {
+            fallbackExprs.push(sub);
+          }
+        }
+        exprs.push({
+          $cond: [{ $eq: [{ $type: '$event' }, 'object'] }, { $and: fallbackExprs }, false],
+        });
+      }
     }
     this.attachCasExprs(filter, exprs);
     return filter;
@@ -5776,23 +6003,41 @@ export class GlobalEventRepository implements OnModuleInit {
       useAggregateProjection?: boolean;
       onTimeout?: () => void;
     },
-  ): Promise<GlobalEventDoc | null> {
-    if (!this.repo) return null;
+  ): Promise<
+    | { status: 'ok'; doc: GlobalEventDoc }
+    | { status: 'oversized'; doc: GlobalEventDoc }
+    | { status: 'cleared_or_missing'; doc: GlobalEventDoc | null }
+  > {
+    if (!this.repo) return { status: 'cleared_or_missing', doc: null };
     if (options?.deadlineMs !== undefined && Date.now() >= options.deadlineMs) {
       options.onTimeout?.();
-      return null;
+      return { status: 'cleared_or_missing', doc: null };
     }
     const rem =
       options?.deadlineMs !== undefined ? Math.max(1, options.deadlineMs - Date.now()) : undefined;
     const isTimeoutErr = (err: unknown): boolean =>
       (err as { code?: unknown } | null)?.code === 50 ||
       /MaxTimeMSExpired|exceeded time limit/i.test(String(err));
-    const checkSize = (doc: GlobalEventDoc | null): GlobalEventDoc | null => {
-      if (!doc) return null;
+    const checkSize = (
+      doc: GlobalEventDoc | null,
+      isAgg = false,
+    ):
+      | { status: 'ok'; doc: GlobalEventDoc }
+      | { status: 'oversized'; doc: GlobalEventDoc }
+      | { status: 'cleared_or_missing'; doc: GlobalEventDoc | null } => {
+      if (!doc) return { status: 'cleared_or_missing', doc: null };
       const rawSnap = doc.lastCommittedSnapshot;
-      if (!rawSnap || typeof rawSnap !== 'object') return null;
+      if (rawSnap == null) {
+        if (isAgg && doc.hasLastCommittedSnapshot === true) {
+          return { status: 'oversized', doc };
+        }
+        return { status: 'cleared_or_missing', doc };
+      }
+      if (typeof rawSnap !== 'object') {
+        return { status: 'cleared_or_missing', doc };
+      }
       const snapBytes = this.measureBsonBytes(rawSnap as Record<string, unknown>);
-      return snapBytes <= maxBytes ? doc : null;
+      return snapBytes <= maxBytes ? { status: 'ok', doc } : { status: 'oversized', doc };
     };
     try {
       if (options?.useAggregateProjection && typeof this.repo.aggregate === 'function') {
@@ -5824,7 +6069,7 @@ export class GlobalEventRepository implements OnModuleInit {
           ],
           rem !== undefined ? { maxTimeMS: rem } : undefined,
         );
-        return checkSize(rows[0] ?? null);
+        return checkSize(rows[0] ?? null, true);
       }
       const projection: Record<string, 1> = {
         _id: 1,
@@ -5847,7 +6092,7 @@ export class GlobalEventRepository implements OnModuleInit {
         );
         return checkSize(rows[0] ?? null);
       }
-      return null;
+      return { status: 'cleared_or_missing', doc: null };
     } catch (err) {
       if (isTimeoutErr(err)) {
         options?.onTimeout?.();
@@ -5872,6 +6117,37 @@ export class GlobalEventRepository implements OnModuleInit {
       );
     };
     const tsMs = (v: unknown): number | null => this.toComparableMs(v);
+    const provEq = (
+      a: GlobalEventDoc['provenance'] | undefined,
+      b: GlobalEventDoc['provenance'] | undefined,
+    ): boolean => {
+      if (a === undefined && b === undefined) return true;
+      if (!a || !b || typeof a !== 'object' || typeof b !== 'object') return false;
+      const obsA = tsMs(a.observedAt) ?? a.observedAt ?? null;
+      const obsB = tsMs(b.observedAt) ?? b.observedAt ?? null;
+      const ingA = tsMs(a.ingestedAt) ?? a.ingestedAt ?? null;
+      const ingB = tsMs(b.ingestedAt) ?? b.ingestedAt ?? null;
+      return (
+        a.sourceTier === b.sourceTier &&
+        a.observationType === b.observationType &&
+        obsA === obsB &&
+        ingA === ingB &&
+        Boolean(a.degradedMode) === Boolean(b.degradedMode) &&
+        (a.privacyScope ?? undefined) === (b.privacyScope ?? undefined)
+      );
+    };
+    const candMetaEq = (a: unknown, b: unknown): boolean => {
+      if (a === undefined && b === undefined) return true;
+      if (!this.isPlainDocumentObject(a) || !this.isPlainDocumentObject(b)) return false;
+      try {
+        return (
+          JSON.stringify(this.canonicalizeMetadata(a) ?? {}) ===
+          JSON.stringify(this.canonicalizeMetadata(b) ?? {})
+        );
+      } catch {
+        return false;
+      }
+    };
     return (
       projected.source === loadedSnap.source &&
       projected.category === loadedSnap.category &&
@@ -5880,8 +6156,12 @@ export class GlobalEventRepository implements OnModuleInit {
       tsMs(projected.timestamp) === tsMs(loadedSnap.timestamp) &&
       Boolean(projected.ongoing) === Boolean(loadedSnap.ongoing) &&
       tsMs(projected.endTimestamp) === tsMs(loadedSnap.endTimestamp) &&
+      tsMs(projected.ongoingUntil) === tsMs(loadedSnap.ongoingUntil) &&
+      tsMs(projected.expiresAt) === tsMs(loadedSnap.expiresAt) &&
       (projected.magnitude ?? 0) === (loadedSnap.magnitude ?? 0) &&
-      locEq(projected.location, loadedSnap.location)
+      locEq(projected.location, loadedSnap.location) &&
+      provEq(projected.provenance, loadedSnap.provenance) &&
+      candMetaEq(projected.candidateMeta, loadedSnap.candidateMeta)
     );
   }
 
@@ -5897,6 +6177,7 @@ export class GlobalEventRepository implements OnModuleInit {
       maxFallbackBytes?: number;
       useAggregateProjection?: boolean;
       deadlineMs?: number;
+      onCoarseFallbackStaleOrCleared?: () => void;
     },
   ): Promise<boolean> {
     const normSeq = this.readValidPositiveIntSeq(seq);
@@ -5910,7 +6191,7 @@ export class GlobalEventRepository implements OnModuleInit {
         return this.computeSubstantiveFingerprint(options.fullDoc) === authLegacy.fingerprint;
       }
       if (options?.verifyFallbackFingerprintOnCoarse) {
-        const loadedRow = await this.loadBoundedFallbackSnapshotDoc(
+        const loadRes = await this.loadBoundedFallbackSnapshotDoc(
           eventId,
           options.maxFallbackBytes ?? MAX_PERSISTED_EVENT_BSON_BYTES,
           {
@@ -5918,19 +6199,29 @@ export class GlobalEventRepository implements OnModuleInit {
             useAggregateProjection: options.useAggregateProjection,
           },
         );
-        if (!loadedRow) return false;
+        if (loadRes.status === 'cleared_or_missing') {
+          options.onCoarseFallbackStaleOrCleared?.();
+          return false;
+        }
+        if (loadRes.status === 'oversized') {
+          return false;
+        }
+        const loadedRow = loadRes.doc;
         const loadedSnap = this.parseLastCommittedLiveSnapshot(
           loadedRow.lastCommittedSnapshot,
           eventId,
         );
-        if (!loadedSnap) return false;
+        if (!loadedSnap) {
+          options.onCoarseFallbackStaleOrCleared?.();
+          return false;
+        }
         const loadedSnapSeq = this.readValidLiveRevisionSeq(loadedSnap);
         const loadedLiveSeq = this.readValidLiveRevisionSeq(loadedRow);
-        if (
-          loadedSnapSeq !== normSeq ||
-          (loadedLiveSeq >= 1 && normSeq >= loadedLiveSeq) ||
-          this.computeSubstantiveFingerprint(loadedSnap) !== authLegacy.fingerprint
-        ) {
+        if (loadedSnapSeq !== normSeq || (loadedLiveSeq >= 1 && normSeq >= loadedLiveSeq)) {
+          options.onCoarseFallbackStaleOrCleared?.();
+          return false;
+        }
+        if (this.computeSubstantiveFingerprint(loadedSnap) !== authLegacy.fingerprint) {
           return false;
         }
         if (
@@ -5983,21 +6274,19 @@ export class GlobalEventRepository implements OnModuleInit {
     if (!liveIsAbandoned || !ledger) {
       return { baseline: liveDoc, liveIsAbandoned: false, fallbackDoc: null };
     }
-    const fb = await this.resolveVisibleFallbackDoc(liveDoc, ledger).catch(() => null);
+    const fb = await this.resolveVisibleFallbackDoc(liveDoc, ledger);
     if (fb) {
       return { baseline: fb, liveIsAbandoned: true, fallbackDoc: fb };
     }
     const committedSeq = this.readNonNegativeIntCounter(ledger.liveCommittedSeq);
     if (committedSeq !== null && committedSeq >= 1) {
       if (this.outboxRepo && typeof this.outboxRepo.findOne === 'function') {
-        const priorRow = await this.outboxRepo
-          .findOne(
-            {
-              outboxKey: `${liveDoc.eventId}#${committedSeq}`,
-            } as Partial<GlobalEventFoldOutboxDoc> & Record<string, unknown>,
-            { lean: true },
-          )
-          .catch(() => null);
+        const priorRow = await this.outboxRepo.findOne(
+          {
+            outboxKey: `${liveDoc.eventId}#${committedSeq}`,
+          } as Partial<GlobalEventFoldOutboxDoc> & Record<string, unknown>,
+          { lean: true },
+        );
         if (
           priorRow &&
           this.isCommittedOutboxRowSubstantivelyValid(
@@ -6337,6 +6626,28 @@ export class GlobalEventRepository implements OnModuleInit {
                 expectUnclosed: !existingClosed,
                 expectedFingerprint: existingFp,
               };
+              const tombstoneAbandonedPriorStaging = async (): Promise<void> => {
+                if (this.outboxRepo && typeof this.outboxRepo.updateMany === 'function') {
+                  await this.outboxRepo
+                    .updateMany(
+                      this.buildOutboxIdentityFilter(canonicalEvent.id, existingSeq, {
+                        status: 'staging',
+                      }) as Partial<GlobalEventFoldOutboxDoc> & Record<string, unknown>,
+                      {
+                        status: 'abandoned',
+                        event: {},
+                        payloadBytes: 2,
+                        fingerprint: ABANDONED_OUTBOX_FINGERPRINT,
+                        nextAttemptAt: new Date(),
+                      },
+                    )
+                    .catch((err) => {
+                      this.logger.warn(
+                        `Failed to tombstone abandoned staging row ${canonicalEvent.id}#${existingSeq}: ${err}`,
+                      );
+                    });
+                }
+              };
               if (contentChanged) {
                 const promoteRes = await this.markRevisionLiveCommitted(
                   canonicalEvent.id,
@@ -6354,6 +6665,35 @@ export class GlobalEventRepository implements OnModuleInit {
                     { lean: true },
                   );
                   if (priorRow && priorRow.status === 'staging') {
+                    let priorAbandonedByPeer = promoteRes === 'abandoned_lost';
+                    if (
+                      !priorAbandonedByPeer &&
+                      this.closureRepo &&
+                      typeof this.closureRepo.findOne === 'function'
+                    ) {
+                      const freshLedger = await this.closureRepo.findOne(
+                        { eventId: canonicalEvent.id } as Partial<GlobalEventClosureDoc> &
+                          Record<string, unknown>,
+                        { lean: true },
+                      );
+                      priorAbandonedByPeer = Boolean(
+                        freshLedger &&
+                          (this.isSeqDefinitivelyAbandonedInLedger(freshLedger, existingSeq) ||
+                            (this.isSeqCoarselyAbandonedInLedger(freshLedger, existingSeq) &&
+                              !this.isLiveDocAuthorizedByLegacySnapshot(
+                                canonicalEvent.id,
+                                freshLedger,
+                                existingSeq,
+                                existing,
+                              ))),
+                      );
+                    }
+                    if (priorAbandonedByPeer) {
+                      await tombstoneAbandonedPriorStaging();
+                      allocatedByThisCallSeq = null;
+                      needsReallocationAfterAbandon = true;
+                      continue;
+                    }
                     throw new Error(
                       `Cannot advance live event ${canonicalEvent.id} past unpromoted staging revision ${existingSeq}`,
                     );
@@ -6367,6 +6707,11 @@ export class GlobalEventRepository implements OnModuleInit {
                 );
                 if (promoteRes === 'committed') {
                   existingPromotedCommitted = true;
+                } else if (promoteRes === 'abandoned_lost') {
+                  await tombstoneAbandonedPriorStaging();
+                  allocatedByThisCallSeq = null;
+                  needsReallocationAfterAbandon = true;
+                  continue;
                 }
               }
             }
@@ -6505,10 +6850,14 @@ export class GlobalEventRepository implements OnModuleInit {
               authoritativeSeq = ledgerRes.allocatedSeq;
               effectiveContentChanged = contentChanged || ledgerRes.contentChanged;
               if (
-                allocatedByThisCallSeq === null &&
-                (ledgerRes.contentChanged || authoritativeSeq > existingSeq)
+                ledgerRes.allocatedNew === true ||
+                (allocatedByThisCallSeq === null &&
+                  (ledgerRes.contentChanged || authoritativeSeq > existingSeq))
               ) {
                 allocatedByThisCallSeq = authoritativeSeq;
+                if (ledgerRes.allocatedNew === true) {
+                  needsReallocationAfterAbandon = false;
+                }
               }
             }
             const fastUnchangedCommitted =
@@ -7088,10 +7437,14 @@ export class GlobalEventRepository implements OnModuleInit {
             const isIncompleteUncommittedReuse =
               ledgerRes.reusedUnpublished === true && updatedCommittedSeq < createSeq;
             if (
-              allocatedByThisCallSeq === null &&
-              (!lifecycle || ledgerRes.contentChanged || isIncompleteUncommittedReuse)
+              ledgerRes.allocatedNew === true ||
+              (allocatedByThisCallSeq === null &&
+                (!lifecycle || ledgerRes.contentChanged || isIncompleteUncommittedReuse))
             ) {
               allocatedByThisCallSeq = createSeq;
+              if (ledgerRes.allocatedNew === true) {
+                needsReallocationAfterAbandon = false;
+              }
             }
           }
           const docToCreate: Partial<GlobalEventDoc> = {
@@ -8156,6 +8509,7 @@ export class GlobalEventRepository implements OnModuleInit {
               event.id,
               seq,
               snap.fingerprint,
+              this.buildStagingRowCasBinding(stagingCand),
             ) as Partial<GlobalEventFoldOutboxDoc> & Record<string, unknown>,
             { status: 'committed', nextAttemptAt: new Date() },
           );
@@ -8243,43 +8597,88 @@ export class GlobalEventRepository implements OnModuleInit {
       ledger.contentFingerprint.length > 0
         ? ledger.contentFingerprint
         : undefined;
-    if (typeof this.outboxRepo.findOne === 'function' && expectedFp !== undefined) {
+    const legacyForCommitted = ledger
+      ? this.findAuthoritativeLegacySnapshot(eventId, ledger, committedSeq)
+      : null;
+    const effectiveExpectedFp = expectedFp ?? legacyForCommitted?.fingerprint;
+    if (typeof this.outboxRepo.findOne === 'function') {
       const preRow = await this.outboxRepo.findOne(
         { outboxKey } as Partial<GlobalEventFoldOutboxDoc> & Record<string, unknown>,
         { lean: true },
       );
+      if (!preRow || preRow.status === 'abandoned') {
+        return;
+      }
+      if (preRow.status === 'committed') {
+        const checkFp =
+          effectiveExpectedFp ?? (typeof preRow.fingerprint === 'string' ? preRow.fingerprint : '');
+        if (
+          !this.isValidCommittedOutboxRow(preRow, eventId, committedSeq) ||
+          typeof preRow.fingerprint !== 'string' ||
+          preRow.fingerprint.length === 0 ||
+          (effectiveExpectedFp !== undefined && preRow.fingerprint !== effectiveExpectedFp) ||
+          checkFp.length === 0 ||
+          !this.doesOutboxPayloadMatchFingerprint(preRow.event, checkFp)
+        ) {
+          throw new Error(
+            `Cannot advance post-TTL event ${eventId} past unpromoted committed revision ${committedSeq}`,
+          );
+        }
+        return;
+      }
+      if (preRow.status !== 'staging') {
+        throw new Error(
+          `Cannot advance post-TTL event ${eventId} past unpromoted committed revision ${committedSeq}`,
+        );
+      }
+      const targetFp =
+        effectiveExpectedFp ?? (typeof preRow.fingerprint === 'string' ? preRow.fingerprint : '');
       if (
-        preRow &&
-        (preRow.status === 'staging' || preRow.status === 'committed') &&
-        (preRow.fingerprint !== expectedFp ||
-          !this.doesOutboxPayloadMatchFingerprint(preRow.event, expectedFp))
+        !this.isValidStagingOutboxRow(preRow, eventId, committedSeq) ||
+        targetFp.length === 0 ||
+        preRow.fingerprint !== targetFp ||
+        !this.doesOutboxPayloadMatchFingerprint(preRow.event, targetFp)
       ) {
         throw new Error(
           `Cannot advance post-TTL event ${eventId} past unpromoted committed revision ${committedSeq}`,
         );
       }
+      await this.outboxRepo.updateMany(
+        this.buildValidStagingPromotionFilter(
+          eventId,
+          committedSeq,
+          targetFp,
+          this.buildStagingRowCasBinding(preRow),
+        ) as Partial<GlobalEventFoldOutboxDoc> & Record<string, unknown>,
+        { status: 'committed', nextAttemptAt: new Date() },
+      );
+    } else {
+      await this.outboxRepo.updateMany(
+        this.buildValidStagingPromotionFilter(
+          eventId,
+          committedSeq,
+          effectiveExpectedFp,
+        ) as Partial<GlobalEventFoldOutboxDoc> & Record<string, unknown>,
+        { status: 'committed', nextAttemptAt: new Date() },
+      );
     }
-    await this.outboxRepo.updateMany(
-      this.buildValidStagingPromotionFilter(
-        eventId,
-        committedSeq,
-        expectedFp,
-      ) as Partial<GlobalEventFoldOutboxDoc> & Record<string, unknown>,
-      { status: 'committed', nextAttemptAt: new Date() },
-    );
     if (typeof this.outboxRepo.findOne === 'function') {
       const row = await this.outboxRepo.findOne(
         { outboxKey } as Partial<GlobalEventFoldOutboxDoc> & Record<string, unknown>,
         { lean: true },
       );
+      const verifyFp =
+        effectiveExpectedFp ?? (row && typeof row.fingerprint === 'string' ? row.fingerprint : '');
       if (
         row &&
         (row.status === 'staging' ||
           (row.status === 'committed' &&
             (!this.isValidCommittedOutboxRow(row, eventId, committedSeq) ||
-              (expectedFp !== undefined &&
-                (row.fingerprint !== expectedFp ||
-                  !this.doesOutboxPayloadMatchFingerprint(row.event, expectedFp))))) ||
+              typeof row.fingerprint !== 'string' ||
+              row.fingerprint.length === 0 ||
+              (effectiveExpectedFp !== undefined && row.fingerprint !== effectiveExpectedFp) ||
+              verifyFp.length === 0 ||
+              !this.doesOutboxPayloadMatchFingerprint(row.event, verifyFp))) ||
           (row.status !== 'committed' && row.status !== 'abandoned'))
       ) {
         throw new Error(
@@ -8688,15 +9087,7 @@ export class GlobalEventRepository implements OnModuleInit {
       ) {
         const preRowCasBinding =
           preRow && preRow.status === 'staging'
-            ? {
-                ...(preRow._id !== undefined ? { id: preRow._id } : {}),
-                ...(preRow.emitTs !== undefined ? { emitTs: preRow.emitTs } : {}),
-                ...(preRow.payloadBytes !== undefined ? { payloadBytes: preRow.payloadBytes } : {}),
-                ...(preRow.createdAt instanceof Date ? { createdAt: preRow.createdAt } : {}),
-                ...(this.isPlainDocumentObject(preRow.event)
-                  ? { event: preRow.event as Record<string, unknown> }
-                  : {}),
-              }
+            ? this.buildStagingRowCasBinding(preRow)
             : undefined;
         const modified = await this.outboxRepo.updateMany(
           this.buildValidStagingPromotionFilter(
@@ -8742,15 +9133,7 @@ export class GlobalEventRepository implements OnModuleInit {
             ) {
               throw new Error(`Invalid or mismatched staging outbox row ${outboxKey}`);
             }
-            const rowCasBinding = {
-              ...(row._id !== undefined ? { id: row._id } : {}),
-              ...(row.emitTs !== undefined ? { emitTs: row.emitTs } : {}),
-              ...(row.payloadBytes !== undefined ? { payloadBytes: row.payloadBytes } : {}),
-              ...(row.createdAt instanceof Date ? { createdAt: row.createdAt } : {}),
-              ...(this.isPlainDocumentObject(row.event)
-                ? { event: row.event as Record<string, unknown> }
-                : {}),
-            };
+            const rowCasBinding = this.buildStagingRowCasBinding(row);
             const retried = await this.outboxRepo.updateMany(
               this.buildValidStagingPromotionFilter(
                 eventId,
@@ -9291,6 +9674,7 @@ export class GlobalEventRepository implements OnModuleInit {
     contentChanged: boolean;
     reusedUnpublished?: boolean;
     createdFresh?: boolean;
+    allocatedNew?: boolean;
   }> {
     if (!this.closureRepo || typeof this.closureRepo.create !== 'function') {
       throw new Error('GlobalEventClosure lifecycle ledger repository is not initialized');
@@ -9693,6 +10077,7 @@ export class GlobalEventRepository implements OnModuleInit {
             allocatedSeq: allocSeq,
             contentChanged: createdContentChanged,
             createdFresh: !state.bootstrapExisting && allocSeq === 1,
+            allocatedNew: !state.bootstrapExisting || createdContentChanged,
           };
         } catch (err) {
           const errCode = (err as { code?: unknown } | null)?.code;
@@ -9722,6 +10107,7 @@ export class GlobalEventRepository implements OnModuleInit {
           ledger: this.toPlainLedger(existing),
           allocatedSeq: prevSeq,
           contentChanged: false,
+          allocatedNew: false,
         };
       }
 
@@ -9909,6 +10295,7 @@ export class GlobalEventRepository implements OnModuleInit {
           allocatedSeq: prevSeq,
           contentChanged: false,
           reusedUnpublished,
+          allocatedNew: false,
         };
       }
 
@@ -10217,6 +10604,7 @@ export class GlobalEventRepository implements OnModuleInit {
             allocatedSeq: nextSeq,
             contentChanged: substantiveChange,
             reusedUnpublished,
+            allocatedNew: substantiveChange,
           };
         }
         continue;
@@ -10256,6 +10644,7 @@ export class GlobalEventRepository implements OnModuleInit {
         allocatedSeq: nextSeq,
         contentChanged: substantiveChange,
         reusedUnpublished,
+        allocatedNew: substantiveChange,
       };
     }
     throw new Error(`Failed to CAS-update lifecycle ledger for ${event.id}`);
@@ -11046,15 +11435,7 @@ export class GlobalEventRepository implements OnModuleInit {
     const createdMs =
       this.toComparableMs(row.createdAt) ?? this.readFiniteBsonNumber(row.emitTs) ?? nowMs;
     const isStale = nowMs - createdMs > 60_000;
-    const rowCasBinding = {
-      ...(row._id !== undefined ? { id: row._id } : {}),
-      ...(row.emitTs !== undefined ? { emitTs: row.emitTs } : {}),
-      ...(row.payloadBytes !== undefined ? { payloadBytes: row.payloadBytes } : {}),
-      ...(row.createdAt instanceof Date ? { createdAt: row.createdAt } : {}),
-      ...(this.isPlainDocumentObject(row.event)
-        ? { event: row.event as Record<string, unknown> }
-        : {}),
-    };
+    const rowCasBinding = this.buildStagingRowCasBinding(row);
     const markStatus = async (
       status: 'committed' | 'abandoned',
       expectedFingerprint?: string,
@@ -13561,6 +13942,7 @@ export class GlobalEventRepository implements OnModuleInit {
       isFallbackSnapshots?: boolean;
       useAggregateProjection?: boolean;
       maxFallbackBytes?: number;
+      onFallbackStaleOrCleared?: (eventId: string) => void;
     },
   ): Promise<Set<string>> {
     const hidden = new Set<string>();
@@ -13710,6 +14092,8 @@ export class GlobalEventRepository implements OnModuleInit {
                       maxFallbackBytes: options?.maxFallbackBytes,
                       useAggregateProjection: options?.useAggregateProjection,
                       deadlineMs,
+                      onCoarseFallbackStaleOrCleared: () =>
+                        options?.onFallbackStaleOrCleared?.(ledger.eventId),
                     },
                   );
                   if (!vis) {
@@ -13748,6 +14132,8 @@ export class GlobalEventRepository implements OnModuleInit {
                   maxFallbackBytes: options?.maxFallbackBytes,
                   useAggregateProjection: options?.useAggregateProjection,
                   deadlineMs,
+                  onCoarseFallbackStaleOrCleared: () =>
+                    options?.onFallbackStaleOrCleared?.(ledger.eventId),
                 },
               );
               if (!vis) {
@@ -13866,6 +14252,8 @@ export class GlobalEventRepository implements OnModuleInit {
                       maxFallbackBytes: options?.maxFallbackBytes,
                       useAggregateProjection: options?.useAggregateProjection,
                       deadlineMs,
+                      onCoarseFallbackStaleOrCleared: () =>
+                        options?.onFallbackStaleOrCleared?.(eid),
                     }))
                   ) {
                     hidden.add(revKey);
@@ -13999,6 +14387,7 @@ export class GlobalEventRepository implements OnModuleInit {
                 maxFallbackBytes: options?.maxFallbackBytes,
                 useAggregateProjection: options?.useAggregateProjection,
                 deadlineMs,
+                onCoarseFallbackStaleOrCleared: () => options?.onFallbackStaleOrCleared?.(eventId),
               }))
             ) {
               hidden.add(revKey);
@@ -15005,6 +15394,7 @@ export class GlobalEventRepository implements OnModuleInit {
             });
           }
         }
+        const staleCoarseFallbackRealIds = new Set<string>();
         const hiddenFallbackKeys =
           fallbackCandidates.length > 0 && !hydrationTimedOut
             ? await this.findNonVisibleRevisionKeys(
@@ -15014,6 +15404,9 @@ export class GlobalEventRepository implements OnModuleInit {
                   isFallbackSnapshots: true,
                   useAggregateProjection,
                   maxFallbackBytes: MAX_PERSISTED_EVENT_BSON_BYTES,
+                  onFallbackStaleOrCleared: (eid) => {
+                    staleCoarseFallbackRealIds.add(eid);
+                  },
                 },
               )
             : new Set<string>();
@@ -15042,6 +15435,7 @@ export class GlobalEventRepository implements OnModuleInit {
             );
           if (
             revisionChangedRealIds.has(realId) ||
+            staleCoarseFallbackRealIds.has(realId) ||
             (!hadInlineOrFetchedSnap && d.hasLastCommittedSnapshot !== false)
           ) {
             clearedSnapDocs.push({ doc: d, realId });
@@ -15257,6 +15651,9 @@ export class GlobalEventRepository implements OnModuleInit {
                       isFallbackSnapshots: true,
                       useAggregateProjection,
                       maxFallbackBytes: MAX_PERSISTED_EVENT_BSON_BYTES,
+                      onFallbackStaleOrCleared: () => {
+                        transientReadError = true;
+                      },
                     });
                     if (!hiddenFreshSnap.has(this.revisionVisibilityKey(freshSnap))) {
                       recoveredFb = true;
@@ -15290,7 +15687,9 @@ export class GlobalEventRepository implements OnModuleInit {
               }
               if (!recoveredFb) {
                 let hadPriorCommitted =
-                  origDoc.hasLastCommittedSnapshot === true || revisionChangedRealIds.has(realId);
+                  origDoc.hasLastCommittedSnapshot === true ||
+                  revisionChangedRealIds.has(realId) ||
+                  staleCoarseFallbackRealIds.has(realId);
                 if (
                   !hadPriorCommitted &&
                   this.closureRepo &&
@@ -15795,6 +16194,7 @@ export class GlobalEventRepository implements OnModuleInit {
         const remAfterLive = maxHydratedBytes - fetchedBytes;
         if (remAfterLive > 0 && !budgetExhausted) {
           let snapDoc: GlobalEventDoc | null = null;
+          let prechargedSnapBytes = 0;
           if (useAggregateProjection && this.repo.aggregate) {
             try {
               const snapRows = await this.repo.aggregate<GlobalEventDoc>(
@@ -15826,6 +16226,17 @@ export class GlobalEventRepository implements OnModuleInit {
                 { maxTimeMS: remTimeMs() },
               );
               const sr = snapRows[0];
+              const srSnapBytes =
+                sr?.lastCommittedSnapshot && typeof sr.lastCommittedSnapshot === 'object'
+                  ? this.measureBsonBytes(sr.lastCommittedSnapshot as Record<string, unknown>)
+                  : 0;
+              if (srSnapBytes > 0) {
+                prechargedSnapBytes = srSnapBytes;
+                fetchedBytes += srSnapBytes;
+                if (fetchedBytes >= maxHydratedBytes) {
+                  budgetExhausted = true;
+                }
+              }
               const freshLiveSeq = this.readValidLiveRevisionSeq(freshLive);
               const srSeq = sr ? this.readValidLiveRevisionSeq(sr) : 0;
               if (
@@ -15869,6 +16280,17 @@ export class GlobalEventRepository implements OnModuleInit {
                   maxTimeMS: remTimeMs(),
                 },
               );
+              const srSnapBytes =
+                sr?.lastCommittedSnapshot && typeof sr.lastCommittedSnapshot === 'object'
+                  ? this.measureBsonBytes(sr.lastCommittedSnapshot as Record<string, unknown>)
+                  : 0;
+              if (srSnapBytes > 0) {
+                prechargedSnapBytes = srSnapBytes;
+                fetchedBytes += srSnapBytes;
+                if (fetchedBytes >= maxHydratedBytes) {
+                  budgetExhausted = true;
+                }
+              }
               const freshLiveSeq = this.readValidLiveRevisionSeq(freshLive);
               const srSeq = sr ? this.readValidLiveRevisionSeq(sr) : 0;
               if (
@@ -15901,28 +16323,21 @@ export class GlobalEventRepository implements OnModuleInit {
               return null;
             });
             if (fbDoc) {
-              const snapBsonBytes =
-                snapDoc.lastCommittedSnapshot && typeof snapDoc.lastCommittedSnapshot === 'object'
-                  ? this.measureBsonBytes(snapDoc.lastCommittedSnapshot as Record<string, unknown>)
-                  : 0;
               if (!matchesRecentQueryFilter(fbDoc)) {
-                if (snapBsonBytes > 0) {
-                  fetchedBytes += snapBsonBytes;
-                  if (fetchedBytes >= maxHydratedBytes) {
-                    budgetExhausted = true;
-                  }
-                }
                 return null;
               }
               const fbEv = this.toGlobalEvent(fbDoc, nowMs);
-              let fbBytes = snapBsonBytes;
+              let fbBytes = prechargedSnapBytes;
               try {
                 fbBytes = Buffer.byteLength(JSON.stringify(fbEv), 'utf8');
               } catch {
-                fbBytes = snapBsonBytes;
+                fbBytes = prechargedSnapBytes;
               }
-              const snapCost = Math.max(snapBsonBytes, fbBytes);
-              fetchedBytes += snapCost;
+              const snapCost = Math.max(prechargedSnapBytes, fbBytes);
+              const extraSnapBytes = Math.max(0, snapCost - prechargedSnapBytes);
+              if (extraSnapBytes > 0) {
+                fetchedBytes += extraSnapBytes;
+              }
               if (fetchedBytes >= maxHydratedBytes) {
                 budgetExhausted = true;
               }
