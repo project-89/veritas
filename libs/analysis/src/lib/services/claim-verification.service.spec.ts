@@ -11960,5 +11960,100 @@ describe('ClaimVerificationService', () => {
         });
       }
     });
+
+    it('rejects padded quote strips, mid-key clips, and deleted empty-container commas while allowing JSON formatting newlines', async () => {
+      mockEvidenceFetch(fetchSpy, [], []);
+      const makeSingleAdapter = (source: string, excerpt: string): EvidenceAdapter => ({
+        name: `JSON Format ${source}`,
+        sourceType: 'network' as const,
+        claimDomains: ['json-format'],
+        canVerify: () => true,
+        fetchEvidence: async () => [
+          {
+            source,
+            sourceType: 'network' as const,
+            credibilityScore: 0.9,
+            data: {},
+            excerpt,
+            relevance: 0.9,
+            freshness: 0.95,
+            stance: 'neutral' as const,
+            retrievedAt: '2026-12-28T05:00:00.000Z',
+          },
+        ],
+      });
+      let idx = 0;
+      const runCase = async (snippet: string, excerpt: string) => {
+        const svc = new ClaimVerificationService(makeConfigService('test-key'), undefined, undefined, [
+          makeSingleAdapter('Observer', snippet),
+        ]);
+        const citations = [{ source: 'Observer', excerpt, credibility: 'high' as const }];
+        installMockLlm(svc, {
+          status: 'verified',
+          confidence: 0.9,
+          supporting: citations,
+          contradicting: [],
+          reasoning: `JSON format audit ${idx}`,
+          caveats: [],
+        });
+        return svc.verifySingleClaim(makeClaim({ claim: `JSON format audit ${++idx}` }));
+      };
+
+      const mustReject: ReadonlyArray<[string, string]> = [
+        // Whitespace and punctuation padded quote-boundary stripping
+        ['{"id":1,"flag":"true ","other":"ok"}', '"id":1,"flag":"true'],
+        ['{"id":1,"flag":" true","other":"ok"}', 'true","other":"ok"'],
+        ['{"id":1,"flag":"true!","other":"ok"}', '"id":1,"flag":"true'],
+        // Mid-key clipping when JSON key contains spaces
+        ['{"previous state":"down","state":"up"}', 'state":"down"'],
+        ['{"no outage":true}', 'outage":true'],
+        ['{"ok":1,"no outage":true}', '"ok":1,"no'],
+        ['{"no outage":true}', 'outage":'],
+        // Prose and cross-record JSON newline boundaries stay strict
+        ['[{"id":1},\n{"id":2,"state":"up"}]', '{"id":1} {"id":2'],
+        ['{"event":"outage","country":"ES"}\n{"event":"recovery","country":"PT"}', '"country":"ES" "event":"recovery"'],
+        ['{"msg":"Down. Up"}', 'Down Up'],
+        ['Status: down\nRegion: EU', 'Status: down Region: EU'],
+        // Deleted comma between JSON array elements with empty containers
+        ['Alert {"asn":""}, [{},null] seen', ' [{}null] seen'],
+        ['Alert {"asn":""}, [{},null] seen', 'Alert {"asn":""}, [{}null'],
+        ['Alert [null,{}], {"asn":""} seen', 'Alert [null{}]'],
+      ];
+      for (const [snip, ex] of mustReject) {
+        expect({ snip, ex, status: (await runCase(snip, ex)).status }).toEqual({
+          snip,
+          ex,
+          status: 'unverified',
+        });
+      }
+
+      const mustAccept: ReadonlyArray<[string, string]> = [
+        // Valid quote boundaries
+        ['{"id":1,"flag":"true ","other":"ok"}', '"id":1,"flag":"true "'],
+        ['{"id":1,"flag":"true ","other":"ok"}', 'true'],
+        // Full keys preserved
+        ['{"previous state":"down","state":"up"}', '"previous state":"down"'],
+        ['{"previous state":"down","state":"up"}', '"state":"up"'],
+        ['{"no outage":true}', '"no outage":true'],
+        // Newline-only JSON formatting differences allowed
+        ['[{"id":1},\n{"id":2,"state":"up"}]', '{"id":1},{"id":2'],
+        ['[{"id":1},{"id":2,"state":"up"}]', '{"id":1},\n{"id":2'],
+        ['[{"id":1},\n{"id":2,"state":"up"}]', '[{"id":1},{"id":2,"state":"up"}]'],
+        ['{\n  "id": 1,\n  "state": "up"\n}', '"id":1,"state":"up"'],
+        ['[{"id":1},\n\n{"id":2,"state":"up"}]', '{"id":1},{"id":2'],
+        ['[{"id":1},\n{"mb":2}]', '{"id":1},{"mb":2'],
+        // Preserved commas between empty containers and null
+        ['Alert {"asn":""}, [{},null] seen', ' [{},null] seen'],
+        ['Alert {"asn":""}, [{},null] seen', '{},null] seen'],
+        ['Alert {"asn":""}, [{},null] seen', 'Alert {"asn":""}, [{},null'],
+      ];
+      for (const [snip, ex] of mustAccept) {
+        expect({ snip, ex, status: (await runCase(snip, ex)).status }).toEqual({
+          snip,
+          ex,
+          status: 'verified',
+        });
+      }
+    });
   });
 });

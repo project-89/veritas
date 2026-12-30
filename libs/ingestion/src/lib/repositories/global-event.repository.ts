@@ -3820,10 +3820,32 @@ export class GlobalEventRepository implements OnModuleInit {
     return rec['outboxKey'] === `${expectedEventId}#${expectedSeq}`;
   }
 
+  private buildLegacySnapshotSeqIndex(snapshots: readonly unknown[]): Map<number, number[]> {
+    const index = new Map<number, number[]>();
+    for (let i = 0; i < snapshots.length; i += 1) {
+      const raw = snapshots[i];
+      if (!raw || typeof raw !== 'object') {
+        continue;
+      }
+      const rawSeq = this.readValidPositiveIntSeq((raw as Record<string, unknown>)['seq']);
+      if (rawSeq === null) {
+        continue;
+      }
+      let bucket = index.get(rawSeq);
+      if (!bucket) {
+        bucket = [];
+        index.set(rawSeq, bucket);
+      }
+      bucket.push(i);
+    }
+    return index;
+  }
+
   private findAuthoritativeLegacySnapshot(
     eventId: string,
     ledger: GlobalEventClosureDoc,
     targetSeq: number,
+    seqIndex?: ReadonlyMap<number, readonly number[]>,
   ): GlobalEventRevisionSnapshot | null {
     const snapshots = ledger.revisionSnapshots;
     if (!Array.isArray(snapshots) || snapshots.length === 0) {
@@ -3864,41 +3886,20 @@ export class GlobalEventRepository implements OnModuleInit {
         ? parsed
         : null;
     };
-    let lo = 0;
-    let hi = snapshots.length;
-    let ordered = true;
-    while (lo < hi) {
-      const mid = (lo + hi) >>> 1;
-      const midSeq = readRawSeq(snapshots[mid]);
-      if (midSeq === null) {
-        ordered = false;
-        break;
+    if (seqIndex !== undefined) {
+      const candidates = seqIndex.get(seq);
+      if (!candidates || candidates.length === 0) {
+        return null;
       }
-      if (midSeq < seq) {
-        lo = mid + 1;
-      } else {
-        hi = mid;
-      }
-    }
-    let checkedStart = -1;
-    let checkedEnd = -1;
-    if (ordered && lo < snapshots.length && readRawSeq(snapshots[lo]) === seq) {
-      checkedStart = lo;
-      for (let i = lo; i < snapshots.length; i += 1) {
-        if (readRawSeq(snapshots[i]) !== seq) {
-          break;
-        }
-        checkedEnd = i;
-        const hit = tryCandidateAt(i);
+      for (const idx of candidates) {
+        const hit = tryCandidateAt(idx);
         if (hit) {
           return hit;
         }
       }
+      return null;
     }
     for (let i = 0; i < snapshots.length; i += 1) {
-      if (checkedStart !== -1 && i >= checkedStart && i <= checkedEnd) {
-        continue;
-      }
       if (readRawSeq(snapshots[i]) !== seq) {
         continue;
       }
@@ -7783,6 +7784,7 @@ export class GlobalEventRepository implements OnModuleInit {
               lean: true,
               projection: {
                 eventId: 1,
+                revisionSeq: 1,
                 foldPublishedSeq: 1,
                 outboxCompactedThroughSeq: 1,
                 lastAbandonedSeq: 1,
@@ -7809,7 +7811,14 @@ export class GlobalEventRepository implements OnModuleInit {
           }
           let lastSeenEventId: string | null = null;
           let hitWrapCutoff = false;
-          const pageCandidates: Array<{ eventId: string; outboxKey: string }> = [];
+          const pageSlots: Array<{
+            candidate: { eventId: string; outboxKey: string } | null;
+            liveFallback?: {
+              doc: GlobalEventClosureDoc;
+              minSeq: number;
+              committedSeq: number;
+            };
+          }> = [];
           for (const c of legacyRows) {
             if (!c || typeof c.eventId !== 'string' || c.eventId.length === 0) continue;
             if (wrapped && initialCursor !== null && c.eventId > initialCursor) {
@@ -7836,12 +7845,95 @@ export class GlobalEventRepository implements OnModuleInit {
             }
             if (pendingSeqs.length > 0) {
               const earliestSeq = Math.min(...pendingSeqs);
-              pageCandidates.push({
-                eventId: c.eventId,
-                outboxKey: `${c.eventId}#${earliestSeq}`,
+              pageSlots.push({
+                candidate: {
+                  eventId: c.eventId,
+                  outboxKey: `${c.eventId}#${earliestSeq}`,
+                },
               });
+            } else {
+              const persistedCommitted = this.readNonNegativeIntCounter(c.liveCommittedSeq) ?? 0;
+              if (persistedCommitted > minSeq) {
+                pageSlots.push({
+                  candidate: null,
+                  liveFallback: {
+                    doc: c,
+                    minSeq,
+                    committedSeq: persistedCommitted,
+                  },
+                });
+              }
             }
           }
+          const fallbackSlots = pageSlots.filter((slot) => slot.liveFallback !== undefined);
+          if (fallbackSlots.length > 0) {
+            const fallbackIds = fallbackSlots.map((slot) => slot.liveFallback!.doc.eventId);
+            const liveById = new Map<string, GlobalEventDoc>();
+            try {
+              if (typeof this.repo?.find === 'function') {
+                const liveDocs = await this.repo.find(
+                  { eventId: { $in: fallbackIds } } as unknown as Partial<GlobalEventDoc> &
+                    Record<string, unknown>,
+                  { lean: true, projection: { eventId: 1, revisionSeq: 1 } },
+                );
+                if (Array.isArray(liveDocs)) {
+                  for (const live of liveDocs) {
+                    if (live && typeof live.eventId === 'string') {
+                      liveById.set(live.eventId, live);
+                    }
+                  }
+                }
+              } else if (typeof this.repo?.findOne === 'function') {
+                for (const eid of fallbackIds) {
+                  const live = await this.repo.findOne(
+                    { eventId: eid } as Partial<GlobalEventDoc> & Record<string, unknown>,
+                    { lean: true, projection: { eventId: 1, revisionSeq: 1 } },
+                  );
+                  if (live && typeof live.eventId === 'string') {
+                    liveById.set(live.eventId, live);
+                  }
+                }
+              }
+            } catch {
+              liveById.clear();
+            }
+            for (const slot of fallbackSlots) {
+              const fb = slot.liveFallback!;
+              const live = liveById.get(fb.doc.eventId);
+              if (!live) continue;
+              const liveSeq = this.readValidLiveRevisionSeq(live);
+              if (
+                liveSeq > fb.minSeq &&
+                liveSeq <= fb.committedSeq &&
+                !this.isSeqAbandonedInLedger(fb.doc, liveSeq)
+              ) {
+                const overflowThrough =
+                  this.readNonNegativeIntCounter(fb.doc.abandonedSeqsOverflowThroughSeq) ?? 0;
+                let earliestSeq = Math.max(fb.minSeq + 1, overflowThrough + 1);
+                const maxSteps =
+                  (Array.isArray(fb.doc.abandonedSeqs) ? fb.doc.abandonedSeqs.length : 0) + 2;
+                let steps = 0;
+                while (
+                  steps < maxSteps &&
+                  earliestSeq < liveSeq &&
+                  this.isSeqAbandonedInLedger(fb.doc, earliestSeq)
+                ) {
+                  earliestSeq += 1;
+                  steps += 1;
+                }
+                if (earliestSeq > liveSeq || this.isSeqAbandonedInLedger(fb.doc, earliestSeq)) {
+                  earliestSeq = liveSeq;
+                }
+                slot.candidate = {
+                  eventId: fb.doc.eventId,
+                  outboxKey: `${fb.doc.eventId}#${earliestSeq}`,
+                };
+              }
+            }
+          }
+          const pageCandidates = pageSlots
+            .map((slot) => slot.candidate)
+            .filter((cand): cand is { eventId: string; outboxKey: string } => cand !== null);
           if (pageCandidates.length > 0) {
             const existingByKey = new Map<string, GlobalEventFoldOutboxDoc>();
             let batchReadOk = false;
@@ -7999,6 +8091,8 @@ export class GlobalEventRepository implements OnModuleInit {
     },
     rSeq: number,
     liveOverride?: { liveSeq: number; liveFp: string | null },
+    legacySeqIndex?: ReadonlyMap<number, readonly number[]>,
+    legacySnapCache?: Map<number, GlobalEventRevisionSnapshot | null>,
   ): 'ok' | 'abandoned' | 'reject' {
     const ledgerSeq = this.readValidLiveRevisionSeq(ledger);
     const foldPublishedSeq = this.readNonNegativeIntCounter(ledger.foldPublishedSeq) ?? 0;
@@ -8017,13 +8111,23 @@ export class GlobalEventRepository implements OnModuleInit {
     const liveCommittedSeq = Math.max(persistedCommitted, overrideAuthorizesRow ? overrideSeq : 0);
     const minSeq = Math.max(foldPublishedSeq, outboxCompactedThroughSeq);
     const legacySnapshotFingerprints = new Map<number, string>();
-    const needsLegacyCheck =
-      (hasPersistedLiveCommitted && rSeq > persistedCommitted) ||
-      (!hasPersistedLiveCommitted &&
-        Array.isArray(ledger.revisionSnapshots) &&
-        ledger.revisionSnapshots.length > 0);
-    if (needsLegacyCheck && rSeq > minSeq) {
-      const legacySnap = this.findAuthoritativeLegacySnapshot(eventId, ledger, rSeq);
+    if (
+      Array.isArray(ledger.revisionSnapshots) &&
+      ledger.revisionSnapshots.length > 0 &&
+      rSeq > minSeq
+    ) {
+      let legacySnap: GlobalEventRevisionSnapshot | null;
+      if (legacySnapCache && legacySnapCache.has(rSeq)) {
+        legacySnap = legacySnapCache.get(rSeq) ?? null;
+      } else {
+        legacySnap = this.findAuthoritativeLegacySnapshot(
+          eventId,
+          ledger,
+          rSeq,
+          legacySeqIndex,
+        );
+        legacySnapCache?.set(rSeq, legacySnap);
+      }
       if (legacySnap) {
         legacySnapshotFingerprints.set(rSeq, legacySnap.fingerprint);
       }
@@ -8165,6 +8269,11 @@ export class GlobalEventRepository implements OnModuleInit {
         );
       }
     }
+    const legacySeqIndexByEventId = new Map<string, Map<number, number[]>>();
+    const legacySnapCacheByEventId = new Map<
+      string,
+      Map<number, GlobalEventRevisionSnapshot | null>
+    >();
     for (const item of items) {
       const rSeq = this.readValidPositiveIntSeq(item.row?.seq);
       const key = item.row.outboxKey ?? `${item.eventId}#${String(item.row.seq)}`;
@@ -8172,6 +8281,20 @@ export class GlobalEventRepository implements OnModuleInit {
       if (!ledger || rSeq === null) {
         out.set(key, 'reject');
         continue;
+      }
+      let legacySeqIndex: Map<number, number[]> | undefined;
+      let legacySnapCache: Map<number, GlobalEventRevisionSnapshot | null> | undefined;
+      if (Array.isArray(ledger.revisionSnapshots) && ledger.revisionSnapshots.length > 0) {
+        legacySeqIndex = legacySeqIndexByEventId.get(item.eventId);
+        if (!legacySeqIndex) {
+          legacySeqIndex = this.buildLegacySnapshotSeqIndex(ledger.revisionSnapshots);
+          legacySeqIndexByEventId.set(item.eventId, legacySeqIndex);
+        }
+        legacySnapCache = legacySnapCacheByEventId.get(item.eventId);
+        if (!legacySnapCache) {
+          legacySnapCache = new Map<number, GlobalEventRevisionSnapshot | null>();
+          legacySnapCacheByEventId.set(item.eventId, legacySnapCache);
+        }
       }
       out.set(
         key,
@@ -8181,6 +8304,8 @@ export class GlobalEventRepository implements OnModuleInit {
           item.row,
           rSeq,
           liveOverrideByEventId.get(item.eventId),
+          legacySeqIndex,
+          legacySnapCache,
         ),
       );
     }

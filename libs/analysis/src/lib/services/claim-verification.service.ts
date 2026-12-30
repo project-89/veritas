@@ -3734,6 +3734,8 @@ Rules:
     GROUNDING_TOKEN_RE.lastIndex = 0;
     let sentenceIdx = 0;
     let prevEnd = 0;
+    let lazyJsonSpans: JsonSpan[] | undefined;
+    const hasJsonContainerChar = /[{[]/.test(normalized);
     let match: RegExpExecArray | null;
     while ((match = GROUNDING_TOKEN_RE.exec(normalized)) !== null) {
       const rawValue = match[0]!;
@@ -3780,8 +3782,31 @@ Rules:
             isPeriodBoundary = true;
           }
         }
+        let inSameJsonContainer = false;
+        let isJsonStructuralNewline = false;
+        if (/\r?\n/.test(between) && /^[\s{}[\]":,]+$/.test(rawBetween)) {
+          const prevTokObj = tokens[tokens.length - 1]!;
+          if (hasJsonContainerChar) {
+            if (!lazyJsonSpans) {
+              lazyJsonSpans = extractJsonSpans(normalized);
+            }
+            inSameJsonContainer = lazyJsonSpans.some(
+              (sp) => sp.start <= prevTokObj.start && end <= sp.end,
+            );
+          }
+          let isPartialJsonContinuation = false;
+          if (!inSameJsonContainer && !/\r?\n\s*\r?\n/.test(rawBetween)) {
+            const firstNl = rawBetween.indexOf('\n');
+            const beforeNl = firstNl >= 0 ? rawBetween.slice(0, firstNl) : '';
+            const curLineStart = normalized.lastIndexOf('\n', Math.max(0, start - 1)) + 1;
+            const curLineTrim = normalized.slice(curLineStart).trimStart();
+            isPartialJsonContinuation =
+              /[,{[]\s*$/.test(beforeNl) && /^["{[]/.test(curLineTrim);
+          }
+          isJsonStructuralNewline = inSameJsonContainer || isPartialJsonContinuation;
+        }
         let isStructuredLabelLine = false;
-        if (/\r?\n/.test(between)) {
+        if (/\r?\n/.test(between) && !isJsonStructuralNewline) {
           const stripCidrSuffix = (tok: string): string => {
             const slashIdx = tok.indexOf('/');
             if (slashIdx <= 0) return tok;
@@ -3937,7 +3962,9 @@ Rules:
         const isLineBreakBoundary =
           /\r?\n/.test(between) &&
           (/\r?\n[ \t]*[-*\u2022]\s+/.test(between) || isPeriodBoundary || isStructuredLabelLine);
-        if (isHardBoundary || isLineBreakBoundary || isPeriodBoundary) {
+        const effectiveHardBoundary = isHardBoundary && !inSameJsonContainer;
+        const effectiveLineBreakBoundary = isLineBreakBoundary && !isJsonStructuralNewline;
+        if (effectiveHardBoundary || effectiveLineBreakBoundary || isPeriodBoundary) {
           sentenceIdx += 1;
         }
       }
@@ -6439,42 +6466,52 @@ Rules:
             return false;
           }
         }
-        // Do not bypass structural checks when a cross-property slice strips an unclipped quote boundary.
-        if (alignedStart > 0 && snippetNormalized[alignedStart - 1] === '"') {
-          const startTok = snippetTokens[firstIdx]!;
-          for (const sp of sJsonSpans) {
-            if (sp.start >= alignedStart || sp.end <= alignedStart - 1) continue;
-            const lex = lexJsonWithOffsets(snippetNormalized, sp.start, sp.end);
+        // Do not bypass structural checks when a cross-property slice strips an unclipped quote boundary or clips a JSON object key.
+        const startTok = snippetTokens[firstIdx]!;
+        for (const sp of sJsonSpans) {
+          if (sp.start >= startTok.end || sp.end <= startTok.start) continue;
+          const lex = lexJsonWithOffsets(snippetNormalized, sp.start, sp.end);
+          if (!lex) continue;
+          for (let li = 0; li < lex.length; li += 1) {
+            const t = lex[li]!;
             if (
-              lex?.some(
-                (t) =>
-                  t.tok.startsWith('STR:') &&
-                  t.start === alignedStart - 1 &&
-                  t.end > startTok.end &&
-                  alignedEnd >= t.end &&
-                  !/[\p{L}\p{Nd}]/u.test(snippetNormalized.slice(alignedStart, startTok.start)),
-              )
+              t.tok.startsWith('STR:') &&
+              startTok.start > t.start &&
+              startTok.end < t.end &&
+              alignedStart > t.start &&
+              alignedEnd >= t.end
             ) {
-              return false;
+              const isJsonKey = li + 1 < lex.length && lex[li + 1]!.tok === ':';
+              const unclippedLeft = !/[\p{L}\p{Nd}]/u.test(
+                snippetNormalized.slice(t.start + 1, startTok.start),
+              );
+              if (isJsonKey || unclippedLeft) {
+                return false;
+              }
             }
           }
         }
-        if (alignedEnd < snippetNormalized.length && snippetNormalized[alignedEnd] === '"') {
-          const endTok = snippetTokens[lastIdx]!;
-          for (const sp of sJsonSpans) {
-            if (sp.start >= alignedEnd + 1 || sp.end <= alignedEnd) continue;
-            const lex = lexJsonWithOffsets(snippetNormalized, sp.start, sp.end);
+        const endTok = snippetTokens[lastIdx]!;
+        for (const sp of sJsonSpans) {
+          if (sp.start >= endTok.end || sp.end <= endTok.start) continue;
+          const lex = lexJsonWithOffsets(snippetNormalized, sp.start, sp.end);
+          if (!lex) continue;
+          for (let li = 0; li < lex.length; li += 1) {
+            const t = lex[li]!;
             if (
-              lex?.some(
-                (t) =>
-                  t.tok.startsWith('STR:') &&
-                  t.end === alignedEnd + 1 &&
-                  t.start < endTok.start &&
-                  alignedStart <= t.start &&
-                  !/[\p{L}\p{Nd}]/u.test(snippetNormalized.slice(endTok.end, alignedEnd)),
-              )
+              t.tok.startsWith('STR:') &&
+              endTok.start > t.start &&
+              endTok.end < t.end &&
+              alignedEnd < t.end &&
+              alignedStart <= t.start
             ) {
-              return false;
+              const isJsonKey = li + 1 < lex.length && lex[li + 1]!.tok === ':';
+              const unclippedRight = !/[\p{L}\p{Nd}]/u.test(
+                snippetNormalized.slice(endTok.end, t.end - 1),
+              );
+              if (isJsonKey || unclippedRight) {
+                return false;
+              }
             }
           }
         }
@@ -7123,35 +7160,38 @@ Rules:
         const wholeCitationInOuter = firstOuterK === 0 && lastOuterK === cTokensRef.length - 1;
         let sSubStart = Math.max(outer.start, snippetTokens[getSnipIdx(firstOuterK)]!.start);
         let sSubEnd = Math.min(outer.end, snippetTokens[getSnipIdx(lastOuterK)]!.end);
-        for (const ms of matchedSourceSpans) {
-          if (ms.start >= outer.start && ms.end <= outer.end && ms.end > sSubStart && ms.start < sSubEnd) {
+        for (let i = 0; i < cJsonSpans.length && i < matchedSourceSpans.length; i += 1) {
+          const ms = matchedSourceSpans[i]!;
+          if (ms.start >= outer.start && ms.end <= outer.end) {
             if (ms.start < sSubStart) sSubStart = ms.start;
             if (ms.end > sSubEnd) sSubEnd = ms.end;
           }
         }
-        let subStart = citedStart;
-        let subEnd = citedEnd;
+        let subStart = wholeCitationInOuter ? citedStart : cTokensRef[firstOuterK]!.start;
+        let subEnd = wholeCitationInOuter ? citedEnd : cTokensRef[lastOuterK]!.end;
+        for (let i = 0; i < cJsonSpans.length && i < matchedSourceSpans.length; i += 1) {
+          const cj = cJsonSpans[i]!;
+          const ms = matchedSourceSpans[i]!;
+          if (ms.start >= outer.start && ms.end <= outer.end) {
+            if (cj.start < subStart) subStart = cj.start;
+            if (cj.end > subEnd) subEnd = cj.end;
+          }
+        }
         let cLo = 0;
         let cHi = cNormalized.length;
         let cLoClamped = false;
         let cHiClamped = false;
         if (!wholeCitationInOuter) {
-          subStart = cTokensRef[firstOuterK]!.start;
-          subEnd = cTokensRef[lastOuterK]!.end;
-          for (const cj of cJsonSpans) {
-            if (cj.end > subStart && cj.start < subEnd) {
-              if (cj.start < subStart) subStart = cj.start;
-              if (cj.end > subEnd) subEnd = cj.end;
-            }
-          }
           cLo = firstOuterK > 0 ? cTokensRef[firstOuterK - 1]!.end : 0;
           cHi = lastOuterK + 1 < cTokensRef.length ? cTokensRef[lastOuterK + 1]!.start : cNormalized.length;
-          for (const cj of cJsonSpans) {
-            if (cj.end <= subStart && cj.end >= cLo) {
+          for (let i = 0; i < cJsonSpans.length && i < matchedSourceSpans.length; i += 1) {
+            const cj = cJsonSpans[i]!;
+            const ms = matchedSourceSpans[i]!;
+            if (ms.end <= outer.start && cj.end <= subStart && cj.end >= cLo) {
               cLo = cj.end;
               cLoClamped = true;
             }
-            if (cj.start >= subEnd && cj.start <= cHi) {
+            if (ms.start >= outer.end && cj.start >= subEnd && cj.start <= cHi) {
               cHi = cj.start;
               cHiClamped = true;
             }
@@ -7199,9 +7239,25 @@ Rules:
           };
           const firstLexIdx = firstLex ? outerLex.indexOf(firstLex) : -1;
           const lastLexIdx = lastLex ? outerLex.indexOf(lastLex) : -1;
+          const firstIsKey = Boolean(
+            firstLex &&
+              firstLex.tok.startsWith('STR:') &&
+              firstLexIdx >= 0 &&
+              firstLexIdx + 1 < outerLex.length &&
+              outerLex[firstLexIdx + 1]!.tok === ':',
+          );
+          const lastIsKey = Boolean(
+            lastLex &&
+              lastLex.tok.startsWith('STR:') &&
+              lastLexIdx >= 0 &&
+              lastLexIdx + 1 < outerLex.length &&
+              outerLex[lastLexIdx + 1]!.tok === ':',
+          );
           if (firstLex && firstLex === lastLex && firstLex.tok.startsWith('STR:')) {
             const leadGap = cNormalized.slice(cLo, cTokensRef[firstOuterK]!.start);
             const trailGap = cNormalized.slice(cTokensRef[lastOuterK]!.end, cHi);
+            if (leadingClipped && firstIsKey && /["{}[\]:,]/.test(trailGap)) return false;
+            if (trailingClipped && lastIsKey && /["{}[\]:,]/.test(leadGap)) return false;
             if (leadingClipped) {
               const firstSnipIdx = getSnipIdx(firstOuterK);
               const srcBeforeLimit = Math.max(
@@ -7329,6 +7385,7 @@ Rules:
             }
             continue;
           }
+          if ((leadingClipped && firstIsKey) || (trailingClipped && lastIsKey)) return false;
           let lastHeadClippedK = -1;
           let headSrcTrail = '';
           if (leadingClipped && firstLex && firstLexIdx >= 0 && firstLexIdx + 1 < outerLex.length) {
@@ -7998,6 +8055,38 @@ Rules:
         );
       };
 
+      const isJsonFormattingNewlineMismatch = (
+        prevSnipTok: GroundingToken,
+        snipTok: GroundingToken,
+        prevCitedTok: GroundingToken,
+        citedTok: GroundingToken,
+      ): boolean => {
+        const sJsonSpans = getSnippetJsonSpans();
+        if (sJsonSpans.length === 0) return false;
+        const enclosing = sJsonSpans.find(
+          (sp) => sp.start <= prevSnipTok.start && snipTok.end <= sp.end,
+        );
+        if (!enclosing) return false;
+        const sGap = snippetNormalized.slice(prevSnipTok.end, snipTok.start);
+        const cGap = cNormalized.slice(prevCitedTok.end, citedTok.start);
+        if (!/\r?\n/.test(sGap) && !/\r?\n/.test(cGap)) return false;
+        if (!/^[\s{}[\]":,]+$/.test(sGap) || !/^[\s{}[\]":,]+$/.test(cGap)) return false;
+        if (!/\r?\n/.test(sGap)) {
+          const lex = lexJsonWithOffsets(snippetNormalized, enclosing.start, enclosing.end);
+          if (
+            lex?.some(
+              (t) =>
+                t.tok.startsWith('STR:') &&
+                t.start < prevSnipTok.start &&
+                t.end > snipTok.end,
+            )
+          ) {
+            return false;
+          }
+        }
+        return true;
+      };
+
       const verifyFallbackDelimAlignment = (
         cNorm: string,
         cToks: ReadonlyArray<GroundingToken>,
@@ -8099,7 +8188,13 @@ Rules:
               if (
                 k > 0 &&
                 (snipTok.sentenceIdx === snippetTokens[s + k - 1]!.sentenceIdx) !==
-                  (citedTok.sentenceIdx === cTokens[k - 1]!.sentenceIdx)
+                  (citedTok.sentenceIdx === cTokens[k - 1]!.sentenceIdx) &&
+                !isJsonFormattingNewlineMismatch(
+                  snippetTokens[s + k - 1]!,
+                  snipTok,
+                  cTokens[k - 1]!,
+                  citedTok,
+                )
               ) {
                 allMatch = false;
                 break;
@@ -8197,7 +8292,17 @@ Rules:
             const tok = snippetTokens[p]!;
             const snipSameSentence = tok.sentenceIdx === curSent;
             if (p === cur + 1) {
-              if (snipSameSentence !== citedSameSentence) break;
+              if (
+                snipSameSentence !== citedSameSentence &&
+                !isJsonFormattingNewlineMismatch(
+                  snippetTokens[cur]!,
+                  tok,
+                  cTokens[j - 1]!,
+                  wantTok,
+                )
+              ) {
+                break;
+              }
             } else if (!snipSameSentence || !citedSameSentence) {
               break;
             }

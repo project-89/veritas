@@ -3259,17 +3259,33 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
               rowByKey.set(r.outboxKey, r);
             }
           }
+          const isFastBatchRowStructurallyValid = (
+            eventId: string,
+            expectedKey: string,
+            row: (typeof outboxRows)[number] | undefined,
+          ): boolean => {
+            if (
+              !row ||
+              row.outboxKey !== expectedKey ||
+              row.eventId !== eventId ||
+              this.readSafePositiveInt(row.seq) !== 1 ||
+              row.status !== 'committed' ||
+              !this.isPlainEventObject(row.event) ||
+              row.event.id !== eventId ||
+              typeof row.fingerprint !== 'string' ||
+              row.fingerprint.length === 0
+            ) {
+              return false;
+            }
+            const computedFp = this.computeSubstantiveSnapshotFingerprint(row.event);
+            return computedFp !== null && computedFp === row.fingerprint;
+          };
           const candidateEntries = leased.filter((entry) => {
             const expectedKey = `${entry.item.eventId}#1`;
-            const row = rowByKey.get(expectedKey);
-            return Boolean(
-              row &&
-                row.outboxKey === expectedKey &&
-                row.eventId === entry.item.eventId &&
-                this.readSafePositiveInt(row.seq) === 1 &&
-                row.status === 'committed' &&
-                this.isPlainEventObject(row.event) &&
-                row.event.id === entry.item.eventId,
+            return isFastBatchRowStructurallyValid(
+              entry.item.eventId,
+              expectedKey,
+              rowByKey.get(expectedKey),
             );
           });
           let batchVerdicts: Map<string, 'ok' | 'abandoned' | 'reject'> | null = null;
@@ -3290,23 +3306,25 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
           for (const entry of leased) {
             const expectedKey = `${entry.item.eventId}#1`;
             const row = rowByKey.get(expectedKey);
-            const structurallyValid = Boolean(
-              row &&
-                row.outboxKey === expectedKey &&
-                row.eventId === entry.item.eventId &&
-                this.readSafePositiveInt(row.seq) === 1 &&
-                row.status === 'committed' &&
-                this.isPlainEventObject(row.event) &&
-                row.event.id === entry.item.eventId,
+            const structurallyValid = isFastBatchRowStructurallyValid(
+              entry.item.eventId,
+              expectedKey,
+              row,
             );
-            const ownershipOk =
-              structurallyValid &&
-              (batchVerdicts
-                ? batchVerdicts.get(expectedKey) === 'ok'
-                : typeof this.eventRepo?.validateOutboxRowForPublish !== 'function' ||
+            let ownershipOk = false;
+            if (structurallyValid && row) {
+              if (batchVerdicts) {
+                ownershipOk = batchVerdicts.get(expectedKey) === 'ok';
+              } else if (typeof this.eventRepo?.validateOutboxRowForPublish === 'function') {
+                ownershipOk =
                   (await this.eventRepo
-                    .validateOutboxRowForPublish(entry.item.eventId, row!)
-                    .catch(() => 'reject')) === 'ok');
+                    .validateOutboxRowForPublish(entry.item.eventId, row)
+                    .catch(() => 'reject')) === 'ok';
+              } else {
+                // Fail closed when neither batch nor single-row publish validator is available.
+                ownershipOk = false;
+              }
+            }
             if (ownershipOk) {
               readyToAppend.push(entry);
             } else {
@@ -3316,7 +3334,13 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
                   .catch(() => undefined);
               }
               entry.released = true;
-              fallbackSingle.push(entry.item);
+              if (typeof this.eventRepo?.getLifecycleState === 'function' || !row) {
+                fallbackSingle.push(entry.item);
+              } else {
+                await this.eventRepo
+                  ?.deferFoldOutboxRetry?.(entry.item.eventId, 1, 5_000)
+                  .catch(() => undefined);
+              }
             }
           }
           if (readyToAppend.length === 0) continue;
