@@ -26225,12 +26225,16 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         async (pipeline: Array<Record<string, unknown>>, options?: { maxTimeMS?: number }) => {
           capturedPipelines.push(pipeline);
           capturedOptions.push(options);
-          let current: Array<Record<string, unknown>> = docs.map((d) => ({ ...d }));
-          for (const stage of pipeline) {
-            if ('$match' in stage) {
-              const cond = stage['$match'] as Record<string, unknown>;
-              current = current.filter((d) => matchStageDoc(d, cond));
-            } else if ('$lookup' in stage) {
+          const runStages = (
+            seed: Array<Record<string, unknown>>,
+            stages: Array<Record<string, unknown>>,
+          ): Array<Record<string, unknown>> => {
+            let current = seed;
+            for (const stage of stages) {
+              if ('$match' in stage) {
+                const cond = stage['$match'] as Record<string, unknown>;
+                current = current.filter((d) => matchStageDoc(d, cond));
+              } else if ('$lookup' in stage) {
               const runSubPipeline = (
                 fromName: string,
                 subPipeline: Array<Record<string, unknown>>,
@@ -26428,10 +26432,25 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
                 ...g,
                 recentSources: Array.from(g.recentSources),
               }));
+            } else if ('$count' in stage) {
+              const field = stage['$count'] as string;
+              current = current.length > 0 ? [{ [field]: current.length }] : [];
+            } else if ('$facet' in stage) {
+              const facetSpec = stage['$facet'] as Record<string, Array<Record<string, unknown>>>;
+              const facetOut: Record<string, unknown> = {};
+              for (const [fk, subStages] of Object.entries(facetSpec)) {
+                facetOut[fk] = runStages(current.map((d) => ({ ...d })), subStages);
+              }
+              current = [facetOut];
             }
           }
           return current;
-        },
+        };
+        return runStages(
+          docs.map((d) => ({ ...d })),
+          pipeline,
+        );
+      },
       );
 
       const mkZoneDoc = (eventId: string, source: string, tsMs: number, revisionSeq?: number) => ({
@@ -29768,27 +29787,17 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         }
       ).repo;
       let capturedPipeline: Array<Record<string, unknown>> = [];
-      let capturedPendingPipeline: Array<Record<string, unknown>> = [];
       let capturedOpts: { maxTimeMS?: number } | undefined;
-      let aggCallNum = 0;
       liveRepo.aggregate = async (p, opts) => {
-        aggCallNum += 1;
-        if (aggCallNum === 1) {
-          capturedPipeline = p;
-          capturedOpts = opts;
-          return [
-            {
-              _id: { kind: 'pending_summary' },
-              pendingCount: 1,
-              recent: 1,
-              prior: 0,
-              recentSources: [],
-              oldest: new Date(nowMs - 60_000),
-            },
-          ];
-        }
-        capturedPendingPipeline = p;
-        return [];
+        capturedPipeline = p;
+        capturedOpts = opts;
+        return [
+          {
+            zones: [],
+            pending: [],
+            pendingStats: [],
+          },
+        ];
       };
       await repo.aggregateZoneActivity({ cellDeg: 5, sinceMs: 24 * 3_600_000, recentMs: 6 * 3_600_000 });
       expect(capturedOpts?.maxTimeMS).toBe(15_000);
@@ -29809,9 +29818,9 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
       expect(lookupStage?.$lookup.let).toBeUndefined();
       expect(lookupStage?.$lookup.pipeline.some((s) => '$match' in s)).toBe(false);
       const pipelineJson = JSON.stringify(capturedPipeline);
-      const pendingPipelineJson = JSON.stringify(capturedPendingPipeline);
-      expect(pendingPipelineJson).toContain('"$$snap._bsontype"');
-      expect(pendingPipelineJson).toContain('"$$snap.event._bsontype"');
+      expect(pipelineJson).toContain('"$facet"');
+      expect(pipelineJson).toContain('"$$snap._bsontype"');
+      expect(pipelineJson).toContain('"$$snap.event._bsontype"');
       expect(pipelineJson).toContain('"$lastCommittedSnapshot._bsontype"');
       for (const { outboxPatch } of variants) {
         const outboxRepo = (
@@ -35707,7 +35716,7 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
       // 1. Static invariant: zero dotted-prefix projection path collisions across global-event.repository.ts.
       {
         const repoSrc = fs.readFileSync(
-          path.resolve(process.cwd(), 'libs/ingestion/src/lib/repositories/global-event.repository.ts'),
+          path.resolve(__dirname, '../../../../libs/ingestion/src/lib/repositories/global-event.repository.ts'),
           'utf8',
         );
         const lines = repoSrc.split('\n');
@@ -35820,6 +35829,33 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
               snapFetchedIds.push(String(f['eventId']));
             }
             return origFindOne(f, opts);
+          },
+        );
+        const origFindSnap = eventCol.find.getMockImplementation()!;
+        eventCol.find.mockImplementation(
+          async (
+            f?: Record<string, unknown>,
+            opts?: {
+              sort?: Record<string, 1 | -1>;
+              limit?: number;
+              skip?: number;
+              lean?: boolean;
+              projection?: Record<string, 0 | 1>;
+            },
+          ) => {
+            const res = await origFindSnap(f, opts);
+            if (
+              opts?.projection?.['lastCommittedSnapshot'] &&
+              !opts?.projection?.['source'] &&
+              Array.isArray(res)
+            ) {
+              for (const row of res) {
+                if (row && typeof row['eventId'] === 'string') {
+                  snapFetchedIds.push(row['eventId']);
+                }
+              }
+            }
+            return res;
           },
         );
         const repo = new GlobalEventRepository(dbService as never);
@@ -36115,7 +36151,7 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         }
       }
 
-      // 7. aggregateZoneActivity emits pending_summary, cursor-paginates pending rows with maxTimeMS, and warns on deadline expiry.
+      // 7. aggregateZoneActivity uses a single $facet pass, warns when pendingStats exceeds cap, and handles initial MaxTimeMSExpired cleanly.
       {
         const { eventCol, closureCol, outboxCol, dbService } = makeR72HydratedDb();
         const aggCalls: Array<{ pipeline: Array<Record<string, unknown>>; opts?: { maxTimeMS?: number } }> = [];
@@ -36125,17 +36161,13 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
             if (aggCalls.length === 1) {
               return [
                 {
-                  _id: { kind: 'pending_summary' },
-                  pendingCount: 2,
-                  recent: 2,
-                  prior: 0,
-                  recentSources: ['Cloudflare Radar'],
-                  oldest: new Date(startIso),
+                  zones: [],
+                  pending: [],
+                  pendingStats: [{ total: 2050 }],
                 },
               ];
             }
-            const err = Object.assign(new Error('MaxTimeMSExpired'), { code: 50 });
-            throw err;
+            throw Object.assign(new Error('MaxTimeMSExpired'), { code: 50 });
           },
         );
         const repo = new GlobalEventRepository(dbService as never);
@@ -36143,12 +36175,16 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         const warnSpy = jest.spyOn((repo as unknown as { logger: { warn: (m: string) => void } }).logger, 'warn').mockImplementation(() => undefined);
         const zones = await repo.aggregateZoneActivity({ cellDeg: 6, sinceMs: 24 * 3_600_000, recentMs: 6 * 3_600_000 });
         expect(zones).toEqual([]);
-        expect(aggCalls.length).toBe(2);
-        expect(JSON.stringify(aggCalls[0]!.pipeline)).toContain('"pending_summary"');
-        expect(aggCalls[1]!.opts?.maxTimeMS).toBeGreaterThan(0);
-        expect(aggCalls[1]!.opts?.maxTimeMS).toBeLessThanOrEqual(15_000);
+        expect(aggCalls.length).toBe(1);
+        expect(JSON.stringify(aggCalls[0]!.pipeline)).toContain('"$facet"');
+        expect(aggCalls[0]!.opts?.maxTimeMS).toBe(15_000);
         expect(closureCol.find).not.toHaveBeenCalled();
         expect(outboxCol.find).not.toHaveBeenCalled();
+        expect(warnSpy).toHaveBeenCalledWith(expect.stringContaining('capped pending validation'));
+
+        warnSpy.mockClear();
+        const timedOutZones = await repo.aggregateZoneActivity({ cellDeg: 6, sinceMs: 24 * 3_600_000, recentMs: 6 * 3_600_000 });
+        expect(timedOutZones).toEqual([]);
         expect(warnSpy).toHaveBeenCalledWith(expect.stringContaining('deadline'));
         warnSpy.mockRestore();
       }
@@ -36263,6 +36299,704 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         getRows.mockClear();
         await (svc as unknown as { reconcilePendingLiveCommitsWithoutFold: (n: number) => Promise<void> }).reconcilePendingLiveCommitsWithoutFold(10);
         expect(getRows).not.toHaveBeenCalled();
+      }
+    });
+
+    it('reserves live batches before fallbacks, enforces singleton find-only outbox reads, freezes zone pending sets, validates legacy fallbacks, recovers mixed-revision misses, checks truncated IDs, guards coords, and batches fallback hydration', async () => {
+      const nowMs = Date.now();
+      const startIso = new Date(nowMs - 60_000).toISOString();
+      const fpFn = (doc: Record<string, unknown>) =>
+        (
+          GlobalEventRepository.prototype as unknown as {
+            computeSubstantiveFingerprint: (d: Record<string, unknown>) => string;
+          }
+        ).computeSubstantiveFingerprint(doc);
+
+      // 1. Whole-batch live reservation prevents fallback from pushing batch fetch over maxHydratedBytes;
+      //    hydrateFallbackEntry charges a live doc even when its visibility flips after fetch.
+      {
+        const { docs, closures, outboxRows, eventCol, dbService } = makeR72HydratedDb();
+        const budget = 4 * 1024 * 1024;
+        const makeLive = (eid: string, size: number, withFb?: boolean) => ({
+          _id: `d-${eid}`,
+          eventId: eid,
+          revisionSeq: withFb ? 2 : 1,
+          source: 'Cloudflare Radar',
+          category: 'network',
+          severity: 'high',
+          title: eid,
+          description: 'd'.repeat(size),
+          timestamp: new Date(startIso),
+          location: { lat: 32, lng: 53, label: 'Iran', countryCode: 'IR', region: 'me' },
+          magnitude: 0.8,
+          metadata: { ongoing: true },
+          payloadBytes: withFb ? size + 2_400_500 : size + 500,
+          livePayloadBytes: size + 500,
+          ...(withFb ? { fallbackPayloadBytes: 2_400_500 } : {}),
+          payloadBytesVersion: 2,
+          expiresAt: new Date(nowMs + 86_400_000),
+          ...(withFb
+            ? {
+                lastCommittedSnapshot: {
+                  eventId: eid,
+                  revisionSeq: 1,
+                  source: 'Cloudflare Radar',
+                  category: 'network',
+                  severity: 'high',
+                  title: `${eid}-fb`,
+                  description: 'f'.repeat(2_400_000),
+                  timestamp: new Date(startIso),
+                  location: { lat: 32, lng: 53, label: 'Iran', countryCode: 'IR', region: 'me' },
+                  magnitude: 0.8,
+                  metadata: { ongoing: true },
+                  expiresAt: new Date(nowMs + 86_400_000),
+                },
+              }
+            : {}),
+        });
+        docs.push(
+          makeLive('batch-fb-0', 750_000, true),
+          makeLive('batch-ok-1', 750_000),
+          makeLive('batch-ok-2', 750_000),
+          makeLive('batch-ok-3', 750_000),
+        );
+        closures.push({
+          _id: new mongoose.Types.ObjectId(),
+          eventId: 'batch-fb-0',
+          revisionSeq: 2,
+          liveCommittedSeq: 1,
+          foldPublishedSeq: 0,
+          outboxCompactedThroughSeq: 0,
+          lastAbandonedSeq: 0,
+          abandonedSeqs: [],
+          abandonedSeqsOverflowThroughSeq: 0,
+          source: 'Cloudflare Radar',
+        });
+        outboxRows.push({
+          _id: new mongoose.Types.ObjectId(),
+          outboxKey: 'batch-fb-0#2',
+          eventId: 'batch-fb-0',
+          seq: 2,
+          status: 'staging',
+          fingerprint: 's'.repeat(64),
+          emitTs: nowMs - 5_000,
+          payloadBytes: 128,
+          event: { id: 'batch-fb-0' },
+          attemptCount: 0,
+          nextAttemptAt: new Date(nowMs),
+        });
+        const repo = new GlobalEventRepository(dbService as never);
+        await repo.onModuleInit();
+        // Force mixed visibility so batch-fb-0 enters Phase 2 as a live doc and flips non-visible after chunk fetch.
+        let p2SnapCalls = 0;
+        const origFindOne = eventCol.findOne.getMockImplementation()!;
+        eventCol.findOne.mockImplementation(
+          async (f: Record<string, unknown>, opts?: { lean?: boolean; projection?: Record<string, 0 | 1> }) => {
+            if (f['eventId'] === 'batch-fb-0' && opts?.projection?.['lastCommittedSnapshot']) {
+              p2SnapCalls += 1;
+            }
+            return origFindOne(f, opts);
+          },
+        );
+        const origFind = eventCol.find.getMockImplementation()!;
+        eventCol.find.mockImplementation(
+          async (
+            f?: Record<string, unknown>,
+            opts?: {
+              sort?: Record<string, 1 | -1>;
+              limit?: number;
+              skip?: number;
+              lean?: boolean;
+              projection?: Record<string, 0 | 1>;
+            },
+          ) => {
+            const res = await origFind(f, opts);
+            // In Phase 1 (projected candidate reads), report batch-fb-0 as rev 1 so all 4 pack into one live chunk.
+            if (opts?.projection && !opts.projection['lastCommittedSnapshot'] && Array.isArray(res)) {
+              return res.map((r) => (r['eventId'] === 'batch-fb-0' ? { ...r, revisionSeq: 1 } : r));
+            }
+            return res;
+          },
+        );
+        const res = await repo.getRecentEvents({ limit: 4, maxHydratedBytes: budget });
+        expect(res.length).toBeGreaterThanOrEqual(3);
+        expect(res.find((e) => e.id === 'batch-fb-0')).toBeUndefined();
+        expect(p2SnapCalls).toBe(0);
+      }
+
+      // 2. Find-only outbox batching isolates numeric-array rows as singletons; stageOutboxRow records BSON size.
+      {
+        const { closures, outboxRows, outboxCol, eventCol, dbService } = makeR72HydratedDb();
+        const nums = Array.from({ length: 140_000 }, (_, idx) => idx % 100);
+        const pendingRows: Array<Record<string, unknown>> = [];
+        for (let i = 0; i < 2; i += 1) {
+          const eid = `num-arr-${i}`;
+          const evDoc = {
+            eventId: eid,
+            revisionSeq: 2,
+            source: 'Cloudflare Radar',
+            category: 'network',
+            severity: 'high',
+            title: `Numeric ${i}`,
+            description: 'desc',
+            timestamp: new Date(startIso),
+            location: { lat: 32, lng: 53, label: 'Iran', countryCode: 'IR', region: 'me' },
+            magnitude: 0.8,
+            metadata: { nums },
+          };
+          const jsonBytes = Buffer.byteLength(JSON.stringify(evDoc), 'utf8');
+          closures.push({
+            _id: new mongoose.Types.ObjectId(),
+            eventId: eid,
+            revisionSeq: 2,
+            liveCommittedSeq: 1,
+            foldPublishedSeq: 0,
+            outboxCompactedThroughSeq: 0,
+            lastAbandonedSeq: 0,
+            abandonedSeqs: [],
+            abandonedSeqsOverflowThroughSeq: 0,
+            contentFingerprint: fpFn(evDoc),
+            source: 'Cloudflare Radar',
+          });
+          outboxRows.push({
+            _id: new mongoose.Types.ObjectId(),
+            outboxKey: `${eid}#2`,
+            eventId: eid,
+            seq: 2,
+            status: 'committed',
+            fingerprint: fpFn(evDoc),
+            emitTs: nowMs - 10_000,
+            payloadBytes: jsonBytes,
+            event: { ...evDoc, id: eid },
+            attemptCount: 0,
+            nextAttemptAt: new Date(nowMs - 1000),
+          });
+          pendingRows.push({
+            _id: { kind: 'pending', row: 9, col: 38, eventId: eid, liveSeq: 2, liveEligible: true, hasFallback: false },
+            recent: 1,
+            prior: 0,
+            recentSources: ['Cloudflare Radar'],
+            oldest: new Date(startIso),
+          });
+        }
+        (eventCol as unknown as { aggregate: jest.Mock }).aggregate = jest.fn(async () => pendingRows);
+        outboxCol.find.mockClear();
+        const repo = new GlobalEventRepository(dbService as never);
+        await repo.onModuleInit();
+        const zones = await repo.aggregateZoneActivity({ cellDeg: 6, sinceMs: 24 * 3_600_000, recentMs: 6 * 3_600_000 });
+        expect(zones[0]?.recent).toBe(2);
+        const payloadCalls = outboxCol.find.mock.calls.filter((c) => Boolean((c[1]?.projection as Record<string, unknown>)?.['event']));
+        expect(payloadCalls).toHaveLength(2);
+        for (const call of payloadCalls) {
+          expect(call[1]?.limit).toBe(1);
+        }
+        // stageOutboxRow records payloadBytes >= actual BSON size.
+        outboxCol.create.mockClear();
+        const stageFn = (repo as unknown as {
+          stageOutboxRow: (
+            ev: Record<string, unknown>,
+            doc: Record<string, unknown>,
+            seq: number,
+            fp: string,
+            ingMs: number | null,
+          ) => Promise<void>;
+        }).stageOutboxRow.bind(repo);
+        const smallJsonEv = {
+          id: 'stage-bson-ev',
+          source: 'Cloudflare Radar',
+          category: 'network',
+          severity: 'high',
+          title: 'BSON',
+          description: 'd',
+          timestamp: startIso,
+          location: { lat: 32, lng: 53, label: 'Iran', countryCode: 'IR', region: 'me' },
+          magnitude: 0.8,
+          metadata: { nums: Array.from({ length: 1000 }, (_, k) => k % 10) },
+        };
+        await stageFn(smallJsonEv, smallJsonEv, 1, 'f'.repeat(64), nowMs);
+        const created = outboxCol.create.mock.calls[0]?.[0] as { payloadBytes?: number };
+        const jsonOnly = Buffer.byteLength(JSON.stringify(smallJsonEv), 'utf8');
+        expect(created.payloadBytes ?? 0).toBeGreaterThan(jsonOnly);
+      }
+
+      // 3. Frozen $facet pending event that commits concurrently is still counted (no omission) and never double-counted.
+      {
+        const { closures, eventCol, dbService } = makeR72HydratedDb();
+        const eid = 'facet-commit-race';
+        closures.push({
+          _id: new mongoose.Types.ObjectId(),
+          eventId: eid,
+          revisionSeq: 2,
+          liveCommittedSeq: 2,
+          foldPublishedSeq: 0,
+          outboxCompactedThroughSeq: 1,
+          lastAbandonedSeq: 0,
+          abandonedSeqs: [],
+          abandonedSeqsOverflowThroughSeq: 0,
+          source: 'Cloudflare Radar',
+        });
+        (eventCol as unknown as { aggregate: jest.Mock }).aggregate = jest.fn(async () => [
+          {
+            zones: [],
+            pending: [
+              {
+                eventId: eid,
+                liveSeq: 2,
+                liveEligible: true,
+                hasLegacySnap: false,
+                hasFallback: false,
+                row: 9,
+                col: 38,
+                isRecent: true,
+                source: 'Cloudflare Radar',
+                timestamp: new Date(startIso),
+              },
+            ],
+            pendingStats: [{ total: 1 }],
+          },
+        ]);
+        const repo = new GlobalEventRepository(dbService as never);
+        await repo.onModuleInit();
+        const zones = await repo.aggregateZoneActivity({ cellDeg: 6, sinceMs: 24 * 3_600_000, recentMs: 6 * 3_600_000 });
+        expect(zones).toHaveLength(1);
+        expect(zones[0]!.recent).toBe(1);
+      }
+
+      // 4. Legacy-only fallback snapshot counts in aggregateZoneActivity when live rev 2 is abandoned.
+      {
+        const { docs, closures, eventCol, dbService } = makeR72HydratedDb();
+        const eid = 'legacy-only-fb-zone';
+        const rev1Ev = {
+          id: eid,
+          source: 'Cloudflare Radar',
+          category: 'network',
+          severity: 'high',
+          title: 'Legacy Rev 1',
+          description: 'desc',
+          timestamp: startIso,
+          location: { lat: 32, lng: 53, label: 'Iran', countryCode: 'IR', region: 'me' },
+          magnitude: 0.8,
+          metadata: {},
+        };
+        const rev1Doc = {
+          eventId: eid,
+          revisionSeq: 1,
+          source: 'Cloudflare Radar',
+          category: 'network',
+          severity: 'high',
+          title: 'Legacy Rev 1',
+          description: 'desc',
+          timestamp: new Date(startIso),
+          location: { lat: 32, lng: 53, label: 'Iran', countryCode: 'IR', region: 'me' },
+          magnitude: 0.8,
+          metadata: {},
+          expiresAt: new Date(nowMs + 86_400_000),
+        };
+        docs.push({
+          ...rev1Doc,
+          _id: `d-${eid}`,
+          revisionSeq: 2,
+          title: 'Abandoned Rev 2',
+          lastCommittedSnapshot: rev1Doc,
+        });
+        closures.push({
+          _id: new mongoose.Types.ObjectId(),
+          eventId: eid,
+          revisionSeq: 2,
+          liveCommittedSeq: 0,
+          foldPublishedSeq: 0,
+          outboxCompactedThroughSeq: 0,
+          lastAbandonedSeq: 2,
+          abandonedSeqs: [2],
+          abandonedSeqsOverflowThroughSeq: 0,
+          revisionSnapshots: [
+            {
+              seq: 1,
+              fingerprint: fpFn(rev1Doc),
+              emitTs: nowMs - 20_000,
+              event: rev1Ev,
+            },
+          ],
+          source: 'Cloudflare Radar',
+        });
+        (eventCol as unknown as { aggregate: jest.Mock }).aggregate = jest.fn(async () => [
+          {
+            zones: [],
+            pending: [
+              {
+                eventId: eid,
+                liveSeq: 2,
+                liveEligible: false,
+                hasLegacySnap: false,
+                hasLegacyFallbackSnap: true,
+                hasFallback: true,
+                row: 9,
+                col: 38,
+                isRecent: true,
+                source: 'Cloudflare Radar',
+                timestamp: new Date(startIso),
+              },
+            ],
+            pendingStats: [{ total: 1 }],
+          },
+        ]);
+        const repo = new GlobalEventRepository(dbService as never);
+        await repo.onModuleInit();
+        const zones = await repo.aggregateZoneActivity({ cellDeg: 6, sinceMs: 24 * 3_600_000, recentMs: 6 * 3_600_000 });
+        expect(zones).toHaveLength(1);
+        expect(zones[0]!.recent).toBe(1);
+      }
+
+      // 5. MongoDB code 50 inside fallback outbox validation does not escape aggregateZoneActivity and preserves accumulated counts.
+      {
+        const { docs, closures, outboxCol, eventCol, dbService } = makeR72HydratedDb();
+        const eid = 'fb-timeout-zone';
+        const rev1 = {
+          eventId: eid,
+          revisionSeq: 1,
+          source: 'Cloudflare Radar',
+          category: 'network',
+          severity: 'high',
+          title: 'Rev 1',
+          description: 'desc',
+          timestamp: new Date(startIso),
+          location: { lat: 32, lng: 53, label: 'Iran', countryCode: 'IR', region: 'me' },
+          magnitude: 0.8,
+          metadata: {},
+          expiresAt: new Date(nowMs + 86_400_000),
+        };
+        docs.push({ ...rev1, _id: `d-${eid}`, revisionSeq: 2, lastCommittedSnapshot: rev1 });
+        closures.push({
+          _id: new mongoose.Types.ObjectId(),
+          eventId: eid,
+          revisionSeq: 2,
+          liveCommittedSeq: 0,
+          foldPublishedSeq: 0,
+          outboxCompactedThroughSeq: 0,
+          lastAbandonedSeq: 2,
+          abandonedSeqs: [2],
+          abandonedSeqsOverflowThroughSeq: 0,
+          source: 'Cloudflare Radar',
+        });
+        outboxCol.findOne.mockRejectedValue(Object.assign(new Error('MaxTimeMSExpired'), { code: 50 }));
+        (eventCol as unknown as { aggregate: jest.Mock }).aggregate = jest.fn(async () => [
+          {
+            zones: [
+              {
+                _id: { kind: 'zone', row: 9, col: 38 },
+                recent: 2,
+                prior: 0,
+                recentSources: ['Cloudflare Radar'],
+                oldest: new Date(startIso),
+              },
+            ],
+            pending: [
+              {
+                eventId: eid,
+                liveSeq: 2,
+                liveEligible: false,
+                hasLegacySnap: false,
+                hasFallback: true,
+                row: 9,
+                col: 38,
+                isRecent: true,
+                source: 'Cloudflare Radar',
+                timestamp: new Date(startIso),
+              },
+            ],
+            pendingStats: [{ total: 1 }],
+          },
+        ]);
+        const repo = new GlobalEventRepository(dbService as never);
+        await repo.onModuleInit();
+        const warnSpy = jest.spyOn((repo as unknown as { logger: { warn: (m: string) => void } }).logger, 'warn').mockImplementation(() => undefined);
+        const zones = await repo.aggregateZoneActivity({ cellDeg: 6, sinceMs: 24 * 3_600_000, recentMs: 6 * 3_600_000 });
+        expect(zones).toHaveLength(1);
+        expect(zones[0]!.recent).toBe(2);
+        expect(warnSpy).toHaveBeenCalledWith(expect.stringContaining('deadline'));
+        warnSpy.mockRestore();
+      }
+
+      // 6. Mixed-revision discovery (visible rev 1 + uncommitted 9 MiB rev 2) recovers small committed rev 1 on size-fenced miss.
+      {
+        const { docs, closures, outboxRows, eventCol, dbService } = makeR72HydratedDb();
+        const eid = 'mixed-miss-fb';
+        const rev1Snap = {
+          eventId: eid,
+          revisionSeq: 1,
+          source: 'Cloudflare Radar',
+          category: 'network',
+          severity: 'high',
+          title: 'Committed Rev 1',
+          description: 'small',
+          timestamp: new Date(startIso),
+          location: { lat: 32, lng: 53, label: 'Iran', countryCode: 'IR', region: 'me' },
+          magnitude: 0.8,
+          metadata: { ongoing: true },
+          expiresAt: new Date(nowMs + 86_400_000),
+        };
+        const rev2Live = {
+          ...rev1Snap,
+          _id: `d-${eid}`,
+          revisionSeq: 2,
+          title: 'Huge Uncommitted Rev 2',
+          description: 'z'.repeat(9_000_000),
+          payloadBytes: 9_002_000,
+          livePayloadBytes: 9_001_000,
+          fallbackPayloadBytes: 700,
+          payloadBytesVersion: 2,
+          lastCommittedSnapshot: rev1Snap,
+        };
+        docs.push(rev2Live);
+        closures.push({
+          _id: new mongoose.Types.ObjectId(),
+          eventId: eid,
+          revisionSeq: 2,
+          liveCommittedSeq: 1,
+          foldPublishedSeq: 0,
+          outboxCompactedThroughSeq: 0,
+          lastAbandonedSeq: 0,
+          abandonedSeqs: [],
+          abandonedSeqsOverflowThroughSeq: 0,
+          source: 'Cloudflare Radar',
+        });
+        outboxRows.push({
+          _id: new mongoose.Types.ObjectId(),
+          outboxKey: `${eid}#2`,
+          eventId: eid,
+          seq: 2,
+          status: 'staging',
+          fingerprint: 's'.repeat(64),
+          emitTs: nowMs - 5_000,
+          payloadBytes: 9_001_000,
+          event: { id: eid },
+          attemptCount: 0,
+          nextAttemptAt: new Date(nowMs),
+        });
+        const origFind = eventCol.find.getMockImplementation()!;
+        let callIdx = 0;
+        eventCol.find.mockImplementation(
+          async (
+            f?: Record<string, unknown>,
+            opts?: {
+              sort?: Record<string, 1 | -1>;
+              limit?: number;
+              skip?: number;
+              lean?: boolean;
+              projection?: Record<string, 0 | 1>;
+            },
+          ) => {
+            callIdx += 1;
+            if (callIdx === 1) return [{ ...rev1Snap, _id: `d-${eid}`, payloadBytes: 700, livePayloadBytes: 700, payloadBytesVersion: 2 }];
+            if (callIdx === 2) return [rev2Live];
+            return origFind(f, opts);
+          },
+        );
+        const repo = new GlobalEventRepository(dbService as never);
+        await repo.onModuleInit();
+        const hydrated = await repo.getRecentEvents({ limit: 10, maxHydratedBytes: 8 * 1024 * 1024 });
+        expect(hydrated.find((e) => e.id === eid)?.title).toBe('Committed Rev 1');
+      }
+
+      // 7. Projected-only reads reject uncommitted truncated legacy eventIds via _id resolution.
+      {
+        const { docs, closures, outboxRows, dbService } = makeR72HydratedDb();
+        const longEid = `legacy-${'a'.repeat(600)}`;
+        docs.push({
+          _id: 'trunc-obj-id',
+          eventId: longEid,
+          revisionSeq: 2,
+          source: 'Cloudflare Radar',
+          category: 'network',
+          severity: 'high',
+          title: 'Uncommitted Long ID',
+          description: 'desc',
+          timestamp: new Date(startIso),
+          location: { lat: 32, lng: 53, label: 'Iran', countryCode: 'IR', region: 'me' },
+          magnitude: 0.8,
+          metadata: {},
+          expiresAt: new Date(nowMs + 86_400_000),
+        });
+        closures.push({
+          _id: new mongoose.Types.ObjectId(),
+          eventId: longEid,
+          revisionSeq: 2,
+          liveCommittedSeq: 1,
+          foldPublishedSeq: 0,
+          outboxCompactedThroughSeq: 0,
+          lastAbandonedSeq: 0,
+          abandonedSeqs: [],
+          abandonedSeqsOverflowThroughSeq: 0,
+          source: 'Cloudflare Radar',
+        });
+        outboxRows.push({
+          _id: new mongoose.Types.ObjectId(),
+          outboxKey: `${longEid}#2`,
+          eventId: longEid,
+          seq: 2,
+          status: 'staging',
+          fingerprint: 's'.repeat(64),
+          emitTs: nowMs - 5_000,
+          payloadBytes: 64,
+          event: { id: longEid },
+          attemptCount: 0,
+          nextAttemptAt: new Date(nowMs),
+        });
+        const repo = new GlobalEventRepository(dbService as never);
+        await repo.onModuleInit();
+        const proj = await repo.getRecentEvents({ limit: 10, projectedOnly: true });
+        expect(proj).toEqual([]);
+      }
+
+      // 8. Corrupt check_outbox row with string location.lat does not fail zone aggregation and still resolves numeric fallback.
+      {
+        const { docs, closures, eventCol, dbService } = makeR72HydratedDb();
+        const eid = 'corrupt-coord-pending';
+        const validFb = {
+          eventId: eid,
+          revisionSeq: 1,
+          source: 'Cloudflare Radar',
+          category: 'network',
+          severity: 'high',
+          title: 'Valid Fallback',
+          description: 'desc',
+          timestamp: new Date(startIso),
+          location: { lat: 32, lng: 53, label: 'Iran', countryCode: 'IR', region: 'me' },
+          magnitude: 0.8,
+          metadata: {},
+          expiresAt: new Date(nowMs + 86_400_000),
+        };
+        docs.push({
+          ...validFb,
+          _id: `d-${eid}`,
+          revisionSeq: 2,
+          location: { lat: 'not-a-number', lng: 53, label: 'Iran', countryCode: 'IR', region: 'me' },
+          lastCommittedSnapshot: validFb,
+        });
+        closures.push({
+          _id: new mongoose.Types.ObjectId(),
+          eventId: eid,
+          revisionSeq: 2,
+          liveCommittedSeq: 1,
+          foldPublishedSeq: 0,
+          outboxCompactedThroughSeq: 0,
+          lastAbandonedSeq: 0,
+          abandonedSeqs: [],
+          abandonedSeqsOverflowThroughSeq: 0,
+          source: 'Cloudflare Radar',
+        });
+        (eventCol as unknown as { aggregate: jest.Mock }).aggregate = jest.fn(async (pipeline: Array<Record<string, unknown>>) => {
+          const pipelineJson = JSON.stringify(pipeline);
+          expect(pipelineJson).toContain('"$isNumber":"$_effLat"');
+          expect(pipelineJson).toContain('"$isNumber":"$_effLng"');
+          return [
+            {
+              zones: [],
+              pending: [
+                {
+                  eventId: eid,
+                  liveSeq: 2,
+                  liveEligible: false,
+                  hasLegacySnap: false,
+                  hasFallback: true,
+                  row: null,
+                  col: 38,
+                  isRecent: true,
+                  source: 'Cloudflare Radar',
+                  timestamp: new Date(startIso),
+                },
+              ],
+              pendingStats: [{ total: 1 }],
+            },
+          ];
+        });
+        const repo = new GlobalEventRepository(dbService as never);
+        await repo.onModuleInit();
+        const zones = await repo.aggregateZoneActivity({ cellDeg: 6, sinceMs: 24 * 3_600_000, recentMs: 6 * 3_600_000 });
+        expect(zones).toHaveLength(1);
+        expect(zones[0]!.recent).toBe(1);
+      }
+
+      // 9. 100 uncommitted events with small fallbacks hydrate in batched queries with maxTimeMS propagated.
+      {
+        const { docs, closures, outboxRows, eventCol, closureCol, dbService } = makeR72HydratedDb();
+        for (let i = 0; i < 100; i += 1) {
+          const eid = `batch-fb-100-${String(i).padStart(3, '0')}`;
+          const snap = {
+            eventId: eid,
+            revisionSeq: 1,
+            source: 'Cloudflare Radar',
+            category: 'network',
+            severity: 'high',
+            title: `Snap ${i}`,
+            description: 'tiny',
+            timestamp: new Date(startIso),
+            location: { lat: 32, lng: 53, label: 'Iran', countryCode: 'IR', region: 'me' },
+            magnitude: 0.8,
+            metadata: { ongoing: true },
+            expiresAt: new Date(nowMs + 86_400_000),
+          };
+          docs.push({
+            _id: `d-${eid}`,
+            eventId: eid,
+            revisionSeq: 2,
+            source: 'Cloudflare Radar',
+            category: 'network',
+            severity: 'high',
+            title: `Live ${i}`,
+            description: 'tiny',
+            timestamp: new Date(startIso),
+            location: { lat: 32, lng: 53, label: 'Iran', countryCode: 'IR', region: 'me' },
+            magnitude: 0.8,
+            metadata: { ongoing: true },
+            candidateMeta: { hasExactCoordinates: true },
+            payloadBytes: 2048,
+            livePayloadBytes: 1024,
+            fallbackPayloadBytes: 900,
+            payloadBytesVersion: 2,
+            lastCommittedSnapshot: snap,
+            expiresAt: new Date(nowMs + 86_400_000),
+          });
+          closures.push({
+            _id: new mongoose.Types.ObjectId(),
+            eventId: eid,
+            revisionSeq: 2,
+            liveCommittedSeq: 1,
+            foldPublishedSeq: 0,
+            outboxCompactedThroughSeq: 0,
+            lastAbandonedSeq: 0,
+            abandonedSeqs: [],
+            abandonedSeqsOverflowThroughSeq: 0,
+            source: 'Cloudflare Radar',
+          });
+          outboxRows.push({
+            _id: new mongoose.Types.ObjectId(),
+            outboxKey: `${eid}#2`,
+            eventId: eid,
+            seq: 2,
+            status: 'staging',
+            fingerprint: 's'.repeat(64),
+            emitTs: nowMs - 5_000,
+            payloadBytes: 128,
+            event: { id: eid },
+            attemptCount: 0,
+            nextAttemptAt: new Date(nowMs),
+          });
+        }
+        eventCol.find.mockClear();
+        eventCol.findOne.mockClear();
+        closureCol.findOne.mockClear();
+        const repo = new GlobalEventRepository(dbService as never);
+        await repo.onModuleInit();
+        const res = await repo.getRecentEvents({ limit: 100, maxHydratedBytes: 8 * 1024 * 1024 });
+        expect(res).toHaveLength(100);
+        // Batched hydration uses far fewer queries than 300 sequential per-event lookups.
+        expect(eventCol.findOne.mock.calls.length + closureCol.findOne.mock.calls.length).toBe(0);
+        const snapBatchCall = eventCol.find.mock.calls.find((c) => {
+          const opts = c[1] as { projection?: Record<string, 1>; maxTimeMS?: number } | undefined;
+          return Boolean(opts?.projection?.['lastCommittedSnapshot'] && opts?.maxTimeMS);
+        });
+        expect(snapBatchCall).toBeDefined();
       }
     });
   });

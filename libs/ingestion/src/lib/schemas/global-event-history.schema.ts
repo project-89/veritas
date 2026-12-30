@@ -3,7 +3,7 @@ import { Prop, Schema, SchemaFactory } from '@nestjs/mongoose';
 // ---------------------------------------------------------------------------
 // Append-only history + archive for global events.
 //
-// The live `globalevents` collection is deliberately mutable (upsert on
+// The live `global_events` collection is deliberately mutable (upsert on
 // re-poll) with a 7-day TTL — right for the map and feed, but it gives the
 // platform amnesia: a quietly rewritten headline destroys the evidence of the
 // rewrite, and the TTL erases everything the longitudinal analyses need.
@@ -127,7 +127,7 @@ export interface GlobalEventRevisionSnapshot {
  * silently reopen AND revision sequences/fingerprints survive the 7-day live TTL.
  *
  * Storage and pruning notes:
- * - Each settled ledger document is roughly 300–500 B once outbox and snapshot
+ * - Each settled ledger document is roughly 700–800 B once outbox and snapshot
  *   fields are drained; no automatic TTL is attached because expiring a closed
  *   event's ledger would let delayed upstream replays resurrect the event after
  *   its 7-day live TTL expires.
@@ -203,7 +203,7 @@ export class GlobalEventClosureSchema {
   @Prop({ type: Number, default: 0 })
   abandonedCount?: number;
 
-  /** Highest revisionSeq durably committed to the live `globalevents` collection. */
+  /** Highest revisionSeq durably committed to the live `global_events` collection. */
   @Prop({ type: Number })
   liveCommittedSeq?: number;
 
