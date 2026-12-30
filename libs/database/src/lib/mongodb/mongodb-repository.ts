@@ -32,6 +32,14 @@ export interface VectorSearchResult<T> {
   score: number;
 }
 
+const SAFE_FIELDS_AS_RAW: Record<string, boolean> = Object.freeze(
+  Object.fromEntries(
+    Object.getOwnPropertyNames(Object.prototype)
+      .filter((k) => k !== '__proto__')
+      .map((k) => [k, false]),
+  ),
+);
+
 /**
  * MongoDB implementation of the Repository interface
  */
@@ -59,6 +67,9 @@ export class MongoDBRepository<T> implements Repository<T> {
   async find(filter: FilterQuery<T> = {}, options?: FindOptions): Promise<T[]> {
     try {
       let query = this.model.find(filter);
+      if (typeof query.setOptions === 'function') {
+        query = query.setOptions({ fieldsAsRaw: SAFE_FIELDS_AS_RAW });
+      }
 
       const coerceFiniteNumber = (raw: unknown): number => {
         if (typeof raw === 'number') return raw;
@@ -118,7 +129,11 @@ export class MongoDBRepository<T> implements Repository<T> {
    */
   async findById(id: string): Promise<T | null> {
     try {
-      return await this.model.findById(id).exec();
+      let query = this.model.findById(id);
+      if (typeof query.setOptions === 'function') {
+        query = query.setOptions({ fieldsAsRaw: SAFE_FIELDS_AS_RAW });
+      }
+      return await query.exec();
     } catch (error: unknown) {
       const err = error as Error;
       this.logger.error(`Error finding document by ID: ${err.message}`, err.stack);
@@ -135,6 +150,9 @@ export class MongoDBRepository<T> implements Repository<T> {
   ): Promise<T | null> {
     try {
       let query = this.model.findOne(filter);
+      if (typeof query.setOptions === 'function') {
+        query = query.setOptions({ fieldsAsRaw: SAFE_FIELDS_AS_RAW });
+      }
       if (options?.projection) {
         query = query.select(options.projection);
       }
@@ -180,6 +198,9 @@ export class MongoDBRepository<T> implements Repository<T> {
       const agg = this.model.aggregate<R>(
         pipeline as unknown as Parameters<typeof this.model.aggregate>[0],
       );
+      if (typeof agg.option === 'function') {
+        agg.option({ fieldsAsRaw: SAFE_FIELDS_AS_RAW });
+      }
       if (
         typeof options?.maxTimeMS === 'number' &&
         Number.isFinite(options.maxTimeMS) &&

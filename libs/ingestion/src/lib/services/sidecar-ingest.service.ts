@@ -139,7 +139,17 @@ function containsInvalidBsonKey(value: unknown, maxDepth: number, depth = 0): bo
 
 function boundedSidecarMetadataSchema(maxBytes: number, maxDepth = MAX_SIDECAR_METADATA_DEPTH) {
   return z
-    .record(z.string(), z.unknown())
+    .unknown()
+    .refine(
+      (val): val is Record<string, unknown> => {
+        if (!val || typeof val !== 'object' || Array.isArray(val) || val instanceof Date) {
+          return false;
+        }
+        const proto = Object.getPrototypeOf(val);
+        return proto === Object.prototype || proto === null;
+      },
+      { message: 'Expected plain metadata object' },
+    )
     .refine(
       (val) => {
         const size = measureSerializedUtf8Bytes(val, maxDepth, MAX_SIDECAR_METADATA_NODES);
@@ -152,7 +162,8 @@ function boundedSidecarMetadataSchema(maxBytes: number, maxDepth = MAX_SIDECAR_M
     .refine((val) => !containsInvalidBsonKey(val, maxDepth), {
       message:
         'Metadata contains unsupported or BSON-incompatible key (null byte, leading "$", or reserved property)',
-    });
+    })
+    .pipe(z.record(z.string(), z.unknown()));
 }
 
 const isoTimestampSchema = z

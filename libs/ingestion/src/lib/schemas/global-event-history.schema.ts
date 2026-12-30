@@ -138,6 +138,7 @@ export interface GlobalEventRevisionSnapshot {
  */
 @Schema({
   collection: 'global_event_closures',
+  minimize: false,
   timestamps: { createdAt: true, updatedAt: false },
 })
 export class GlobalEventClosureSchema {
@@ -347,6 +348,7 @@ export type GlobalEventFoldOutboxStatus = 'staging' | 'committed' | 'abandoned';
  */
 @Schema({
   collection: 'global_event_fold_outbox',
+  minimize: false,
   timestamps: { createdAt: true, updatedAt: false },
 })
 export class GlobalEventFoldOutboxSchema {

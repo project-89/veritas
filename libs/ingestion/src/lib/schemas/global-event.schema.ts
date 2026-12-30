@@ -69,6 +69,7 @@ class CandidateMetaEmbed {
 
 @Schema({
   collection: 'global_events',
+  minimize: false,
   timestamps: { createdAt: true, updatedAt: false },
   toJSON: {
     transform: (_: unknown, ret: Record<string, unknown>) => {

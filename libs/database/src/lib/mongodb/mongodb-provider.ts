@@ -7,6 +7,14 @@ import type {
 import type { Repository } from '../interfaces/repository.interface';
 import { MongoDBRepository } from './mongodb-repository';
 
+const SAFE_FIELDS_AS_RAW: Record<string, boolean> = Object.freeze(
+  Object.fromEntries(
+    Object.getOwnPropertyNames(Object.prototype)
+      .filter((k) => k !== '__proto__')
+      .map((k) => [k, false]),
+  ),
+);
+
 /**
  * MongoDB implementation of the DatabaseProvider interface
  */
@@ -37,6 +45,7 @@ export class MongoDBProvider implements DatabaseProvider {
         serverSelectionTimeoutMS: 5000,
         socketTimeoutMS: 45000,
         waitQueueTimeoutMS: 10000,
+        fieldsAsRaw: SAFE_FIELDS_AS_RAW,
         ...this.options.options,
       });
 

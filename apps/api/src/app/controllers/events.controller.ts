@@ -235,15 +235,25 @@ export class EventsController implements OnModuleInit, OnModuleDestroy {
    */
   @Sse('stream')
   stream(
-    @Query('categories') categories?: string,
-    @Query('regions') regions?: string,
+    @Query('categories') categories?: string | string[],
+    @Query('regions') regions?: string | string[],
   ): Observable<MessageEvent> {
-    const categorySet = categories
-      ? new Set(categories.split(',').map((c) => c.trim().toLowerCase()))
+    const normalizeCsv = (raw: string | string[] | undefined): string | undefined => {
+      if (raw === undefined) return undefined;
+      if (typeof raw === 'string') return raw;
+      if (Array.isArray(raw)) {
+        return raw.filter((item): item is string => typeof item === 'string').join(',');
+      }
+      return undefined;
+    };
+    const categoriesStr = normalizeCsv(categories);
+    const regionsStr = normalizeCsv(regions);
+    const categorySet = categoriesStr
+      ? new Set(categoriesStr.split(',').map((c) => c.trim().toLowerCase()))
       : null;
 
-    const regionSet = regions
-      ? new Set(regions.split(',').map((r) => r.trim().toLowerCase()))
+    const regionSet = regionsStr
+      ? new Set(regionsStr.split(',').map((r) => r.trim().toLowerCase()))
       : null;
 
     const events$ = this.aggregation.events$.pipe(
@@ -292,6 +302,20 @@ export class EventsController implements OnModuleInit, OnModuleDestroy {
     @Query('since') since?: string,
     @Query('fresh') fresh?: string,
   ): Promise<GlobalEvent[]> {
+    for (const [paramName, paramVal] of [
+      ['limit', limit],
+      ['category', category],
+      ['region', region],
+      ['severity', severity],
+      ['fresh', fresh],
+    ] as const) {
+      if (paramVal !== undefined && typeof paramVal !== 'string') {
+        throw new BadRequestException(`Invalid '${paramName}' query parameter: expected a string`);
+      }
+    }
+    if (since !== undefined && typeof since !== 'string') {
+      throw new BadRequestException("Invalid 'since' timestamp: expected a single ISO-8601 string");
+    }
     const parsedLimit = Number(limit);
     const requested =
       Number.isFinite(parsedLimit) && parsedLimit > 0

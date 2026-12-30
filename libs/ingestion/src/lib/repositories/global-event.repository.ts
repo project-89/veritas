@@ -109,6 +109,7 @@ function canonicalFiniteNumber(value: unknown): number {
   return Object.is(value, -0) ? 0 : value;
 }
 
+const MAX_CONCURRENCY_FILTER_COMMAND_BUDGET_BYTES = 15 * 1024 * 1024;
 const ABANDONED_OUTBOX_FINGERPRINT = '0'.repeat(64);
 
 function normalizeTitle(title: string): string {
@@ -3655,6 +3656,45 @@ export class GlobalEventRepository implements OnModuleInit {
     }));
   }
 
+  private containsMap(value: unknown): boolean {
+    const seen = new WeakSet<object>();
+    const walk = (node: unknown): boolean => {
+      if (node === null || typeof node !== 'object') return false;
+      if (node instanceof Map) return true;
+      if (node instanceof Date) return false;
+      if (seen.has(node)) return false;
+      seen.add(node);
+      try {
+        if (Array.isArray(node)) {
+          for (let i = 0; i < node.length; i += 1) {
+            if (walk(node[i])) return true;
+          }
+          return false;
+        }
+        const rec = node as Record<string, unknown>;
+        for (const k in rec) {
+          if (!Object.prototype.hasOwnProperty.call(rec, k)) continue;
+          if (walk(rec[k])) return true;
+        }
+        return false;
+      } finally {
+        seen.delete(node);
+      }
+    };
+    return walk(value);
+  }
+
+  private measureBsonBytesExact(doc: Record<string, unknown>): number {
+    try {
+      if (this.containsMap(doc)) {
+        return mongo.BSON.serialize(doc).byteLength;
+      }
+      return mongo.BSON.calculateObjectSize(doc);
+    } catch {
+      return Buffer.byteLength(JSON.stringify(doc), 'utf8');
+    }
+  }
+
   private measureBsonBytes(doc: Record<string, unknown>): number {
     try {
       return mongo.BSON.calculateObjectSize(doc);
@@ -5882,16 +5922,114 @@ export class GlobalEventRepository implements OnModuleInit {
     return existingDoc?.provenance?.ingestedAt;
   }
 
-  private normalizeConcurrencyFieldValue(val: unknown): number | string | null {
-    if (val === undefined || val === null) return null;
-    const ms = this.toComparableMs(val);
-    if (ms !== null) return ms;
-    if (typeof val === 'string') return `s:${val}`;
-    try {
-      return `j:${JSON.stringify(this.canonicalizeMetadata(val))}`;
-    } catch {
-      return `o:${String(val)}`;
+  private areConcurrencyFieldValuesEqual(a: unknown, b: unknown, depth = 0): boolean {
+    if ((a === undefined || a === null) && (b === undefined || b === null)) {
+      return true;
     }
+    if (a === undefined || a === null || b === undefined || b === null) {
+      return false;
+    }
+    if (depth > MAX_CANONICAL_METADATA_DEPTH + 4) {
+      return false;
+    }
+    if (a instanceof Date || b instanceof Date) {
+      return a instanceof Date && b instanceof Date && a.getTime() === b.getTime();
+    }
+    if (typeof a === 'string' || typeof b === 'string') {
+      return a === b;
+    }
+    if (typeof a === 'boolean' || typeof b === 'boolean') {
+      return a === b;
+    }
+    const extractNumeric = (
+      x: unknown,
+    ): { kind: 'big'; v: bigint } | { kind: 'num'; v: number } | null => {
+      if (typeof x === 'number') {
+        return Number.isFinite(x) ? { kind: 'num', v: Object.is(x, -0) ? 0 : x } : null;
+      }
+      if (x && typeof x === 'object' && '_bsontype' in (x as Record<string, unknown>)) {
+        const rec = x as {
+          _bsontype: unknown;
+          valueOf?: () => unknown;
+          toString?: () => string;
+        };
+        if (rec._bsontype === 'Int32' || rec._bsontype === 'Double') {
+          const n = typeof rec.valueOf === 'function' ? Number(rec.valueOf()) : Number.NaN;
+          return Number.isFinite(n) ? { kind: 'num', v: Object.is(n, -0) ? 0 : n } : null;
+        }
+        if (rec._bsontype === 'Long' && typeof rec.toString === 'function') {
+          try {
+            return { kind: 'big', v: BigInt(rec.toString()) };
+          } catch {
+            return null;
+          }
+        }
+      }
+      return null;
+    };
+    const an = extractNumeric(a);
+    const bn = extractNumeric(b);
+    if (an !== null || bn !== null) {
+      if (an === null || bn === null) return false;
+      if (an.kind === 'big' && bn.kind === 'big') return an.v === bn.v;
+      if (an.kind === 'num' && bn.kind === 'num') return an.v === bn.v;
+      const big = an.kind === 'big' ? an.v : bn.v;
+      const num = an.kind === 'num' ? an.v : bn.v;
+      return Number.isInteger(num) && BigInt(num) === big;
+    }
+    if (typeof a !== 'object' || typeof b !== 'object') {
+      return false;
+    }
+    const aRec = a as Record<string, unknown>;
+    const bRec = b as Record<string, unknown>;
+    const aBsonType = typeof aRec['_bsontype'] === 'string' ? aRec['_bsontype'] : null;
+    const bBsonType = typeof bRec['_bsontype'] === 'string' ? bRec['_bsontype'] : null;
+    if (aBsonType !== null || bBsonType !== null) {
+      if (aBsonType !== bBsonType) return false;
+      try {
+        return Buffer.compare(mongo.BSON.serialize({ v: a }), mongo.BSON.serialize({ v: b })) === 0;
+      } catch {
+        return false;
+      }
+    }
+    if (Array.isArray(a) || Array.isArray(b)) {
+      if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
+      for (let i = 0; i < a.length; i += 1) {
+        if (
+          !this.areConcurrencyFieldValuesEqual(
+            a[i] === undefined ? null : a[i],
+            b[i] === undefined ? null : b[i],
+            depth + 1,
+          )
+        ) {
+          return false;
+        }
+      }
+      return true;
+    }
+    const toPlainEntries = (x: object): Array<[string, unknown]> | null => {
+      if (x instanceof Map) {
+        return Array.from(x.entries()).filter(([, v]) => v !== undefined);
+      }
+      const proto = Object.getPrototypeOf(x);
+      if (proto === Object.prototype || proto === null) {
+        return Object.entries(x as Record<string, unknown>).filter(([, v]) => v !== undefined);
+      }
+      return null;
+    };
+    const ea = toPlainEntries(a);
+    const eb = toPlainEntries(b);
+    if (!ea || !eb || ea.length !== eb.length) {
+      return false;
+    }
+    const mapB = new Map<string, unknown>(eb);
+    for (const [k, va] of ea) {
+      if (!mapB.has(k)) return false;
+      if (!this.areConcurrencyFieldValuesEqual(va, mapB.get(k), depth + 1)) {
+        return false;
+      }
+    }
+    return true;
   }
 
   private buildConcurrencyFieldExprs(): {
@@ -5942,36 +6080,22 @@ export class GlobalEventRepository implements OnModuleInit {
     fieldExpr: Record<string, unknown>,
     expectedVal: unknown,
     varName: string,
-  ): void {
+  ): { ok: boolean; estimatedBytes: number } {
     const ref = `$$${varName}`;
     if (expectedVal === undefined || expectedVal === null) {
       casExprs.push({ $in: [{ $type: fieldExpr }, ['missing', 'null']] });
-      return;
+      return { ok: true, estimatedBytes: 128 };
     }
     if (typeof expectedVal === 'string') {
-      if (Buffer.byteLength(expectedVal, 'utf8') <= 1024) {
-        casExprs.push({
-          $let: {
-            vars: { [varName]: fieldExpr },
-            in: {
-              $and: [
-                { $eq: [{ $type: ref }, 'string'] },
-                { $eq: [ref, { $literal: expectedVal }] },
-              ],
-            },
+      casExprs.push({
+        $let: {
+          vars: { [varName]: fieldExpr },
+          in: {
+            $and: [{ $eq: [{ $type: ref }, 'string'] }, { $eq: [ref, { $literal: expectedVal }] }],
           },
-        });
-      } else {
-        casExprs.push({
-          $let: {
-            vars: { [varName]: fieldExpr },
-            in: {
-              $and: [{ $eq: [{ $type: ref }, 'string'] }, { $gt: [{ $strLenBytes: ref }, 1024] }],
-            },
-          },
-        });
-      }
-      return;
+        },
+      });
+      return { ok: true, estimatedBytes: Buffer.byteLength(expectedVal, 'utf8') + 256 };
     }
     if (expectedVal instanceof Date && Number.isFinite(expectedVal.getTime())) {
       casExprs.push({
@@ -5982,7 +6106,7 @@ export class GlobalEventRepository implements OnModuleInit {
           },
         },
       });
-      return;
+      return { ok: true, estimatedBytes: 256 };
     }
     if (typeof expectedVal === 'boolean') {
       casExprs.push({
@@ -5993,7 +6117,7 @@ export class GlobalEventRepository implements OnModuleInit {
           },
         },
       });
-      return;
+      return { ok: true, estimatedBytes: 256 };
     }
     if (typeof expectedVal === 'number' && Number.isFinite(expectedVal)) {
       casExprs.push({
@@ -6007,21 +6131,22 @@ export class GlobalEventRepository implements OnModuleInit {
           },
         },
       });
-      return;
+      return { ok: true, estimatedBytes: 256 };
     }
     if (typeof expectedVal === 'object') {
-      const approxBytes = this.measureBsonBytes({ v: expectedVal });
-      if (approxBytes <= 1024) {
-        const strict = this.buildStrictBsonEqualsExpr(ref, expectedVal);
-        if (strict) {
-          casExprs.push({
-            $let: {
-              vars: { [varName]: fieldExpr },
-              in: strict.expr,
-            },
-          });
-          return;
-        }
+      const strict = this.buildStrictBsonEqualsExpr(ref, expectedVal);
+      if (strict !== null) {
+        casExprs.push({
+          $let: {
+            vars: { [varName]: fieldExpr },
+            in: strict.expr,
+          },
+        });
+        const valBytes = this.measureBsonBytesExact({ v: expectedVal });
+        const astBytes = this.measureBsonBytesExact(strict.astStub);
+        return { ok: true, estimatedBytes: valBytes + astBytes + 128 };
+      }
+      if (typeof (expectedVal as Record<string, unknown>)['_bsontype'] === 'string') {
         casExprs.push({
           $let: {
             vars: { [varName]: fieldExpr },
@@ -6033,26 +6158,51 @@ export class GlobalEventRepository implements OnModuleInit {
             },
           },
         });
-        return;
+        return { ok: true, estimatedBytes: this.measureBsonBytesExact({ v: expectedVal }) + 256 };
       }
-      if (Array.isArray(expectedVal)) {
-        casExprs.push({ $eq: [{ $type: fieldExpr }, 'array'] });
-        return;
-      }
-      const proto = Object.getPrototypeOf(expectedVal);
-      if (
-        (proto === Object.prototype || proto === null) &&
-        !('_bsontype' in (expectedVal as Record<string, unknown>))
-      ) {
-        casExprs.push({ $eq: [{ $type: fieldExpr }, 'object'] });
-        return;
-      }
-      casExprs.push({
-        $not: [{ $in: [{ $type: fieldExpr }, ['missing', 'null', 'string', 'date']] }],
-      });
-      return;
+      return { ok: false, estimatedBytes: Number.POSITIVE_INFINITY };
     }
-    casExprs.push({ $in: [{ $type: fieldExpr }, ['missing', 'null']] });
+    return { ok: false, estimatedBytes: Number.POSITIVE_INFINITY };
+  }
+
+  private appendConcurrencyFieldCasExprsWithBudget(
+    filter: Record<string, unknown>,
+    casExprs: Array<Record<string, unknown>>,
+    fields: { topIngested: unknown; metaIngested: unknown; collectorIngested: unknown },
+    updatePayloadBytes = 0,
+  ): void {
+    const maxFilterBytes = Math.max(
+      0,
+      MAX_CONCURRENCY_FILTER_COMMAND_BUDGET_BYTES - Math.max(0, updatePayloadBytes),
+    );
+    let estimatedFilterBytes =
+      this.measureBsonBytesExact(filter) + this.measureBsonBytesExact({ casExprs }) + 1024;
+    const { topProvIngestedExpr, metaProvIngestedExpr, metaCollectorExpr } =
+      this.buildConcurrencyFieldExprs();
+    const r1 = this.appendConcurrencyFieldCasExpr(
+      casExprs,
+      topProvIngestedExpr,
+      fields.topIngested,
+      'tpi',
+    );
+    const r2 = this.appendConcurrencyFieldCasExpr(
+      casExprs,
+      metaProvIngestedExpr,
+      fields.metaIngested,
+      'mpi',
+    );
+    const r3 = this.appendConcurrencyFieldCasExpr(
+      casExprs,
+      metaCollectorExpr,
+      fields.collectorIngested,
+      'mci',
+    );
+    estimatedFilterBytes += r1.estimatedBytes + r2.estimatedBytes + r3.estimatedBytes;
+    if (!r1.ok || !r2.ok || !r3.ok || estimatedFilterBytes > maxFilterBytes) {
+      // Fail closed when exact concurrency token equality cannot fit within the command budget.
+      casExprs.length = 0;
+      casExprs.push({ $eq: [1, 0] });
+    }
   }
 
   private buildWrittenConcurrencyFilter(
@@ -6060,6 +6210,7 @@ export class GlobalEventRepository implements OnModuleInit {
     writtenDoc: Partial<GlobalEventDoc>,
     existingDoc: GlobalEventDoc | undefined,
     writtenSeq: number,
+    updatePayloadBytes = 0,
   ): Record<string, unknown> {
     const writtenTopIngested = this.resolveWrittenTopIngestedAt(writtenDoc, existingDoc);
     const writtenMetaIngested = readMetadataProvenanceIngestedAt(writtenDoc.metadata);
@@ -6072,15 +6223,15 @@ export class GlobalEventRepository implements OnModuleInit {
     };
     const casExprs: Array<Record<string, unknown>> = [];
     this.applyCasCounterCondition(filter, casExprs, 'revisionSeq', writtenSeq, writtenSeq, 1);
-    const { topProvIngestedExpr, metaProvIngestedExpr, metaCollectorExpr } =
-      this.buildConcurrencyFieldExprs();
-    this.appendConcurrencyFieldCasExpr(casExprs, topProvIngestedExpr, writtenTopIngested, 'tpi');
-    this.appendConcurrencyFieldCasExpr(casExprs, metaProvIngestedExpr, writtenMetaIngested, 'mpi');
-    this.appendConcurrencyFieldCasExpr(
+    this.appendConcurrencyFieldCasExprsWithBudget(
+      filter,
       casExprs,
-      metaCollectorExpr,
-      writtenCollectorIngested,
-      'mci',
+      {
+        topIngested: writtenTopIngested,
+        metaIngested: writtenMetaIngested,
+        collectorIngested: writtenCollectorIngested,
+      },
+      updatePayloadBytes,
     );
     this.attachCasExprs(filter, casExprs);
     return filter;
@@ -6100,12 +6251,15 @@ export class GlobalEventRepository implements OnModuleInit {
       this.readValidLiveRevisionSeq(liveNow) === writtenSeq &&
       this.toComparableMs(liveNow.endTimestamp) === this.toComparableMs(writtenDoc.endTimestamp) &&
       this.toComparableMs(liveNow.ongoingUntil) === this.toComparableMs(writtenDoc.ongoingUntil) &&
-      this.normalizeConcurrencyFieldValue(liveNow.provenance?.ingestedAt) ===
-        this.normalizeConcurrencyFieldValue(writtenTopIngested) &&
-      this.normalizeConcurrencyFieldValue(readMetadataProvenanceIngestedAt(liveNow.metadata)) ===
-        this.normalizeConcurrencyFieldValue(writtenMetaIngested) &&
-      this.normalizeConcurrencyFieldValue((liveNow.metadata ?? {})['collectorIngestedAt']) ===
-        this.normalizeConcurrencyFieldValue(writtenCollectorIngested)
+      this.areConcurrencyFieldValuesEqual(liveNow.provenance?.ingestedAt, writtenTopIngested) &&
+      this.areConcurrencyFieldValuesEqual(
+        readMetadataProvenanceIngestedAt(liveNow.metadata),
+        writtenMetaIngested,
+      ) &&
+      this.areConcurrencyFieldValuesEqual(
+        (liveNow.metadata ?? {})['collectorIngestedAt'],
+        writtenCollectorIngested,
+      )
     );
   }
 
@@ -7650,25 +7804,15 @@ export class GlobalEventRepository implements OnModuleInit {
                 parsedExistingLiveSeq >= 1 ? parsedExistingLiveSeq : null,
                 1,
               );
-              const { topProvIngestedExpr, metaProvIngestedExpr, metaCollectorExpr } =
-                this.buildConcurrencyFieldExprs();
-              this.appendConcurrencyFieldCasExpr(
+              this.appendConcurrencyFieldCasExprsWithBudget(
+                condFilter,
                 casExprs,
-                topProvIngestedExpr,
-                existingTopIngested,
-                'tpi',
-              );
-              this.appendConcurrencyFieldCasExpr(
-                casExprs,
-                metaProvIngestedExpr,
-                existingMetaIngested,
-                'mpi',
-              );
-              this.appendConcurrencyFieldCasExpr(
-                casExprs,
-                metaCollectorExpr,
-                existingCollectorIngested,
-                'mci',
+                {
+                  topIngested: existingTopIngested,
+                  metaIngested: existingMetaIngested,
+                  collectorIngested: existingCollectorIngested,
+                },
+                this.measureBsonBytesExact(docToWrite as Record<string, unknown>),
               );
               this.attachCasExprs(condFilter, casExprs);
               const modified = await this.repo.updateMany(
@@ -7858,6 +8002,7 @@ export class GlobalEventRepository implements OnModuleInit {
                     docToWrite,
                     existing,
                     authoritativeSeq,
+                    this.measureBsonBytesExact(rollbackUpdate as Record<string, unknown>),
                   );
                   await this.repo.updateMany(
                     rollbackFilter as Partial<GlobalEventDoc> & Record<string, unknown>,
@@ -8151,15 +8296,34 @@ export class GlobalEventRepository implements OnModuleInit {
               const createdId =
                 (createdDoc as unknown as { _id?: unknown; id?: unknown } | null)?._id ??
                 (createdDoc as unknown as { id?: unknown } | null)?.id;
+              const rawCreatedObj =
+                createdDoc &&
+                typeof (createdDoc as unknown as { toObject?: () => unknown }).toObject ===
+                  'function'
+                  ? ((
+                      createdDoc as unknown as { toObject: () => unknown }
+                    ).toObject() as Partial<GlobalEventDoc>)
+                  : createdDoc &&
+                      typeof createdDoc === 'object' &&
+                      '_doc' in (createdDoc as unknown as Record<string, unknown>) &&
+                      (createdDoc as unknown as { _doc?: unknown })._doc &&
+                      typeof (createdDoc as unknown as { _doc?: unknown })._doc === 'object'
+                    ? (createdDoc as unknown as { _doc: Partial<GlobalEventDoc> })._doc
+                    : createdDoc;
+              const effectiveCreatedDoc: Partial<GlobalEventDoc> =
+                rawCreatedObj && typeof rawCreatedObj === 'object' && 'metadata' in rawCreatedObj
+                  ? rawCreatedObj
+                  : docToCreate;
               if (typeof this.repo.deleteMany === 'function') {
                 const deleteFilter = this.buildWrittenConcurrencyFilter(
                   {
                     ...(createdId !== undefined ? { _id: createdId } : {}),
                     eventId: canonicalEvent.id,
                   },
-                  docToCreate,
+                  effectiveCreatedDoc,
                   undefined,
                   createSeq,
+                  0,
                 );
                 await this.repo.deleteMany(
                   deleteFilter as Partial<GlobalEventDoc> & Record<string, unknown>,
@@ -8177,7 +8341,12 @@ export class GlobalEventRepository implements OnModuleInit {
                 if (
                   liveNow &&
                   String(liveNow._id ?? '') === String(createdId) &&
-                  this.matchesWrittenConcurrencyToken(liveNow, docToCreate, undefined, createSeq)
+                  this.matchesWrittenConcurrencyToken(
+                    liveNow,
+                    effectiveCreatedDoc,
+                    undefined,
+                    createSeq,
+                  )
                 ) {
                   await this.repo.deleteById(String(createdId));
                 }
@@ -8396,8 +8565,6 @@ export class GlobalEventRepository implements OnModuleInit {
   }
 
   private hasSameConcurrencyToken(a: GlobalEventDoc, b: GlobalEventDoc): boolean {
-    const aCollector = (a.metadata ?? {})['collectorIngestedAt'] ?? null;
-    const bCollector = (b.metadata ?? {})['collectorIngestedAt'] ?? null;
     const aSeq = this.readValidLiveRevisionSeq(a);
     const bSeq = this.readValidLiveRevisionSeq(b);
     return (
@@ -8405,9 +8572,15 @@ export class GlobalEventRepository implements OnModuleInit {
       aSeq >= 1 &&
       aSeq === bSeq &&
       this.toComparableMs(a.endTimestamp) === this.toComparableMs(b.endTimestamp) &&
-      this.readDocIngestedAtMs(a) === this.readDocIngestedAtMs(b) &&
-      this.normalizeConcurrencyFieldValue(aCollector) ===
-        this.normalizeConcurrencyFieldValue(bCollector) &&
+      this.areConcurrencyFieldValuesEqual(a.provenance?.ingestedAt, b.provenance?.ingestedAt) &&
+      this.areConcurrencyFieldValuesEqual(
+        readMetadataProvenanceIngestedAt(a.metadata),
+        readMetadataProvenanceIngestedAt(b.metadata),
+      ) &&
+      this.areConcurrencyFieldValuesEqual(
+        (a.metadata ?? {})['collectorIngestedAt'],
+        (b.metadata ?? {})['collectorIngestedAt'],
+      ) &&
       this.toComparableMs(a.timestamp) === this.toComparableMs(b.timestamp)
     );
   }

@@ -19802,7 +19802,13 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
                 return out;
               }
               if ('$strLenBytes' in op) {
-                return Buffer.byteLength(String(evalFilterExpr(op['$strLenBytes'], vars)), 'utf8');
+                const v = evalFilterExpr(op['$strLenBytes'], vars);
+                if (typeof v !== 'string') {
+                  throw new Error(
+                    `MongoDB $strLenBytes requires a string, got ${v === null ? 'null' : typeof v}`,
+                  );
+                }
+                return Buffer.byteLength(v, 'utf8');
               }
               if ('$in' in op) {
                 const [needle, arr] = op['$in'] as [unknown, unknown];
@@ -21105,7 +21111,13 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
                 return out;
               }
               if ('$strLenBytes' in op) {
-                return Buffer.byteLength(String(evalFilterExpr(op['$strLenBytes'], vars)), 'utf8');
+                const v = evalFilterExpr(op['$strLenBytes'], vars);
+                if (typeof v !== 'string') {
+                  throw new Error(
+                    `MongoDB $strLenBytes requires a string, got ${v === null ? 'null' : typeof v}`,
+                  );
+                }
+                return Buffer.byteLength(v, 'utf8');
               }
               if ('$in' in op) {
                 const [needle, arr] = op['$in'] as [unknown, unknown];
@@ -22348,7 +22360,13 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
                 return !evalFilterExpr((op['$not'] as unknown[])[0], vars);
               }
               if ('$strLenBytes' in op) {
-                return Buffer.byteLength(String(evalFilterExpr(op['$strLenBytes'], vars)), 'utf8');
+                const v = evalFilterExpr(op['$strLenBytes'], vars);
+                if (typeof v !== 'string') {
+                  throw new Error(
+                    `MongoDB $strLenBytes requires a string, got ${v === null ? 'null' : typeof v}`,
+                  );
+                }
+                return Buffer.byteLength(v, 'utf8');
               }
               if ('$cond' in op) {
                 const [t, a, b] = op['$cond'] as [unknown, unknown, unknown];
@@ -29005,7 +29023,13 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
                 return !evalFilterExpr((op['$not'] as unknown[])[0], vars);
               }
               if ('$strLenBytes' in op) {
-                return Buffer.byteLength(String(evalFilterExpr(op['$strLenBytes'], vars)), 'utf8');
+                const v = evalFilterExpr(op['$strLenBytes'], vars);
+                if (typeof v !== 'string') {
+                  throw new Error(
+                    `MongoDB $strLenBytes requires a string, got ${v === null ? 'null' : typeof v}`,
+                  );
+                }
+                return Buffer.byteLength(v, 'utf8');
               }
               if ('$cond' in op) {
                 const [test, tVal, fVal] = op['$cond'] as [unknown, unknown, unknown];
@@ -47776,6 +47800,34 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
           ),
         ).rejects.toBeInstanceOf(BadRequestException);
       }
+      for (const badKey of [
+        '__proto__',
+        'toString',
+        'valueOf',
+        'hasOwnProperty',
+        'toLocaleString',
+      ]) {
+        const rootBadMeta = JSON.parse(`{"${badKey}":1,"ok":1}`) as Record<string, unknown>;
+        await expect(
+          sidecar.ingestEvents(
+            'guard-node',
+            { events: [{ ...baseSidecarEv, metadata: rootBadMeta }] },
+            async () => ({ accepted: 0, deduplicated: 0 }),
+          ),
+        ).rejects.toBeInstanceOf(BadRequestException);
+        await expect(
+          sidecar.ingestEvidenceSeeds('guard-node', {
+            investigationId: 'inv-guard-root',
+            seeds: [{ kind: 'domain', value: 'example.com', metadata: rootBadMeta }],
+          }),
+        ).rejects.toBeInstanceOf(BadRequestException);
+        expect(() =>
+          sidecar.recordHeartbeat('guard-node', {
+            status: 'ok',
+            metrics: rootBadMeta,
+          }),
+        ).toThrow(BadRequestException);
+      }
       for (const badKey of ['toString', 'valueOf', 'hasOwnProperty', 'toLocaleString']) {
         const badMeta = Object.create(null) as Record<string, unknown>;
         badMeta[badKey] = 'x';
@@ -48033,6 +48085,120 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
       const nonFiniteDoc = docs.find((d) => d['eventId'] === 'guard-nonfinite');
       expect((nonFiniteDoc?.['metadata'] as Record<string, unknown>)?.['x']).toBeNull();
       expect((nonFiniteDoc?.['metadata'] as Record<string, unknown>)?.['y']).toBeNull();
+
+      // Exact concurrency token CAS rejects large same-type mutations and fails closed above the command budget.
+      {
+        const priv = repo as unknown as {
+          buildWrittenConcurrencyFilter: (
+            base: Record<string, unknown>,
+            written: Record<string, unknown>,
+            existing: Record<string, unknown> | undefined,
+            seq: number,
+            updatePayloadBytes?: number,
+          ) => Record<string, unknown>;
+          matchesWrittenConcurrencyToken: (
+            liveNow: Record<string, unknown>,
+            written: Record<string, unknown>,
+            existing: Record<string, unknown> | undefined,
+            seq: number,
+          ) => boolean;
+          hasSameConcurrencyToken: (
+            a: Record<string, unknown>,
+            b: Record<string, unknown>,
+          ) => boolean;
+        };
+        const baseDoc = {
+          eventId: 'cas-large-token',
+          ongoing: false,
+          endTimestamp: null,
+          ongoingUntil: null,
+          revisionSeq: 1,
+          timestamp: new Date(Date.now() - 10_000),
+        };
+        const mutationPairs: Array<[unknown, unknown]> = [
+          ['a'.repeat(1025), 'b'.repeat(1025)],
+          [['a'.repeat(1025)], []],
+          [{ x: 'z'.repeat(1025) }, {}],
+        ];
+        for (const [origVal, mutatedVal] of mutationPairs) {
+          const origDoc = { ...baseDoc, metadata: { collectorIngestedAt: origVal } };
+          const mutatedDoc = { ...baseDoc, metadata: { collectorIngestedAt: mutatedVal } };
+          const f = priv.buildWrittenConcurrencyFilter(
+            { eventId: 'cas-large-token' },
+            origDoc,
+            undefined,
+            1,
+          );
+          expect(f['$expr']).not.toEqual({ $eq: [1, 0] });
+          docs.splice(0, docs.length, mutatedDoc);
+          expect(await dbService.getRepository('GlobalEvent').updateMany(f, { title: 'x' })).toBe(
+            0,
+          );
+          docs.splice(0, docs.length, origDoc);
+          expect(await dbService.getRepository('GlobalEvent').updateMany(f, { title: 'y' })).toBe(
+            1,
+          );
+        }
+        docs.splice(0, docs.length);
+        const failClosedFilter = priv.buildWrittenConcurrencyFilter(
+          { eventId: 'cas-budget-overflow' },
+          { ...baseDoc, metadata: { collectorIngestedAt: 'a'.repeat(1025) } },
+          undefined,
+          1,
+          15 * 1024 * 1024,
+        );
+        expect(failClosedFilter['$expr']).toEqual({ $eq: [1, 0] });
+
+        // Type-preserving in-memory concurrency equality distinguishes provenance objects, nulls, and Date vs ISO string.
+        const nowMs = Date.now() - 5_000;
+        const distinctPairs: Array<[Record<string, unknown>, Record<string, unknown>]> = [
+          [
+            { ...baseDoc, metadata: { collectorIngestedAt: { ingestedAt: 1 } } },
+            { ...baseDoc, metadata: { collectorIngestedAt: { ingestedAt: 2 } } },
+          ],
+          [
+            { ...baseDoc, metadata: { collectorIngestedAt: { x: null } } },
+            { ...baseDoc, metadata: { collectorIngestedAt: {} } },
+          ],
+          [
+            { ...baseDoc, metadata: { collectorIngestedAt: new Date(nowMs) } },
+            { ...baseDoc, metadata: { collectorIngestedAt: new Date(nowMs).toISOString() } },
+          ],
+          [
+            {
+              ...baseDoc,
+              provenance: { ingestedAt: new Date(nowMs).toISOString() },
+              metadata: { provenance: { ingestedAt: new Date(nowMs - 1_000).toISOString() } },
+            },
+            {
+              ...baseDoc,
+              provenance: { ingestedAt: new Date(nowMs).toISOString() },
+              metadata: { provenance: { ingestedAt: new Date(nowMs + 1_000).toISOString() } },
+            },
+          ],
+        ];
+        for (const [docA, docB] of distinctPairs) {
+          expect(priv.matchesWrittenConcurrencyToken(docA, docB, undefined, 1)).toBe(false);
+          expect(priv.hasSameConcurrencyToken(docA, docB)).toBe(false);
+        }
+      }
+
+      // EventsController.getRecent rejects repeated query params (arrays) with 400 BadRequestException instead of TypeError.
+      {
+        const ctrl = new EventsController(
+          { events$: { subscribe: jest.fn() } } as never,
+          { getRecentEvents: jest.fn(async () => []) } as never,
+        );
+        await expect(
+          ctrl.getRecent(undefined, undefined, undefined, undefined, [
+            '2026-01-01',
+            '2026-01-02',
+          ] as unknown as string),
+        ).rejects.toBeInstanceOf(BadRequestException);
+        await expect(
+          ctrl.getRecent(undefined, ['network', 'conflict'] as unknown as string),
+        ).rejects.toBeInstanceOf(BadRequestException);
+      }
     });
   });
 });

@@ -76,7 +76,7 @@ DuckDuckGo HTML + Google News RSS for query enrichment; Brave Search API used au
 ## Quick start
 
 ### Prerequisites
-- Node.js 20.18.1+, MongoDB, Redis
+- Node.js 20.18.1+, MongoDB 5.2+ (required for `$topN`, `$sortArray`, and `$getField`), Redis
 - Python 3 (for yt-dlp, sherlock)
 - Optional: Memgraph with MAGE for graph algorithms
 
@@ -89,6 +89,14 @@ cp .env.example .env          # edit — minimum: GEMINI_API_KEY, MONGODB_URI
 docker compose -f docker-compose.dev.yml up -d   # MongoDB, Redis, Memgraph (MAGE)
 npx nx serve api                                  # backend  → :3000
 npx nx serve veritas-client                       # frontend → :4200
+```
+
+To run the real MongoDB integration suite (`apps/api/__tests__/plugins/global-event-mongo.integration.spec.ts`, skipped by default), set `MONGODB_TEST_URI` to a disposable MongoDB 5.2+ database:
+
+```bash
+MONGODB_TEST_URI=mongodb://127.0.0.1:27017/veritas_test \
+  pnpm exec jest -c apps/api/jest.config.ts --runInBand \
+  apps/api/__tests__/plugins/global-event-mongo.integration.spec.ts
 ```
 
 ### Environment variables

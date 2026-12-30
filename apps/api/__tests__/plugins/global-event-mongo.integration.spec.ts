@@ -1,5 +1,6 @@
 import type { ModuleRef } from '@nestjs/core';
 import { GlobalEventAggregationService } from '@veritas/analysis';
+import { MongoDBRepository } from '@veritas/database';
 import {
   EventPayloadTooLargeError,
   FoldJournalCursorModel,
@@ -17,6 +18,14 @@ import {
 import mongoose from 'mongoose';
 import { EventsController } from '../../src/app/controllers/events.controller';
 
+const SAFE_FIELDS_AS_RAW: Record<string, boolean> = Object.freeze(
+  Object.fromEntries(
+    Object.getOwnPropertyNames(Object.prototype)
+      .filter((k) => k !== '__proto__')
+      .map((k) => [k, false]),
+  ),
+);
+
 const MONGO_URI = process.env['MONGODB_TEST_URI'];
 const describeMongo = MONGO_URI ? describe : describe.skip;
 
@@ -33,7 +42,7 @@ function wrapModel(model: mongoose.Model<Record<string, unknown>>) {
         maxTimeMS?: number;
       } = {},
     ) => {
-      let q = model.find(filter);
+      let q = model.find(filter).setOptions({ fieldsAsRaw: SAFE_FIELDS_AS_RAW });
       if (opts.projection) q = q.select(opts.projection);
       if (opts.sort) q = q.sort(opts.sort);
       if (opts.skip) q = q.skip(opts.skip);
@@ -45,7 +54,7 @@ function wrapModel(model: mongoose.Model<Record<string, unknown>>) {
       filter: Record<string, unknown> = {},
       opts: { projection?: Record<string, 0 | 1>; lean?: boolean; maxTimeMS?: number } = {},
     ) => {
-      let q = model.findOne(filter);
+      let q = model.findOne(filter).setOptions({ fieldsAsRaw: SAFE_FIELDS_AS_RAW });
       if (opts.projection) q = q.select(opts.projection);
       if (opts.maxTimeMS) q = q.maxTimeMS(opts.maxTimeMS);
       return opts.lean ? q.lean().exec() : q.exec();
@@ -66,6 +75,7 @@ function wrapModel(model: mongoose.Model<Record<string, unknown>>) {
       opts: { maxTimeMS?: number } = {},
     ) => {
       const agg = model.aggregate(pipeline as never);
+      agg.option({ fieldsAsRaw: SAFE_FIELDS_AS_RAW });
       if (opts.maxTimeMS) agg.option({ maxTimeMS: opts.maxTimeMS });
       return agg.exec();
     },
@@ -4608,6 +4618,54 @@ describeMongo('GlobalEventRepository real MongoDB integration', () => {
         }).exec();
         expect(mutatedRes.modifiedCount).toBe(0);
 
+        // Large same-type concurrency token mutations (> 1,024 bytes) must fail CAS on real MongoDB 7.
+        const largeTokenMutations: Array<[string, unknown, unknown]> = [
+          ['str', 'a'.repeat(1025), 'b'.repeat(1025)],
+          ['arr', ['a'.repeat(1025)], []],
+          ['obj', { x: 'z'.repeat(1025) }, {}],
+        ];
+        for (const [label, origVal, mutatedVal] of largeTokenMutations) {
+          const eidLarge = `mongo-large-cas-${label}`;
+          expect(
+            (
+              await repo.upsertEvent(
+                mkEv(eidLarge, `Large ${label}`, nowMs - 20_000, {
+                  metadata: { collectorIngestedAt: origVal, ongoing: true, endDate: null },
+                }),
+              )
+            ).accepted,
+          ).toBe(true);
+          const liveLarge = await EventModel.findOne({ eventId: eidLarge }).lean();
+          const largeFilter = buildFilterFn(
+            { eventId: eidLarge },
+            liveLarge as Record<string, unknown>,
+            undefined,
+            1,
+          );
+          await EventModel.collection.updateOne(
+            { eventId: eidLarge },
+            { $set: { 'metadata.collectorIngestedAt': mutatedVal } },
+          );
+          expect(
+            (
+              await EventModel.updateMany(largeFilter, {
+                $set: { title: 'Stale Large Overwrite' },
+              }).exec()
+            ).modifiedCount,
+          ).toBe(0);
+          await EventModel.collection.updateOne(
+            { eventId: eidLarge },
+            { $set: { 'metadata.collectorIngestedAt': origVal } },
+          );
+          expect(
+            (
+              await EventModel.updateMany(largeFilter, {
+                $set: { title: 'Matched Large Write' },
+              }).exec()
+            ).modifiedCount,
+          ).toBe(1);
+        }
+
         // 18b. Object.prototype property names are rejected before any durable rows are allocated.
         await clearAll();
         const protoPayloads: Array<Record<string, unknown>> = [
@@ -4653,6 +4711,154 @@ describeMongo('GlobalEventRepository real MongoDB integration', () => {
         expect(
           (await OutboxModel.findOne({ outboxKey: 'mongo-date-ok#1' }).lean())?.['status'],
         ).toBe('committed');
+
+        // 18d. Pre-existing raw staging row containing inherited Object.prototype key `toString: [1, { a: 1 }]` deserializes cleanly via MongoDBRepository (null-prototype fieldsAsRaw) and promotes via Map literal CAS.
+        const eidToString = 'mongo-raw-tostring-staging';
+        await repo.upsertEvent(mkEv(eidToString, 'ToString Raw', nowMs - 20_000));
+        await OutboxModel.updateOne(
+          { outboxKey: `${eidToString}#1` },
+          { $set: { status: 'staging' } },
+        );
+        const outboxMongoRepo = new MongoDBRepository<Record<string, unknown>>(
+          OutboxModel as never,
+        );
+        const rawToStrBaseRow = await outboxMongoRepo.findOne(
+          { outboxKey: `${eidToString}#1` },
+          { lean: true },
+        );
+        const rawToStrBaseMeta = (rawToStrBaseRow!['event'] as Record<string, unknown>)[
+          'metadata'
+        ] as Record<string, unknown>;
+        const rawToStrProv = new Map<string, unknown>([
+          ['toString', [1, { a: 1 }]],
+          ['source', 'legacy-raw'],
+        ]);
+        const rawToStrMeta = new Map<string, unknown>(Object.entries(rawToStrBaseMeta));
+        rawToStrMeta.set('provenance', rawToStrProv);
+        await OutboxModel.collection.updateOne(
+          { outboxKey: `${eidToString}#1` },
+          { $set: { 'event.metadata': rawToStrMeta } },
+        );
+        const rawToStrRow = await outboxMongoRepo.findOne(
+          { outboxKey: `${eidToString}#1` },
+          { lean: true },
+        );
+        expect(rawToStrRow).not.toBeNull();
+        const readToStrArr = (
+          (
+            (rawToStrRow?.['event'] as Record<string, unknown>)['metadata'] as Record<
+              string,
+              unknown
+            >
+          )['provenance'] as Record<string, unknown>
+        )['toString'] as unknown[];
+        expect(Buffer.isBuffer(readToStrArr[1])).toBe(false);
+        expect(readToStrArr[1]).toEqual({ a: 1 });
+        // Tamper DB row -> must fail closed ('in_flight').
+        const rawToStrTampered = new Map<string, unknown>(Object.entries(rawToStrBaseMeta));
+        rawToStrTampered.set(
+          'provenance',
+          new Map<string, unknown>([
+            ['toString', [1, { a: 2 }]],
+            ['source', 'legacy-raw'],
+          ]),
+        );
+        await OutboxModel.collection.updateOne(
+          { outboxKey: `${eidToString}#1` },
+          { $set: { 'event.metadata': rawToStrTampered } },
+        );
+        expect(await repo.reconcileStagingOutboxRow(eidToString, rawToStrRow as never)).toBe(
+          'in_flight',
+        );
+        // Restore exact raw row -> must commit cleanly.
+        await OutboxModel.collection.updateOne(
+          { outboxKey: `${eidToString}#1` },
+          { $set: { 'event.metadata': rawToStrMeta } },
+        );
+        expect(await repo.reconcileStagingOutboxRow(eidToString, rawToStrRow as never)).toBe(
+          'committed',
+        );
+
+        // 18e. Empty and recursively empty objects are preserved by Mongoose (`minimize: false`) so lost-ownership rollback deletes the orphan live doc.
+        await clearAll();
+        const emptyCases: Array<[string, Record<string, unknown>]> = [
+          ['empty', { collectorIngestedAt: {}, sibling: true, ongoing: true, endDate: null }],
+          [
+            'nested-empty',
+            { collectorIngestedAt: { nested: {} }, sibling: true, ongoing: true, endDate: null },
+          ],
+        ];
+        for (const [label, meta] of emptyCases) {
+          const eidEmpty = `mongo-empty-rollback-${label}`;
+          const evWrapped = wrapModel(EventModel);
+          const origEvDeleteMany = evWrapped.deleteMany;
+          let rollbackDeleted = 0;
+          evWrapped.deleteMany = async (f: Record<string, unknown>) => {
+            const count = await origEvDeleteMany(f);
+            rollbackDeleted += count;
+            return count;
+          };
+          const peerRollback = new GlobalEventRepository({
+            registerModel: () => undefined,
+            getRepository: (name: string) =>
+              name === 'GlobalEvent'
+                ? evWrapped
+                : wrapModel(name === 'GlobalEventClosure' ? ClosureModel : OutboxModel),
+          } as never);
+          await peerRollback.onModuleInit();
+          const origMarkCommit = (
+            peerRollback as unknown as {
+              markRevisionLiveCommitted: (
+                e: string,
+                s: number,
+                o?: Record<string, unknown>,
+              ) => Promise<string>;
+            }
+          ).markRevisionLiveCommitted.bind(peerRollback);
+          let fired = false;
+          (
+            peerRollback as unknown as {
+              markRevisionLiveCommitted: (
+                e: string,
+                s: number,
+                o?: Record<string, unknown>,
+              ) => Promise<string>;
+            }
+          ).markRevisionLiveCommitted = async (e, s, o) => {
+            if (!fired && e === eidEmpty && s === 1) {
+              fired = true;
+              const storedBeforeRollback = await EventModel.collection.findOne({
+                eventId: eidEmpty,
+              });
+              expect(
+                (storedBeforeRollback?.['metadata'] as Record<string, unknown>)?.[
+                  'collectorIngestedAt'
+                ],
+              ).toEqual(meta['collectorIngestedAt']);
+              await ClosureModel.updateOne(
+                { eventId: eidEmpty },
+                { $set: { abandonedSeqs: [1], lastAbandonedSeq: 1, abandonedCount: 1 } },
+              );
+              await OutboxModel.updateOne(
+                { outboxKey: `${eidEmpty}#1` },
+                { $set: { status: 'abandoned' } },
+              );
+              return 'abandoned_lost';
+            }
+            return origMarkCommit(e, s, o);
+          };
+          const retryRes = await peerRollback.upsertEvent(
+            mkEv(eidEmpty, `Empty ${label}`, nowMs - 10_000, { metadata: meta }),
+          );
+          expect(fired).toBe(true);
+          expect(rollbackDeleted).toBe(1);
+          expect(retryRes.accepted).toBe(true);
+          expect(retryRes.revisionSeq).toBe(2);
+          const liveDocsForEvent = await EventModel.find({ eventId: eidEmpty }).lean();
+          expect(liveDocsForEvent).toHaveLength(1);
+          expect(liveDocsForEvent[0]?.['revisionSeq']).toBe(2);
+          expect(await EventModel.countDocuments({ eventId: eidEmpty, revisionSeq: 1 })).toBe(0);
+        }
       }
     } finally {
       restoreAll();
