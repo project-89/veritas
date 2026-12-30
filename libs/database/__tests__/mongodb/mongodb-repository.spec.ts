@@ -11,6 +11,8 @@ function createQueryMock(resolvedValue: any = null) {
     skip: jest.fn().mockReturnThis(),
     limit: jest.fn().mockReturnThis(),
     sort: jest.fn().mockReturnThis(),
+    select: jest.fn().mockReturnThis(),
+    maxTimeMS: jest.fn().mockReturnThis(),
     lean: jest.fn().mockReturnThis(),
     exec: jest.fn().mockResolvedValue(resolvedValue),
   };
@@ -134,6 +136,22 @@ describe('MongoDBRepository', () => {
       expect(queryMock.sort).toHaveBeenCalledWith({ value: -1 });
     });
 
+    it('should apply floored positive maxTimeMS and ignore non-positive or non-finite values', async () => {
+      const queryMock = createQueryMock(testEntities);
+      mockModel.find.mockReturnValue(queryMock);
+
+      await repository.find({}, { maxTimeMS: 1234.9 });
+      expect(queryMock.maxTimeMS).toHaveBeenCalledWith(1234);
+
+      for (const badMaxTime of [0, -100, Number.NaN, Number.POSITIVE_INFINITY]) {
+        jest.clearAllMocks();
+        const badQueryMock = createQueryMock(testEntities);
+        mockModel.find.mockReturnValue(badQueryMock);
+        await repository.find({}, { maxTimeMS: badMaxTime });
+        expect(badQueryMock.maxTimeMS).not.toHaveBeenCalled();
+      }
+    });
+
     it('should return empty array without executing query for non-positive or sub-1 fractional limits', async () => {
       for (const badLimit of [0, 0.5, -1, Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY]) {
         const queryMock = createQueryMock(testEntities);
@@ -207,6 +225,23 @@ describe('MongoDBRepository', () => {
       const result = await repository.findOne({ name: 'Nonexistent' });
 
       expect(result).toBeNull();
+    });
+
+    it('should apply floored positive maxTimeMS and ignore invalid values on findOne', async () => {
+      const queryMock = createQueryMock(testEntity);
+      mockModel.findOne.mockReturnValue(queryMock);
+
+      await repository.findOne({ name: 'Test Entity' }, { maxTimeMS: 456.7, lean: true });
+      expect(queryMock.maxTimeMS).toHaveBeenCalledWith(456);
+      expect(queryMock.lean).toHaveBeenCalled();
+
+      for (const badMaxTime of [0, -5, Number.NaN, Number.NEGATIVE_INFINITY]) {
+        jest.clearAllMocks();
+        const badQueryMock = createQueryMock(testEntity);
+        mockModel.findOne.mockReturnValue(badQueryMock);
+        await repository.findOne({ name: 'Test Entity' }, { maxTimeMS: badMaxTime });
+        expect(badQueryMock.maxTimeMS).not.toHaveBeenCalled();
+      }
     });
 
     it('should throw and log error on failure', async () => {

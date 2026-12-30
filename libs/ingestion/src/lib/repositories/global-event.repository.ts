@@ -76,8 +76,11 @@ interface GlobalEventDoc {
   revisionSeq?: number;
   payloadBytes?: number;
   livePayloadBytes?: number;
+  fallbackPayloadBytes?: number | null;
   payloadBytesVersion?: number;
   hasStoredPayloadBytes?: boolean;
+  hasStoredFallbackPayloadBytes?: boolean;
+  isFallbackCandidate?: boolean;
   eventIdTruncated?: boolean;
   candidateMeta?: CandidateMetaDoc;
   lastCommittedSnapshot?: Record<string, unknown> | null;
@@ -680,6 +683,34 @@ const VERSIONED_LIVE_PAYLOAD_BYTES_EXPR: Record<string, unknown> = {
   $cond: [VERSIONED_LIVE_PAYLOAD_BYTES_PREDICATE, '$livePayloadBytes', VERSIONED_PAYLOAD_BYTES_EXPR],
 };
 
+const HAS_PLAIN_LAST_COMMITTED_SNAPSHOT_EXPR: Record<string, unknown> = {
+  $and: [
+    { $eq: [{ $type: '$lastCommittedSnapshot' }, 'object'] },
+    { $eq: [{ $type: '$lastCommittedSnapshot._bsontype' }, 'missing'] },
+  ],
+};
+
+const VERSIONED_FALLBACK_PAYLOAD_BYTES_PREDICATE: Record<string, unknown> = {
+  $and: [
+    aggIsValidIntSeqExpr('$fallbackPayloadBytes', 1),
+    aggIsValidIntSeqExpr('$payloadBytesVersion', PAYLOAD_BYTES_VERSION),
+  ],
+};
+
+const VERSIONED_FALLBACK_PAYLOAD_BYTES_EXPR: Record<string, unknown> = {
+  $cond: [
+    VERSIONED_FALLBACK_PAYLOAD_BYTES_PREDICATE,
+    '$fallbackPayloadBytes',
+    {
+      $cond: [
+        HAS_PLAIN_LAST_COMMITTED_SNAPSHOT_EXPR,
+        { $bsonSize: '$lastCommittedSnapshot' },
+        0,
+      ],
+    },
+  ],
+};
+
 const RECENT_CANDIDATE_AGGREGATE_PROJECT: Record<string, unknown> = {
   _id: 1,
   eventIdTruncated: {
@@ -727,12 +758,9 @@ const RECENT_CANDIDATE_AGGREGATE_PROJECT: Record<string, unknown> = {
   ongoing: 1,
   ongoingUntil: 1,
   revisionSeq: 1,
-  hasLastCommittedSnapshot: {
-    $and: [
-      { $eq: [{ $type: '$lastCommittedSnapshot' }, 'object'] },
-      { $eq: [{ $type: '$lastCommittedSnapshot._bsontype' }, 'missing'] },
-    ],
-  },
+  hasLastCommittedSnapshot: HAS_PLAIN_LAST_COMMITTED_SNAPSHOT_EXPR,
+  fallbackPayloadBytes: VERSIONED_FALLBACK_PAYLOAD_BYTES_EXPR,
+  hasStoredFallbackPayloadBytes: VERSIONED_FALLBACK_PAYLOAD_BYTES_PREDICATE,
   magnitude: 1,
   expiresAt: 1,
   hasStoredPayloadBytes: VERSIONED_ANY_PAYLOAD_BYTES_PREDICATE,
@@ -983,6 +1011,7 @@ const RECENT_CANDIDATE_PROJECTION: Record<string, 1> = {
   'provenance.privacyScope': 1,
   payloadBytes: 1,
   livePayloadBytes: 1,
+  fallbackPayloadBytes: 1,
   payloadBytesVersion: 1,
   candidateMeta: 1,
   'lastCommittedSnapshot.revisionSeq': 1,
@@ -993,6 +1022,8 @@ const LAST_COMMITTED_CANDIDATE_PROJECTION: Record<string, 1> = {
   _id: 1,
   eventId: 1,
   revisionSeq: 1,
+  fallbackPayloadBytes: 1,
+  payloadBytesVersion: 1,
   'lastCommittedSnapshot._bsontype': 1,
   'lastCommittedSnapshot.eventId': 1,
   'lastCommittedSnapshot.revisionSeq': 1,
@@ -1007,7 +1038,6 @@ const LAST_COMMITTED_CANDIDATE_PROJECTION: Record<string, 1> = {
   'lastCommittedSnapshot.magnitude': 1,
   'lastCommittedSnapshot.expiresAt': 1,
   'lastCommittedSnapshot.location': 1,
-  'lastCommittedSnapshot.location._bsontype': 1,
   'lastCommittedSnapshot.candidateMeta': 1,
   'lastCommittedSnapshot.provenance._bsontype': 1,
   'lastCommittedSnapshot.provenance.sourceTier': 1,
@@ -1354,13 +1384,20 @@ export class GlobalEventRepository implements OnModuleInit {
   > {
     await this.ensureInitialized();
     if (!this.repo.aggregate) return [];
+    const ZONE_DEADLINE_MS = 15_000;
     const now = Date.now();
+    const deadlineMs = now + ZONE_DEADLINE_MS;
+    const remainingDeadlineMs = (): number => Math.max(1, deadlineMs - Date.now());
+    const isMaxTimeError = (err: unknown): boolean =>
+      (err as { code?: unknown } | null)?.code === 50 ||
+      /MaxTimeMSExpired|exceeded time limit/i.test(String(err));
     const since = new Date(now - options.sinceMs);
     const recentCutoff = new Date(now - options.recentMs);
 
     interface ZoneAggRow {
       _id:
         | { kind?: 'zone'; row: number; col: number }
+        | { kind: 'pending_summary' }
         | {
             kind: 'pending';
             row: number;
@@ -1368,8 +1405,23 @@ export class GlobalEventRepository implements OnModuleInit {
             eventId: string;
             liveSeq: number;
             liveEligible?: boolean;
+            hasLegacySnap?: boolean;
             hasFallback?: boolean;
           };
+      recent: number;
+      prior: number;
+      recentSources: string[];
+      oldest: Date;
+      pendingCount?: number;
+    }
+    interface PendingZoneRow {
+      eventId: string;
+      liveSeq: number;
+      liveEligible: boolean;
+      hasLegacySnap: boolean;
+      hasFallback: boolean;
+      row: number;
+      col: number;
       recent: number;
       prior: number;
       recentSources: string[];
@@ -1402,19 +1454,18 @@ export class GlobalEventRepository implements OnModuleInit {
         { 'lastCommittedSnapshot.location.region': 'geocoded' },
       ],
     };
-    const pipeline: Array<Record<string, unknown>> = [
-      {
-        $match: hasClosureLedger
-          ? {
-              eventId: { $type: 'string', $ne: '' },
-              $or: [liveZoneMatchFilter, fallbackZoneMatchFilter],
-            }
-          : {
-              eventId: { $type: 'string', $ne: '' },
-              ...liveZoneMatchFilter,
-            },
-      },
-    ];
+    const baseStage0Match: Record<string, unknown> = hasClosureLedger
+      ? {
+          eventId: { $type: 'string', $ne: '' },
+          $or: [liveZoneMatchFilter, fallbackZoneMatchFilter],
+        }
+      : {
+          eventId: { $type: 'string', $ne: '' },
+          ...liveZoneMatchFilter,
+        };
+    const pipeline: Array<Record<string, unknown>> = [{ $match: baseStage0Match }];
+    let buildPendingPagePipeline: ((cursor: string | null) => Array<Record<string, unknown>>) | null =
+      null;
 
     if (hasClosureLedger) {
       const safeAbandonedSeqsExpr = (prefix: string): Record<string, unknown> => ({
@@ -1503,6 +1554,12 @@ export class GlobalEventRepository implements OnModuleInit {
               { $lt: [safeCompactedThroughExpr, '$_liveSeq'] },
             ],
           },
+        ],
+      };
+      const hasPlausibleLegacySnapshotExpr: Record<string, unknown> = {
+        $and: [
+          isValidCompactedThroughExpr,
+          { $gt: ['$_liveSeq', safeCompactedThroughExpr] },
           {
             $in: [
               '$_liveSeq',
@@ -1517,6 +1574,7 @@ export class GlobalEventRepository implements OnModuleInit {
                           { $eq: [{ $type: '$$snap' }, 'object'] },
                           { $eq: [{ $type: '$$snap._bsontype' }, 'missing'] },
                           aggIsValidIntSeqExpr('$$snap.seq', 1),
+                          { $gt: ['$$snap.seq', safeCompactedThroughExpr] },
                           { $eq: [{ $type: '$$snap.fingerprint' }, 'string'] },
                           { $ne: ['$$snap.fingerprint', ''] },
                           isSnapEmitTsSupportedType,
@@ -1651,7 +1709,7 @@ export class GlobalEventRepository implements OnModuleInit {
           },
         ],
       };
-      pipeline.push(
+      const lookupAndVisBaseStages: Array<Record<string, unknown>> = [
         {
           $lookup: {
             from: 'global_event_closures',
@@ -1734,9 +1792,15 @@ export class GlobalEventRepository implements OnModuleInit {
                                         { $cond: [isLiveZoneEligibleExpr, 'visible', 'hidden'] },
                                         {
                                           $cond: [
-                                            isFallbackCommittedAndValidExpr,
-                                            'visible_fallback',
-                                            'hidden',
+                                            hasPlausibleLegacySnapshotExpr,
+                                            'check_outbox',
+                                            {
+                                              $cond: [
+                                                isFallbackCommittedAndValidExpr,
+                                                'visible_fallback',
+                                                'hidden',
+                                              ],
+                                            },
                                           ],
                                         },
                                       ],
@@ -1753,7 +1817,8 @@ export class GlobalEventRepository implements OnModuleInit {
             },
           },
         },
-        { $match: { _visState: { $ne: 'hidden' } } },
+      ];
+      const effAndGeoStages: Array<Record<string, unknown>> = [
         {
           $addFields: {
             _effLat: {
@@ -1797,28 +1862,21 @@ export class GlobalEventRepository implements OnModuleInit {
             isRecent: { $gte: ['$_effTimestamp', recentCutoff] },
           },
         },
+      ];
+      pipeline.push(
+        ...lookupAndVisBaseStages,
+        { $match: { _visState: { $ne: 'hidden' } } },
+        ...effAndGeoStages,
         {
           $group: {
             _id: {
               $cond: [
                 { $eq: ['$_visState', 'check_outbox'] },
-                {
-                  kind: 'pending',
-                  row: '$row',
-                  col: '$col',
-                  eventId: '$eventId',
-                  liveSeq: '$_liveSeq',
-                  liveEligible: isLiveZoneEligibleExpr,
-                  hasFallback: {
-                    $and: [
-                      { $eq: [{ $type: '$lastCommittedSnapshot' }, 'object'] },
-                      { $eq: [{ $type: '$lastCommittedSnapshot._bsontype' }, 'missing'] },
-                    ],
-                  },
-                },
+                { kind: 'pending_summary' },
                 { kind: 'zone', row: '$row', col: '$col' },
               ],
             },
+            pendingCount: { $sum: { $cond: [{ $eq: ['$_visState', 'check_outbox'] }, 1, 0] } },
             recent: { $sum: { $cond: ['$isRecent', 1, 0] } },
             prior: { $sum: { $cond: ['$isRecent', 0, 1] } },
             recentSources: { $addToSet: { $cond: ['$isRecent', '$_effSource', '$$REMOVE'] } },
@@ -1826,6 +1884,33 @@ export class GlobalEventRepository implements OnModuleInit {
           },
         },
       );
+      buildPendingPagePipeline = (cursor: string | null): Array<Record<string, unknown>> => [
+        {
+          $match: cursor
+            ? { ...baseStage0Match, eventId: { $type: 'string', $gt: cursor } }
+            : baseStage0Match,
+        },
+        { $sort: { eventId: 1 } },
+        ...lookupAndVisBaseStages,
+        { $match: { _visState: 'check_outbox' } },
+        ...effAndGeoStages,
+        { $limit: 200 },
+        {
+          $project: {
+            _id: 0,
+            eventId: 1,
+            liveSeq: '$_liveSeq',
+            liveEligible: isLiveZoneEligibleExpr,
+            hasLegacySnap: hasPlausibleLegacySnapshotExpr,
+            hasFallback: HAS_PLAIN_LAST_COMMITTED_SNAPSHOT_EXPR,
+            row: 1,
+            col: 1,
+            isRecent: 1,
+            source: '$_effSource',
+            timestamp: '$_effTimestamp',
+          },
+        },
+      ];
     } else {
       pipeline.push(
         {
@@ -1851,7 +1936,7 @@ export class GlobalEventRepository implements OnModuleInit {
       );
     }
 
-    const rows = await this.repo.aggregate<ZoneAggRow>(pipeline, { maxTimeMS: 15_000 });
+    const rows = await this.repo.aggregate<ZoneAggRow>(pipeline, { maxTimeMS: ZONE_DEADLINE_MS });
     const zoneMap = new Map<
       string,
       {
@@ -1892,24 +1977,20 @@ export class GlobalEventRepository implements OnModuleInit {
       }
     };
 
-    const pendingRows: Array<{
-      eventId: string;
-      liveSeq: number;
-      liveEligible: boolean;
-      hasFallback: boolean;
-      row: number;
-      col: number;
-      recent: number;
-      prior: number;
-      recentSources: string[];
-      oldest: Date;
-    }> = [];
+    const inlinePendingRows: PendingZoneRow[] = [];
+    let pendingSummaryCount = 0;
     for (const r of rows) {
-      if (r._id.kind === 'pending') {
-        pendingRows.push({
+      if (r._id.kind === 'pending_summary') {
+        pendingSummaryCount +=
+          typeof r.pendingCount === 'number' && Number.isFinite(r.pendingCount)
+            ? r.pendingCount
+            : (r.recent ?? 0) + (r.prior ?? 0);
+      } else if (r._id.kind === 'pending') {
+        inlinePendingRows.push({
           eventId: r._id.eventId,
           liveSeq: r._id.liveSeq,
           liveEligible: r._id.liveEligible !== false,
+          hasLegacySnap: r._id.hasLegacySnap === true,
           hasFallback: r._id.hasFallback === true,
           row: r._id.row,
           col: r._id.col,
@@ -1923,165 +2004,357 @@ export class GlobalEventRepository implements OnModuleInit {
       }
     }
 
-    if (pendingRows.length > 0 && this.outboxRepo) {
-      const deadlineMs = now + 15_000;
-      const isFallbackZoneEligible = (fb: GlobalEventDoc | null): fb is GlobalEventDoc =>
-        Boolean(
-          fb &&
-            fb.timestamp instanceof Date &&
-            Number.isFinite(fb.timestamp.getTime()) &&
-            fb.timestamp.getTime() >= since.getTime() &&
-            typeof fb.source === 'string' &&
-            Number.isFinite(fb.location?.lat) &&
-            Number.isFinite(fb.location?.lng) &&
-            fb.location.region !== 'global' &&
-            fb.location.label !== 'Global' &&
-            (!/^RSS:/.test(fb.source) || fb.location.region === 'geocoded'),
-        );
-      for (let i = 0; i < pendingRows.length; i += 200) {
-        if (Date.now() >= deadlineMs) break;
-        const chunk = pendingRows.slice(i, i + 200);
-        const chunkIds = Array.from(new Set(chunk.map((p) => p.eventId)));
-        const ledgerById = new Map<string, GlobalEventClosureDoc>();
-        if (this.closureRepo && typeof this.closureRepo.find === 'function') {
-          try {
-            const ledgers = await this.closureRepo.find(
-              { eventId: { $in: chunkIds } } as unknown as Partial<GlobalEventClosureDoc> &
-                Record<string, unknown>,
-              {
-                limit: chunkIds.length,
-                lean: true,
-                projection: {
-                  eventId: 1,
-                  revisionSeq: 1,
-                  contentFingerprint: 1,
-                  liveCommittedSeq: 1,
-                  foldPublishedSeq: 1,
-                  outboxCompactedThroughSeq: 1,
-                  lastAbandonedSeq: 1,
-                  abandonedSeqs: 1,
-                  abandonedSeqsOverflowThroughSeq: 1,
-                  'revisionSnapshots._bsontype': 1,
-                  'revisionSnapshots.seq': 1,
-                  'revisionSnapshots.fingerprint': 1,
-                  'revisionSnapshots.emitTs': 1,
-                  'revisionSnapshots.event.id': 1,
-                  'revisionSnapshots.event._bsontype': 1,
-                },
-              },
-            );
-            if (Array.isArray(ledgers)) {
-              for (const l of ledgers) {
-                if (l && typeof l.eventId === 'string') {
-                  ledgerById.set(l.eventId, l);
-                }
-              }
-            }
-          } catch {
-            // Fall through to fail-closed validation below.
+    let deadlineExceeded = false;
+    let processedPending = 0;
+    const isFallbackZoneEligible = (fb: GlobalEventDoc | null): fb is GlobalEventDoc =>
+      Boolean(
+        fb &&
+          fb.timestamp instanceof Date &&
+          Number.isFinite(fb.timestamp.getTime()) &&
+          fb.timestamp.getTime() >= since.getTime() &&
+          typeof fb.source === 'string' &&
+          Number.isFinite(fb.location?.lat) &&
+          Number.isFinite(fb.location?.lng) &&
+          fb.location.region !== 'global' &&
+          fb.location.label !== 'Global' &&
+          (!/^RSS:/.test(fb.source) || fb.location.region === 'geocoded'),
+      );
+
+    const processPendingChunk = async (chunk: PendingZoneRow[]): Promise<void> => {
+      if (chunk.length === 0) return;
+      if (Date.now() >= deadlineMs) {
+        deadlineExceeded = true;
+        return;
+      }
+      const chunkIds = Array.from(new Set(chunk.map((p) => p.eventId)));
+      const ledgerById = new Map<string, GlobalEventClosureDoc>();
+      const ledgerReadFailedIds = new Set<string>();
+      const ledgerProjection: Record<string, 1> = {
+        eventId: 1,
+        revisionSeq: 1,
+        contentFingerprint: 1,
+        liveCommittedSeq: 1,
+        foldPublishedSeq: 1,
+        outboxCompactedThroughSeq: 1,
+        lastAbandonedSeq: 1,
+        abandonedSeqs: 1,
+        abandonedSeqsOverflowThroughSeq: 1,
+        'revisionSnapshots._bsontype': 1,
+        'revisionSnapshots.seq': 1,
+        'revisionSnapshots.fingerprint': 1,
+        'revisionSnapshots.emitTs': 1,
+        'revisionSnapshots.event.id': 1,
+        'revisionSnapshots.event._bsontype': 1,
+      };
+      const fetchSingleLedgers = async (targetIds: string[]): Promise<void> => {
+        if (!this.closureRepo || typeof this.closureRepo.findOne !== 'function') {
+          for (const eid of targetIds) ledgerReadFailedIds.add(eid);
+          return;
+        }
+        for (const eid of targetIds) {
+          if (Date.now() >= deadlineMs) {
+            deadlineExceeded = true;
+            ledgerReadFailedIds.add(eid);
+            continue;
           }
-        } else if (this.closureRepo && typeof this.closureRepo.findOne === 'function') {
-          for (const eid of chunkIds) {
-            if (Date.now() >= deadlineMs) break;
-            try {
-              const l = await this.closureRepo.findOne(
-                { eventId: eid } as Partial<GlobalEventClosureDoc> & Record<string, unknown>,
-                { lean: true },
-              );
+          try {
+            const l = await this.closureRepo.findOne(
+              { eventId: eid } as Partial<GlobalEventClosureDoc> & Record<string, unknown>,
+              { lean: true, maxTimeMS: remainingDeadlineMs() },
+            );
+            if (l && typeof l.eventId === 'string') {
+              ledgerById.set(l.eventId, l);
+            }
+          } catch (err) {
+            if (isMaxTimeError(err)) deadlineExceeded = true;
+            ledgerReadFailedIds.add(eid);
+          }
+        }
+      };
+      if (this.closureRepo && typeof this.closureRepo.find === 'function') {
+        try {
+          const ledgers = await this.closureRepo.find(
+            { eventId: { $in: chunkIds } } as unknown as Partial<GlobalEventClosureDoc> &
+              Record<string, unknown>,
+            {
+              limit: chunkIds.length,
+              lean: true,
+              projection: ledgerProjection,
+              maxTimeMS: remainingDeadlineMs(),
+            },
+          );
+          if (Array.isArray(ledgers)) {
+            for (const l of ledgers) {
               if (l && typeof l.eventId === 'string') {
                 ledgerById.set(l.eventId, l);
               }
-            } catch {
-              // Fail closed for this eventId.
             }
+          } else {
+            await fetchSingleLedgers(chunkIds);
+          }
+        } catch (err) {
+          if (isMaxTimeError(err)) deadlineExceeded = true;
+          await fetchSingleLedgers(chunkIds);
+        }
+      } else if (this.closureRepo && typeof this.closureRepo.findOne === 'function') {
+        await fetchSingleLedgers(chunkIds);
+      }
+      if (ledgerReadFailedIds.size > 0) {
+        this.logger.warn(
+          `aggregateZoneActivity failed closed for ${ledgerReadFailedIds.size} event(s) due to ledger read error/timeout`,
+        );
+      }
+
+      const verifiableChunk = chunk.filter((p) => !ledgerReadFailedIds.has(p.eventId));
+      const legacyValidKeys = new Set<string>();
+      const outboxCandidates: Array<{
+        eventId: string;
+        seq: number;
+        outboxKey: string;
+        ledger: GlobalEventClosureDoc | null;
+      }> = [];
+
+      for (const p of verifiableChunk) {
+        const key = `${p.eventId}#${p.liveSeq}`;
+        const projectedLedger = ledgerById.get(p.eventId) ?? null;
+        if (projectedLedger && this.isSeqAbandonedInLedger(projectedLedger, p.liveSeq)) {
+          continue;
+        }
+        const hasProjectedSnap = Boolean(
+          p.hasLegacySnap ||
+            (projectedLedger &&
+              Array.isArray(projectedLedger.revisionSnapshots) &&
+              projectedLedger.revisionSnapshots.some((s) => {
+                const parsed = this.parseValidLegacyRevisionSnapshot(s, p.eventId);
+                return parsed !== null && parsed.seq === p.liveSeq;
+              })),
+        );
+        if (hasProjectedSnap && this.closureRepo && typeof this.closureRepo.findOne === 'function') {
+          if (Date.now() >= deadlineMs) {
+            deadlineExceeded = true;
+            ledgerReadFailedIds.add(p.eventId);
+            continue;
+          }
+          try {
+            const fullLedger = await this.closureRepo.findOne(
+              { eventId: p.eventId } as Partial<GlobalEventClosureDoc> & Record<string, unknown>,
+              { lean: true, maxTimeMS: remainingDeadlineMs() },
+            );
+            if (fullLedger) {
+              ledgerById.set(p.eventId, fullLedger);
+              if (this.isSeqAbandonedInLedger(fullLedger, p.liveSeq)) {
+                continue;
+              }
+              if (this.findAuthoritativeLegacySnapshot(p.eventId, fullLedger, p.liveSeq) !== null) {
+                legacyValidKeys.add(key);
+                continue;
+              }
+            }
+          } catch (err) {
+            if (isMaxTimeError(err)) deadlineExceeded = true;
+            ledgerReadFailedIds.add(p.eventId);
+            continue;
           }
         }
-        const validation = await this.validateCommittedOutboxCandidates(
-          chunk.map((p) => ({
+        if (this.outboxRepo) {
+          outboxCandidates.push({
             eventId: p.eventId,
             seq: p.liveSeq,
-            outboxKey: `${p.eventId}#${p.liveSeq}`,
+            outboxKey: key,
             ledger: ledgerById.get(p.eventId) ?? null,
-          })),
-          deadlineMs,
-        );
-        const fallbackIds: string[] = [];
-        const fallbackRows: typeof chunk = [];
-        for (const p of chunk) {
-          const key = `${p.eventId}#${p.liveSeq}`;
-          if (validation.validKeys.has(key)) {
-            if (p.liveEligible) {
-              mergeBucket(p.row, p.col, p.recent, p.prior, p.recentSources, p.oldest);
-            }
-          } else if (p.hasFallback) {
-            fallbackIds.push(p.eventId);
-            fallbackRows.push(p);
-          }
+          });
         }
-        if (fallbackIds.length > 0 && Date.now() < deadlineMs) {
-          const uniqueFbIds = Array.from(new Set(fallbackIds));
-          const fbLiveById = new Map<string, GlobalEventDoc>();
-          if (typeof this.repo.find === 'function') {
-            try {
-              const fbDocs = await this.repo.find(
-                { eventId: { $in: uniqueFbIds } } as unknown as Partial<GlobalEventDoc> &
-                  Record<string, unknown>,
-                {
-                  projection: LAST_COMMITTED_CANDIDATE_PROJECTION,
-                  limit: uniqueFbIds.length,
-                  lean: true,
-                },
-              );
-              if (Array.isArray(fbDocs)) {
-                for (const d of fbDocs) {
-                  if (d && typeof d.eventId === 'string') {
-                    fbLiveById.set(d.eventId, d);
-                  }
-                }
-              }
-            } catch {
-              // Fall back to empty map (fail closed).
-            }
-          } else if (typeof this.repo.findOne === 'function') {
-            for (const eid of uniqueFbIds) {
-              if (Date.now() >= deadlineMs) break;
-              try {
-                const d = await this.repo.findOne(
-                  { eventId: eid } as Partial<GlobalEventDoc> & Record<string, unknown>,
-                  { projection: LAST_COMMITTED_CANDIDATE_PROJECTION, lean: true },
-                );
+      }
+
+      const validation =
+        outboxCandidates.length > 0 && this.outboxRepo
+          ? await this.validateCommittedOutboxCandidates(outboxCandidates, deadlineMs)
+          : {
+              validKeys: new Set<string>(),
+              presentKeys: new Set<string>(),
+              batchFailedKeys: new Set<string>(),
+              timedOut: false,
+            };
+      if (validation.timedOut) {
+        deadlineExceeded = true;
+      }
+
+      const fallbackIds: string[] = [];
+      const fallbackRows: PendingZoneRow[] = [];
+      for (const p of verifiableChunk) {
+        if (ledgerReadFailedIds.has(p.eventId)) continue;
+        const key = `${p.eventId}#${p.liveSeq}`;
+        if (legacyValidKeys.has(key) || validation.validKeys.has(key)) {
+          if (p.liveEligible) {
+            mergeBucket(p.row, p.col, p.recent, p.prior, p.recentSources, p.oldest);
+          }
+        } else if (p.hasFallback) {
+          fallbackIds.push(p.eventId);
+          fallbackRows.push(p);
+        }
+      }
+      if (fallbackIds.length > 0 && Date.now() < deadlineMs) {
+        const uniqueFbIds = Array.from(new Set(fallbackIds));
+        const fbLiveById = new Map<string, GlobalEventDoc>();
+        if (typeof this.repo.find === 'function') {
+          try {
+            const fbDocs = await this.repo.find(
+              { eventId: { $in: uniqueFbIds } } as unknown as Partial<GlobalEventDoc> &
+                Record<string, unknown>,
+              {
+                projection: LAST_COMMITTED_CANDIDATE_PROJECTION,
+                limit: uniqueFbIds.length,
+                lean: true,
+                maxTimeMS: remainingDeadlineMs(),
+              },
+            );
+            if (Array.isArray(fbDocs)) {
+              for (const d of fbDocs) {
                 if (d && typeof d.eventId === 'string') {
                   fbLiveById.set(d.eventId, d);
                 }
-              } catch {
-                // Fail closed for this eventId.
               }
             }
+          } catch (err) {
+            if (isMaxTimeError(err)) deadlineExceeded = true;
           }
-          for (const p of fallbackRows) {
-            if (Date.now() >= deadlineMs) break;
-            const liveDoc = fbLiveById.get(p.eventId);
-            if (!liveDoc) continue;
-            const fb = await this.resolveVisibleFallbackDoc(
-              liveDoc,
-              ledgerById.get(p.eventId) ?? null,
-            );
-            if (isFallbackZoneEligible(fb)) {
-              const fbRow = Math.floor((90 - fb.location.lat) / options.cellDeg);
-              const fbCol = Math.floor((fb.location.lng + 180) / options.cellDeg);
-              const isFbRecent = fb.timestamp.getTime() >= recentCutoff.getTime();
-              mergeBucket(
-                fbRow,
-                fbCol,
-                isFbRecent ? 1 : 0,
-                isFbRecent ? 0 : 1,
-                isFbRecent ? [fb.source] : [],
-                fb.timestamp,
+        } else if (typeof this.repo.findOne === 'function') {
+          for (const eid of uniqueFbIds) {
+            if (Date.now() >= deadlineMs) {
+              deadlineExceeded = true;
+              break;
+            }
+            try {
+              const d = await this.repo.findOne(
+                { eventId: eid } as Partial<GlobalEventDoc> & Record<string, unknown>,
+                {
+                  projection: LAST_COMMITTED_CANDIDATE_PROJECTION,
+                  lean: true,
+                  maxTimeMS: remainingDeadlineMs(),
+                },
               );
+              if (d && typeof d.eventId === 'string') {
+                fbLiveById.set(d.eventId, d);
+              }
+            } catch (err) {
+              if (isMaxTimeError(err)) deadlineExceeded = true;
             }
           }
         }
+        for (const p of fallbackRows) {
+          if (Date.now() >= deadlineMs) {
+            deadlineExceeded = true;
+            break;
+          }
+          const liveDoc = fbLiveById.get(p.eventId);
+          if (!liveDoc) continue;
+          const fb = await this.resolveVisibleFallbackDoc(
+            liveDoc,
+            ledgerById.get(p.eventId) ?? null,
+            deadlineMs,
+          );
+          if (isFallbackZoneEligible(fb)) {
+            const fbRow = Math.floor((90 - fb.location.lat) / options.cellDeg);
+            const fbCol = Math.floor((fb.location.lng + 180) / options.cellDeg);
+            const isFbRecent = fb.timestamp.getTime() >= recentCutoff.getTime();
+            mergeBucket(
+              fbRow,
+              fbCol,
+              isFbRecent ? 1 : 0,
+              isFbRecent ? 0 : 1,
+              isFbRecent ? [fb.source] : [],
+              fb.timestamp,
+            );
+          }
+        }
+      } else if (fallbackIds.length > 0) {
+        deadlineExceeded = true;
       }
+    };
+
+    if (inlinePendingRows.length > 0) {
+      for (let i = 0; i < inlinePendingRows.length; i += 200) {
+        if (Date.now() >= deadlineMs) {
+          deadlineExceeded = true;
+          break;
+        }
+        const slice = inlinePendingRows.slice(i, i + 200);
+        await processPendingChunk(slice);
+        processedPending += slice.length;
+      }
+    }
+
+    if (pendingSummaryCount > 0 && buildPendingPagePipeline && this.repo.aggregate) {
+      let pendingCursor: string | null = null;
+      while (Date.now() < deadlineMs && !deadlineExceeded) {
+        let pageRows: Array<{
+          eventId?: string;
+          liveSeq?: number;
+          liveEligible?: boolean;
+          hasLegacySnap?: boolean;
+          hasFallback?: boolean;
+          row?: number;
+          col?: number;
+          isRecent?: boolean;
+          source?: string;
+          timestamp?: Date;
+        }>;
+        try {
+          pageRows = await this.repo.aggregate(buildPendingPagePipeline(pendingCursor), {
+            maxTimeMS: remainingDeadlineMs(),
+          });
+        } catch (err) {
+          if (isMaxTimeError(err)) {
+            deadlineExceeded = true;
+          } else {
+            this.logger.warn(`aggregateZoneActivity pending page fetch failed: ${err}`);
+          }
+          break;
+        }
+        if (!Array.isArray(pageRows) || pageRows.length === 0) break;
+        const chunk: PendingZoneRow[] = [];
+        let lastEventId: string | null = null;
+        for (const p of pageRows) {
+          if (!p || typeof p.eventId !== 'string' || !p.eventId) continue;
+          lastEventId = p.eventId;
+          if (
+            typeof p.liveSeq !== 'number' ||
+            typeof p.row !== 'number' ||
+            typeof p.col !== 'number'
+          ) {
+            continue;
+          }
+          const isRec = p.isRecent === true;
+          chunk.push({
+            eventId: p.eventId,
+            liveSeq: p.liveSeq,
+            liveEligible: p.liveEligible !== false,
+            hasLegacySnap: p.hasLegacySnap === true,
+            hasFallback: p.hasFallback === true,
+            row: p.row,
+            col: p.col,
+            recent: isRec ? 1 : 0,
+            prior: isRec ? 0 : 1,
+            recentSources: isRec && typeof p.source === 'string' ? [p.source] : [],
+            oldest: p.timestamp instanceof Date ? p.timestamp : new Date(now),
+          });
+        }
+        if (chunk.length > 0) {
+          await processPendingChunk(chunk);
+          processedPending += chunk.length;
+        }
+        if (pageRows.length < 200 || !lastEventId || lastEventId === pendingCursor) break;
+        pendingCursor = lastEventId;
+      }
+      if (Date.now() >= deadlineMs && processedPending < pendingSummaryCount) {
+        deadlineExceeded = true;
+      }
+    }
+
+    if (deadlineExceeded) {
+      this.logger.warn(
+        `aggregateZoneActivity hit ${ZONE_DEADLINE_MS}ms deadline (processed ${processedPending}/${Math.max(pendingSummaryCount, inlinePendingRows.length)} pending events); returning partial zone counts`,
+      );
     }
 
     return Array.from(zoneMap.values()).map((z) => ({
@@ -2100,6 +2373,22 @@ export class GlobalEventRepository implements OnModuleInit {
     } catch {
       return Buffer.byteLength(JSON.stringify(doc), 'utf8');
     }
+  }
+
+  private measureSnapshotPayloadBytes(snap: Record<string, unknown>, nowMs = Date.now()): number {
+    const bsonBytes = this.measureBsonBytes(snap);
+    let jsonBytes = bsonBytes;
+    try {
+      const eventId = typeof snap['eventId'] === 'string' ? snap['eventId'] : '';
+      const parsed = eventId ? this.parseLastCommittedLiveSnapshot(snap, eventId) : null;
+      jsonBytes = Buffer.byteLength(
+        JSON.stringify(parsed ? this.toGlobalEvent(parsed, nowMs) : snap),
+        'utf8',
+      );
+    } catch {
+      jsonBytes = bsonBytes;
+    }
+    return Math.max(bsonBytes, jsonBytes);
   }
 
   private async abandonStagingOutboxRowIfUncommitted(eventId: string, seq: number): Promise<void> {
@@ -2356,11 +2645,13 @@ export class GlobalEventRepository implements OnModuleInit {
     if (candidates.length === 0 || !this.outboxRepo) {
       return { validKeys, presentKeys, batchFailedKeys, timedOut };
     }
-    const canBatch = typeof this.outboxRepo.find === 'function';
+    const canAggregate = typeof this.outboxRepo.aggregate === 'function';
+    const canBatch = canAggregate || typeof this.outboxRepo.find === 'function';
     const canFindOne = typeof this.outboxRepo.findOne === 'function';
     const MAX_OUTBOX_VALIDATE_BYTES = 4 * 1024 * 1024;
     const MAX_OUTBOX_VALIDATE_BATCH_KEYS = 50;
-    const DEFAULT_UNKNOWN_ROW_BYTES = 64 * 1024;
+    const remainingMs = (): number | undefined =>
+      deadlineMs !== undefined ? Math.max(1, deadlineMs - Date.now()) : undefined;
 
     const validateSingleFallback = async (cand: (typeof candidates)[number]): Promise<void> => {
       if (deadlineMs !== undefined && Date.now() >= deadlineMs) {
@@ -2369,10 +2660,11 @@ export class GlobalEventRepository implements OnModuleInit {
       }
       if (!canFindOne) return;
       try {
+        const rem = remainingMs();
         const row = await this.outboxRepo!.findOne!(
           { outboxKey: cand.outboxKey } as Partial<GlobalEventFoldOutboxDoc> &
             Record<string, unknown>,
-          { lean: true },
+          { lean: true, ...(rem !== undefined ? { maxTimeMS: rem } : {}) },
         );
         if (row) {
           presentKeys.add(cand.outboxKey);
@@ -2380,7 +2672,13 @@ export class GlobalEventRepository implements OnModuleInit {
             validKeys.add(cand.outboxKey);
           }
         }
-      } catch {
+      } catch (err) {
+        if (
+          (err as { code?: unknown } | null)?.code === 50 ||
+          /MaxTimeMSExpired|exceeded time limit/i.test(String(err))
+        ) {
+          timedOut = true;
+        }
         // Fail closed for this key.
       }
     };
@@ -2399,32 +2697,63 @@ export class GlobalEventRepository implements OnModuleInit {
         break;
       }
       const slice = candidates.slice(i, i + 200);
+      const sliceKeys = slice.map((c) => c.outboxKey);
       const candByKey = new Map(slice.map((c) => [c.outboxKey, c]));
-      let metaRows: GlobalEventFoldOutboxDoc[] | undefined;
+      type OutboxMetaRow = GlobalEventFoldOutboxDoc & { actualBsonBytes?: unknown };
+      let metaRows: OutboxMetaRow[] | undefined;
       try {
-        const fetched = await this.outboxRepo.find(
-          {
-            outboxKey: { $in: slice.map((c) => c.outboxKey) },
-          } as unknown as Partial<GlobalEventFoldOutboxDoc> & Record<string, unknown>,
-          {
-            limit: slice.length,
-            lean: true,
-            projection: {
-              outboxKey: 1,
-              eventId: 1,
-              seq: 1,
-              status: 1,
-              fingerprint: 1,
-              payloadBytes: 1,
-              'event.id': 1,
-              'event._bsontype': 1,
-            },
-          },
-        );
+        const rem = remainingMs();
+        const fetched = canAggregate
+          ? await this.outboxRepo.aggregate!<OutboxMetaRow>(
+              [
+                { $match: { outboxKey: { $in: sliceKeys } } },
+                { $limit: slice.length },
+                {
+                  $project: {
+                    outboxKey: 1,
+                    eventId: 1,
+                    seq: 1,
+                    status: 1,
+                    fingerprint: 1,
+                    payloadBytes: 1,
+                    actualBsonBytes: { $bsonSize: '$$ROOT' },
+                    'event.id': 1,
+                    'event._bsontype': 1,
+                  },
+                },
+              ],
+              rem !== undefined ? { maxTimeMS: rem } : undefined,
+            )
+          : await this.outboxRepo.find(
+              {
+                outboxKey: { $in: sliceKeys },
+              } as unknown as Partial<GlobalEventFoldOutboxDoc> & Record<string, unknown>,
+              {
+                limit: slice.length,
+                lean: true,
+                ...(rem !== undefined ? { maxTimeMS: rem } : {}),
+                projection: {
+                  outboxKey: 1,
+                  eventId: 1,
+                  seq: 1,
+                  status: 1,
+                  fingerprint: 1,
+                  payloadBytes: 1,
+                  'event.id': 1,
+                  'event._bsontype': 1,
+                },
+              },
+            );
         if (Array.isArray(fetched)) {
           metaRows = fetched;
         }
-      } catch {
+      } catch (err) {
+        if (
+          (err as { code?: unknown } | null)?.code === 50 ||
+          /MaxTimeMSExpired|exceeded time limit/i.test(String(err))
+        ) {
+          timedOut = true;
+        }
         metaRows = undefined;
       }
       if (!metaRows) {
@@ -2435,7 +2764,11 @@ export class GlobalEventRepository implements OnModuleInit {
         }
         continue;
       }
-      const payloadTargets: Array<{ cand: (typeof candidates)[number]; estBytes: number }> = [];
+      const payloadTargets: Array<{
+        cand: (typeof candidates)[number];
+        estBytes: number;
+        hasTrustedSize: boolean;
+      }> = [];
       for (const meta of metaRows) {
         if (!meta || typeof meta.outboxKey !== 'string') continue;
         const cand = candByKey.get(meta.outboxKey);
@@ -2458,13 +2791,26 @@ export class GlobalEventRepository implements OnModuleInit {
             continue;
           }
         }
-        const rawBytes =
+        const validStoredBytes =
           typeof meta.payloadBytes === 'number' &&
           Number.isFinite(meta.payloadBytes) &&
           meta.payloadBytes > 0
             ? Math.ceil(meta.payloadBytes)
-            : DEFAULT_UNKNOWN_ROW_BYTES;
-        payloadTargets.push({ cand, estBytes: rawBytes });
+            : null;
+        const validActualBytes =
+          typeof meta.actualBsonBytes === 'number' &&
+          Number.isFinite(meta.actualBsonBytes) &&
+          meta.actualBsonBytes > 0
+            ? Math.ceil(meta.actualBsonBytes)
+            : null;
+        const hasTrustedSize = canAggregate
+          ? validActualBytes !== null ||
+            (validStoredBytes !== null && validStoredBytes <= MAX_OUTBOX_VALIDATE_BYTES)
+          : validStoredBytes !== null && validStoredBytes <= MAX_OUTBOX_VALIDATE_BYTES;
+        const estBytes = hasTrustedSize
+          ? Math.max(validStoredBytes ?? 0, validActualBytes ?? 0)
+          : MAX_OUTBOX_VALIDATE_BYTES;
+        payloadTargets.push({ cand, estBytes, hasTrustedSize });
       }
       let cursor = 0;
       while (cursor < payloadTargets.length) {
@@ -2474,42 +2820,94 @@ export class GlobalEventRepository implements OnModuleInit {
         }
         const microBatch: Array<(typeof candidates)[number]> = [];
         let batchBytes = 0;
+        let batchMaxBytes = 0;
         while (
           cursor < payloadTargets.length &&
           microBatch.length < MAX_OUTBOX_VALIDATE_BATCH_KEYS
         ) {
           const item = payloadTargets[cursor]!;
-          if (microBatch.length > 0 && batchBytes + item.estBytes > MAX_OUTBOX_VALIDATE_BYTES) {
+          if (!item.hasTrustedSize || item.estBytes >= MAX_OUTBOX_VALIDATE_BYTES) {
+            if (microBatch.length > 0) break;
+            microBatch.push(item.cand);
+            batchBytes = item.estBytes;
+            batchMaxBytes = item.estBytes;
+            cursor += 1;
+            break;
+          }
+          const nextCount = microBatch.length + 1;
+          const nextMax = Math.max(batchMaxBytes, item.estBytes);
+          if (
+            microBatch.length > 0 &&
+            (batchBytes + item.estBytes > MAX_OUTBOX_VALIDATE_BYTES ||
+              nextCount * nextMax > MAX_OUTBOX_VALIDATE_BYTES)
+          ) {
             break;
           }
           microBatch.push(item.cand);
           batchBytes += item.estBytes;
+          batchMaxBytes = nextMax;
           cursor += 1;
-          if (item.estBytes >= MAX_OUTBOX_VALIDATE_BYTES) break;
         }
+        const microKeys = microBatch.map((c) => c.outboxKey);
+        const microPerDocCap =
+          microBatch.length === 1
+            ? MAX_PERSISTED_EVENT_BSON_BYTES
+            : Math.floor(MAX_OUTBOX_VALIDATE_BYTES / microBatch.length);
         let payloadRows: GlobalEventFoldOutboxDoc[] | undefined;
         try {
-          const fetchedPayloads = await this.outboxRepo.find(
-            {
-              outboxKey: { $in: microBatch.map((c) => c.outboxKey) },
-            } as unknown as Partial<GlobalEventFoldOutboxDoc> & Record<string, unknown>,
-            {
-              limit: microBatch.length,
-              lean: true,
-              projection: {
-                outboxKey: 1,
-                eventId: 1,
-                seq: 1,
-                status: 1,
-                fingerprint: 1,
-                event: 1,
-              },
-            },
-          );
+          const rem = remainingMs();
+          const fetchedPayloads = canAggregate
+            ? await this.outboxRepo.aggregate!<GlobalEventFoldOutboxDoc>(
+                [
+                  { $match: { outboxKey: { $in: microKeys } } },
+                  { $match: { $expr: { $lte: [{ $bsonSize: '$$ROOT' }, microPerDocCap] } } },
+                  { $limit: microBatch.length },
+                  {
+                    $project: {
+                      outboxKey: 1,
+                      eventId: 1,
+                      seq: 1,
+                      status: 1,
+                      fingerprint: 1,
+                      event: 1,
+                    },
+                  },
+                ],
+                rem !== undefined ? { maxTimeMS: rem } : undefined,
+              )
+            : await this.outboxRepo.find(
+                (microBatch.length > 1
+                  ? {
+                      outboxKey: { $in: microKeys },
+                      payloadBytes: { $lte: microPerDocCap },
+                    }
+                  : {
+                      outboxKey: { $in: microKeys },
+                    }) as unknown as Partial<GlobalEventFoldOutboxDoc> & Record<string, unknown>,
+                {
+                  limit: microBatch.length,
+                  lean: true,
+                  ...(rem !== undefined ? { maxTimeMS: rem } : {}),
+                  projection: {
+                    outboxKey: 1,
+                    eventId: 1,
+                    seq: 1,
+                    status: 1,
+                    fingerprint: 1,
+                    event: 1,
+                  },
+                },
+              );
           if (Array.isArray(fetchedPayloads)) {
             payloadRows = fetchedPayloads;
           }
-        } catch {
+        } catch (err) {
+          if (
+            (err as { code?: unknown } | null)?.code === 50 ||
+            /MaxTimeMSExpired|exceeded time limit/i.test(String(err))
+          ) {
+            timedOut = true;
+          }
           payloadRows = undefined;
         }
         if (!payloadRows) {
@@ -2520,12 +2918,21 @@ export class GlobalEventRepository implements OnModuleInit {
           continue;
         }
         const microByKey = new Map(microBatch.map((c) => [c.outboxKey, c]));
+        const seenPayloadKeys = new Set<string>();
         for (const pRow of payloadRows) {
           if (!pRow || typeof pRow.outboxKey !== 'string') continue;
           const cand = microByKey.get(pRow.outboxKey);
           if (!cand) continue;
+          seenPayloadKeys.add(cand.outboxKey);
           if (this.isCommittedOutboxRowSubstantivelyValid(pRow, cand.eventId, cand.seq, cand.ledger)) {
             validKeys.add(cand.outboxKey);
+          }
+        }
+        if (microBatch.length > 1 && seenPayloadKeys.size < microBatch.length) {
+          for (const cand of microBatch) {
+            if (seenPayloadKeys.has(cand.outboxKey)) continue;
+            await validateSingleFallback(cand);
+            if (timedOut) break;
           }
         }
       }
@@ -2670,7 +3077,7 @@ export class GlobalEventRepository implements OnModuleInit {
           filter as Partial<GlobalEventDoc> & Record<string, unknown>,
           {
             $set: { payloadBytes: liveBytes, livePayloadBytes: liveBytes },
-            $unset: { lastCommittedSnapshot: 1 },
+            $unset: { lastCommittedSnapshot: 1, fallbackPayloadBytes: 1 },
           } as unknown as Partial<GlobalEventDoc>,
         );
       } else if (
@@ -2685,7 +3092,7 @@ export class GlobalEventRepository implements OnModuleInit {
         if (liveNow && this.readValidLiveRevisionSeq(liveNow) === committedSeq) {
           await this.repo.updateById(fallbackDocId, {
             $set: { payloadBytes: liveBytes, livePayloadBytes: liveBytes },
-            $unset: { lastCommittedSnapshot: 1 },
+            $unset: { lastCommittedSnapshot: 1, fallbackPayloadBytes: 1 },
           } as unknown as Partial<GlobalEventDoc>);
         }
       }
@@ -3235,6 +3642,11 @@ export class GlobalEventRepository implements OnModuleInit {
     } else {
       unsetDoc['livePayloadBytes'] = 1;
     }
+    if (raw.fallbackPayloadBytes !== undefined && raw.fallbackPayloadBytes !== null) {
+      setDoc['fallbackPayloadBytes'] = raw.fallbackPayloadBytes;
+    } else {
+      unsetDoc['fallbackPayloadBytes'] = 1;
+    }
     if (raw.payloadBytesVersion !== undefined) {
       setDoc['payloadBytesVersion'] = raw.payloadBytesVersion;
     } else {
@@ -3519,16 +3931,21 @@ export class GlobalEventRepository implements OnModuleInit {
     eventId: string,
     ledger: GlobalEventClosureDoc,
     liveSeq: number,
+    deadlineMs?: number,
   ): Promise<boolean> {
     if (this.readValidPositiveIntSeq(liveSeq) === null) return false;
     if (this.isLiveSeqCommittedFromLedger(ledger, liveSeq)) {
       return true;
     }
     if (this.outboxRepo && typeof this.outboxRepo.findOne === 'function') {
+      if (deadlineMs !== undefined && Date.now() >= deadlineMs) {
+        return false;
+      }
+      const rem = deadlineMs !== undefined ? Math.max(1, deadlineMs - Date.now()) : undefined;
       const row = await this.outboxRepo.findOne(
         { outboxKey: `${eventId}#${liveSeq}` } as Partial<GlobalEventFoldOutboxDoc> &
           Record<string, unknown>,
-        { lean: true },
+        { lean: true, ...(rem !== undefined ? { maxTimeMS: rem } : {}) },
       );
       if (this.isCommittedOutboxRowSubstantivelyValid(row, eventId, liveSeq, ledger)) {
         return true;
@@ -3985,6 +4402,12 @@ export class GlobalEventRepository implements OnModuleInit {
                 });
                 if (withExistingSnapBytes <= MAX_PERSISTED_EVENT_BSON_BYTES) {
                   docToWrite.lastCommittedSnapshot = existing.lastCommittedSnapshot;
+                  docToWrite.fallbackPayloadBytes =
+                    typeof existing.fallbackPayloadBytes === 'number' &&
+                    Number.isFinite(existing.fallbackPayloadBytes) &&
+                    existing.fallbackPayloadBytes > 0
+                      ? existing.fallbackPayloadBytes
+                      : this.measureSnapshotPayloadBytes(existing.lastCommittedSnapshot);
                   docToWrite.payloadBytes = Math.max(
                     effectivePersistedPayloadBytes,
                     withExistingSnapBytes,
@@ -3993,6 +4416,7 @@ export class GlobalEventRepository implements OnModuleInit {
                 }
               }
               docToWrite.lastCommittedSnapshot = null;
+              docToWrite.fallbackPayloadBytes = null;
             };
             if (authoritativeSeq > parsedExistingLiveSeq) {
               if (existingIsCommitted) {
@@ -4006,6 +4430,7 @@ export class GlobalEventRepository implements OnModuleInit {
                 });
                 if (withPrevSnapBytes <= MAX_PERSISTED_EVENT_BSON_BYTES) {
                   docToWrite.lastCommittedSnapshot = prevSnap;
+                  docToWrite.fallbackPayloadBytes = this.measureSnapshotPayloadBytes(prevSnap);
                   docToWrite.payloadBytes = Math.max(
                     effectivePersistedPayloadBytes,
                     withPrevSnapBytes,
@@ -4018,6 +4443,7 @@ export class GlobalEventRepository implements OnModuleInit {
               }
             } else if (existingIsCommitted) {
               docToWrite.lastCommittedSnapshot = null;
+              docToWrite.fallbackPayloadBytes = null;
             } else {
               preserveExistingSnapIfFits();
             }
@@ -4932,6 +5358,7 @@ export class GlobalEventRepository implements OnModuleInit {
   private async resolveVisibleFallbackDoc(
     doc: GlobalEventDoc,
     ledger: GlobalEventClosureDoc | null,
+    deadlineMs?: number,
   ): Promise<GlobalEventDoc | null> {
     const snap = this.parseLastCommittedLiveSnapshot(doc.lastCommittedSnapshot, doc.eventId);
     if (!snap) return null;
@@ -4943,7 +5370,7 @@ export class GlobalEventRepository implements OnModuleInit {
     if (ledger) {
       if (
         this.isSeqAbandonedInLedger(ledger, snapSeq) ||
-        !(await this.isLiveSeqDurablyCommitted(doc.eventId, ledger, snapSeq))
+        !(await this.isLiveSeqDurablyCommitted(doc.eventId, ledger, snapSeq, deadlineMs))
       ) {
         return null;
       }
@@ -10548,27 +10975,38 @@ export class GlobalEventRepository implements OnModuleInit {
   // Read
   // ---------------------------------------------------------------------------
 
-  private async findNonVisibleEventIds(
+  private revisionVisibilityKey(doc: { eventId?: string; revisionSeq?: unknown }): string {
+    const eid = typeof doc.eventId === 'string' ? doc.eventId : '';
+    const liveSeq = this.readValidLiveRevisionSeq(doc);
+    return `${eid}#${liveSeq >= 1 ? liveSeq : 'invalid'}`;
+  }
+
+  private async findNonVisibleRevisionKeys(
     docs: ReadonlyArray<{ eventId?: string; revisionSeq?: unknown }>,
   ): Promise<Set<string>> {
     const hidden = new Set<string>();
     if (docs.length === 0) {
       return hidden;
     }
-    const seqByEventId = new Map<string, number>();
+    const seqsByEventId = new Map<string, Set<number>>();
     for (const d of docs) {
       if (!d || typeof d.eventId !== 'string' || !d.eventId) continue;
       const liveSeq = this.readValidLiveRevisionSeq(d);
       if (liveSeq < 1) {
-        hidden.add(d.eventId);
+        hidden.add(`${d.eventId}#invalid`);
         continue;
       }
-      seqByEventId.set(d.eventId, liveSeq);
+      let set = seqsByEventId.get(d.eventId);
+      if (!set) {
+        set = new Set<number>();
+        seqsByEventId.set(d.eventId, set);
+      }
+      set.add(liveSeq);
     }
     if (!this.closureRepo || this.closureRepo === (this.repo as unknown)) {
       return hidden;
     }
-    const eventIds = Array.from(seqByEventId.keys());
+    const eventIds = Array.from(seqsByEventId.keys());
     if (eventIds.length === 0) return hidden;
     if (typeof this.closureRepo.find === 'function') {
       const needOutboxCheck: Array<{
@@ -10579,48 +11017,62 @@ export class GlobalEventRepository implements OnModuleInit {
       }> = [];
       const inspectLedger = async (ledger: GlobalEventClosureDoc): Promise<void> => {
         if (!ledger || typeof ledger.eventId !== 'string') return;
-        const liveSeq = seqByEventId.get(ledger.eventId);
-        if (liveSeq === undefined) return;
-        if (this.isSeqAbandonedInLedger(ledger, liveSeq)) {
-          hidden.add(ledger.eventId);
-          return;
-        }
-        if (this.isLiveSeqCommittedByCounters(ledger, liveSeq)) {
-          return;
-        }
-        const hasProjectedSnapCandidate =
-          Array.isArray(ledger.revisionSnapshots) &&
-          ledger.revisionSnapshots.some((s) => {
-            const parsed = this.parseValidLegacyRevisionSnapshot(s, ledger.eventId);
-            return parsed !== null && parsed.seq === liveSeq;
-          });
-        if (hasProjectedSnapCandidate && typeof this.closureRepo?.findOne === 'function') {
-          try {
-            const fullLedger = await this.closureRepo.findOne(
-              { eventId: ledger.eventId } as Partial<GlobalEventClosureDoc> &
-                Record<string, unknown>,
-              { lean: true },
-            );
-            if (fullLedger) {
-              if (this.isSeqAbandonedInLedger(fullLedger, liveSeq)) {
-                hidden.add(ledger.eventId);
-                return;
-              }
-              if (this.isLiveSeqCommittedFromLedger(fullLedger, liveSeq)) {
-                return;
+        const seqSet = seqsByEventId.get(ledger.eventId);
+        if (!seqSet || seqSet.size === 0) return;
+        const fullLedgerCache: { loaded: boolean; doc: GlobalEventClosureDoc | null; error: boolean } = {
+          loaded: false,
+          doc: null,
+          error: false,
+        };
+        for (const liveSeq of seqSet) {
+          const revKey = `${ledger.eventId}#${liveSeq}`;
+          if (this.isSeqAbandonedInLedger(ledger, liveSeq)) {
+            hidden.add(revKey);
+            continue;
+          }
+          if (this.isLiveSeqCommittedByCounters(ledger, liveSeq)) {
+            continue;
+          }
+          const hasProjectedSnapCandidate =
+            Array.isArray(ledger.revisionSnapshots) &&
+            ledger.revisionSnapshots.some((s) => {
+              const parsed = this.parseValidLegacyRevisionSnapshot(s, ledger.eventId);
+              return parsed !== null && parsed.seq === liveSeq;
+            });
+          if (hasProjectedSnapCandidate && typeof this.closureRepo?.findOne === 'function') {
+            if (!fullLedgerCache.loaded) {
+              fullLedgerCache.loaded = true;
+              try {
+                fullLedgerCache.doc = await this.closureRepo.findOne(
+                  { eventId: ledger.eventId } as Partial<GlobalEventClosureDoc> &
+                    Record<string, unknown>,
+                  { lean: true },
+                );
+              } catch {
+                fullLedgerCache.error = true;
               }
             }
-          } catch {
-            hidden.add(ledger.eventId);
-            return;
+            if (fullLedgerCache.error) {
+              hidden.add(revKey);
+              continue;
+            }
+            if (fullLedgerCache.doc) {
+              if (this.isSeqAbandonedInLedger(fullLedgerCache.doc, liveSeq)) {
+                hidden.add(revKey);
+                continue;
+              }
+              if (this.isLiveSeqCommittedFromLedger(fullLedgerCache.doc, liveSeq)) {
+                continue;
+              }
+            }
           }
+          needOutboxCheck.push({
+            eventId: ledger.eventId,
+            ledger: fullLedgerCache.doc ?? ledger,
+            liveSeq,
+            outboxKey: revKey,
+          });
         }
-        needOutboxCheck.push({
-          eventId: ledger.eventId,
-          ledger,
-          liveSeq,
-          outboxKey: `${ledger.eventId}#${liveSeq}`,
-        });
       };
       for (let i = 0; i < eventIds.length; i += 200) {
         const chunk = eventIds.slice(i, i + 200);
@@ -10657,6 +11109,8 @@ export class GlobalEventRepository implements OnModuleInit {
         if (!Array.isArray(ledgers)) {
           if (typeof this.closureRepo.findOne === 'function') {
             for (const eid of chunk) {
+              const seqSet = seqsByEventId.get(eid);
+              if (!seqSet) continue;
               try {
                 const singleLedger = await this.closureRepo.findOne(
                   { eventId: eid } as Partial<GlobalEventClosureDoc> & Record<string, unknown>,
@@ -10664,24 +11118,26 @@ export class GlobalEventRepository implements OnModuleInit {
                 );
                 if (singleLedger === null) continue;
                 if (!singleLedger || typeof singleLedger !== 'object') {
-                  hidden.add(eid);
+                  for (const s of seqSet) hidden.add(`${eid}#${s}`);
                   continue;
                 }
-                const liveSeq = seqByEventId.get(eid);
-                if (
-                  liveSeq !== undefined &&
-                  (this.isSeqAbandonedInLedger(singleLedger, liveSeq) ||
-                    !(await this.isLiveSeqDurablyCommitted(eid, singleLedger, liveSeq)))
-                ) {
-                  hidden.add(eid);
+                for (const liveSeq of seqSet) {
+                  if (
+                    this.isSeqAbandonedInLedger(singleLedger, liveSeq) ||
+                    !(await this.isLiveSeqDurablyCommitted(eid, singleLedger, liveSeq))
+                  ) {
+                    hidden.add(`${eid}#${liveSeq}`);
+                  }
                 }
               } catch {
-                hidden.add(eid);
+                for (const s of seqSet) hidden.add(`${eid}#${s}`);
               }
             }
           } else {
             for (const eid of chunk) {
-              hidden.add(eid);
+              const seqSet = seqsByEventId.get(eid);
+              if (!seqSet) continue;
+              for (const s of seqSet) hidden.add(`${eid}#${s}`);
             }
           }
           continue;
@@ -10692,7 +11148,9 @@ export class GlobalEventRepository implements OnModuleInit {
       }
       if (needOutboxCheck.length > 0) {
         const usedBatchedOutboxFind = Boolean(
-          this.outboxRepo && typeof this.outboxRepo.find === 'function',
+          this.outboxRepo &&
+            (typeof this.outboxRepo.aggregate === 'function' ||
+              typeof this.outboxRepo.find === 'function'),
         );
         const validation = await this.validateCommittedOutboxCandidates(
           needOutboxCheck.map((item) => ({
@@ -10705,39 +11163,41 @@ export class GlobalEventRepository implements OnModuleInit {
         for (const item of needOutboxCheck) {
           if (validation.validKeys.has(item.outboxKey)) continue;
           if (validation.presentKeys.has(item.outboxKey)) {
-            hidden.add(item.eventId);
+            hidden.add(item.outboxKey);
             continue;
           }
           if (usedBatchedOutboxFind && validation.batchFailedKeys.has(item.outboxKey)) {
-            hidden.add(item.eventId);
+            hidden.add(item.outboxKey);
             continue;
           }
           const rawLiveCommitted = (item.ledger as unknown as Record<string, unknown>)[
             'liveCommittedSeq'
           ];
           if (rawLiveCommitted !== undefined && rawLiveCommitted !== null) {
-            hidden.add(item.eventId);
+            hidden.add(item.outboxKey);
             continue;
           }
           if (usedBatchedOutboxFind || (this.outboxRepo && typeof this.outboxRepo.findOne === 'function')) {
-            hidden.add(item.eventId);
+            hidden.add(item.outboxKey);
           }
         }
       }
       return hidden;
     }
     if (typeof this.closureRepo.findOne === 'function') {
-      for (const [eventId, liveSeq] of seqByEventId.entries()) {
+      for (const [eventId, seqSet] of seqsByEventId.entries()) {
         const ledger = await this.closureRepo.findOne(
           { eventId } as Partial<GlobalEventClosureDoc> & Record<string, unknown>,
           { lean: true },
         );
-        if (
-          ledger &&
-          (this.isSeqAbandonedInLedger(ledger, liveSeq) ||
-            !(await this.isLiveSeqDurablyCommitted(eventId, ledger, liveSeq)))
-        ) {
-          hidden.add(eventId);
+        if (!ledger) continue;
+        for (const liveSeq of seqSet) {
+          if (
+            this.isSeqAbandonedInLedger(ledger, liveSeq) ||
+            !(await this.isLiveSeqDurablyCommitted(eventId, ledger, liveSeq))
+          ) {
+            hidden.add(`${eventId}#${liveSeq}`);
+          }
         }
       }
     }
@@ -10919,10 +11379,23 @@ export class GlobalEventRepository implements OnModuleInit {
           ...(raw.revisionSeq !== undefined ? { revisionSeq: raw.revisionSeq } : {}),
           ...(effectiveCandPayloadBytes !== undefined ? { payloadBytes: effectiveCandPayloadBytes } : {}),
           ...(hasRawLivePayloadBytes ? { livePayloadBytes: raw.livePayloadBytes } : {}),
+          ...(typeof raw.fallbackPayloadBytes === 'number' &&
+          Number.isFinite(raw.fallbackPayloadBytes) &&
+          raw.fallbackPayloadBytes > 0
+            ? { fallbackPayloadBytes: raw.fallbackPayloadBytes }
+            : {}),
           ...(typeof raw.payloadBytesVersion === 'number'
             ? { payloadBytesVersion: raw.payloadBytesVersion }
             : {}),
           hasStoredPayloadBytes,
+          hasStoredFallbackPayloadBytes:
+            raw.hasStoredFallbackPayloadBytes === true ||
+            (typeof raw.fallbackPayloadBytes === 'number' &&
+              Number.isFinite(raw.fallbackPayloadBytes) &&
+              raw.fallbackPayloadBytes > 0 &&
+              typeof raw.payloadBytesVersion === 'number' &&
+              raw.payloadBytesVersion >= PAYLOAD_BYTES_VERSION),
+          ...(raw.isFallbackCandidate === true ? { isFallbackCandidate: true } : {}),
           ...(computedMeta !== undefined ? { candidateMeta: computedMeta } : {}),
           location: {
             lat: rawLoc.lat,
@@ -11236,13 +11709,22 @@ export class GlobalEventRepository implements OnModuleInit {
         return true;
       };
 
-      const abandonedPhase1 = await this.findNonVisibleEventIds(
+      const nonVisibleRevKeys = await this.findNonVisibleRevisionKeys(
         mergedDocs.filter((d) => !d.eventIdTruncated),
       );
-      if (abandonedPhase1.size > 0) {
+      if (nonVisibleRevKeys.size > 0) {
+        const visibleEventIds = new Set<string>();
+        for (const d of mergedDocs) {
+          if (d.eventIdTruncated) continue;
+          if (!nonVisibleRevKeys.has(this.revisionVisibilityKey(d))) {
+            visibleEventIds.add(d.eventId);
+          }
+        }
         const missingSnapIds: string[] = [];
         for (const d of mergedDocs) {
-          if (d.eventIdTruncated || !abandonedPhase1.has(d.eventId)) continue;
+          if (d.eventIdTruncated) continue;
+          if (!nonVisibleRevKeys.has(this.revisionVisibilityKey(d))) continue;
+          if (visibleEventIds.has(d.eventId)) continue;
           if (
             !this.parseLastCommittedLiveSnapshot(d.lastCommittedSnapshot, d.eventId) &&
             d.hasLastCommittedSnapshot !== false
@@ -11250,81 +11732,134 @@ export class GlobalEventRepository implements OnModuleInit {
             missingSnapIds.push(d.eventId);
           }
         }
-        const fetchedSnapById = new Map<string, unknown>();
+        const fetchedSnapInfoById = new Map<
+          string,
+          { snap: unknown; fallbackPayloadBytes?: number | null; payloadBytesVersion?: number }
+        >();
         if (missingSnapIds.length > 0) {
+          const uniqueMissingIds = Array.from(new Set(missingSnapIds));
           if (typeof this.repo.find === 'function') {
             const snapRows = await this.repo.find(
-              { eventId: { $in: missingSnapIds } } as unknown as Partial<GlobalEventDoc> &
+              { eventId: { $in: uniqueMissingIds } } as unknown as Partial<GlobalEventDoc> &
                 Record<string, unknown>,
               {
                 projection: LAST_COMMITTED_CANDIDATE_PROJECTION,
-                limit: missingSnapIds.length,
+                limit: uniqueMissingIds.length,
                 lean: true,
               },
             );
             if (Array.isArray(snapRows)) {
               for (const row of snapRows) {
                 if (row && typeof row.eventId === 'string' && row.lastCommittedSnapshot) {
-                  fetchedSnapById.set(row.eventId, row.lastCommittedSnapshot);
+                  fetchedSnapInfoById.set(row.eventId, {
+                    snap: row.lastCommittedSnapshot,
+                    fallbackPayloadBytes: row.fallbackPayloadBytes,
+                    payloadBytesVersion: row.payloadBytesVersion,
+                  });
                 }
               }
             }
           } else if (typeof this.repo.findOne === 'function') {
-            for (const eid of missingSnapIds) {
+            for (const eid of uniqueMissingIds) {
               const row = await this.repo.findOne(
                 { eventId: eid } as Partial<GlobalEventDoc> & Record<string, unknown>,
                 { projection: LAST_COMMITTED_CANDIDATE_PROJECTION, lean: true },
               );
               if (row && typeof row.eventId === 'string' && row.lastCommittedSnapshot) {
-                fetchedSnapById.set(row.eventId, row.lastCommittedSnapshot);
+                fetchedSnapInfoById.set(row.eventId, {
+                  snap: row.lastCommittedSnapshot,
+                  fallbackPayloadBytes: row.fallbackPayloadBytes,
+                  payloadBytesVersion: row.payloadBytesVersion,
+                });
               }
             }
           }
         }
-        const fallbackCandidates: GlobalEventDoc[] = [];
+        const fallbackCandidates: Array<{
+          snap: GlobalEventDoc;
+          fbBytes?: number;
+          fbHasStored: boolean;
+          fbVersion?: number;
+        }> = [];
         for (const d of mergedDocs) {
-          if (d.eventIdTruncated || !abandonedPhase1.has(d.eventId)) continue;
+          if (d.eventIdTruncated) continue;
+          if (!nonVisibleRevKeys.has(this.revisionVisibilityKey(d))) continue;
+          if (visibleEventIds.has(d.eventId)) continue;
+          const fetchedInfo = fetchedSnapInfoById.get(d.eventId);
           const inlineSnap = this.parseLastCommittedLiveSnapshot(d.lastCommittedSnapshot, d.eventId);
           const snap =
             inlineSnap ??
-            this.parseLastCommittedLiveSnapshot(fetchedSnapById.get(d.eventId), d.eventId);
+            this.parseLastCommittedLiveSnapshot(fetchedInfo?.snap, d.eventId);
           const liveSeq = this.readValidLiveRevisionSeq(d);
           if (
             snap &&
             (liveSeq < 1 || this.readValidLiveRevisionSeq(snap) < liveSeq) &&
             matchesRecentQueryFilter(snap)
           ) {
-            fallbackCandidates.push(snap);
+            const rawFbBytes =
+              typeof d.fallbackPayloadBytes === 'number' &&
+              Number.isFinite(d.fallbackPayloadBytes) &&
+              d.fallbackPayloadBytes > 0
+                ? d.fallbackPayloadBytes
+                : typeof fetchedInfo?.fallbackPayloadBytes === 'number' &&
+                    Number.isFinite(fetchedInfo.fallbackPayloadBytes) &&
+                    fetchedInfo.fallbackPayloadBytes > 0
+                  ? fetchedInfo.fallbackPayloadBytes
+                  : undefined;
+            const fbVersion =
+              typeof d.payloadBytesVersion === 'number'
+                ? d.payloadBytesVersion
+                : fetchedInfo?.payloadBytesVersion;
+            const fbHasStored =
+              d.hasStoredFallbackPayloadBytes === true ||
+              (rawFbBytes !== undefined &&
+                typeof fbVersion === 'number' &&
+                fbVersion >= PAYLOAD_BYTES_VERSION);
+            fallbackCandidates.push({
+              snap,
+              fbBytes: rawFbBytes,
+              fbHasStored,
+              fbVersion,
+            });
           }
         }
-        const hiddenFallbacks =
+        const hiddenFallbackKeys =
           fallbackCandidates.length > 0
-            ? await this.findNonVisibleEventIds(fallbackCandidates)
+            ? await this.findNonVisibleRevisionKeys(fallbackCandidates.map((c) => c.snap))
             : new Set<string>();
-        const visibleFallbackById = new Map<string, GlobalEventDoc>();
-        for (const snap of fallbackCandidates) {
-          if (!hiddenFallbacks.has(snap.eventId)) {
-            visibleFallbackById.set(snap.eventId, snap);
+        const visibleFallbackById = new Map<
+          string,
+          { snap: GlobalEventDoc; fbBytes?: number; fbHasStored: boolean; fbVersion?: number }
+        >();
+        for (const cand of fallbackCandidates) {
+          if (!hiddenFallbackKeys.has(this.revisionVisibilityKey(cand.snap))) {
+            visibleFallbackById.set(cand.snap.eventId, cand);
           }
         }
         const nextMerged: GlobalEventDoc[] = [];
+        const substitutedEventIds = new Set<string>();
         for (const d of mergedDocs) {
-          if (d.eventIdTruncated || !abandonedPhase1.has(d.eventId)) {
+          if (d.eventIdTruncated || !nonVisibleRevKeys.has(this.revisionVisibilityKey(d))) {
             nextMerged.push(d);
             continue;
           }
-          const fb = visibleFallbackById.get(d.eventId);
-          if (fb) {
+          if (visibleEventIds.has(d.eventId) || substitutedEventIds.has(d.eventId)) {
+            continue;
+          }
+          const fbEntry = visibleFallbackById.get(d.eventId);
+          if (fbEntry) {
+            substitutedEventIds.add(d.eventId);
             const sanitizedFb = sanitizeFindCandidateDoc({
-              ...fb,
+              ...fbEntry.snap,
               _id: d._id,
-              payloadBytes: d.payloadBytes,
-              livePayloadBytes: d.livePayloadBytes,
-              payloadBytesVersion: d.payloadBytesVersion,
+              payloadBytes: fbEntry.fbBytes,
+              fallbackPayloadBytes: fbEntry.fbBytes,
+              payloadBytesVersion: fbEntry.fbVersion,
+              hasStoredFallbackPayloadBytes: fbEntry.fbHasStored,
+              isFallbackCandidate: true,
             });
-            if (d.hasStoredPayloadBytes === true) {
-              sanitizedFb.hasStoredPayloadBytes = true;
-            }
+            sanitizedFb.hasStoredPayloadBytes = fbEntry.fbHasStored;
+            sanitizedFb.isFallbackCandidate = true;
             nextMerged.push(sanitizedFb);
           }
         }
@@ -11381,6 +11916,38 @@ export class GlobalEventRepository implements OnModuleInit {
         lookupKey: unknown;
         knownBytes: number;
         hasStoredBytes: boolean;
+        isFallbackCandidate: boolean;
+      };
+
+      type MaterializedDoc = { fd: GlobalEventDoc; ev: GlobalEvent; evBytes: number };
+
+      const chargeLiveMaterialized = (fd: GlobalEventDoc): MaterializedDoc => {
+        const rawFd = fd as unknown as Record<string, unknown>;
+        const plainFd =
+          fd && typeof fd === 'object' && '_doc' in rawFd
+            ? ((fd as unknown as { _doc?: Record<string, unknown> })._doc ?? rawFd)
+            : rawFd;
+        const liveOnlyDoc =
+          'lastCommittedSnapshot' in plainFd
+            ? (() => {
+                const copy = { ...plainFd };
+                delete copy['lastCommittedSnapshot'];
+                return copy;
+              })()
+            : plainFd;
+        const rawDocBytes = this.measureBsonBytes(liveOnlyDoc);
+        const ev = this.toGlobalEvent(fd, nowMs);
+        let evBytes = 0;
+        try {
+          evBytes = Buffer.byteLength(JSON.stringify(ev), 'utf8');
+        } catch {
+          evBytes = 1024;
+        }
+        fetchedBytes += evBytes > maxHydratedBytes ? rawDocBytes : Math.max(evBytes, rawDocBytes);
+        if (fetchedBytes >= maxHydratedBytes) {
+          budgetExhausted = true;
+        }
+        return { fd, ev, evBytes };
       };
 
       const executeSizeFencedQuery = async (
@@ -11419,9 +11986,225 @@ export class GlobalEventRepository implements OnModuleInit {
         );
       };
 
+      const loadFallbackForAbandoned = async (
+        doc: GlobalEventDoc,
+        remainingForFb: number,
+        preloadedLedger?: GlobalEventClosureDoc | null,
+      ): Promise<MaterializedDoc | null> => {
+        if (remainingForFb <= 0) {
+          budgetExhausted = true;
+          return null;
+        }
+        const knownFbBytes =
+          typeof doc.fallbackPayloadBytes === 'number' &&
+          Number.isFinite(doc.fallbackPayloadBytes) &&
+          doc.fallbackPayloadBytes > 0
+            ? Math.ceil(doc.fallbackPayloadBytes)
+            : null;
+        if (knownFbBytes !== null && knownFbBytes > remainingForFb) {
+          return null;
+        }
+        const ledger =
+          preloadedLedger !== undefined
+            ? preloadedLedger
+            : this.closureRepo &&
+                this.closureRepo !== (this.repo as unknown) &&
+                typeof this.closureRepo.findOne === 'function'
+              ? await this.closureRepo.findOne(
+                  { eventId: doc.eventId } as Partial<GlobalEventClosureDoc> &
+                    Record<string, unknown>,
+                  { lean: true },
+                )
+              : null;
+        let docWithSnap = doc;
+        if (doc.lastCommittedSnapshot === undefined) {
+          if (useAggregateProjection && this.repo.aggregate) {
+            const snapRows = await this.repo.aggregate<GlobalEventDoc>([
+              { $match: { eventId: doc.eventId } },
+              { $limit: 1 },
+              {
+                $project: {
+                  _id: 1,
+                  eventId: 1,
+                  revisionSeq: 1,
+                  fallbackPayloadBytes: VERSIONED_FALLBACK_PAYLOAD_BYTES_EXPR,
+                  lastCommittedSnapshot: {
+                    $cond: [
+                      {
+                        $and: [
+                          HAS_PLAIN_LAST_COMMITTED_SNAPSHOT_EXPR,
+                          { $lte: [VERSIONED_FALLBACK_PAYLOAD_BYTES_EXPR, remainingForFb] },
+                        ],
+                      },
+                      '$lastCommittedSnapshot',
+                      '$$REMOVE',
+                    ],
+                  },
+                },
+              },
+            ]);
+            const snapRow = snapRows[0];
+            if (!snapRow || snapRow.lastCommittedSnapshot === undefined) {
+              return null;
+            }
+            docWithSnap = {
+              ...doc,
+              lastCommittedSnapshot: snapRow.lastCommittedSnapshot,
+              fallbackPayloadBytes: snapRow.fallbackPayloadBytes,
+            };
+          } else if (typeof this.repo.findOne === 'function') {
+            if (knownFbBytes === null) {
+              const scalarMeta = await this.repo.findOne(
+                { eventId: doc.eventId } as Partial<GlobalEventDoc> & Record<string, unknown>,
+                {
+                  projection: {
+                    _id: 1,
+                    eventId: 1,
+                    revisionSeq: 1,
+                    fallbackPayloadBytes: 1,
+                    payloadBytesVersion: 1,
+                  },
+                  lean: true,
+                },
+              );
+              const scalarFbBytes =
+                scalarMeta &&
+                typeof scalarMeta.fallbackPayloadBytes === 'number' &&
+                Number.isFinite(scalarMeta.fallbackPayloadBytes) &&
+                scalarMeta.fallbackPayloadBytes > 0
+                  ? Math.ceil(scalarMeta.fallbackPayloadBytes)
+                  : null;
+              if (scalarFbBytes !== null && scalarFbBytes > remainingForFb) {
+                return null;
+              }
+            }
+            const snapRow = await this.repo.findOne(
+              { eventId: doc.eventId } as Partial<GlobalEventDoc> & Record<string, unknown>,
+              {
+                projection: { _id: 1, eventId: 1, revisionSeq: 1, lastCommittedSnapshot: 1 },
+                lean: true,
+              },
+            );
+            if (!snapRow || snapRow.lastCommittedSnapshot === undefined) {
+              return null;
+            }
+            docWithSnap = { ...doc, lastCommittedSnapshot: snapRow.lastCommittedSnapshot };
+          }
+        }
+        const rawSnap = docWithSnap.lastCommittedSnapshot;
+        const snapBsonBytes =
+          rawSnap && typeof rawSnap === 'object'
+            ? this.measureBsonBytes(rawSnap as Record<string, unknown>)
+            : 0;
+        const fallbackDoc = await this.resolveVisibleFallbackDoc(docWithSnap, ledger);
+        if (!fallbackDoc || !matchesRecentQueryFilter(fallbackDoc)) {
+          if (snapBsonBytes > 0) {
+            fetchedBytes += snapBsonBytes;
+            if (fetchedBytes >= maxHydratedBytes) {
+              budgetExhausted = true;
+            }
+          }
+          return null;
+        }
+        const fbEv = this.toGlobalEvent(fallbackDoc, nowMs);
+        let fbBytes = snapBsonBytes;
+        try {
+          fbBytes = Buffer.byteLength(JSON.stringify(fbEv), 'utf8');
+        } catch {
+          fbBytes = snapBsonBytes;
+        }
+        const snapCost = Math.max(snapBsonBytes, fbBytes);
+        fetchedBytes += snapCost;
+        if (fetchedBytes >= maxHydratedBytes) {
+          budgetExhausted = true;
+        }
+        if (snapCost > remainingForFb || fbBytes > maxHydratedBytes) {
+          return null;
+        }
+        return { fd: fallbackDoc, ev: fbEv, evBytes: fbBytes };
+      };
+
+      const hydrateFallbackEntry = async (
+        entry: HydrationEntry,
+        remainingBudget: number,
+      ): Promise<MaterializedDoc | null> => {
+        if (remainingBudget <= 0) {
+          budgetExhausted = true;
+          return null;
+        }
+        if (entry.knownBytes > remainingBudget) {
+          return null;
+        }
+        const idFilter = entry.isTruncated ? { _id: entry.lookupKey } : { eventId: entry.lookupKey };
+        const metaDoc =
+          useAggregateProjection && this.repo.aggregate
+            ? (
+                await this.repo.aggregate<GlobalEventDoc>([
+                  { $match: idFilter },
+                  { $limit: 1 },
+                  {
+                    $project: {
+                      _id: 1,
+                      eventId: 1,
+                      revisionSeq: 1,
+                      livePayloadBytes: VERSIONED_LIVE_PAYLOAD_BYTES_EXPR,
+                      fallbackPayloadBytes: VERSIONED_FALLBACK_PAYLOAD_BYTES_EXPR,
+                      payloadBytesVersion: 1,
+                    },
+                  },
+                ])
+              )[0] ?? null
+            : typeof this.repo.findOne === 'function'
+              ? await this.repo.findOne(
+                  idFilter as Partial<GlobalEventDoc> & Record<string, unknown>,
+                  {
+                    projection: {
+                      _id: 1,
+                      eventId: 1,
+                      revisionSeq: 1,
+                      livePayloadBytes: 1,
+                      payloadBytes: 1,
+                      fallbackPayloadBytes: 1,
+                      payloadBytesVersion: 1,
+                    },
+                    lean: true,
+                  },
+                )
+              : null;
+        if (!metaDoc) return null;
+        const hiddenKeys = await this.findNonVisibleRevisionKeys([metaDoc]);
+        if (!hiddenKeys.has(this.revisionVisibilityKey(metaDoc))) {
+          const liveSize =
+            typeof metaDoc.livePayloadBytes === 'number' &&
+            Number.isFinite(metaDoc.livePayloadBytes) &&
+            metaDoc.livePayloadBytes > 0
+              ? Math.ceil(metaDoc.livePayloadBytes)
+              : typeof metaDoc.payloadBytes === 'number' &&
+                  Number.isFinite(metaDoc.payloadBytes) &&
+                  metaDoc.payloadBytes > 0
+                ? Math.ceil(metaDoc.payloadBytes)
+                : null;
+          if (liveSize !== null && liveSize > remainingBudget) {
+            return null;
+          }
+          const liveDocs = await executeSizeFencedQuery([entry], remainingBudget);
+          const liveDoc = liveDocs[0];
+          if (!liveDoc) return null;
+          const hiddenLive = await this.findNonVisibleRevisionKeys([liveDoc]);
+          if (hiddenLive.has(this.revisionVisibilityKey(liveDoc))) {
+            const remAfterLive = maxHydratedBytes - fetchedBytes;
+            return loadFallbackForAbandoned(liveDoc, remAfterLive);
+          }
+          const charged = chargeLiveMaterialized(liveDoc);
+          return matchesRecentQueryFilter(liveDoc) ? charged : null;
+        }
+        return loadFallbackForAbandoned(metaDoc, remainingBudget);
+      };
+
       const hydrateCandidates = async (toHydrate: GlobalEvent[]): Promise<boolean> => {
         let passDrifted = false;
         const pendingEntries: HydrationEntry[] = [];
+        const fallbackEntries: HydrationEntry[] = [];
         for (const item of toHydrate) {
           const candKey = hydratedEventIdToCandKey.get(item.id) ?? item.id;
           if (hydratedByCandKey.has(candKey) || droppedCandKeys.has(candKey)) {
@@ -11440,14 +12223,48 @@ export class GlobalEventRepository implements OnModuleInit {
             passDrifted = true;
             continue;
           }
-          pendingEntries.push({
+          const entry: HydrationEntry = {
             candKey,
             doc: candDoc,
             isTruncated,
             lookupKey: isTruncated ? candDoc._id : candDoc.eventId,
             knownBytes,
             hasStoredBytes: hasStoredPayloadBytesById.get(candKey) === true,
-          });
+            isFallbackCandidate: candDoc.isFallbackCandidate === true,
+          };
+          if (entry.isFallbackCandidate) {
+            fallbackEntries.push(entry);
+          } else {
+            pendingEntries.push(entry);
+          }
+        }
+
+        for (const fbEntry of fallbackEntries) {
+          if (budgetExhausted) break;
+          const remainingBudget = maxHydratedBytes - fetchedBytes;
+          if (remainingBudget <= 0) {
+            budgetExhausted = true;
+            break;
+          }
+          const materialized = await hydrateFallbackEntry(fbEntry, remainingBudget);
+          if (!materialized) {
+            droppedCandKeys.add(fbEntry.candKey);
+            passDrifted = true;
+            continue;
+          }
+          const { fd, ev, evBytes } = materialized;
+          if (!matchesRecentQueryFilter(fd) || evBytes > maxHydratedBytes) {
+            droppedCandKeys.add(fbEntry.candKey);
+            passDrifted = true;
+            continue;
+          }
+          const snap = projectedById.get(fbEntry.candKey);
+          if (snap && hasSelectionFieldDrift(snap, ev, fbEntry.doc, fd)) {
+            passDrifted = true;
+          }
+          hydratedByCandKey.set(fbEntry.candKey, ev);
+          hydratedBytesByCandKey.set(fbEntry.candKey, evBytes);
+          hydratedEventIdToCandKey.set(ev.id, fbEntry.candKey);
         }
 
         const storedEntries: HydrationEntry[] = [];
@@ -11538,91 +12355,24 @@ export class GlobalEventRepository implements OnModuleInit {
                 : Math.floor(chunkCap / chunkEntries.length)
               : null;
           const fullDocs = await executeSizeFencedQuery(chunkEntries, perDocCap);
-          const abandonedFull = await this.findNonVisibleEventIds(fullDocs);
+          const abandonedFullKeys = await this.findNonVisibleRevisionKeys(fullDocs);
           const abandonedLookupKeys = new Set<string>();
-          type MaterializedDoc = { fd: GlobalEventDoc; ev: GlobalEvent; evBytes: number };
           const fullByLookup = new Map<string, MaterializedDoc>();
-          const chargeMaterialized = (fd: GlobalEventDoc): MaterializedDoc => {
-            const rawFd = fd as unknown as Record<string, unknown>;
-            const plainFd =
-              fd && typeof fd === 'object' && '_doc' in rawFd
-                ? ((fd as unknown as { _doc?: Record<string, unknown> })._doc ?? rawFd)
-                : rawFd;
-            const liveOnlyDoc =
-              'lastCommittedSnapshot' in plainFd
-                ? (() => {
-                    const copy = { ...plainFd };
-                    delete copy['lastCommittedSnapshot'];
-                    return copy;
-                  })()
-                : plainFd;
-            const rawDocBytes = this.measureBsonBytes(liveOnlyDoc);
-            const ev = this.toGlobalEvent(fd, nowMs);
-            let evBytes = 0;
-            try {
-              evBytes = Buffer.byteLength(JSON.stringify(ev), 'utf8');
-            } catch {
-              evBytes = 1024;
-            }
-            fetchedBytes += evBytes > maxHydratedBytes ? rawDocBytes : Math.max(evBytes, rawDocBytes);
-            if (fetchedBytes >= maxHydratedBytes) {
-              budgetExhausted = true;
-            }
-            return { fd, ev, evBytes };
-          };
-          const loadFallbackForAbandoned = async (
-            doc: GlobalEventDoc,
-          ): Promise<MaterializedDoc | null> => {
-            const ledger =
-              this.closureRepo &&
-              this.closureRepo !== (this.repo as unknown) &&
-              typeof this.closureRepo.findOne === 'function'
-                ? await this.closureRepo.findOne(
-                    { eventId: doc.eventId } as Partial<GlobalEventClosureDoc> &
-                      Record<string, unknown>,
-                    { lean: true },
-                  )
-                : null;
-            let docWithSnap = doc;
-            if (
-              doc.lastCommittedSnapshot === undefined &&
-              typeof this.repo.findOne === 'function'
-            ) {
-              const snapRow = await this.repo.findOne(
-                { eventId: doc.eventId } as Partial<GlobalEventDoc> & Record<string, unknown>,
-                {
-                  projection: { _id: 1, eventId: 1, revisionSeq: 1, lastCommittedSnapshot: 1 },
-                  lean: true,
-                },
-              );
-              if (snapRow && snapRow.lastCommittedSnapshot !== undefined) {
-                docWithSnap = { ...doc, lastCommittedSnapshot: snapRow.lastCommittedSnapshot };
-              }
-            }
-            const fallbackDoc = await this.resolveVisibleFallbackDoc(docWithSnap, ledger);
-            if (!fallbackDoc || !matchesRecentQueryFilter(fallbackDoc)) {
-              return null;
-            }
-            const fbEv = this.toGlobalEvent(fallbackDoc, nowMs);
-            const fbBytes = Buffer.byteLength(JSON.stringify(fbEv), 'utf8');
-            if (fbBytes > maxHydratedBytes) {
-              return null;
-            }
-            const rawLiveBytes = measureRawDocBytes(doc);
-            if (fbBytes > rawLiveBytes) {
-              fetchedBytes += fbBytes - rawLiveBytes;
-              if (fetchedBytes >= maxHydratedBytes) {
-                budgetExhausted = true;
-              }
-            }
-            return { fd: fallbackDoc, ev: fbEv, evBytes: fbBytes };
-          };
           for (const fd of fullDocs) {
             if (!fd) continue;
-            const materialized = chargeMaterialized(fd);
+            if (budgetExhausted) break;
+            const materialized = chargeLiveMaterialized(fd);
             const key = chunkIsTruncated ? String(fd._id ?? '') : fd.eventId;
-            if (abandonedFull.has(fd.eventId)) {
-              const fbMaterialized = await loadFallbackForAbandoned(fd);
+            if (abandonedFullKeys.has(this.revisionVisibilityKey(fd))) {
+              const remainingForFb = maxHydratedBytes - fetchedBytes;
+              if (budgetExhausted || remainingForFb <= 0) {
+                budgetExhausted = true;
+                if (typeof key === 'string' && key) {
+                  abandonedLookupKeys.add(key);
+                }
+                break;
+              }
+              const fbMaterialized = await loadFallbackForAbandoned(fd, remainingForFb);
               if (fbMaterialized && typeof key === 'string' && key) {
                 fullByLookup.set(key, fbMaterialized);
                 continue;
@@ -11655,13 +12405,18 @@ export class GlobalEventRepository implements OnModuleInit {
                 remainingNow > perDocCap
               ) {
                 const retryDocs = await executeSizeFencedQuery([entry], remainingNow);
-                const abandonedRetry = await this.findNonVisibleEventIds(retryDocs);
+                const abandonedRetryKeys = await this.findNonVisibleRevisionKeys(retryDocs);
                 for (const rfd of retryDocs) {
-                  if (!rfd) continue;
-                  const charged = chargeMaterialized(rfd);
+                  if (!rfd || budgetExhausted) continue;
+                  const charged = chargeLiveMaterialized(rfd);
                   const rKey = chunkIsTruncated ? String(rfd._id ?? '') : rfd.eventId;
-                  if (abandonedRetry.has(rfd.eventId)) {
-                    const fbMaterialized = await loadFallbackForAbandoned(rfd);
+                  if (abandonedRetryKeys.has(this.revisionVisibilityKey(rfd))) {
+                    const remainingForFb = maxHydratedBytes - fetchedBytes;
+                    if (budgetExhausted || remainingForFb <= 0) {
+                      budgetExhausted = true;
+                      break;
+                    }
+                    const fbMaterialized = await loadFallbackForAbandoned(rfd, remainingForFb);
                     if (fbMaterialized && rKey === key) {
                       materialized = fbMaterialized;
                     }

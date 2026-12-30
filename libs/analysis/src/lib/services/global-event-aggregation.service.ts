@@ -2103,20 +2103,21 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
               });
               if (!lifecycle) return;
               const targetSeq = lifecycle.revisionSeq;
-              const baseWatermark = Math.max(
+              const publishedFloor = Math.max(
                 lifecycle.foldPublishedSeq,
                 lifecycle.outboxCompactedThroughSeq ?? 0,
-                lifecycle.liveCommittedSeq ?? 0,
               );
-              if (baseWatermark >= targetSeq) {
+              if (publishedFloor >= targetSeq) {
                 this.foldOffRecoveryCursor.delete(eventId);
                 return;
               }
+              const liveCommittedSeq = lifecycle.liveCommittedSeq ?? 0;
+              const baseFloor = Math.max(publishedFloor, Math.max(0, liveCommittedSeq - 1));
+              const prevCursor = this.foldOffRecoveryCursor.get(eventId) ?? 0;
+              if (prevCursor >= targetSeq) {
+                return;
+              }
               const setRecoveryCursor = (seq: number): void => {
-                if (seq >= targetSeq) {
-                  this.foldOffRecoveryCursor.delete(eventId);
-                  return;
-                }
                 if (this.foldOffRecoveryCursor.has(eventId)) {
                   this.foldOffRecoveryCursor.delete(eventId);
                 } else if (this.foldOffRecoveryCursor.size >= MAX_FOLD_OFF_CURSOR_ENTRIES) {
@@ -2164,11 +2165,10 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
                 }
                 return [];
               };
-              const prevCursor = this.foldOffRecoveryCursor.get(eventId) ?? 0;
               let nextStartSeq =
-                prevCursor >= baseWatermark && prevCursor < targetSeq
+                prevCursor >= baseFloor && prevCursor < targetSeq
                   ? prevCursor + 1
-                  : baseWatermark + 1;
+                  : baseFloor + 1;
               let lastResolvedSeq = nextStartSeq - 1;
               let lastCheckedSeq = nextStartSeq - 1;
               let stoppedInFlight = false;
@@ -2236,7 +2236,7 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
                   lastResolvedSeq = expectedNext;
                   pageAdvanced = true;
                 }
-                if (lastResolvedSeq >= baseWatermark) {
+                if (lastResolvedSeq >= baseFloor) {
                   setRecoveryCursor(lastResolvedSeq);
                 }
                 if (!pageAdvanced || stoppedInFlight) break;

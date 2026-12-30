@@ -125,6 +125,16 @@ export interface GlobalEventRevisionSnapshot {
 /**
  * Durable lifecycle ledger WITHOUT a TTL index so closed outages/events cannot
  * silently reopen AND revision sequences/fingerprints survive the 7-day live TTL.
+ *
+ * Storage and pruning notes:
+ * - Each settled ledger document is roughly 300–500 B once outbox and snapshot
+ *   fields are drained; no automatic TTL is attached because expiring a closed
+ *   event's ledger would let delayed upstream replays resurrect the event after
+ *   its 7-day live TTL expires.
+ * - If total ledger cardinality grows large over long deployments, operators
+ *   should periodically archive or prune closed ledgers whose `closedAt` and
+ *   `ingestedAt` timestamps are safely older than the longest upstream replay
+ *   horizon.
  */
 @Schema({
   collection: 'global_event_closures',

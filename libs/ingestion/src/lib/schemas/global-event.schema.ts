@@ -134,6 +134,10 @@ export class GlobalEventSchema {
   @Prop({ type: Number, required: false })
   livePayloadBytes?: number;
 
+  /** Fallback snapshot BSON/JSON size estimate for `lastCommittedSnapshot` hydration budgeting. */
+  @Prop({ type: Number, required: false })
+  fallbackPayloadBytes?: number | null;
+
   /** Version tag for `payloadBytes` semantics (2 = max(BSON bytes, serialized JSON bytes)). */
   @Prop({ type: Number, required: false })
   payloadBytesVersion?: number;

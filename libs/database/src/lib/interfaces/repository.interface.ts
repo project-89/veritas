@@ -12,6 +12,8 @@ export interface FindOptions {
   projection?: Record<string, 0 | 1>;
   /** Optional lean read returning plain objects without schema hydration defaults. */
   lean?: boolean;
+  /** Maximum server-side execution time in milliseconds. */
+  maxTimeMS?: number;
 }
 
 /**
@@ -70,7 +72,7 @@ export interface Repository<T> {
    */
   findOne(
     filter: FilterQuery<T>,
-    options?: Pick<FindOptions, 'lean' | 'projection'>,
+    options?: Pick<FindOptions, 'lean' | 'projection' | 'maxTimeMS'>,
   ): Promise<T | null>;
 
   /**

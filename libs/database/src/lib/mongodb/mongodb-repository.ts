@@ -87,6 +87,14 @@ export class MongoDBRepository<T> implements Repository<T> {
         query = query.select(options.projection);
       }
 
+      if (
+        typeof options?.maxTimeMS === 'number' &&
+        Number.isFinite(options.maxTimeMS) &&
+        options.maxTimeMS > 0
+      ) {
+        query = query.maxTimeMS(Math.floor(options.maxTimeMS));
+      }
+
       if (options?.lean) {
         return (await query.lean().exec()) as T[];
       }
@@ -117,12 +125,19 @@ export class MongoDBRepository<T> implements Repository<T> {
    */
   async findOne(
     filter: FilterQuery<T>,
-    options?: Pick<FindOptions, 'lean' | 'projection'>,
+    options?: Pick<FindOptions, 'lean' | 'projection' | 'maxTimeMS'>,
   ): Promise<T | null> {
     try {
       let query = this.model.findOne(filter);
       if (options?.projection) {
         query = query.select(options.projection);
+      }
+      if (
+        typeof options?.maxTimeMS === 'number' &&
+        Number.isFinite(options.maxTimeMS) &&
+        options.maxTimeMS > 0
+      ) {
+        query = query.maxTimeMS(Math.floor(options.maxTimeMS));
       }
       if (options?.lean) {
         return (await query.lean().exec()) as T | null;
