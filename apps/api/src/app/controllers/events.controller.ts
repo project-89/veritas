@@ -18,7 +18,12 @@ import {
   GlobalEventAggregationService,
   type StoryCluster,
 } from '@veritas/analysis';
-import { GlobalEventRepository, ZoneAggregationTimeoutError } from '@veritas/ingestion';
+import {
+  GlobalEventRepository,
+  RecentEventsTimeoutError,
+  ZoneAggregationReadError,
+  ZoneAggregationTimeoutError,
+} from '@veritas/ingestion';
 import {
   isOngoingEventActive,
   resolveEventActivityMs,
@@ -93,6 +98,7 @@ class MicroCache {
     ttlMs: number,
     compute: () => Promise<T>,
     bypass = false,
+    shouldCache?: (value: T) => boolean,
   ): Promise<T> {
     if (!bypass) {
       const hit = this.entries.get(key);
@@ -118,7 +124,8 @@ class MicroCache {
         const value = await compute();
         if (
           !this.hasMatchingPrefixInvalidated(key, startGens) &&
-          token >= (this.latestCommittedToken.get(key) ?? 0)
+          token >= (this.latestCommittedToken.get(key) ?? 0) &&
+          (!shouldCache || shouldCache(value))
         ) {
           this.latestCommittedToken.set(key, token);
           this.set(key, value, ttlMs);
@@ -300,40 +307,57 @@ export class EventsController implements OnModuleInit, OnModuleDestroy {
     const bypass = fresh === '1' || fresh === 'true';
     const includeIntervalEnd = Boolean(normalizedSince);
     const cacheKey = `recent:${requested}:${category ?? ''}:${region ?? ''}:${severity ?? ''}:${normalizedSince ?? ''}`;
-    return this.cache.get(
-      cacheKey,
-      30_000,
-      async () => {
-        let selectorRan = false;
-        const selectFeed = (items: GlobalEvent[], nowMs: number): GlobalEvent[] => {
-          const deduped = dedupeGlobalEvents(items, { windowMs: FEED_DEDUP_WINDOW_MS });
-          return selectBoundedEventsWithOngoingReserve(
-            deduped,
-            requested,
-            (ev) => isOngoingEventActive(ev, nowMs),
-            (ev) => resolveEventActivityMs(ev, includeIntervalEnd),
-          );
-        };
-        // Over-fetch projected candidates, collapse cross-source duplicates and rank
-        // before Phase 2 hydrates full metadata under the repository byte budget.
-        const events = await this.eventRepo.getRecentEvents({
-          limit: Math.min(requested * 4, 2000),
-          category: category || undefined,
-          region: region || undefined,
-          severity: severity || undefined,
-          since: normalizedSince,
-          selectCandidates: (candidates, nowMs) => {
-            selectorRan = true;
-            return selectFeed(candidates, nowMs);
-          },
-        });
-        if (selectorRan) {
-          return events;
-        }
-        return selectFeed(events, Date.now());
-      },
-      bypass,
-    );
+    let incomplete = false;
+    try {
+      return await this.cache.get(
+        cacheKey,
+        30_000,
+        async () => {
+          incomplete = false;
+          let selectorRan = false;
+          const selectFeed = (items: GlobalEvent[], nowMs: number): GlobalEvent[] => {
+            const deduped = dedupeGlobalEvents(items, { windowMs: FEED_DEDUP_WINDOW_MS });
+            return selectBoundedEventsWithOngoingReserve(
+              deduped,
+              requested,
+              (ev) => isOngoingEventActive(ev, nowMs),
+              (ev) => resolveEventActivityMs(ev, includeIntervalEnd),
+            );
+          };
+          // Over-fetch projected candidates, collapse cross-source duplicates and rank
+          // before Phase 2 hydrates full metadata under the repository byte budget.
+          const events = await this.eventRepo.getRecentEvents({
+            limit: Math.min(requested * 4, 2000),
+            category: category || undefined,
+            region: region || undefined,
+            severity: severity || undefined,
+            since: normalizedSince,
+            throwOnCandidateTimeout: true,
+            onIncompleteRead: () => {
+              incomplete = true;
+            },
+            selectCandidates: (candidates, nowMs) => {
+              selectorRan = true;
+              return selectFeed(candidates, nowMs);
+            },
+          });
+          if (selectorRan) {
+            return events;
+          }
+          return selectFeed(events, Date.now());
+        },
+        bypass,
+        () => !incomplete,
+      );
+    } catch (err) {
+      if (
+        err instanceof RecentEventsTimeoutError ||
+        (err as { code?: unknown } | null)?.code === 'RECENT_EVENTS_TIMEOUT'
+      ) {
+        throw new ServiceUnavailableException('Recent events query timed out');
+      }
+      throw err;
+    }
   }
 
   /**
@@ -360,28 +384,50 @@ export class EventsController implements OnModuleInit, OnModuleDestroy {
       60 *
       60 *
       1000;
-    return this.cache.get(`divergence:${requested}:${windowMs}`, 120_000, async () => {
-      const since = new Date(Date.now() - windowMs).toISOString();
-      let selectorRan = false;
-      const events = await this.eventRepo.getRecentEvents({
-        limit: 2000,
-        since,
-        selectCandidates: (candidates) => {
-          selectorRan = true;
-          return candidates.filter((e) => e.source.startsWith('RSS:'));
-        },
-      });
-      // News feeds only — signal sources (USGS, CoinGecko...) have no framing.
-      const newsEvents = selectorRan ? events : events.filter((e) => e.source.startsWith('RSS:'));
+    let incomplete = false;
+    try {
+      return await this.cache.get(
+        `divergence:${requested}:${windowMs}`,
+        120_000,
+        async () => {
+          incomplete = false;
+          const since = new Date(Date.now() - windowMs).toISOString();
+          let selectorRan = false;
+          const events = await this.eventRepo.getRecentEvents({
+            limit: 2000,
+            since,
+            throwOnCandidateTimeout: true,
+            onIncompleteRead: () => {
+              incomplete = true;
+            },
+            selectCandidates: (candidates) => {
+              selectorRan = true;
+              return candidates.filter((e) => e.source.startsWith('RSS:'));
+            },
+          });
+          // News feeds only — signal sources (USGS, CoinGecko...) have no framing.
+          const newsEvents = selectorRan ? events : events.filter((e) => e.source.startsWith('RSS:'));
 
-      return clusterGlobalEvents(newsEvents, { windowMs })
-        .filter((story) => story.perspectives.length >= 2 && story.events.length >= 2)
-        .sort(
-          (a, b) =>
-            b.perspectives.length - a.perspectives.length || b.events.length - a.events.length,
-        )
-        .slice(0, requested);
-    });
+          return clusterGlobalEvents(newsEvents, { windowMs })
+            .filter((story) => story.perspectives.length >= 2 && story.events.length >= 2)
+            .sort(
+              (a, b) =>
+                b.perspectives.length - a.perspectives.length || b.events.length - a.events.length,
+            )
+            .slice(0, requested);
+        },
+        false,
+        () => !incomplete,
+      );
+    } catch (err) {
+      if (
+        err instanceof RecentEventsTimeoutError ||
+        (err as { code?: unknown } | null)?.code === 'RECENT_EVENTS_TIMEOUT'
+      ) {
+        throw new ServiceUnavailableException('Divergence events query timed out');
+      }
+      throw err;
+    }
   }
 
   /**
@@ -410,6 +456,7 @@ export class EventsController implements OnModuleInit, OnModuleDestroy {
           sinceMs: 7 * DAY_MS,
           recentMs: DAY_MS,
           throwOnTimeout: true,
+          throwOnReadError: true,
         });
         if (zones.length === 0) return [];
 
@@ -450,6 +497,12 @@ export class EventsController implements OnModuleInit, OnModuleDestroy {
         (err as { code?: unknown } | null)?.code === 'ZONE_AGGREGATION_TIMEOUT'
       ) {
         throw new ServiceUnavailableException('Surge zone aggregation timed out');
+      }
+      if (
+        err instanceof ZoneAggregationReadError ||
+        (err as { code?: unknown } | null)?.code === 'ZONE_AGGREGATION_READ_ERROR'
+      ) {
+        throw new ServiceUnavailableException('Surge zone aggregation read failed');
       }
       throw err;
     }

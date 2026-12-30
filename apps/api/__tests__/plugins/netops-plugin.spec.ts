@@ -46,11 +46,13 @@ import {
   MAX_SIDECAR_METADATA_BYTES,
   MAX_SIDECAR_SEED_ENTITIES,
   measurePersistedBsonBytes,
+  RecentEventsTimeoutError,
   SIDECAR_NODES_CONFIG,
   sidecarEventItemSchema,
   sidecarEvidenceSeedItemSchema,
   SidecarIngestService,
   WebSearchService,
+  ZoneAggregationReadError,
   ZoneAggregationTimeoutError,
 } from '@veritas/ingestion';
 import {
@@ -15369,7 +15371,7 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         revisionSeq: 2,
         foldPublishedSeq: 0,
         lastAbandonedSeq: 0,
-        liveCommittedSeq: 2,
+        liveCommittedSeq: 0,
         outboxCompactedThroughSeq: 0,
         drainLeaseOwner: null,
         drainLeaseExpiresAt: 0,
@@ -37977,7 +37979,7 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
 
       // 1. Fresh closed rev 1 committed through fast path sets committedClosed:true so expired live + abandoned rev 2 cannot reopen.
       {
-        const { docs, closures, dbService } = makeR72HydratedDb();
+        const { docs, closures, outboxRows, dbService } = makeR72HydratedDb();
         const repo = new GlobalEventRepository(dbService as never);
         await repo.onModuleInit();
         const eid = 'fresh-closed-fast';
@@ -38039,6 +38041,25 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
           metadata: { ongoing: false, endDate: new Date(nowMs - 1_800_000).toISOString() },
           expiresAt: new Date(nowMs + 86_400_000).toISOString(),
         };
+        const mirrorFp = fpFn({
+          ...closedEv,
+          eventId: mirrorId,
+          timestamp: new Date(nowMs - 3_600_000),
+          endTimestamp: new Date(nowMs - 1_800_000),
+        });
+        outboxRows.push({
+          _id: new mongoose.Types.ObjectId(),
+          outboxKey: `${mirrorId}#1`,
+          eventId: mirrorId,
+          seq: 1,
+          status: 'committed',
+          fingerprint: mirrorFp,
+          emitTs: nowMs - 3_600_000,
+          payloadBytes: 512,
+          event: closedEv,
+          attemptCount: 0,
+          nextAttemptAt: new Date(nowMs),
+        });
         closures.push({
           _id: new mongoose.Types.ObjectId(),
           eventId: mirrorId,
@@ -38046,7 +38067,7 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
           liveCommittedSeq: 0,
           committedClosed: false,
           closed: true,
-          contentFingerprint: fpFn({ ...closedEv, eventId: mirrorId, timestamp: new Date(nowMs - 3_600_000), endTimestamp: new Date(nowMs - 1_800_000) }),
+          contentFingerprint: mirrorFp,
           source: 'Cloudflare Radar',
         });
         const mirrorFn = (
@@ -38058,7 +38079,7 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
             ) => Promise<string>;
           }
         ).markRevisionLiveCommitted.bind(repo);
-        await mirrorFn(mirrorId, 1, { expectUnclosed: false, requireOutbox: false });
+        await mirrorFn(mirrorId, 1, { expectUnclosed: false, requireOutbox: true });
         expect(closures.find((c) => c['eventId'] === mirrorId)!['committedClosed']).toBe(true);
       }
 
@@ -38641,8 +38662,369 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         });
         expect(seenLookupLocalIds).toHaveLength(2);
         expect(JSON.stringify(seenLookupLocalIds[0])).toContain('pending_lookup');
-        expect(JSON.stringify(seenLookupLocalIds[0])).toContain('"$_directCommitted",[]');
+        expect(JSON.stringify(seenLookupLocalIds[0])).toContain('"_skipLookup":1');
         expect(zones).toHaveLength(1);
+      }
+    });
+
+    it('enforces committed-revision abandonment refusal, complete malformed-doc isolation, closed-flag repair, abandoned-close rollback, mirror tip CAS, strict ledger ID membership, post-timeout short-circuit, and non-cached 503 read errors', async () => {
+      const nowMs = Date.now();
+      const startIso = new Date(nowMs - 60_000).toISOString();
+      const fpFn = (doc: Record<string, unknown>) =>
+        (
+          GlobalEventRepository.prototype as unknown as {
+            computeSubstantiveFingerprint: (d: Record<string, unknown>) => string;
+          }
+        ).computeSubstantiveFingerprint(doc);
+
+      // 1. markFoldPublished refuses abandoning liveCommittedSeq === 1 even with contradictory outbox status:'abandoned'.
+      {
+        const { closures, outboxRows, dbService } = makeR72HydratedDb();
+        const repo = new GlobalEventRepository(dbService as never);
+        await repo.onModuleInit();
+        const eid = 'no-abandon-committed-1';
+        await repo.upsertEvent(
+          mkR72Event(eid, nowMs, {
+            title: 'Committed Rev 1',
+            timestamp: startIso,
+            metadata: { ongoing: true, endDate: null },
+          }),
+        );
+        const ob = outboxRows.find((r) => r['outboxKey'] === `${eid}#1`)!;
+        ob['status'] = 'abandoned';
+        expect(await repo.markFoldPublished(eid, 1, { abandoned: true })).toBe(false);
+        expect(closures.find((c) => c['eventId'] === eid)?.['abandonedSeqs'] ?? []).toEqual([]);
+      }
+
+      // 2. Malformed docs with non-string description, unstringifiable category, and unstringifiable provenance.observedAt skip cleanly without aborting getRecentEvents.
+      {
+        const { docs, dbService } = makeR72HydratedDb();
+        const goodDoc = {
+          _id: 'g-1',
+          eventId: 'healthy-r100',
+          revisionSeq: 1,
+          source: 'Cloudflare Radar',
+          category: 'network',
+          severity: 'high',
+          title: 'Healthy',
+          description: 'ok',
+          timestamp: new Date(startIso),
+          location: { lat: 32, lng: 53, label: 'Iran', countryCode: 'IR', region: 'me' },
+          magnitude: 0.8,
+          metadata: {},
+          expiresAt: new Date(nowMs + 86_400_000),
+        };
+        docs.push(
+          goodDoc,
+          { ...goodDoc, _id: 'b-desc', eventId: 'bad-desc', category: 'environmental', description: {} },
+          { ...goodDoc, _id: 'b-cat', eventId: 'bad-cat', category: { toString: 0 } },
+          {
+            ...goodDoc,
+            _id: 'b-prov',
+            eventId: 'bad-prov',
+            provenance: {
+              sourceTier: 'tier-1',
+              observationType: 'sensor',
+              observedAt: { toString: 7 },
+              ingestedAt: startIso,
+              degradedMode: false,
+            },
+          },
+        );
+        const repo = new GlobalEventRepository(dbService as never);
+        await repo.onModuleInit();
+        const warnSpy = jest
+          .spyOn((repo as unknown as { logger: { warn: (m: string) => void } }).logger, 'warn')
+          .mockImplementation(() => undefined);
+        const recent = await repo.getRecentEvents({ limit: 10 });
+        expect(recent.map((e) => e.id)).toEqual(['healthy-r100']);
+        expect(warnSpy).toHaveBeenCalled();
+        warnSpy.mockRestore();
+      }
+
+      // 3. Pre-existing committedClosed:false closed rev 1 is repaired on replay AND stays closed under abandonment after TTL expiry.
+      {
+        const { docs, closures, outboxRows, dbService } = makeR72HydratedDb();
+        const repo = new GlobalEventRepository(dbService as never);
+        await repo.onModuleInit();
+        const eid = 'legacy-closed-false';
+        const closedEvent = mkR72Event(eid, nowMs - 3_600_000, {
+          title: 'Closed Legacy',
+          timestamp: new Date(nowMs - 3_600_000).toISOString(),
+          metadata: { ongoing: false, endDate: new Date(nowMs - 1_800_000).toISOString() },
+        });
+        await repo.upsertEvent(closedEvent);
+        const ledger = closures.find((c) => c['eventId'] === eid)!;
+        ledger['committedClosed'] = false;
+
+        // Direct abandonment after TTL expiry (without replay) inspects committed outbox row, heals committedClosed:true, and blocks open rev 3.
+        ledger['revisionSeq'] = 2;
+        ledger['hasUncommittedTip'] = true;
+        docs.length = 0;
+        const claimFn = (
+          repo as unknown as { claimDurableAbandonment: (e: string, s: number) => Promise<string> }
+        ).claimDurableAbandonment.bind(repo);
+        expect(await claimFn(eid, 2)).toBe('claimed');
+        expect(ledger['closed']).toBe(true);
+        expect(ledger['committedClosed']).toBe(true);
+        expect(outboxRows.some((r) => r['outboxKey'] === `${eid}#1` && r['status'] === 'committed')).toBe(true);
+        const reopen = await repo.upsertEvent(
+          mkR72Event(eid, nowMs, {
+            title: 'Reopen Attempt',
+            timestamp: startIso,
+            metadata: { ongoing: true, endDate: null },
+          }),
+        );
+        expect(reopen.accepted).toBe(false);
+      }
+
+      // 4. Abandoned closed live revision (liveCommittedSeq: 0) rolls back closed:false during claimDurableAbandonment.
+      {
+        const { docs, closures, dbService } = makeR72HydratedDb();
+        const repo = new GlobalEventRepository(dbService as never);
+        await repo.onModuleInit();
+        const eid = 'abandoned-closed-live';
+        const closedEv = mkR72Event(eid, nowMs - 3_600_000, {
+          title: 'Abandoned Close',
+          timestamp: new Date(nowMs - 3_600_000).toISOString(),
+          metadata: { ongoing: false, endDate: new Date(nowMs - 1_800_000).toISOString() },
+        });
+        docs.push({
+          ...closedEv,
+          eventId: eid,
+          revisionSeq: 1,
+          committedSeq: 0,
+          timestamp: new Date(nowMs - 3_600_000),
+          endTimestamp: new Date(nowMs - 1_800_000),
+          ongoing: false,
+          expiresAt: new Date(nowMs + 86_400_000),
+        });
+        closures.push({
+          _id: new mongoose.Types.ObjectId(),
+          eventId: eid,
+          revisionSeq: 2,
+          liveCommittedSeq: 0,
+          closed: true,
+          committedClosed: false,
+          abandonedSeqs: [1],
+          lastAbandonedSeq: 1,
+          hasUncommittedTip: true,
+          source: 'Cloudflare Radar',
+        });
+        const claimFn = (
+          repo as unknown as { claimDurableAbandonment: (e: string, s: number) => Promise<string> }
+        ).claimDurableAbandonment.bind(repo);
+        expect(await claimFn(eid, 2)).toBe('claimed');
+        expect(closures[0]!['closed']).toBe(false);
+      }
+
+      // 5. Mirror sync CAS includes revisionSeq so an interleaved rev-2 allocation preserves hasUncommittedTip:true.
+      {
+        const { closures, outboxRows, closureCol, dbService } = makeR72HydratedDb();
+        const repo = new GlobalEventRepository(dbService as never);
+        await repo.onModuleInit();
+        const eid = 'mirror-tip-cas';
+        const rev1Ev = mkR72Event(eid, nowMs - 60_000, {
+          title: 'Rev 1',
+          timestamp: startIso,
+          metadata: { ongoing: true, endDate: null },
+        });
+        const rev1Fp = fpFn({
+          ...rev1Ev,
+          eventId: eid,
+          timestamp: new Date(startIso),
+          ongoing: true,
+          endTimestamp: null,
+        });
+        outboxRows.push({
+          _id: new mongoose.Types.ObjectId(),
+          outboxKey: `${eid}#1`,
+          eventId: eid,
+          seq: 1,
+          status: 'committed',
+          fingerprint: rev1Fp,
+          emitTs: nowMs - 60_000,
+          payloadBytes: 512,
+          event: rev1Ev,
+          attemptCount: 0,
+          nextAttemptAt: new Date(nowMs),
+        });
+        closures.push({
+          _id: new mongoose.Types.ObjectId(),
+          eventId: eid,
+          revisionSeq: 1,
+          liveCommittedSeq: 0,
+          hasUncommittedTip: true,
+          committedClosed: false,
+          closed: false,
+          contentFingerprint: rev1Fp,
+          source: 'Cloudflare Radar',
+        });
+        const origClosureUpdate = closureCol.updateMany.getMockImplementation()!;
+        let bumpedOnce = false;
+        closureCol.updateMany.mockImplementation(
+          async (filter: Record<string, unknown>, update: Record<string, unknown>) => {
+            if (!bumpedOnce && filter['eventId'] === undefined && update['liveCommittedSeq'] === 1) {
+              bumpedOnce = true;
+              closures[0]!['revisionSeq'] = 2;
+              closures[0]!['hasUncommittedTip'] = true;
+            }
+            return origClosureUpdate(filter, update);
+          },
+        );
+        const mirrorFn = (
+          repo as unknown as {
+            markRevisionLiveCommitted: (
+              e: string,
+              s: number,
+              opts?: { expectUnclosed?: boolean; requireOutbox?: boolean },
+            ) => Promise<string>;
+          }
+        ).markRevisionLiveCommitted.bind(repo);
+        await mirrorFn(eid, 1, { expectUnclosed: true, requireOutbox: true });
+        expect(bumpedOnce).toBe(true);
+        expect(closures[0]!['liveCommittedSeq']).toBe(1);
+        expect(closures[0]!['revisionSeq']).toBe(2);
+        expect(closures[0]!['hasUncommittedTip']).toBe(true);
+      }
+
+      // 6. Wrong-ID closure responses fail closed in batch find and standalone findOne-only repos.
+      {
+        const { docs, closures, closureCol, dbService } = makeR72HydratedDb();
+        const mkDoc = (eid: string, seq: number) => ({
+          _id: `d-${eid}`,
+          eventId: eid,
+          revisionSeq: seq,
+          source: 'Cloudflare Radar',
+          category: 'network',
+          severity: 'high',
+          title: eid,
+          description: 'd',
+          timestamp: new Date(startIso),
+          location: { lat: 32, lng: 53, label: 'Iran', countryCode: 'IR', region: 'me' },
+          magnitude: 0.8,
+          metadata: {},
+          expiresAt: new Date(nowMs + 86_400_000),
+        });
+        docs.push(mkDoc('ab-r100', 2), mkDoc('ok-r100', 1));
+        closures.push(
+          { eventId: 'ab-r100', revisionSeq: 2, liveCommittedSeq: 1, lastAbandonedSeq: 2, abandonedSeqs: [2] },
+          { eventId: 'ok-r100', revisionSeq: 1, liveCommittedSeq: 1, lastAbandonedSeq: 0, abandonedSeqs: [] },
+        );
+        const origFind = closureCol.find.getMockImplementation()!;
+        const origFindOne = closureCol.findOne.getMockImplementation()!;
+        closureCol.find.mockResolvedValue([{ eventId: 'unrelated-other', liveCommittedSeq: 1 }]);
+        const repo = new GlobalEventRepository(dbService as never);
+        await repo.onModuleInit();
+        expect((await repo.getRecentEvents({ limit: 10 })).map((e) => e.id)).toEqual(['ok-r100']);
+
+        // Standalone findOne-only closure repo returning wrong eventId must also hide abandoned doc.
+        closureCol.find.mockImplementation(origFind);
+        closureCol.findOne.mockResolvedValue({ eventId: 'unrelated-other', liveCommittedSeq: 1 });
+        const findOneOnlyRepo = new GlobalEventRepository({
+          registerModel: jest.fn(),
+          getRepository: (name: string) => {
+            if (name === 'GlobalEventClosure') return { findOne: closureCol.findOne };
+            return dbService.getRepository(name);
+          },
+        } as never);
+        await findOneOnlyRepo.onModuleInit();
+        expect(await findOneOnlyRepo.getRecentEvents({ limit: 10 })).toEqual([]);
+        closureCol.findOne.mockImplementation(origFindOne);
+      }
+
+      // 7. code 50 during truncated-ID resolution stops before querying GlobalEventClosure.find.
+      {
+        const { docs, eventCol, closureCol, dbService } = makeR72HydratedDb();
+        docs.push({
+          _id: 'trunc-r100',
+          eventId: `trunc-${'z'.repeat(1200)}`,
+          revisionSeq: 1,
+          source: 'Cloudflare Radar',
+          category: 'network',
+          severity: 'high',
+          title: 'Truncated',
+          description: 'd',
+          timestamp: new Date(startIso),
+          location: { lat: 32, lng: 53, label: 'Iran', countryCode: 'IR', region: 'me' },
+          magnitude: 0.8,
+          metadata: {},
+          expiresAt: new Date(nowMs + 86_400_000),
+        });
+        (eventCol as unknown as { aggregate: jest.Mock }).aggregate = jest.fn(async () => [
+          {
+            _id: 'trunc-r100',
+            eventId: `trunc-${'z'.repeat(1200)}`.slice(0, 1024),
+            eventIdTruncated: true,
+            revisionSeq: 1,
+            source: 'Cloudflare Radar',
+            category: 'network',
+            severity: 'high',
+            title: 'Truncated',
+            timestamp: new Date(startIso),
+            location: { lat: 32, lng: 53, label: 'Iran', countryCode: 'IR', region: 'me' },
+            magnitude: 0.8,
+            expiresAt: new Date(nowMs + 86_400_000),
+          },
+        ]);
+        eventCol.find.mockRejectedValueOnce(Object.assign(new Error('MaxTimeMSExpired'), { code: 50 }));
+        closureCol.find.mockClear();
+        const repo = new GlobalEventRepository(dbService as never);
+        await repo.onModuleInit();
+        expect(await repo.getRecentEvents({ limit: 10 })).toEqual([]);
+        expect(closureCol.find).not.toHaveBeenCalled();
+      }
+
+      // 8. EventsController returns 503 and skips caching on ZoneAggregationReadError and RecentEventsTimeoutError, and skips caching partial hydration results.
+      {
+        const surgeSpy = jest
+          .fn()
+          .mockRejectedValueOnce(new ZoneAggregationReadError('connection reset'))
+          .mockResolvedValueOnce([
+            {
+              row: 9,
+              col: 38,
+              recent: 6,
+              prior: 2,
+              recentSources: ['Cloudflare Radar', 'IODA'],
+              oldest: new Date(nowMs - 5 * 86_400_000),
+            },
+          ]);
+        const surgeCtrl = new EventsController({} as never, { aggregateZoneActivity: surgeSpy } as never);
+        await expect(surgeCtrl.getSurgeZones()).rejects.toMatchObject({ status: 503 });
+        expect(await surgeCtrl.getSurgeZones()).toHaveLength(1);
+        expect(surgeSpy).toHaveBeenCalledTimes(2);
+        expect(surgeSpy.mock.calls[0]?.[0]?.throwOnReadError).toBe(true);
+
+        const goodEv = mkR72Event('rec-ok', nowMs, {
+          title: 'Healthy Recent',
+          source: 'RSS:BBC',
+          timestamp: startIso,
+          metadata: {},
+        });
+        const recentSpy = jest
+          .fn()
+          .mockRejectedValueOnce(new RecentEventsTimeoutError('candidate timeout'))
+          .mockImplementationOnce(async (opts: { onIncompleteRead?: () => void }) => {
+            opts.onIncompleteRead?.();
+            return [goodEv];
+          })
+          .mockResolvedValueOnce([goodEv]);
+        const recentCtrl = new EventsController({} as never, { getRecentEvents: recentSpy } as never);
+        await expect(recentCtrl.getRecent('10')).rejects.toMatchObject({ status: 503 });
+        expect(await recentCtrl.getRecent('10')).toHaveLength(1);
+        expect(await recentCtrl.getRecent('10')).toHaveLength(1);
+        expect(recentSpy).toHaveBeenCalledTimes(3);
+        expect(recentSpy.mock.calls[0]?.[0]?.throwOnCandidateTimeout).toBe(true);
+
+        const divSpy = jest
+          .fn()
+          .mockRejectedValueOnce(new RecentEventsTimeoutError('div timeout'))
+          .mockResolvedValueOnce([]);
+        const divCtrl = new EventsController({} as never, { getRecentEvents: divSpy } as never);
+        await expect(divCtrl.getDivergence('10', '48')).rejects.toMatchObject({ status: 503 });
+        expect(await divCtrl.getDivergence('10', '48')).toEqual([]);
+        expect(divSpy).toHaveBeenCalledTimes(2);
       }
     });
   });

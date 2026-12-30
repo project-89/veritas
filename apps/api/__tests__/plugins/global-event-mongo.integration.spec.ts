@@ -628,4 +628,160 @@ describeMongo('GlobalEventRepository real MongoDB integration', () => {
     expect(cursorStats?.totalDocsExamined).toBeLessThanOrEqual(100_200);
     expect(lookupStats?.totalDocsExamined).toBe(105);
   }, 60_000);
+
+  it('refuses abandoning committed rev 1, ignores null foreign ledger IDs, rejects non-finite coordinates, and heals legacy committedClosed:false', async () => {
+    const nowMs = Date.now();
+    const recentDate = new Date(nowMs - 60_000);
+    const expiresDate = new Date(nowMs + 86_400_000);
+
+    // 1. markFoldPublished refuses abandoning liveCommittedSeq === 1 even if outbox status contradicts ledger.
+    const eid1 = 'mongo-refuse-abandon-1';
+    await repo.upsertEvent({
+      id: eid1,
+      source: 'Cloudflare Radar',
+      category: 'network',
+      severity: 'high',
+      title: 'Committed 1',
+      description: 'd',
+      timestamp: recentDate.toISOString(),
+      location: { lat: 32, lng: 53, label: 'Tehran', region: 'me' },
+      magnitude: 0.8,
+      metadata: { ongoing: true, endDate: null },
+      expiresAt: expiresDate.toISOString(),
+    });
+    await OutboxModel.updateOne({ outboxKey: `${eid1}#1` }, { $set: { status: 'abandoned' } });
+    expect(await repo.markFoldPublished(eid1, 1, { abandoned: true })).toBe(false);
+    const c1 = await ClosureModel.findOne({ eventId: eid1 }).lean();
+    expect(c1?.['abandonedSeqs'] ?? []).toEqual([]);
+
+    // 2. Poisoned closure doc with eventId: null causes 0 lookup docs/keys examined for pre-grouped committed rows.
+    await Promise.all([EventModel.deleteMany({}), ClosureModel.deleteMany({}), OutboxModel.deleteMany({})]);
+    await ClosureModel.collection.insertOne({ eventId: null, revisionSeq: 1, liveCommittedSeq: 0, lastAbandonedSeq: 1, abandonedSeqs: [1] });
+    await EventModel.collection.insertMany(
+      Array.from({ length: 4 }, (_, i) => ({
+        eventId: `sentinel-ev-${i}`,
+        source: i % 2 === 0 ? 'IODA' : 'RIPE',
+        category: 'network',
+        severity: 'high',
+        title: 't',
+        description: 'd',
+        timestamp: recentDate,
+        revisionSeq: 1,
+        committedSeq: 1,
+        location: { lat: 32, lng: 53, label: 'Tehran', region: 'me' },
+        magnitude: 0.8,
+        metadata: {},
+        expiresAt: expiresDate,
+      })),
+    );
+    const origAgg = repos['GlobalEvent']!.aggregate;
+    let capturedPipe: Array<Record<string, unknown>> = [];
+    repos['GlobalEvent']!.aggregate = async (p, opts) => {
+      capturedPipe = p;
+      return origAgg(p, opts);
+    };
+    const sentZones = await repo.aggregateZoneActivity({
+      cellDeg: 6,
+      sinceMs: 24 * 3_600_000,
+      recentMs: 6 * 3_600_000,
+    });
+    repos['GlobalEvent']!.aggregate = origAgg;
+    expect(sentZones).toHaveLength(1);
+    expect(sentZones[0]!.recent).toBe(4);
+    const exp = await EventModel.collection.aggregate(capturedPipe as never, { explain: true }).toArray();
+    const stages = (exp[0] as { stages?: Array<Record<string, unknown>> } | undefined)?.stages ?? [];
+    const lookupStats = stages.find((s) => '$lookup' in s) as { totalDocsExamined?: number; totalKeysExamined?: number } | undefined;
+    expect(lookupStats?.totalDocsExamined).toBe(0);
+    expect(lookupStats?.totalKeysExamined).toBe(0);
+
+    // 3. Non-finite (NaN / Infinity) coordinates are excluded on both legacy live and abandoned-fallback paths.
+    await Promise.all([EventModel.deleteMany({}), ClosureModel.deleteMany({})]);
+    await EventModel.collection.insertMany([
+      {
+        eventId: 'nan-legacy',
+        source: 'IODA',
+        category: 'network',
+        severity: 'high',
+        title: 'NaN',
+        description: 'd',
+        timestamp: recentDate,
+        revisionSeq: 1,
+        location: { lat: Number.NaN, lng: 53, label: 'X', region: 'me' },
+        magnitude: 0.8,
+        metadata: {},
+        expiresAt: expiresDate,
+      },
+      {
+        eventId: 'inf-fb',
+        source: 'RIPE',
+        category: 'network',
+        severity: 'high',
+        title: 'Inf',
+        description: 'd',
+        timestamp: recentDate,
+        revisionSeq: 2,
+        committedSeq: 0,
+        location: { lat: 32, lng: 53, label: 'X', region: 'me' },
+        lastCommittedSnapshot: {
+          eventId: 'inf-fb',
+          revisionSeq: 1,
+          source: 'RIPE',
+          timestamp: recentDate,
+          location: { lat: Number.POSITIVE_INFINITY, lng: 53, label: 'X', region: 'me' },
+        },
+        magnitude: 0.8,
+        metadata: {},
+        expiresAt: expiresDate,
+      },
+    ]);
+    await ClosureModel.collection.insertMany([
+      { eventId: 'nan-legacy', revisionSeq: 1, liveCommittedSeq: 1, lastAbandonedSeq: 0, abandonedSeqs: [] },
+      { eventId: 'inf-fb', revisionSeq: 2, liveCommittedSeq: 1, lastAbandonedSeq: 2, abandonedSeqs: [2] },
+    ]);
+    expect(
+      await repo.aggregateZoneActivity({ cellDeg: 6, sinceMs: 24 * 3_600_000, recentMs: 6 * 3_600_000 }),
+    ).toEqual([]);
+
+    // 4. Legacy committedClosed:false closed rev 1 heals on abandonment after TTL expiry and rejects open rev 3.
+    const eid4 = 'mongo-heal-closed';
+    await repo.upsertEvent({
+      id: eid4,
+      source: 'Cloudflare Radar',
+      category: 'network',
+      severity: 'high',
+      title: 'Closed Legacy',
+      description: 'd',
+      timestamp: new Date(nowMs - 3_600_000).toISOString(),
+      location: { lat: 32, lng: 53, label: 'Tehran', region: 'me' },
+      magnitude: 0.8,
+      metadata: { ongoing: false, endDate: new Date(nowMs - 1_800_000).toISOString() },
+      expiresAt: expiresDate.toISOString(),
+    });
+    await ClosureModel.updateOne(
+      { eventId: eid4 },
+      { $set: { committedClosed: false, revisionSeq: 2, hasUncommittedTip: true } },
+    );
+    await EventModel.deleteMany({ eventId: eid4 });
+    const claimFn = (
+      repo as unknown as { claimDurableAbandonment: (e: string, s: number) => Promise<string> }
+    ).claimDurableAbandonment.bind(repo);
+    expect(await claimFn(eid4, 2)).toBe('claimed');
+    const c4 = await ClosureModel.findOne({ eventId: eid4 }).lean();
+    expect(c4?.['closed']).toBe(true);
+    expect(c4?.['committedClosed']).toBe(true);
+    const reopen4 = await repo.upsertEvent({
+      id: eid4,
+      source: 'Cloudflare Radar',
+      category: 'network',
+      severity: 'high',
+      title: 'Open 3',
+      description: 'd',
+      timestamp: recentDate.toISOString(),
+      location: { lat: 32, lng: 53, label: 'Tehran', region: 'me' },
+      magnitude: 0.8,
+      metadata: { ongoing: true, endDate: null },
+      expiresAt: expiresDate.toISOString(),
+    });
+    expect(reopen4.accepted).toBe(false);
+  }, 60_000);
 });
