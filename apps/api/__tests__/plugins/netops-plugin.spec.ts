@@ -30090,8 +30090,13 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
           })),
           getPendingFoldOutboxRows: jest.fn(async () => [stagedRow]),
           reconcileStagingOutboxRow: jest.fn(async (_id: string, row: Record<string, unknown>) => {
-            row['event'] = baseEvent('reconcile-ev', 'committed');
-            row['fingerprint'] = 'c'.repeat(64);
+            const committedEv = baseEvent('reconcile-ev', 'committed');
+            row['event'] = committedEv;
+            row['fingerprint'] = (
+              agg as unknown as {
+                computeSubstantiveSnapshotFingerprint: (e: unknown) => string;
+              }
+            ).computeSubstantiveSnapshotFingerprint(committedEv);
             row['emitTs'] = committedEmitTs;
             row['status'] = 'committed';
             return 'committed' as const;
@@ -32407,6 +32412,419 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         expect(hashSpy.mock.calls.length).toBeLessThanOrEqual(300);
         hashSpy.mockRestore();
         await agg.onModuleDestroy();
+      }
+    });
+
+    it('prevents live commitment override from bypassing legacy binding, recovers invalid final inline snapshots on empty pages, hardens mock fallback, parses legacy snapshots linearly with batched live reads, and removes abandoned-run collision cap', async () => {
+      const nowMs = Date.now();
+      const startIso = new Date(nowMs - 120_000).toISOString();
+      const makeEvent = (
+        id: string,
+        title: string,
+        tsOffsetMs = 0,
+        meta: Record<string, unknown> = {},
+      ) => ({
+        id,
+        source: 'Cloudflare Radar',
+        category: 'network' as const,
+        severity: 'high' as const,
+        title,
+        description: `desc-${title}`,
+        timestamp: startIso,
+        location: { lat: 32, lng: 53, label: 'Iran', countryCode: 'IR', region: 'me' },
+        magnitude: 0.8,
+        metadata: {
+          provenance: { ingestedAt: new Date(nowMs - 40_000 + tsOffsetMs).toISOString() },
+          ...meta,
+        },
+        expiresAt: new Date(nowMs + 86_400_000).toISOString(),
+      });
+
+      // 1. Live commitment override at rev 4 does not authorize outbox row B when authoritative snapshot A exists at rev 4.
+      {
+        const { docs, closures, outboxRows, dbService } = makeR72HydratedDb();
+        const eid = 'live-ovr-bind';
+        const repo = new GlobalEventRepository(dbService as never);
+        await repo.onModuleInit();
+        const foldRepo = new FoldJournalRepository(dbService as never);
+        await foldRepo.onModuleInit();
+        const agg = new GlobalEventAggregationService(
+          { get: jest.fn() } as unknown as ModuleRef,
+          repo as never,
+          foldRepo,
+          [],
+          undefined,
+          [],
+        );
+        const snapFp = (
+          repo as unknown as { computeSnapshotEventFingerprint: (e: unknown) => string }
+        ).computeSnapshotEventFingerprint.bind(repo);
+        const evA = makeEvent(eid, 'payload-A', 0, { ongoing: true });
+        const fpA = snapFp(evA);
+        const evB = makeEvent(eid, 'payload-B', 1_000, { ongoing: true });
+        const fpB = snapFp(evB);
+        const ev5 = makeEvent(eid, 'tip-5', 2_000, { ongoing: true });
+        const fp5 = snapFp(ev5);
+        docs.push({
+          _id: `live-${eid}`,
+          eventId: eid,
+          revisionSeq: 4,
+          source: 'Cloudflare Radar',
+          category: 'network',
+          severity: 'high',
+          title: 'payload-A',
+          description: 'desc-payload-A',
+          timestamp: new Date(startIso),
+          ongoing: true,
+          endTimestamp: null,
+          location: { lat: 32, lng: 53, label: 'Iran', countryCode: 'IR', region: 'me' },
+          magnitude: 0.8,
+          metadata: {
+            ongoing: true,
+            provenance: { ingestedAt: new Date(nowMs - 40_000).toISOString() },
+          },
+          expiresAt: new Date(nowMs + 86_400_000),
+        });
+        closures.push({
+          _id: new mongoose.Types.ObjectId(),
+          eventId: eid,
+          closed: false,
+          revisionSeq: 5,
+          liveCommittedSeq: 3,
+          foldPublishedSeq: 3,
+          outboxCompactedThroughSeq: 0,
+          lastAbandonedSeq: 0,
+          abandonedSeqs: [],
+          abandonedSeqsOverflowThroughSeq: 0,
+          abandonedCount: 0,
+          contentFingerprint: fp5,
+          source: 'Cloudflare Radar',
+          revisionSnapshots: [{ seq: 4, fingerprint: fpA, emitTs: nowMs - 30_000, event: evA }],
+        });
+        const rowB = {
+          _id: new mongoose.Types.ObjectId(),
+          outboxKey: `${eid}#4`,
+          eventId: eid,
+          seq: 4,
+          status: 'committed',
+          fingerprint: fpB,
+          emitTs: nowMs - 29_000,
+          event: evB,
+          payloadBytes: 256,
+          nextAttemptAt: new Date(nowMs - 1_000),
+          createdAt: new Date(nowMs - 29_000),
+        };
+        const rowA = { ...rowB, fingerprint: fpA, event: evA };
+        expect(await repo.validateOutboxRowForPublish(eid, rowB as never)).toBe('reject');
+        expect(
+          (await repo.validateOutboxRowsForPublishBatch([{ eventId: eid, row: rowB as never }])).get(
+            `${eid}#4`,
+          ),
+        ).toBe('reject');
+        expect(await repo.validateOutboxRowForPublish(eid, rowA as never)).toBe('ok');
+        expect(
+          (await repo.validateOutboxRowsForPublishBatch([{ eventId: eid, row: rowA as never }])).get(
+            `${eid}#4`,
+          ),
+        ).toBe('ok');
+        outboxRows.push(rowB);
+        const drainRes = await agg.drainPendingFoldOutbox(5);
+        expect(drainRes.publishedRevisions).toBe(0);
+        expect(closures[0]?.['foldPublishedSeq']).toBe(3);
+        await agg.onModuleDestroy();
+      }
+
+      // 2. Invalid final inline snapshot with empty outbox recovers via empty-page gap reconciliation from valid committed live revision.
+      {
+        const { docs, closures, dbService } = makeR72HydratedDb();
+        const eid = 'invalid-final-snap';
+        const repo = new GlobalEventRepository(dbService as never);
+        await repo.onModuleInit();
+        const foldRepo = new FoldJournalRepository(dbService as never);
+        await foldRepo.onModuleInit();
+        const agg = new GlobalEventAggregationService(
+          { get: jest.fn() } as unknown as ModuleRef,
+          repo as never,
+          foldRepo,
+          [],
+          undefined,
+          [],
+        );
+        const live4 = {
+          _id: `live-${eid}`,
+          eventId: eid,
+          revisionSeq: 4,
+          source: 'Cloudflare Radar',
+          category: 'network',
+          severity: 'high',
+          title: 'valid-live-4',
+          description: 'desc-valid-live-4',
+          timestamp: new Date(startIso),
+          ongoing: true,
+          endTimestamp: null,
+          location: { lat: 32, lng: 53, label: 'Iran', countryCode: 'IR', region: 'me' },
+          magnitude: 0.8,
+          metadata: {
+            ongoing: true,
+            provenance: { ingestedAt: new Date(nowMs - 40_000).toISOString() },
+          },
+          expiresAt: new Date(nowMs + 86_400_000),
+        };
+        docs.push(live4);
+        const fpFn = (
+          repo as unknown as { computeSubstantiveFingerprint: (d: Record<string, unknown>) => string }
+        ).computeSubstantiveFingerprint.bind(repo);
+        const validFp = fpFn(live4);
+        closures.push({
+          _id: new mongoose.Types.ObjectId(),
+          eventId: eid,
+          closed: false,
+          revisionSeq: 4,
+          liveCommittedSeq: 4,
+          foldPublishedSeq: 3,
+          outboxCompactedThroughSeq: 0,
+          lastAbandonedSeq: 0,
+          abandonedSeqs: [],
+          abandonedSeqsOverflowThroughSeq: 0,
+          abandonedCount: 0,
+          contentFingerprint: validFp,
+          source: 'Cloudflare Radar',
+          revisionSnapshots: [
+            {
+              seq: 4,
+              fingerprint: validFp,
+              emitTs: nowMs - 30_000,
+              event: makeEvent(eid, 'tampered-final-4', 0, { ongoing: true }),
+            },
+          ],
+        });
+        const drainRes = await agg.drainPendingFoldOutbox(5);
+        expect(drainRes.publishedRevisions).toBe(1);
+        expect(closures[0]?.['foldPublishedSeq']).toBe(4);
+        const foldTitles = (await foldRepo.read({ limit: 10 }))
+          .filter((r) => r.eventId.includes(eid))
+          .map((r) => (r.event as { title: string }).title);
+        expect(foldTitles).toEqual(['valid-live-4']);
+        await agg.onModuleDestroy();
+      }
+
+      // 3. Mock fallback verifies payload fingerprint and rejects sequence-only legacy exemption.
+      {
+        const eid = 'mock-fallback-bind';
+        const evA = makeEvent(eid, 'payload-A', 0, { ongoing: true });
+        const evB = makeEvent(eid, 'payload-B', 1_000, { ongoing: true });
+        const probeAgg = new GlobalEventAggregationService(
+          { get: jest.fn() } as unknown as ModuleRef,
+          {} as never,
+          { enabled: false, tryInitialize: jest.fn(async () => false) } as never,
+          [],
+          undefined,
+          [],
+        );
+        const fpA = (
+          probeAgg as unknown as {
+            computeSubstantiveSnapshotFingerprint: (e: unknown) => string;
+          }
+        ).computeSubstantiveSnapshotFingerprint(evA);
+        await probeAgg.onModuleDestroy();
+
+        const runFallback = async (
+          rowEvent: Record<string, unknown>,
+          rowFp: string,
+          lcOverrides: Record<string, unknown>,
+        ) => {
+          const appendChecked = jest.fn(async () => ({ written: 1, duplicate: 0, failed: 0 }));
+          const mockEventRepo = {
+            getLifecycleState: jest.fn(async () => ({
+              revisionSeq: 5,
+              foldPublishedSeq: 3,
+              liveCommittedSeq: 3,
+              liveCommittedSeqPersisted: true,
+              outboxCompactedThroughSeq: 0,
+              closed: false,
+              liveMatchesLedger: false,
+              liveEvent: null,
+              revisionSnapshots: [],
+              ...lcOverrides,
+            })),
+            getPendingFoldOutboxRows: jest.fn(async () => [
+              {
+                outboxKey: `${eid}#4`,
+                eventId: eid,
+                seq: 4,
+                status: 'committed' as const,
+                fingerprint: rowFp,
+                emitTs: nowMs - 20_000,
+                event: rowEvent,
+              },
+            ]),
+            markFoldPublished: jest.fn(async () => true),
+            deferFoldOutboxRetry: jest.fn(async () => undefined),
+          };
+          const agg = new GlobalEventAggregationService(
+            { get: jest.fn() } as unknown as ModuleRef,
+            mockEventRepo as never,
+            { enabled: true, tryInitialize: jest.fn(async () => true), appendChecked } as never,
+            [],
+            undefined,
+            [],
+          );
+          const drainFn = (
+            agg as unknown as {
+              drainPendingFoldRevisionsDetailed: (
+                id: string,
+                upTo: number,
+              ) => Promise<{ highestSeq: number; publishedCount: number }>;
+            }
+          ).drainPendingFoldRevisionsDetailed.bind(agg);
+          const res = await drainFn(eid, 4);
+          await agg.onModuleDestroy();
+          return { res, appendChecked };
+        };
+
+        // Payload B claiming fingerprint A must be rejected.
+        const spoofRes = await runFallback(evB, fpA, {
+          legacySnapshotSeqs: [4],
+          legacySnapshotFingerprints: { 4: fpA },
+        });
+        expect(spoofRes.res.publishedCount).toBe(0);
+        expect(spoofRes.appendChecked).not.toHaveBeenCalled();
+
+        // Sequence-only legacy exemption without fingerprint map must be rejected.
+        const seqOnlyRes = await runFallback(evA, fpA, {
+          legacySnapshotSeqs: [4],
+        });
+        expect(seqOnlyRes.res.publishedCount).toBe(0);
+        expect(seqOnlyRes.appendChecked).not.toHaveBeenCalled();
+
+        // Genuine payload A matching authoritative legacySnapshotFingerprints publishes cleanly.
+        const validRes = await runFallback(evA, fpA, {
+          legacySnapshotSeqs: [4],
+          legacySnapshotFingerprints: { 4: fpA },
+        });
+        expect(validRes.res.publishedCount).toBe(1);
+        expect(validRes.appendChecked).toHaveBeenCalledTimes(1);
+      }
+
+      // 4. Legacy snapshot lookup parses linearly via binary search and batch validation never reloads ledgers per row.
+      {
+        const { closures, dbService } = makeR72HydratedDb();
+        const eid = 'linear-leg-parse';
+        const repo = new GlobalEventRepository(dbService as never);
+        await repo.onModuleInit();
+        const snapFp = (
+          repo as unknown as { computeSnapshotEventFingerprint: (e: unknown) => string }
+        ).computeSnapshotEventFingerprint.bind(repo);
+        const inlineSnaps: Array<Record<string, unknown>> = [];
+        const batchItems: Array<{ eventId: string; row: Record<string, unknown> }> = [];
+        let lastFp = '';
+        for (let s = 1; s <= 100; s++) {
+          const ev = makeEvent(eid, `rev-${s}`, s * 100, { ongoing: true });
+          const fp = snapFp(ev);
+          lastFp = fp;
+          inlineSnaps.push({ seq: s, fingerprint: fp, emitTs: nowMs - 40_000 + s * 100, event: ev });
+          batchItems.push({
+            eventId: eid,
+            row: {
+              outboxKey: `${eid}#${s}`,
+              eventId: eid,
+              seq: s,
+              status: 'committed',
+              fingerprint: fp,
+              emitTs: nowMs - 40_000 + s * 100,
+              event: ev,
+            },
+          });
+        }
+        closures.push({
+          _id: new mongoose.Types.ObjectId(),
+          eventId: eid,
+          closed: false,
+          revisionSeq: 100,
+          liveCommittedSeq: 0,
+          foldPublishedSeq: 0,
+          outboxCompactedThroughSeq: 0,
+          lastAbandonedSeq: 0,
+          abandonedSeqs: [],
+          abandonedSeqsOverflowThroughSeq: 0,
+          abandonedCount: 0,
+          contentFingerprint: lastFp,
+          source: 'Cloudflare Radar',
+          revisionSnapshots: inlineSnaps,
+        });
+        const closureCol = dbService.getRepository('GlobalEventClosure') as unknown as {
+          findOne: (f: Record<string, unknown>, o?: Record<string, unknown>) => Promise<unknown>;
+        };
+        const findOneSpy = jest.spyOn(closureCol, 'findOne');
+        const parseSpy = jest.spyOn(
+          repo as unknown as { parseValidLegacyRevisionSnapshot: (v: unknown, id: string) => unknown },
+          'parseValidLegacyRevisionSnapshot',
+        );
+        const verdicts = await repo.validateOutboxRowsForPublishBatch(batchItems as never);
+        expect(verdicts.size).toBe(100);
+        for (let s = 1; s <= 100; s++) {
+          expect(verdicts.get(`${eid}#${s}`)).toBe('ok');
+        }
+        expect(findOneSpy).not.toHaveBeenCalled();
+        expect(parseSpy.mock.calls.length).toBeLessThanOrEqual(250);
+        parseSpy.mockClear();
+        for (const item of batchItems) {
+          expect(await repo.validateOutboxRowForPublish(eid, item.row as never)).toBe('ok');
+        }
+        expect(parseSpy.mock.calls.length).toBeLessThanOrEqual(250);
+        findOneSpy.mockRestore();
+        parseSpy.mockRestore();
+      }
+
+      // 5. Abandoned-slot pagination has no deterministic collision cap past 36,865 consecutive holes.
+      {
+        const eid = 'long-ab-run';
+        const TOTAL_ABANDONED = 36_865;
+        const START_SEQ = 4;
+        const END_ABANDONED = START_SEQ + TOTAL_ABANDONED - 1;
+        const makeAbandoned = (s: number) => ({
+          outboxKey: `${eid}#${s}`,
+          eventId: eid,
+          seq: s,
+          status: 'abandoned',
+          fingerprint: '0'.repeat(64),
+        });
+        const mockOutbox = {
+          findOne: jest.fn(async (filter: { outboxKey?: string }) => {
+            const key = filter.outboxKey ?? '';
+            const seq = Number(key.slice(key.lastIndexOf('#') + 1));
+            return seq >= START_SEQ && seq <= END_ABANDONED ? makeAbandoned(seq) : null;
+          }),
+          find: jest.fn(
+            async (
+              filter: { eventId?: string; seq?: { $gt?: number } },
+              opts?: { limit?: number },
+            ) => {
+              const gt = filter.seq?.$gt ?? 0;
+              const limit = opts?.limit ?? 256;
+              const start = Math.max(START_SEQ, gt + 1);
+              const out: Array<Record<string, unknown>> = [];
+              for (let s = start; s <= END_ABANDONED && out.length < limit; s++) {
+                out.push(makeAbandoned(s));
+              }
+              return out;
+            },
+          ),
+        };
+        const { dbService } = makeR72HydratedDb();
+        const repo = new GlobalEventRepository(dbService as never);
+        await repo.onModuleInit();
+        (repo as unknown as { outboxRepo: typeof mockOutbox }).outboxRepo = mockOutbox;
+        const probe = await (
+          repo as unknown as {
+            findAvailableOutboxSeqForStaging: (
+              eventId: string,
+              startSeq: number,
+              fp: string,
+            ) => Promise<{ seq: number; available: boolean }>;
+          }
+        ).findAvailableOutboxSeqForStaging(eid, START_SEQ, 'a'.repeat(64));
+        expect(probe).toEqual({ seq: END_ABANDONED + 1, available: true });
       }
     });
   });

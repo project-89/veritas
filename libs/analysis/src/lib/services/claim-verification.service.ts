@@ -6317,6 +6317,7 @@ Rules:
       includeContainers = true,
       candStartsWithContainer = false,
       candEndsWithContainer = false,
+      expectedLeadingContainers?: string,
     ): { s: number; e: number } => {
       let s = start;
       let e = end;
@@ -6324,7 +6325,26 @@ Rules:
       if (e < hi && text[e] === '"') e += 1;
       if (includeContainers) {
         if (candStartsWithContainer) {
-          while (s > lo && /[{["]/.test(text[s - 1]!)) s -= 1;
+          if (expectedLeadingContainers && expectedLeadingContainers.length > 0) {
+            const curLead = /^[{[]+/.exec(text.slice(s, e))?.[0] ?? '';
+            let need =
+              expectedLeadingContainers.length > curLead.length &&
+              expectedLeadingContainers.endsWith(curLead)
+                ? expectedLeadingContainers.slice(
+                    0,
+                    expectedLeadingContainers.length - curLead.length,
+                  )
+                : '';
+            while (s > lo && need.length > 0 && text[s - 1] === need[need.length - 1]) {
+              s -= 1;
+              need = need.slice(0, -1);
+            }
+            if (s > lo && text[s - 1] === '"') {
+              s -= 1;
+            }
+          } else {
+            while (s > lo && /[{["]/.test(text[s - 1]!)) s -= 1;
+          }
         }
         if (candEndsWithContainer) {
           // Track unbalanced open containers inside text[s..e] so we consume ONLY the
@@ -6365,6 +6385,7 @@ Rules:
       includeContainers = true,
       candStartsWithContainer = false,
       candEndsWithContainer = false,
+      expectedLeadingContainers?: string,
     ): string => {
       const bounds = computeExpandedJsonBounds(
         text,
@@ -6375,6 +6396,7 @@ Rules:
         includeContainers,
         candStartsWithContainer,
         candEndsWithContainer,
+        expectedLeadingContainers,
       );
       return text.slice(bounds.s, bounds.e).trim();
     };
@@ -6393,6 +6415,72 @@ Rules:
       if (cJsonSpans.length === 0 && sJsonSpans.length === 0) return true;
       const getSnipIdx = (k: number): number =>
         typeof matchedSnipIndices === 'number' ? matchedSnipIndices + k : matchedSnipIndices[k]!;
+      const isExactTokenAlignedVerbatim = (): boolean => {
+        if (cTokensRef.length === 0) return false;
+        const firstIdx = getSnipIdx(0);
+        const lastIdx = getSnipIdx(cTokensRef.length - 1);
+        if (lastIdx - firstIdx + 1 !== cTokensRef.length) return false;
+        const cTrimmed = cNormalized.trim();
+        if (cTrimmed.length === 0) return false;
+        const cTrimStart = cNormalized.indexOf(cTrimmed);
+        if (cTrimStart < 0) return false;
+        const prefixLen = cTokensRef[0]!.start - cTrimStart;
+        const suffixLen = cTrimStart + cTrimmed.length - cTokensRef[cTokensRef.length - 1]!.end;
+        if (prefixLen < 0 || suffixLen < 0) return false;
+        const alignedStart = snippetTokens[firstIdx]!.start - prefixLen;
+        const alignedEnd = snippetTokens[lastIdx]!.end + suffixLen;
+        if (alignedStart < 0 || alignedEnd > snippetNormalized.length) return false;
+        if (snippetNormalized.slice(alignedStart, alignedEnd) !== cTrimmed) return false;
+        if (cRawText !== cNormalized) {
+          if (
+            boundedSnippet !== snippetNormalized ||
+            boundedSnippet.slice(alignedStart, alignedEnd) !== cRawText.trim()
+          ) {
+            return false;
+          }
+        }
+        // Do not bypass structural checks when a cross-property slice strips an unclipped quote boundary.
+        if (alignedStart > 0 && snippetNormalized[alignedStart - 1] === '"') {
+          const startTok = snippetTokens[firstIdx]!;
+          for (const sp of sJsonSpans) {
+            if (sp.start >= alignedStart || sp.end <= alignedStart - 1) continue;
+            const lex = lexJsonWithOffsets(snippetNormalized, sp.start, sp.end);
+            if (
+              lex?.some(
+                (t) =>
+                  t.tok.startsWith('STR:') &&
+                  t.start === alignedStart - 1 &&
+                  t.end > startTok.end &&
+                  alignedEnd >= t.end &&
+                  !/[\p{L}\p{Nd}]/u.test(snippetNormalized.slice(alignedStart, startTok.start)),
+              )
+            ) {
+              return false;
+            }
+          }
+        }
+        if (alignedEnd < snippetNormalized.length && snippetNormalized[alignedEnd] === '"') {
+          const endTok = snippetTokens[lastIdx]!;
+          for (const sp of sJsonSpans) {
+            if (sp.start >= alignedEnd + 1 || sp.end <= alignedEnd) continue;
+            const lex = lexJsonWithOffsets(snippetNormalized, sp.start, sp.end);
+            if (
+              lex?.some(
+                (t) =>
+                  t.tok.startsWith('STR:') &&
+                  t.end === alignedEnd + 1 &&
+                  t.start < endTok.start &&
+                  alignedStart <= t.start &&
+                  !/[\p{L}\p{Nd}]/u.test(snippetNormalized.slice(endTok.end, alignedEnd)),
+              )
+            ) {
+              return false;
+            }
+          }
+        }
+        return true;
+      };
+      if (isExactTokenAlignedVerbatim()) return true;
       let extSnipStart = snipStart;
       let extSnipEnd = snipEnd;
       if (cJsonSpans.length > 0 && cTokensRef.length > 0) {
@@ -6543,7 +6631,7 @@ Rules:
           const sTokK = snippetTokens[getSnipIdxFn(k)]!;
           const sTokNext = snippetTokens[getSnipIdxFn(k + 1)]!;
           const srcDelims = extractDelimSeq(snippetNormalized.slice(sTokK.end, sTokNext.start));
-          if (citedDelims.length > 0 && citedDelims !== srcDelims) {
+          if (citedDelims !== srcDelims) {
             return false;
           }
           if (outerLexRef) {
@@ -6575,6 +6663,32 @@ Rules:
           if (sj.start >= outer.end && sj.start < hi) hi = sj.start;
         }
         return snippetNormalized.slice(outer.end, hi).trim();
+      };
+      const srcGapBeforeOuter = (
+        outer: JsonSpan,
+        prevK: number,
+        clampedByCompleteNeighbor: boolean,
+      ): string => {
+        if (clampedByCompleteNeighbor || prevK < 0) {
+          return extSrcBefore(outer);
+        }
+        const prevEnd = snippetTokens[getSnipIdx(prevK)]!.end;
+        return prevEnd <= outer.start
+          ? snippetNormalized.slice(prevEnd, outer.start).trim()
+          : extSrcBefore(outer);
+      };
+      const srcGapAfterOuter = (
+        outer: JsonSpan,
+        nextK: number,
+        clampedByCompleteNeighbor: boolean,
+      ): string => {
+        if (clampedByCompleteNeighbor || nextK >= cTokensRef.length) {
+          return extSrcAfter(outer);
+        }
+        const nextStart = snippetTokens[getSnipIdx(nextK)]!.start;
+        return outer.end <= nextStart
+          ? snippetNormalized.slice(outer.end, nextStart).trim()
+          : extSrcAfter(outer);
       };
       const verifyGapsAroundMatchedSpans = (
         spans: ReadonlyArray<{ cj: JsonSpan; ms: NestedJsonSpan }>,
@@ -6904,6 +7018,9 @@ Rules:
           if (matchedSourceSpans.some((ms) => ms.start <= outer.start && ms.end >= outer.end)) {
             continue;
           }
+          if (outer.start >= extSnipStart && outer.end <= extSnipEnd) {
+            return false;
+          }
           const sRangeStart = Math.max(outer.start, extSnipStart);
           const sRangeEnd = Math.min(outer.end, extSnipEnd);
           const sExpanded = expandJsonBoundaries(
@@ -6971,16 +7088,24 @@ Rules:
             lastOuterK + 1 < cTokensRef.length
               ? cTokensRef[lastOuterK + 1]!.start
               : cNormalized.length;
+          let outerLoClamped = false;
+          let outerHiClamped = false;
           if (outerPairs.length > 0) {
             const firstPairStart = outerPairs[0]!.cj.start;
             const lastPairEnd = outerPairs[outerPairs.length - 1]!.cj.end;
             for (const cj of cJsonSpans) {
-              if (cj.end <= firstPairStart && cj.end > outerCLo) outerCLo = cj.end;
-              if (cj.start >= lastPairEnd && cj.start < outerCHi) outerCHi = cj.start;
+              if (cj.end <= firstPairStart && cj.end >= outerCLo) {
+                outerCLo = cj.end;
+                outerLoClamped = true;
+              }
+              if (cj.start >= lastPairEnd && cj.start <= outerCHi) {
+                outerCHi = cj.start;
+                outerHiClamped = true;
+              }
             }
           }
-          const srcBeforeOuter = extSrcBefore(outer);
-          const srcAfterOuter = extSrcAfter(outer);
+          const srcBeforeOuter = srcGapBeforeOuter(outer, firstOuterK - 1, outerLoClamped);
+          const srcAfterOuter = srcGapAfterOuter(outer, lastOuterK + 1, outerHiClamped);
           if (
             !verifyGapsAroundMatchedSpans(outerPairs, outerCLo, outerCHi, {
               outerBound: outer,
@@ -7008,6 +7133,8 @@ Rules:
         let subEnd = citedEnd;
         let cLo = 0;
         let cHi = cNormalized.length;
+        let cLoClamped = false;
+        let cHiClamped = false;
         if (!wholeCitationInOuter) {
           subStart = cTokensRef[firstOuterK]!.start;
           subEnd = cTokensRef[lastOuterK]!.end;
@@ -7020,12 +7147,22 @@ Rules:
           cLo = firstOuterK > 0 ? cTokensRef[firstOuterK - 1]!.end : 0;
           cHi = lastOuterK + 1 < cTokensRef.length ? cTokensRef[lastOuterK + 1]!.start : cNormalized.length;
           for (const cj of cJsonSpans) {
-            if (cj.end <= subStart && cj.end > cLo) cLo = cj.end;
-            if (cj.start >= subEnd && cj.start < cHi) cHi = cj.start;
+            if (cj.end <= subStart && cj.end >= cLo) {
+              cLo = cj.end;
+              cLoClamped = true;
+            }
+            if (cj.start >= subEnd && cj.start <= cHi) {
+              cHi = cj.start;
+              cHiClamped = true;
+            }
           }
         }
-        const sSpanStart = wholeCitationInOuter ? Math.max(outer.start, extSnipStart) : sSubStart;
-        const sSpanEnd = wholeCitationInOuter ? Math.min(outer.end, extSnipEnd) : sSubEnd;
+        const sSpanStart = wholeCitationInOuter
+          ? Math.min(Math.max(outer.start, extSnipStart), sSubStart)
+          : sSubStart;
+        const sSpanEnd = wholeCitationInOuter
+          ? Math.max(Math.min(outer.end, extSnipEnd), sSubEnd)
+          : sSubEnd;
         const overlapLex = outerLex
           ? outerLex.filter((t) => t.end > sSpanStart && t.start < sSpanEnd)
           : [];
@@ -7377,7 +7514,7 @@ Rules:
               }
               if (!checkRawQuotedStrings(midSLex.slice(0, midCLex.length))) return false;
             } else {
-              const srcAfterOuter = extSrcAfter(outer);
+              const srcAfterOuter = srcGapAfterOuter(outer, lastOuterK + 1, cHiClamped);
               let midCited = cNormalized.slice(midCitedStart, cHi).trim();
               if (srcAfterOuter.length > 0) {
                 const stripped = stripSuffixIgnoreWs(midCited, srcAfterOuter);
@@ -7444,7 +7581,7 @@ Rules:
             }
             if (!checkRawQuotedStrings(midSLex.slice(midSLex.length - midCLex.length))) return false;
           } else {
-            const srcBeforeOuter = extSrcBefore(outer);
+            const srcBeforeOuter = srcGapBeforeOuter(outer, firstOuterK - 1, cLoClamped);
             let midCited = cNormalized.slice(cLo, midCitedEnd).trim();
             if (srcBeforeOuter.length > 0) {
               const stripped = stripPrefixIgnoreWs(midCited, srcBeforeOuter);
@@ -7542,6 +7679,10 @@ Rules:
         }
         const cSliceText = useWholeRaw ? cRawText : cNormalized.slice(effCLo, effCHi);
         const cHasContainer = /[{}[\]]/.test(cSliceText);
+        const candLeadSlice = useWholeRaw
+          ? rawTrimmed
+          : cNormalized.slice(effCStart, effCEnd).trim();
+        const candLeadContainers = /^[{[]+/.exec(candLeadSlice)?.[0] ?? '';
         const sExpanded = expandJsonBoundaries(
           snippetNormalized,
           effSStart,
@@ -7549,8 +7690,9 @@ Rules:
           effSLo,
           effSHi,
           cHasContainer,
-          useWholeRaw ? /^[{[]/.test(rawTrimmed) : /^[{[]/.test(cNormalized.slice(effCStart, effCEnd).trim()),
-          useWholeRaw ? /[}\]]$/.test(rawTrimmed) : /[}\]]$/.test(cNormalized.slice(effCStart, effCEnd).trim()),
+          useWholeRaw ? /^[{[]/.test(rawTrimmed) : /^[{[]/.test(candLeadSlice),
+          useWholeRaw ? /[}\]]$/.test(rawTrimmed) : /[}\]]$/.test(candLeadSlice),
+          candLeadContainers,
         );
         const sLex = lexJsonSlice(sExpanded);
         if (!sLex) {
@@ -7586,7 +7728,7 @@ Rules:
             const lastLexIdx = outerLex ? outerLex.indexOf(effLastLex) : -1;
             let leadGap = cNormalized.slice(effCLo, cTokensRef[firstOuterK]!.start);
             if (firstOuterK > 0) {
-              const srcBeforeOuter = extSrcBefore(outer);
+              const srcBeforeOuter = srcGapBeforeOuter(outer, firstOuterK - 1, cLoClamped);
               if (srcBeforeOuter.length > 0) {
                 const stripped = stripPrefixIgnoreWs(leadGap, srcBeforeOuter);
                 if (stripped !== null) {
@@ -7635,7 +7777,7 @@ Rules:
             }
             let trailGap = cNormalized.slice(cTokensRef[lastOuterK]!.end, effCHi);
             if (lastOuterK + 1 < cTokensRef.length) {
-              const srcAfterOuter = extSrcAfter(outer);
+              const srcAfterOuter = srcGapAfterOuter(outer, lastOuterK + 1, cHiClamped);
               if (srcAfterOuter.length > 0) {
                 const stripped = stripSuffixIgnoreWs(trailGap, srcAfterOuter);
                 if (stripped !== null) {
@@ -7721,8 +7863,12 @@ Rules:
         }
         if (!cLex || !jsonLexMatches(sLex, cLex)) return false;
         if (!usedRawDirect && cExpBounds && outerLex && effFirstLex && effLastLex) {
-          const srcBeforeOuter = firstOuterK > 0 ? extSrcBefore(outer) : '';
-          const srcAfterOuter = lastOuterK + 1 < cTokensRef.length ? extSrcAfter(outer) : '';
+          const srcBeforeOuter =
+            firstOuterK > 0 ? srcGapBeforeOuter(outer, firstOuterK - 1, cLoClamped) : '';
+          const srcAfterOuter =
+            lastOuterK + 1 < cTokensRef.length
+              ? srcGapAfterOuter(outer, lastOuterK + 1, cHiClamped)
+              : '';
           const firstLexIdx = outerLex.indexOf(effFirstLex);
           const lastLexIdx = outerLex.indexOf(effLastLex);
           let leadUnconsumed = cNormalized.slice(effCLo, cExpBounds.s).trim();
@@ -7865,7 +8011,7 @@ Rules:
           const sTokK = snippetTokens[getSnipIdxFn(k)]!;
           const sTokNext = snippetTokens[getSnipIdxFn(k + 1)]!;
           const srcDelims = snippetNormalized.slice(sTokK.end, sTokNext.start).replace(/[^,:]/g, '');
-          if (citedDelims.length > 0 && citedDelims !== srcDelims) {
+          if (citedDelims !== srcDelims) {
             return false;
           }
         }

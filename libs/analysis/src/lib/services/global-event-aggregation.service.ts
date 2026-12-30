@@ -2232,6 +2232,7 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
           let expectedNext = startSeq;
           let bytesRead = 0;
           let usedFallbackOnce = false;
+          let lastEmptyPageRepairedSeq = 0;
           let stopDrain = false;
           while (!stopDrain && expectedNext <= targetSeq && bytesRead < OUTBOX_DRAIN_BYTE_BUDGET) {
             let rows: OutboxLike[];
@@ -2493,6 +2494,50 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
               rowsArePersistedOutbox = false;
             }
             if (rows.length === 0) {
+              if (
+                usePagedOutbox &&
+                expectedNext <= targetSeq &&
+                typeof this.eventRepo.reconcileOutboxGap === 'function'
+              ) {
+                const gapRes = await this.eventRepo.reconcileOutboxGap(eventId, expectedNext);
+                if (gapRes === 'repaired_abandoned') {
+                  const assertGapFence =
+                    lease && typeof this.eventRepo.verifyFoldDrainLease === 'function'
+                      ? () => this.eventRepo!.verifyFoldDrainLease!(eventId, lease!, expectedNext)
+                      : undefined;
+                  if (assertGapFence && !(await assertGapFence().catch(() => false))) {
+                    stopDrain = true;
+                    break;
+                  }
+                  if (
+                    !(await this.markFoldRevisionPublished(eventId, expectedNext, {
+                      abandoned: true,
+                    }))
+                  ) {
+                    const stillFenced = assertGapFence
+                      ? await assertGapFence().catch(() => false)
+                      : true;
+                    if (stillFenced) {
+                      await this.eventRepo
+                        .deferFoldOutboxRetry?.(eventId, expectedNext, 5_000)
+                        .catch(() => undefined);
+                    }
+                    stopDrain = true;
+                    break;
+                  }
+                  publishedSeq = expectedNext;
+                  highestPublishedSeq = publishedSeq;
+                  expectedNext += 1;
+                  if (expectedNext <= targetSeq) {
+                    continue;
+                  }
+                  break;
+                }
+                if (gapRes === 'repaired_committed' && lastEmptyPageRepairedSeq !== expectedNext) {
+                  lastEmptyPageRepairedSeq = expectedNext;
+                  continue;
+                }
+              }
               if (usePagedOutbox && publishedCount === 0 && !usedFallbackOnce) {
                 await this.eventRepo
                   .deferFoldOutboxRetry?.(eventId, undefined, 5_000)
@@ -2631,24 +2676,46 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
                     if (Array.isArray(lc.abandonedSeqs) && lc.abandonedSeqs.includes(rowSeq)) {
                       return 'abandoned' as const;
                     }
+                    if (typeof lc.revisionSeq === 'number' && lc.revisionSeq >= 1 && rowSeq > lc.revisionSeq) {
+                      return 'reject' as const;
+                    }
+                    if (
+                      typeof workingRow.fingerprint !== 'string' ||
+                      workingRow.fingerprint.length === 0
+                    ) {
+                      return 'reject' as const;
+                    }
+                    const payloadFp = this.computeSubstantiveSnapshotFingerprint(workingRow.event);
+                    if (payloadFp === null || payloadFp !== workingRow.fingerprint) {
+                      return 'reject' as const;
+                    }
                     const enforceLiveCommitted = lc.liveCommittedSeqPersisted !== false;
                     const legacyFp = lc.legacySnapshotFingerprints?.[rowSeq];
-                    const isLegacyExempt =
-                      typeof legacyFp === 'string' && legacyFp.length > 0
-                        ? workingRow.fingerprint === legacyFp
-                        : Array.isArray(lc.legacySnapshotSeqs) &&
-                          lc.legacySnapshotSeqs.includes(rowSeq);
-                    const exceedsLive =
+                    if (
                       enforceLiveCommitted &&
-                      !isLegacyExempt &&
                       typeof lc.liveCommittedSeq === 'number' &&
-                      rowSeq > lc.liveCommittedSeq;
+                      rowSeq > lc.liveCommittedSeq
+                    ) {
+                      if (
+                        typeof legacyFp !== 'string' ||
+                        legacyFp.length === 0 ||
+                        workingRow.fingerprint !== legacyFp
+                      ) {
+                        return 'reject' as const;
+                      }
+                    } else if (
+                      typeof legacyFp === 'string' &&
+                      legacyFp.length > 0 &&
+                      workingRow.fingerprint !== legacyFp
+                    ) {
+                      return 'reject' as const;
+                    }
                     const tipMismatch =
                       rowSeq === lc.revisionSeq &&
                       typeof lc.contentFingerprint === 'string' &&
                       lc.contentFingerprint.length > 0 &&
                       workingRow.fingerprint !== lc.contentFingerprint;
-                    return exceedsLive || tipMismatch ? ('reject' as const) : ('ok' as const);
+                    return tipMismatch ? ('reject' as const) : ('ok' as const);
                   };
                   let ownVerdict = checkCommittedOwnership(lifecycle);
                   if (ownVerdict === 'reject') {
@@ -4229,6 +4296,67 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
 
   private canonicalizeForFingerprint(value: unknown, depth = 0): unknown {
     return canonicalizeSubstantiveMetadata(value, MAX_CANONICAL_METADATA_DEPTH, depth);
+  }
+
+  private computeSubstantiveSnapshotFingerprint(rowEvent: unknown): string | null {
+    if (!rowEvent || typeof rowEvent !== 'object' || Array.isArray(rowEvent)) {
+      return null;
+    }
+    try {
+      const rec = rowEvent as Record<string, unknown>;
+      const rawMeta =
+        rec['metadata'] && typeof rec['metadata'] === 'object' && !Array.isArray(rec['metadata'])
+          ? (rec['metadata'] as Record<string, unknown>)
+          : {};
+      const toMs = (val: unknown): number | null => {
+        if (val instanceof Date) {
+          return Number.isFinite(val.getTime()) ? val.getTime() : null;
+        }
+        if (typeof val === 'string') {
+          const ms = Date.parse(val);
+          return Number.isFinite(ms) ? ms : null;
+        }
+        if (typeof val === 'number' && Number.isFinite(val)) {
+          return Object.is(val, -0) ? 0 : val;
+        }
+        return null;
+      };
+      const canonNum = (v: unknown): number =>
+        typeof v === 'number' && Number.isFinite(v) ? (Object.is(v, -0) ? 0 : v) : 0;
+      const lifecycleState = readEventLifecycleState({
+        timestamp: rec['timestamp'],
+        ongoing: typeof rec['ongoing'] === 'boolean' ? rec['ongoing'] : undefined,
+        endTimestamp: rec['endTimestamp'],
+        metadata: rawMeta,
+      });
+      const endTimestampMs = lifecycleState.isClosed
+        ? toMs(rec['endTimestamp'] ?? rawMeta['endDate'])
+        : null;
+      const rawLoc =
+        rec['location'] && typeof rec['location'] === 'object' && !Array.isArray(rec['location'])
+          ? (rec['location'] as Record<string, unknown>)
+          : undefined;
+      const canonical = JSON.stringify({
+        source: typeof rec['source'] === 'string' ? rec['source'] : '',
+        category: typeof rec['category'] === 'string' ? rec['category'] : '',
+        severity: typeof rec['severity'] === 'string' ? rec['severity'] : '',
+        timestamp: toMs(rec['timestamp']),
+        endTimestamp: endTimestampMs,
+        ongoing: lifecycleState.isOngoing,
+        title: typeof rec['title'] === 'string' ? rec['title'] : '',
+        description: typeof rec['description'] === 'string' ? rec['description'] : '',
+        lat: canonNum(rawLoc?.['lat']),
+        lng: canonNum(rawLoc?.['lng']),
+        label: typeof rawLoc?.['label'] === 'string' ? rawLoc['label'] : '',
+        countryCode: typeof rawLoc?.['countryCode'] === 'string' ? rawLoc['countryCode'] : '',
+        region: typeof rawLoc?.['region'] === 'string' ? rawLoc['region'] : '',
+        mag: canonNum(rec['magnitude']),
+        metadata: canonicalizeSubstantiveMetadata(rawMeta) ?? {},
+      });
+      return createHash('sha256').update(canonical).digest('hex');
+    } catch {
+      return null;
+    }
   }
 
   private eventUpdateFingerprint(event: GlobalEvent): string {

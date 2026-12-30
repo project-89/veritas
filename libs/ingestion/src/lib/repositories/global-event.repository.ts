@@ -3825,7 +3825,8 @@ export class GlobalEventRepository implements OnModuleInit {
     ledger: GlobalEventClosureDoc,
     targetSeq: number,
   ): GlobalEventRevisionSnapshot | null {
-    if (!Array.isArray(ledger.revisionSnapshots)) {
+    const snapshots = ledger.revisionSnapshots;
+    if (!Array.isArray(snapshots) || snapshots.length === 0) {
       return null;
     }
     const seq = this.readValidPositiveIntSeq(targetSeq);
@@ -3845,16 +3846,65 @@ export class GlobalEventRepository implements OnModuleInit {
       typeof ledger.contentFingerprint === 'string' && ledger.contentFingerprint.length > 0
         ? ledger.contentFingerprint
         : null;
-    for (const raw of ledger.revisionSnapshots) {
-      const parsed = this.parseValidLegacyRevisionSnapshot(raw, eventId);
+    const readRawSeq = (raw: unknown): number | null => {
+      if (!raw || typeof raw !== 'object') {
+        return null;
+      }
+      return this.readValidPositiveIntSeq((raw as Record<string, unknown>)['seq']);
+    };
+    const tryCandidateAt = (idx: number): GlobalEventRevisionSnapshot | null => {
+      const parsed = this.parseValidLegacyRevisionSnapshot(snapshots[idx], eventId);
       if (!parsed || parsed.seq !== seq) {
-        continue;
+        return null;
       }
       if (seq === ledgerSeq && tipFp !== null && parsed.fingerprint !== tipFp) {
+        return null;
+      }
+      return this.doesOutboxPayloadMatchFingerprint(parsed.event, parsed.fingerprint)
+        ? parsed
+        : null;
+    };
+    let lo = 0;
+    let hi = snapshots.length;
+    let ordered = true;
+    while (lo < hi) {
+      const mid = (lo + hi) >>> 1;
+      const midSeq = readRawSeq(snapshots[mid]);
+      if (midSeq === null) {
+        ordered = false;
+        break;
+      }
+      if (midSeq < seq) {
+        lo = mid + 1;
+      } else {
+        hi = mid;
+      }
+    }
+    let checkedStart = -1;
+    let checkedEnd = -1;
+    if (ordered && lo < snapshots.length && readRawSeq(snapshots[lo]) === seq) {
+      checkedStart = lo;
+      for (let i = lo; i < snapshots.length; i += 1) {
+        if (readRawSeq(snapshots[i]) !== seq) {
+          break;
+        }
+        checkedEnd = i;
+        const hit = tryCandidateAt(i);
+        if (hit) {
+          return hit;
+        }
+      }
+    }
+    for (let i = 0; i < snapshots.length; i += 1) {
+      if (checkedStart !== -1 && i >= checkedStart && i <= checkedEnd) {
         continue;
       }
-      if (this.doesOutboxPayloadMatchFingerprint(parsed.event, parsed.fingerprint)) {
-        return parsed;
+      if (readRawSeq(snapshots[i]) !== seq) {
+        continue;
+      }
+      const hit = tryCandidateAt(i);
+      if (hit) {
+        return hit;
       }
     }
     return null;
@@ -3975,47 +4025,52 @@ export class GlobalEventRepository implements OnModuleInit {
       return { seq, available: false };
     }
     seq = advancePastLedgerAbandoned(seq + 1);
-    if (typeof this.outboxRepo.find === 'function') {
-      const PAGE_SIZE = 128;
-      const MAX_PAGES = 256;
-      for (let page = 0; page < MAX_PAGES; page++) {
-        const pageStartSeq = seq;
-        const rows = await this.outboxRepo.find(
-          { eventId, seq: { $gt: seq - 1 } } as unknown as Partial<GlobalEventFoldOutboxDoc> &
-            Record<string, unknown>,
-          {
-            sort: { seq: 1 },
-            limit: PAGE_SIZE,
-            projection: { outboxKey: 1, eventId: 1, seq: 1, status: 1, fingerprint: 1 },
-            lean: true,
-          },
-        );
-        if (!Array.isArray(rows) || rows.length === 0) {
-          break;
-        }
-        let stoppedOnGapOrNonAbandoned = false;
-        for (const row of rows) {
-          const rowSeq = row ? this.readValidPositiveIntSeq(row.seq) : null;
-          if (rowSeq === null || rowSeq < seq) {
-            continue;
+    const canPageOutbox = typeof this.outboxRepo.find === 'function';
+    const PAGE_SIZE = 256;
+    let needPage = canPageOutbox;
+    let singleConfirmStreak = 0;
+    while (seq < Number.MAX_SAFE_INTEGER) {
+      if (needPage && canPageOutbox) {
+        needPage = false;
+        singleConfirmStreak = 0;
+        while (seq < Number.MAX_SAFE_INTEGER) {
+          const pageStartSeq = seq;
+          const rows = await this.outboxRepo.find!(
+            { eventId, seq: { $gt: seq - 1 } } as unknown as Partial<GlobalEventFoldOutboxDoc> &
+              Record<string, unknown>,
+            {
+              sort: { seq: 1 },
+              limit: PAGE_SIZE,
+              projection: { outboxKey: 1, eventId: 1, seq: 1, status: 1, fingerprint: 1 },
+              lean: true,
+            },
+          );
+          if (!Array.isArray(rows) || rows.length === 0) {
+            break;
           }
-          if (rowSeq > seq) {
+          let stoppedOnGapOrNonAbandoned = false;
+          for (const row of rows) {
+            const rowSeq = row ? this.readValidPositiveIntSeq(row.seq) : null;
+            if (rowSeq === null || rowSeq < seq) {
+              continue;
+            }
+            if (rowSeq > seq) {
+              stoppedOnGapOrNonAbandoned = true;
+              break;
+            }
+            if (this.isValidAbandonedOutboxRow(row, eventId, seq)) {
+              const nextSeq = advancePastLedgerAbandoned(seq + 1);
+              seq = nextSeq > seq ? nextSeq : seq + 1;
+              continue;
+            }
             stoppedOnGapOrNonAbandoned = true;
             break;
           }
-          if (this.isValidAbandonedOutboxRow(row, eventId, seq)) {
-            seq = advancePastLedgerAbandoned(seq + 1);
-            continue;
+          if (stoppedOnGapOrNonAbandoned || rows.length < PAGE_SIZE || seq <= pageStartSeq) {
+            break;
           }
-          stoppedOnGapOrNonAbandoned = true;
-          break;
-        }
-        if (stoppedOnGapOrNonAbandoned || rows.length < PAGE_SIZE || seq === pageStartSeq) {
-          break;
         }
       }
-    }
-    for (let confirm = 0; confirm < 4096; confirm++) {
       const checkRow = await this.outboxRepo.findOne(
         { outboxKey: `${eventId}#${seq}` } as Partial<GlobalEventFoldOutboxDoc> &
           Record<string, unknown>,
@@ -4023,7 +4078,12 @@ export class GlobalEventRepository implements OnModuleInit {
       );
       if (!checkRow) {
         if (ledger && this.isSeqAbandonedInLedger(ledger, seq)) {
-          seq = advancePastLedgerAbandoned(seq + 1);
+          const nextSeq = advancePastLedgerAbandoned(seq + 1);
+          seq = nextSeq > seq ? nextSeq : seq + 1;
+          singleConfirmStreak += 1;
+          if (canPageOutbox && singleConfirmStreak > 4) {
+            needPage = true;
+          }
           continue;
         }
         return { seq, available: true };
@@ -4032,7 +4092,12 @@ export class GlobalEventRepository implements OnModuleInit {
         return { seq, available: true };
       }
       if (this.isValidAbandonedOutboxRow(checkRow, eventId, seq)) {
-        seq = advancePastLedgerAbandoned(seq + 1);
+        const nextSeq = advancePastLedgerAbandoned(seq + 1);
+        seq = nextSeq > seq ? nextSeq : seq + 1;
+        singleConfirmStreak += 1;
+        if (canPageOutbox && singleConfirmStreak > 4) {
+          needPage = true;
+        }
         continue;
       }
       return { seq, available: false };
@@ -7904,6 +7969,22 @@ export class GlobalEventRepository implements OnModuleInit {
     };
   }
 
+  private async resolveLiveCommittedOverrideForPublish(
+    eventId: string,
+    ledger: GlobalEventClosureDoc,
+    live: GlobalEventDoc | null,
+  ): Promise<{ liveSeq: number; liveFp: string | null }> {
+    const liveSeq = live ? this.readValidLiveRevisionSeq(live) : 0;
+    if (!live || liveSeq < 1 || this.isSeqAbandonedInLedger(ledger, liveSeq)) {
+      return { liveSeq: 0, liveFp: null };
+    }
+    const liveDurablyCommitted = await this.isLiveSeqDurablyCommitted(eventId, ledger, liveSeq);
+    if (!liveDurablyCommitted) {
+      return { liveSeq: 0, liveFp: null };
+    }
+    return { liveSeq, liveFp: this.computeSubstantiveFingerprint(live) };
+  }
+
   private evaluatePublishRowAgainstLedger(
     eventId: string,
     ledger: GlobalEventClosureDoc,
@@ -7917,7 +7998,7 @@ export class GlobalEventRepository implements OnModuleInit {
       status?: string;
     },
     rSeq: number,
-    liveCommittedSeqOverride?: number,
+    liveOverride?: { liveSeq: number; liveFp: string | null },
   ): 'ok' | 'abandoned' | 'reject' {
     const ledgerSeq = this.readValidLiveRevisionSeq(ledger);
     const foldPublishedSeq = this.readNonNegativeIntCounter(ledger.foldPublishedSeq) ?? 0;
@@ -7925,14 +8006,19 @@ export class GlobalEventRepository implements OnModuleInit {
       this.readNonNegativeIntCounter(ledger.outboxCompactedThroughSeq) ?? 0;
     const rawLiveCommitted = (ledger as unknown as Record<string, unknown>)['liveCommittedSeq'];
     const hasPersistedLiveCommitted = rawLiveCommitted !== undefined && rawLiveCommitted !== null;
-    const liveCommittedSeq = Math.max(
-      this.readNonNegativeIntCounter(ledger.liveCommittedSeq) ?? 0,
-      liveCommittedSeqOverride ?? 0,
-    );
+    const persistedCommitted = this.readNonNegativeIntCounter(ledger.liveCommittedSeq) ?? 0;
+    const overrideSeq = liveOverride?.liveSeq ?? 0;
+    const overrideAuthorizesRow =
+      overrideSeq > 0 &&
+      (overrideSeq !== rSeq ||
+        (typeof liveOverride?.liveFp === 'string' &&
+          liveOverride.liveFp.length > 0 &&
+          row.fingerprint === liveOverride.liveFp));
+    const liveCommittedSeq = Math.max(persistedCommitted, overrideAuthorizesRow ? overrideSeq : 0);
     const minSeq = Math.max(foldPublishedSeq, outboxCompactedThroughSeq);
     const legacySnapshotFingerprints = new Map<number, string>();
     const needsLegacyCheck =
-      (hasPersistedLiveCommitted && rSeq > liveCommittedSeq) ||
+      (hasPersistedLiveCommitted && rSeq > persistedCommitted) ||
       (!hasPersistedLiveCommitted &&
         Array.isArray(ledger.revisionSnapshots) &&
         ledger.revisionSnapshots.length > 0);
@@ -7979,24 +8065,15 @@ export class GlobalEventRepository implements OnModuleInit {
     }
     const rawLiveCommitted = (ledger as unknown as Record<string, unknown>)['liveCommittedSeq'];
     const persistedCommitted = this.readNonNegativeIntCounter(ledger.liveCommittedSeq) ?? 0;
-    let liveCommittedOverride = 0;
+    let liveOverride: { liveSeq: number; liveFp: string | null } | undefined;
     if (rawLiveCommitted === undefined || rawLiveCommitted === null || persistedCommitted < rSeq) {
       const live = await this.repo.findOne(
         { eventId } as Partial<GlobalEventDoc> & Record<string, unknown>,
         { lean: true },
       );
-      const liveSeq = live ? this.readValidLiveRevisionSeq(live) : 0;
-      const liveSeqAbandoned =
-        live && liveSeq >= 1 ? this.isSeqAbandonedInLedger(ledger, liveSeq) : false;
-      const liveDurablyCommitted =
-        live && liveSeq >= 1 && !liveSeqAbandoned
-          ? await this.isLiveSeqDurablyCommitted(eventId, ledger, liveSeq)
-          : false;
-      if (liveDurablyCommitted) {
-        liveCommittedOverride = liveSeq;
-      }
+      liveOverride = await this.resolveLiveCommittedOverrideForPublish(eventId, ledger, live);
     }
-    return this.evaluatePublishRowAgainstLedger(eventId, ledger, row, rSeq, liveCommittedOverride);
+    return this.evaluatePublishRowAgainstLedger(eventId, ledger, row, rSeq, liveOverride);
   }
 
   async validateOutboxRowsForPublishBatch(
@@ -8039,6 +8116,55 @@ export class GlobalEventRepository implements OnModuleInit {
         }
       }
     }
+    const needLiveIdsSet = new Set<string>();
+    for (const item of items) {
+      const rSeq = this.readValidPositiveIntSeq(item.row?.seq);
+      const ledger = ledgerById.get(item.eventId);
+      if (!ledger || rSeq === null) {
+        continue;
+      }
+      const rawLiveCommitted = (ledger as unknown as Record<string, unknown>)['liveCommittedSeq'];
+      const persistedCommitted = this.readNonNegativeIntCounter(ledger.liveCommittedSeq) ?? 0;
+      if (rawLiveCommitted === undefined || rawLiveCommitted === null || persistedCommitted < rSeq) {
+        needLiveIdsSet.add(item.eventId);
+      }
+    }
+    const liveOverrideByEventId = new Map<string, { liveSeq: number; liveFp: string | null }>();
+    if (needLiveIdsSet.size > 0) {
+      const needLiveIds = Array.from(needLiveIdsSet);
+      const liveById = new Map<string, GlobalEventDoc>();
+      if (typeof this.repo.find === 'function') {
+        const liveDocs = await this.repo.find(
+          { eventId: { $in: needLiveIds } } as unknown as Partial<GlobalEventDoc> &
+            Record<string, unknown>,
+          { lean: true },
+        );
+        if (Array.isArray(liveDocs)) {
+          for (const d of liveDocs) {
+            if (d && typeof d.eventId === 'string') {
+              liveById.set(d.eventId, d);
+            }
+          }
+        }
+      } else {
+        for (const eid of needLiveIds) {
+          const doc = await this.repo.findOne(
+            { eventId: eid } as Partial<GlobalEventDoc> & Record<string, unknown>,
+            { lean: true },
+          );
+          if (doc) {
+            liveById.set(eid, doc);
+          }
+        }
+      }
+      for (const eid of needLiveIds) {
+        const ledger = ledgerById.get(eid)!;
+        liveOverrideByEventId.set(
+          eid,
+          await this.resolveLiveCommittedOverrideForPublish(eid, ledger, liveById.get(eid) ?? null),
+        );
+      }
+    }
     for (const item of items) {
       const rSeq = this.readValidPositiveIntSeq(item.row?.seq);
       const key = item.row.outboxKey ?? `${item.eventId}#${String(item.row.seq)}`;
@@ -8047,13 +8173,16 @@ export class GlobalEventRepository implements OnModuleInit {
         out.set(key, 'reject');
         continue;
       }
-      const rawLiveCommitted = (ledger as unknown as Record<string, unknown>)['liveCommittedSeq'];
-      const persistedCommitted = this.readNonNegativeIntCounter(ledger.liveCommittedSeq) ?? 0;
-      if (rawLiveCommitted === undefined || rawLiveCommitted === null || persistedCommitted < rSeq) {
-        out.set(key, await this.validateOutboxRowForPublish(item.eventId, item.row));
-        continue;
-      }
-      out.set(key, this.evaluatePublishRowAgainstLedger(item.eventId, ledger, item.row, rSeq, 0));
+      out.set(
+        key,
+        this.evaluatePublishRowAgainstLedger(
+          item.eventId,
+          ledger,
+          item.row,
+          rSeq,
+          liveOverrideByEventId.get(item.eventId),
+        ),
+      );
     }
     return out;
   }

@@ -11878,5 +11878,87 @@ describe('ClaimVerificationService', () => {
         });
       }
     });
+
+    it('rejects deleted JSON delimiters and dropped tokenless containers while accepting verbatim clipped cross-record and sibling array excerpts', async () => {
+      mockEvidenceFetch(fetchSpy, [], []);
+      const makeSingleAdapter = (source: string, excerpt: string): EvidenceAdapter => ({
+        name: `JSON Sibling ${source}`,
+        sourceType: 'network' as const,
+        claimDomains: ['json-sibling'],
+        canVerify: () => true,
+        fetchEvidence: async () => [
+          {
+            source,
+            sourceType: 'network' as const,
+            credibilityScore: 0.9,
+            data: {},
+            excerpt,
+            relevance: 0.9,
+            freshness: 0.95,
+            stance: 'neutral' as const,
+            retrievedAt: '2026-12-28T05:00:00.000Z',
+          },
+        ],
+      });
+      let idx = 0;
+      const runCase = async (
+        status: 'verified' | 'false',
+        snippet: string,
+        excerpt: string,
+      ) => {
+        const svc = new ClaimVerificationService(makeConfigService('test-key'), undefined, undefined, [
+          makeSingleAdapter('Observer', snippet),
+        ]);
+        const citations = [{ source: 'Observer', excerpt, credibility: 'high' as const }];
+        installMockLlm(svc, {
+          status,
+          confidence: 0.9,
+          supporting: status === 'verified' ? citations : [],
+          contradicting: status === 'false' ? citations : [],
+          reasoning: `JSON sibling audit ${idx}`,
+          caveats: [],
+        });
+        return svc.verifySingleClaim(makeClaim({ claim: `JSON sibling audit ${++idx}` }));
+      };
+
+      const mustReject: ReadonlyArray<[string, string]> = [
+        ['[true,false]', 'true false'],
+        ['[1,2,3]', '1 2,3'],
+        ['{"note":"a: b, c"}', 'a b, c'],
+        ['{"note":"a: b, c"}', 'a: b c'],
+        ['Alert {} logged', 'Alert logged'],
+        ['Alert [] logged', 'Alert logged'],
+        ['Alert [""] logged', 'Alert logged'],
+        ['Alert [{}] logged', 'Alert logged'],
+      ];
+      for (const [snip, ex] of mustReject) {
+        expect({ snip, ex, status: (await runCase('verified', snip, ex)).status }).toEqual({
+          snip,
+          ex,
+          status: 'unverified',
+        });
+      }
+
+      const mustAccept: ReadonlyArray<[string, string]> = [
+        ['{"event":"outage","country":"ES"}\n{"event":"recovery","country":"PT"}', '"country":"ES"}\n{"event":"recovery","country":"PT"}'],
+        ['{"event":"outage","country":"ES"}\n{"event":"recovery","country":"PT"}', '"country": "ES"}\n{"event":"recovery","country":"PT"}'],
+        ['{"id":1,"state":"down"}\n{"id":2,"state":"up","asn":3352}', '{"id":1,"state":"down"}\n{"id":2'],
+        ['{"id":1,"state":"down"}\n{"id":2,"state":"up","asn":3352}', '{"id":1,"state":"down"}\n{"id": 2'],
+        ['[{"id":1,"state":"down"},{"id":2,"state":"up","asn":3352}]', '{"id":1,"state":"down"},{"id":2,"state":"up"'],
+        ['[{"id":1,"state":"down"},{"id":2,"state":"up","asn":3352}]', '{"id":1,"state":"down"}, {"id":2,"state":"up"'],
+        ['{"alerts":[{"id":1,"state":"down"},{"id":2,"state":"up","asn":3352}]}', '{"id":1,"state":"down"},{"id":2,"state":"up"'],
+        ['{"alerts":[{"id":1,"state":"down"},{"id":2,"state":"up","asn":3352}]}', '{"id":1,"state":"down"}, {"id":2,"state":"up"'],
+        ['Alert {} logged', 'Alert {} logged'],
+        ['Alert [] logged', 'Alert [] logged'],
+        ['Alert [""] logged', 'Alert [""] logged'],
+      ];
+      for (const [snip, ex] of mustAccept) {
+        expect({ snip, ex, status: (await runCase('verified', snip, ex)).status }).toEqual({
+          snip,
+          ex,
+          status: 'verified',
+        });
+      }
+    });
   });
 });
