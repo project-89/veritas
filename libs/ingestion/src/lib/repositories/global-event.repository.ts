@@ -127,7 +127,13 @@ function toWellFormedUnicode(value: string): string {
   return LONE_SURROGATE_RE.test(value) ? value.replace(LONE_SURROGATE_GLOBAL_RE, '\uFFFD') : value;
 }
 
-const RESERVED_METADATA_KEYS = new Set(['_bsontype', 'prototype', '__proto__', 'constructor']);
+const RESERVED_METADATA_KEYS = new Set([
+  '_bsontype',
+  'prototype',
+  '__proto__',
+  'constructor',
+  ...Object.getOwnPropertyNames(Object.prototype),
+]);
 
 function checkMetadataDepthAndNodes(
   value: unknown,
@@ -5876,6 +5882,179 @@ export class GlobalEventRepository implements OnModuleInit {
     return existingDoc?.provenance?.ingestedAt;
   }
 
+  private normalizeConcurrencyFieldValue(val: unknown): number | string | null {
+    if (val === undefined || val === null) return null;
+    const ms = this.toComparableMs(val);
+    if (ms !== null) return ms;
+    if (typeof val === 'string') return `s:${val}`;
+    try {
+      return `j:${JSON.stringify(this.canonicalizeMetadata(val))}`;
+    } catch {
+      return `o:${String(val)}`;
+    }
+  }
+
+  private buildConcurrencyFieldExprs(): {
+    topProvIngestedExpr: Record<string, unknown>;
+    metaProvIngestedExpr: Record<string, unknown>;
+    metaCollectorExpr: Record<string, unknown>;
+  } {
+    return {
+      topProvIngestedExpr: {
+        $cond: [
+          { $eq: [{ $type: '$provenance' }, 'object'] },
+          { $getField: { field: { $literal: 'ingestedAt' }, input: '$provenance' } },
+          null,
+        ],
+      },
+      metaProvIngestedExpr: {
+        $cond: [
+          { $eq: [{ $type: '$metadata' }, 'object'] },
+          {
+            $let: {
+              vars: {
+                mp: { $getField: { field: { $literal: 'provenance' }, input: '$metadata' } },
+              },
+              in: {
+                $cond: [
+                  { $eq: [{ $type: '$$mp' }, 'object'] },
+                  { $getField: { field: { $literal: 'ingestedAt' }, input: '$$mp' } },
+                  null,
+                ],
+              },
+            },
+          },
+          null,
+        ],
+      },
+      metaCollectorExpr: {
+        $cond: [
+          { $eq: [{ $type: '$metadata' }, 'object'] },
+          { $getField: { field: { $literal: 'collectorIngestedAt' }, input: '$metadata' } },
+          null,
+        ],
+      },
+    };
+  }
+
+  private appendConcurrencyFieldCasExpr(
+    casExprs: Array<Record<string, unknown>>,
+    fieldExpr: Record<string, unknown>,
+    expectedVal: unknown,
+    varName: string,
+  ): void {
+    const ref = `$$${varName}`;
+    if (expectedVal === undefined || expectedVal === null) {
+      casExprs.push({ $in: [{ $type: fieldExpr }, ['missing', 'null']] });
+      return;
+    }
+    if (typeof expectedVal === 'string') {
+      if (Buffer.byteLength(expectedVal, 'utf8') <= 1024) {
+        casExprs.push({
+          $let: {
+            vars: { [varName]: fieldExpr },
+            in: {
+              $and: [
+                { $eq: [{ $type: ref }, 'string'] },
+                { $eq: [ref, { $literal: expectedVal }] },
+              ],
+            },
+          },
+        });
+      } else {
+        casExprs.push({
+          $let: {
+            vars: { [varName]: fieldExpr },
+            in: {
+              $and: [{ $eq: [{ $type: ref }, 'string'] }, { $gt: [{ $strLenBytes: ref }, 1024] }],
+            },
+          },
+        });
+      }
+      return;
+    }
+    if (expectedVal instanceof Date && Number.isFinite(expectedVal.getTime())) {
+      casExprs.push({
+        $let: {
+          vars: { [varName]: fieldExpr },
+          in: {
+            $and: [{ $eq: [{ $type: ref }, 'date'] }, { $eq: [ref, { $literal: expectedVal }] }],
+          },
+        },
+      });
+      return;
+    }
+    if (typeof expectedVal === 'boolean') {
+      casExprs.push({
+        $let: {
+          vars: { [varName]: fieldExpr },
+          in: {
+            $and: [{ $eq: [{ $type: ref }, 'bool'] }, { $eq: [ref, { $literal: expectedVal }] }],
+          },
+        },
+      });
+      return;
+    }
+    if (typeof expectedVal === 'number' && Number.isFinite(expectedVal)) {
+      casExprs.push({
+        $let: {
+          vars: { [varName]: fieldExpr },
+          in: {
+            $and: [
+              { $in: [{ $type: ref }, ['int', 'long', 'double']] },
+              { $eq: [ref, { $literal: expectedVal }] },
+            ],
+          },
+        },
+      });
+      return;
+    }
+    if (typeof expectedVal === 'object') {
+      const approxBytes = this.measureBsonBytes({ v: expectedVal });
+      if (approxBytes <= 1024) {
+        const strict = this.buildStrictBsonEqualsExpr(ref, expectedVal);
+        if (strict) {
+          casExprs.push({
+            $let: {
+              vars: { [varName]: fieldExpr },
+              in: strict.expr,
+            },
+          });
+          return;
+        }
+        casExprs.push({
+          $let: {
+            vars: { [varName]: fieldExpr },
+            in: {
+              $and: [
+                { $eq: [{ $type: ref }, { $type: { $literal: expectedVal } }] },
+                { $eq: [ref, { $literal: expectedVal }] },
+              ],
+            },
+          },
+        });
+        return;
+      }
+      if (Array.isArray(expectedVal)) {
+        casExprs.push({ $eq: [{ $type: fieldExpr }, 'array'] });
+        return;
+      }
+      const proto = Object.getPrototypeOf(expectedVal);
+      if (
+        (proto === Object.prototype || proto === null) &&
+        !('_bsontype' in (expectedVal as Record<string, unknown>))
+      ) {
+        casExprs.push({ $eq: [{ $type: fieldExpr }, 'object'] });
+        return;
+      }
+      casExprs.push({
+        $not: [{ $in: [{ $type: fieldExpr }, ['missing', 'null', 'string', 'date']] }],
+      });
+      return;
+    }
+    casExprs.push({ $in: [{ $type: fieldExpr }, ['missing', 'null']] });
+  }
+
   private buildWrittenConcurrencyFilter(
     baseIdFilter: Record<string, unknown>,
     writtenDoc: Partial<GlobalEventDoc>,
@@ -5890,14 +6069,19 @@ export class GlobalEventRepository implements OnModuleInit {
       ongoing: writtenDoc.ongoing === true ? true : { $ne: true },
       endTimestamp: writtenDoc.endTimestamp instanceof Date ? writtenDoc.endTimestamp : null,
       ongoingUntil: writtenDoc.ongoingUntil instanceof Date ? writtenDoc.ongoingUntil : null,
-      'provenance.ingestedAt': writtenTopIngested !== undefined ? writtenTopIngested : null,
-      'metadata.provenance.ingestedAt':
-        writtenMetaIngested !== undefined ? writtenMetaIngested : null,
-      'metadata.collectorIngestedAt':
-        writtenCollectorIngested !== undefined ? writtenCollectorIngested : null,
     };
     const casExprs: Array<Record<string, unknown>> = [];
     this.applyCasCounterCondition(filter, casExprs, 'revisionSeq', writtenSeq, writtenSeq, 1);
+    const { topProvIngestedExpr, metaProvIngestedExpr, metaCollectorExpr } =
+      this.buildConcurrencyFieldExprs();
+    this.appendConcurrencyFieldCasExpr(casExprs, topProvIngestedExpr, writtenTopIngested, 'tpi');
+    this.appendConcurrencyFieldCasExpr(casExprs, metaProvIngestedExpr, writtenMetaIngested, 'mpi');
+    this.appendConcurrencyFieldCasExpr(
+      casExprs,
+      metaCollectorExpr,
+      writtenCollectorIngested,
+      'mci',
+    );
     this.attachCasExprs(filter, casExprs);
     return filter;
   }
@@ -5908,12 +6092,6 @@ export class GlobalEventRepository implements OnModuleInit {
     existingDoc: GlobalEventDoc | undefined,
     writtenSeq: number,
   ): boolean {
-    const normVal = (val: unknown): number | string | null => {
-      if (val === undefined || val === null) return null;
-      const ms = this.toComparableMs(val);
-      if (ms !== null) return ms;
-      return typeof val === 'string' ? val : String(val);
-    };
     const writtenTopIngested = this.resolveWrittenTopIngestedAt(writtenDoc, existingDoc);
     const writtenMetaIngested = readMetadataProvenanceIngestedAt(writtenDoc.metadata);
     const writtenCollectorIngested = (writtenDoc.metadata ?? {})['collectorIngestedAt'];
@@ -5922,10 +6100,12 @@ export class GlobalEventRepository implements OnModuleInit {
       this.readValidLiveRevisionSeq(liveNow) === writtenSeq &&
       this.toComparableMs(liveNow.endTimestamp) === this.toComparableMs(writtenDoc.endTimestamp) &&
       this.toComparableMs(liveNow.ongoingUntil) === this.toComparableMs(writtenDoc.ongoingUntil) &&
-      normVal(liveNow.provenance?.ingestedAt) === normVal(writtenTopIngested) &&
-      normVal(readMetadataProvenanceIngestedAt(liveNow.metadata)) ===
-        normVal(writtenMetaIngested) &&
-      normVal((liveNow.metadata ?? {})['collectorIngestedAt']) === normVal(writtenCollectorIngested)
+      this.normalizeConcurrencyFieldValue(liveNow.provenance?.ingestedAt) ===
+        this.normalizeConcurrencyFieldValue(writtenTopIngested) &&
+      this.normalizeConcurrencyFieldValue(readMetadataProvenanceIngestedAt(liveNow.metadata)) ===
+        this.normalizeConcurrencyFieldValue(writtenMetaIngested) &&
+      this.normalizeConcurrencyFieldValue((liveNow.metadata ?? {})['collectorIngestedAt']) ===
+        this.normalizeConcurrencyFieldValue(writtenCollectorIngested)
     );
   }
 
@@ -5968,6 +6148,33 @@ export class GlobalEventRepository implements OnModuleInit {
     return 'live';
   }
 
+  private valueContainsDate(value: unknown): boolean {
+    const seen = new WeakSet<object>();
+    const walk = (node: unknown): boolean => {
+      if (node === null || typeof node !== 'object') return false;
+      if (node instanceof Date) return true;
+      if (seen.has(node)) return false;
+      seen.add(node);
+      try {
+        if (Array.isArray(node)) {
+          for (let i = 0; i < node.length; i += 1) {
+            if (walk(node[i])) return true;
+          }
+          return false;
+        }
+        const rec = node as Record<string, unknown>;
+        for (const k in rec) {
+          if (!Object.prototype.hasOwnProperty.call(rec, k)) continue;
+          if (walk(rec[k])) return true;
+        }
+        return false;
+      } finally {
+        seen.delete(node);
+      }
+    };
+    return walk(value);
+  }
+
   private computeEventSizeMetrics(
     canonicalEvent: GlobalEvent,
     doc: Partial<GlobalEventDoc>,
@@ -5975,6 +6182,7 @@ export class GlobalEventRepository implements OnModuleInit {
     cachedMeta?: {
       metadataRef: Record<string, unknown>;
       bsonBytes: number;
+      snapshotBsonBytes: number;
       jsonBytes: number;
       bsonValidated: boolean;
     },
@@ -5984,6 +6192,7 @@ export class GlobalEventRepository implements OnModuleInit {
     metaSizes: {
       metadataRef: Record<string, unknown>;
       bsonBytes: number;
+      snapshotBsonBytes: number;
       jsonBytes: number;
       bsonValidated: boolean;
     };
@@ -5991,6 +6200,7 @@ export class GlobalEventRepository implements OnModuleInit {
     const metaObj = (doc.metadata ?? canonicalEvent.metadata ?? {}) as Record<string, unknown>;
     const reuseMeta = cachedMeta !== undefined && cachedMeta.metadataRef === metaObj;
     const metaBsonBytes = reuseMeta ? cachedMeta.bsonBytes : this.measureBsonBytes(metaObj);
+    let snapshotMetaBsonBytes = reuseMeta ? cachedMeta.snapshotBsonBytes : metaBsonBytes;
     let metaJsonBytes = reuseMeta ? cachedMeta.jsonBytes : metaBsonBytes;
     let bsonValidated = reuseMeta ? cachedMeta.bsonValidated : false;
     if (metaBsonBytes > MAX_PERSISTED_EVENT_BSON_BYTES) {
@@ -6000,6 +6210,7 @@ export class GlobalEventRepository implements OnModuleInit {
         metaSizes: {
           metadataRef: metaObj,
           bsonBytes: metaBsonBytes,
+          snapshotBsonBytes: metaBsonBytes,
           jsonBytes: metaJsonBytes,
           bsonValidated,
         },
@@ -6007,12 +6218,33 @@ export class GlobalEventRepository implements OnModuleInit {
     }
     if (!reuseMeta) {
       try {
-        metaJsonBytes = Buffer.byteLength(JSON.stringify(metaObj), 'utf8');
+        const metaJsonStr = JSON.stringify(metaObj);
+        metaJsonBytes =
+          metaJsonStr !== undefined ? Buffer.byteLength(metaJsonStr, 'utf8') : metaBsonBytes;
+        snapshotMetaBsonBytes =
+          metaJsonStr !== undefined && this.valueContainsDate(metaObj)
+            ? this.measureBsonBytes(JSON.parse(metaJsonStr) as Record<string, unknown>)
+            : metaBsonBytes;
       } catch {
         metaJsonBytes = metaBsonBytes;
+        snapshotMetaBsonBytes = metaBsonBytes;
       }
     }
+    if (snapshotMetaBsonBytes > MAX_PERSISTED_EVENT_BSON_BYTES) {
+      return {
+        persistedPayloadBytes: Math.max(metaBsonBytes, snapshotMetaBsonBytes, metaJsonBytes),
+        maxMeasuredBytes: Math.max(metaBsonBytes, snapshotMetaBsonBytes),
+        metaSizes: {
+          metadataRef: metaObj,
+          bsonBytes: metaBsonBytes,
+          snapshotBsonBytes: snapshotMetaBsonBytes,
+          jsonBytes: metaJsonBytes,
+          bsonValidated,
+        },
+      };
+    }
     const metaDeltaBson = metaBsonBytes - 5;
+    const snapshotMetaDeltaBson = snapshotMetaBsonBytes - 5;
     const headerDoc = { ...doc, metadata: {} };
     const headerCanonicalEvent: GlobalEvent = { ...canonicalEvent, metadata: {} };
     const liveHeaderBsonBytes = this.measureBsonBytes({
@@ -6073,7 +6305,7 @@ export class GlobalEventRepository implements OnModuleInit {
       attemptCount: 0,
       nextAttemptAt: new Date(),
     });
-    const outboxBsonBytes = outboxHeaderBsonBytes + metaDeltaBson;
+    const outboxBsonBytes = outboxHeaderBsonBytes + snapshotMetaDeltaBson;
     // Conservative Fold journal BSON preflight mirroring globalEventToFold (which duplicates
     // title into x.veritas.headline and description into x.veritas.summary) + journal wrapper.
     const foldId = `urn:veritas:event-rev:${encodeURIComponent(toWellFormedUnicode(canonicalEvent.id))}:rev:999999:${'0'.repeat(12)}`;
@@ -6167,7 +6399,7 @@ export class GlobalEventRepository implements OnModuleInit {
       },
       createdAt: new Date(),
     });
-    const foldBsonBytes = foldHeaderBsonBytes + metaDeltaBson;
+    const foldBsonBytes = foldHeaderBsonBytes + snapshotMetaDeltaBson;
     const maxMeasuredBytes = Math.max(liveBsonBytes, outboxBsonBytes, foldBsonBytes);
     if (maxMeasuredBytes <= MAX_PERSISTED_EVENT_BSON_BYTES) {
       try {
@@ -6190,6 +6422,7 @@ export class GlobalEventRepository implements OnModuleInit {
       metaSizes: {
         metadataRef: metaObj,
         bsonBytes: metaBsonBytes,
+        snapshotBsonBytes: snapshotMetaBsonBytes,
         jsonBytes: metaJsonBytes,
         bsonValidated,
       },
@@ -7407,12 +7640,6 @@ export class GlobalEventRepository implements OnModuleInit {
                   : { eventId: canonicalEvent.id }),
                 ongoing: existing.ongoing === true ? true : { $ne: true },
                 endTimestamp: existing.endTimestamp instanceof Date ? existing.endTimestamp : null,
-                'provenance.ingestedAt':
-                  existingTopIngested !== undefined ? existingTopIngested : null,
-                'metadata.provenance.ingestedAt':
-                  existingMetaIngested !== undefined ? existingMetaIngested : null,
-                'metadata.collectorIngestedAt':
-                  existingCollectorIngested !== undefined ? existingCollectorIngested : null,
               };
               const casExprs: Array<Record<string, unknown>> = [];
               this.applyCasCounterCondition(
@@ -7422,6 +7649,26 @@ export class GlobalEventRepository implements OnModuleInit {
                 existing.revisionSeq,
                 parsedExistingLiveSeq >= 1 ? parsedExistingLiveSeq : null,
                 1,
+              );
+              const { topProvIngestedExpr, metaProvIngestedExpr, metaCollectorExpr } =
+                this.buildConcurrencyFieldExprs();
+              this.appendConcurrencyFieldCasExpr(
+                casExprs,
+                topProvIngestedExpr,
+                existingTopIngested,
+                'tpi',
+              );
+              this.appendConcurrencyFieldCasExpr(
+                casExprs,
+                metaProvIngestedExpr,
+                existingMetaIngested,
+                'mpi',
+              );
+              this.appendConcurrencyFieldCasExpr(
+                casExprs,
+                metaCollectorExpr,
+                existingCollectorIngested,
+                'mci',
               );
               this.attachCasExprs(condFilter, casExprs);
               const modified = await this.repo.updateMany(
@@ -8159,7 +8406,8 @@ export class GlobalEventRepository implements OnModuleInit {
       aSeq === bSeq &&
       this.toComparableMs(a.endTimestamp) === this.toComparableMs(b.endTimestamp) &&
       this.readDocIngestedAtMs(a) === this.readDocIngestedAtMs(b) &&
-      aCollector === bCollector &&
+      this.normalizeConcurrencyFieldValue(aCollector) ===
+        this.normalizeConcurrencyFieldValue(bCollector) &&
       this.toComparableMs(a.timestamp) === this.toComparableMs(b.timestamp)
     );
   }

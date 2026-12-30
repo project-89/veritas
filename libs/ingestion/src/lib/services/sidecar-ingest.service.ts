@@ -13,22 +13,22 @@ import {
 } from '@nestjs/common';
 import type { GlobalEvent } from '@veritas/analysis';
 import {
-  canonicalizeSubstantiveMetadata,
   CORE_EVENT_CATEGORIES,
+  canonicalizeSubstantiveMetadata,
   EVIDENCE_SEED_KINDS,
   MAX_INGESTED_AT_FUTURE_SKEW_MS,
-  OBSERVATION_TYPES,
-  PRIVACY_SCOPES,
-  SIDECAR_INGEST_SCOPES,
-  SOURCE_TIERS,
   normalizeEventLifecycleMetadata,
   normalizeIsoTimestamp,
+  OBSERVATION_TYPES,
+  PRIVACY_SCOPES,
   type PrivacyScope,
+  SIDECAR_INGEST_SCOPES,
   type SidecarCollectorGeo,
   type SidecarCollectorProvenance,
   type SidecarIngestScope,
   type SidecarNodeConfig,
   type SidecarNodeStatus,
+  SOURCE_TIERS,
   type TelemetryProvenance,
 } from '@veritas/shared/types';
 import { createHash, timingSafeEqual } from 'crypto';
@@ -66,7 +66,15 @@ export const MAX_SIDECAR_SEED_ENTITIES = 200;
 export const MAX_PERSISTED_INVESTIGATION_BYTES = 12 * 1024 * 1024;
 export const MAX_SIDECAR_HEARTBEAT_METRICS_BYTES = 64 * 1024;
 const MAX_SIDECAR_METADATA_DEPTH = 12;
-const RESERVED_SIDECAR_KEYS = new Set(['_bsontype', 'prototype', '__proto__', 'constructor']);
+const MAX_SIDECAR_EVENT_ENVELOPE_NODES = 256;
+const MAX_SIDECAR_SEED_ENVELOPE_NODES = MAX_SIDECAR_SEED_ENTITIES * 3 + 256;
+const RESERVED_SIDECAR_KEYS = new Set([
+  '_bsontype',
+  'prototype',
+  '__proto__',
+  'constructor',
+  ...Object.getOwnPropertyNames(Object.prototype),
+]);
 
 function measureSerializedUtf8Bytes(
   value: unknown,
@@ -241,7 +249,7 @@ export const sidecarEventItemSchema = z
     const totalBytes = measureSerializedUtf8Bytes(
       item,
       MAX_SIDECAR_METADATA_DEPTH + 4,
-      MAX_SIDECAR_METADATA_NODES + 256,
+      MAX_SIDECAR_METADATA_NODES + MAX_SIDECAR_EVENT_ENVELOPE_NODES,
     );
     if (totalBytes === null || totalBytes > MAX_SIDECAR_EVENT_BYTES) {
       ctx.addIssue({
@@ -271,12 +279,31 @@ export const sidecarEventsBatchSchema = z
         message: 'Payload contains ill-formed UTF-16 lone surrogate',
       });
     }
-    let totalBatchBytes = 0;
+    const wrapperBytes = measureSerializedUtf8Bytes(
+      { ...batch, events: [] },
+      4,
+      MAX_SIDECAR_EVENT_ENVELOPE_NODES,
+    );
+    if (wrapperBytes === null) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: `Sidecar events batch exceeds maximum serialized UTF-8 size of ${MAX_SIDECAR_BATCH_BYTES} bytes`,
+      });
+      return;
+    }
+    let totalBatchBytes = wrapperBytes + Math.max(0, batch.events.length - 1);
+    if (totalBatchBytes > MAX_SIDECAR_BATCH_BYTES) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: `Sidecar events batch exceeds maximum serialized UTF-8 size of ${MAX_SIDECAR_BATCH_BYTES} bytes`,
+      });
+      return;
+    }
     for (const item of batch.events) {
       const itemBytes = measureSerializedUtf8Bytes(
         item,
         MAX_SIDECAR_METADATA_DEPTH + 4,
-        MAX_SIDECAR_METADATA_NODES + 256,
+        MAX_SIDECAR_METADATA_NODES + MAX_SIDECAR_EVENT_ENVELOPE_NODES,
       );
       if (itemBytes === null) {
         return;
@@ -320,7 +347,7 @@ export const sidecarEvidenceSeedItemSchema = z
     const totalBytes = measureSerializedUtf8Bytes(
       item,
       MAX_SIDECAR_METADATA_DEPTH + 4,
-      MAX_SIDECAR_METADATA_NODES + 256,
+      MAX_SIDECAR_METADATA_NODES + MAX_SIDECAR_SEED_ENVELOPE_NODES,
     );
     if (totalBytes === null || totalBytes > MAX_SIDECAR_EVENT_BYTES) {
       ctx.addIssue({
@@ -345,12 +372,41 @@ export const sidecarEvidenceSeedsBatchSchema = z
   })
   .strict()
   .superRefine((batch, ctx) => {
-    let totalBatchBytes = 0;
+    if (
+      containsLoneSurrogate(batch.investigationId, 1) ||
+      containsLoneSurrogate(batch.batchId, 1) ||
+      containsLoneSurrogate(batch.collectorGeo, 4)
+    ) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: 'Payload contains ill-formed UTF-16 lone surrogate',
+      });
+    }
+    const wrapperBytes = measureSerializedUtf8Bytes(
+      { ...batch, seeds: [] },
+      4,
+      MAX_SIDECAR_EVENT_ENVELOPE_NODES,
+    );
+    if (wrapperBytes === null) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: `Sidecar evidence seeds batch exceeds maximum serialized UTF-8 size of ${MAX_SIDECAR_BATCH_BYTES} bytes`,
+      });
+      return;
+    }
+    let totalBatchBytes = wrapperBytes + Math.max(0, batch.seeds.length - 1);
+    if (totalBatchBytes > MAX_SIDECAR_BATCH_BYTES) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: `Sidecar evidence seeds batch exceeds maximum serialized UTF-8 size of ${MAX_SIDECAR_BATCH_BYTES} bytes`,
+      });
+      return;
+    }
     for (const item of batch.seeds) {
       const itemBytes = measureSerializedUtf8Bytes(
         item,
         MAX_SIDECAR_METADATA_DEPTH + 4,
-        MAX_SIDECAR_METADATA_NODES + 256,
+        MAX_SIDECAR_METADATA_NODES + MAX_SIDECAR_SEED_ENVELOPE_NODES,
       );
       if (itemBytes === null) {
         return;

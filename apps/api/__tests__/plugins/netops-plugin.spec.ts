@@ -19593,6 +19593,366 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
             if (!cond.some((sub) => matchFilter(row, sub as Record<string, unknown>))) return false;
             continue;
           }
+          if (k === '$expr') {
+            const evalFilterExpr = (expr: unknown, vars: Record<string, unknown>): unknown => {
+              if (typeof expr === 'string') {
+                if (expr.startsWith('$$')) {
+                  const parts = expr.slice(2).split('.');
+                  let cur: unknown = vars[parts[0]!];
+                  for (let i = 1; i < parts.length; i += 1) {
+                    cur =
+                      cur && typeof cur === 'object'
+                        ? (cur as Record<string, unknown>)[parts[i]!]
+                        : undefined;
+                  }
+                  return cur;
+                }
+                if (expr.startsWith('$')) {
+                  const path = expr.slice(1);
+                  return path.includes('.') ? readDotPath(row, path) : row[path];
+                }
+                return expr;
+              }
+              if (Array.isArray(expr)) return expr.map((item) => evalFilterExpr(item, vars));
+              if (
+                expr === null ||
+                typeof expr !== 'object' ||
+                expr instanceof Date ||
+                expr instanceof Map ||
+                '_bsontype' in (expr as Record<string, unknown>)
+              ) {
+                return expr;
+              }
+              const op = expr as Record<string, unknown>;
+              if ('$literal' in op) return op['$literal'];
+              if ('$let' in op) {
+                const spec = op['$let'] as { vars: Record<string, unknown>; in: unknown };
+                const nextVars: Record<string, unknown> = { ...vars };
+                for (const [vk, vv] of Object.entries(spec.vars)) {
+                  nextVars[vk] = evalFilterExpr(vv, vars);
+                }
+                return evalFilterExpr(spec.in, nextVars);
+              }
+              if ('$and' in op) {
+                return (op['$and'] as unknown[]).every((sub) => Boolean(evalFilterExpr(sub, vars)));
+              }
+              if ('$or' in op) {
+                return (op['$or'] as unknown[]).some((sub) => Boolean(evalFilterExpr(sub, vars)));
+              }
+              if ('$not' in op) {
+                return !evalFilterExpr((op['$not'] as unknown[])[0], vars);
+              }
+              if ('$cond' in op) {
+                const [t, a, b] = op['$cond'] as [unknown, unknown, unknown];
+                return evalFilterExpr(t, vars) ? evalFilterExpr(a, vars) : evalFilterExpr(b, vars);
+              }
+              if ('$type' in op) {
+                const v = evalFilterExpr(op['$type'], vars);
+                if (v === undefined) return 'missing';
+                if (v === null) return 'null';
+                if (Array.isArray(v)) return 'array';
+                if (v instanceof Date) return 'date';
+                if (v instanceof Map) return 'object';
+                if (typeof v === 'object' && '_bsontype' in (v as Record<string, unknown>)) {
+                  const bt = String((v as { _bsontype: unknown })._bsontype);
+                  if (bt === 'Decimal128') return 'decimal';
+                  if (bt === 'Long') return 'long';
+                  if (bt === 'Int32') return 'int';
+                  if (bt === 'Double') return 'double';
+                  if (bt === 'ObjectId') return 'objectId';
+                  if (bt === 'BSONSymbol' || bt === 'Symbol') return 'symbol';
+                  return bt.toLowerCase();
+                }
+                if (typeof v === 'boolean') return 'bool';
+                if (typeof v === 'number') return 'double';
+                return typeof v;
+              }
+              if ('$size' in op) {
+                const v = evalFilterExpr(op['$size'], vars);
+                return Array.isArray(v) ? v.length : 0;
+              }
+              if ('$isArray' in op) {
+                return Array.isArray(evalFilterExpr(op['$isArray'], vars));
+              }
+              if ('$objectToArray' in op) {
+                const v = evalFilterExpr(op['$objectToArray'], vars);
+                if (v instanceof Map) {
+                  return Array.from(v.entries()).map(([key, val]) => ({ k: key, v: val }));
+                }
+                if (!v || typeof v !== 'object' || Array.isArray(v)) return [];
+                return Object.entries(v as Record<string, unknown>)
+                  .filter(([, val]) => val !== undefined)
+                  .map(([key, val]) => ({ k: key, v: val }));
+              }
+              if ('$sortArray' in op) {
+                const spec = op['$sortArray'] as { input: unknown; sortBy: Record<string, 1 | -1> };
+                const arr = evalFilterExpr(spec.input, vars);
+                if (!Array.isArray(arr)) return [];
+                const sortEntries = Object.entries(spec.sortBy);
+                return [...arr].sort((a, b) => {
+                  for (const [field, dir] of sortEntries) {
+                    const av =
+                      a && typeof a === 'object'
+                        ? (a as Record<string, unknown>)[field]
+                        : undefined;
+                    const bv =
+                      b && typeof b === 'object'
+                        ? (b as Record<string, unknown>)[field]
+                        : undefined;
+                    if (av === bv) continue;
+                    if (typeof av === 'string' && typeof bv === 'string') {
+                      const cmp = Buffer.compare(Buffer.from(av, 'utf8'), Buffer.from(bv, 'utf8'));
+                      if (cmp !== 0) return cmp * dir;
+                    } else {
+                      return (String(av ?? '') < String(bv ?? '') ? -1 : 1) * dir;
+                    }
+                  }
+                  return 0;
+                });
+              }
+              if ('$arrayToObject' in op) {
+                const arr = evalFilterExpr(op['$arrayToObject'], vars);
+                if (!Array.isArray(arr)) return new Map<string, unknown>();
+                const out = new Map<string, unknown>();
+                for (const item of arr) {
+                  if (Array.isArray(item) && item.length >= 2) {
+                    out.set(String(item[0]), item[1]);
+                  } else if (item && typeof item === 'object') {
+                    const rec = item as { k?: unknown; v?: unknown };
+                    out.set(String(rec.k), rec.v);
+                  }
+                }
+                return out;
+              }
+              if ('$getField' in op) {
+                const spec = op['$getField'] as { field: unknown; input: unknown };
+                const fld = String(evalFilterExpr(spec.field, vars));
+                const inp = evalFilterExpr(spec.input, vars);
+                if (!inp || typeof inp !== 'object' || Array.isArray(inp)) return undefined;
+                return (inp as Record<string, unknown>)[fld];
+              }
+              if ('$arrayElemAt' in op) {
+                const [arrExpr, idxExpr] = op['$arrayElemAt'] as [unknown, unknown];
+                const av = evalFilterExpr(arrExpr, vars);
+                const iv = Number(evalFilterExpr(idxExpr, vars));
+                return Array.isArray(av) ? av[iv] : undefined;
+              }
+              if ('$map' in op) {
+                const spec = op['$map'] as { input: unknown; as: string; in: unknown };
+                const arr = evalFilterExpr(spec.input, vars);
+                if (!Array.isArray(arr)) return [];
+                return arr.map((item) => evalFilterExpr(spec.in, { ...vars, [spec.as]: item }));
+              }
+              if ('$setEquals' in op) {
+                const [aExpr, bExpr] = op['$setEquals'] as [unknown, unknown];
+                const aa = evalFilterExpr(aExpr, vars);
+                const ba = evalFilterExpr(bExpr, vars);
+                if (!Array.isArray(aa) || !Array.isArray(ba)) return false;
+                const normVal = (x: unknown): unknown => {
+                  if (x instanceof Date) return { $date: x.getTime() };
+                  if (x && typeof x === 'object' && '_bsontype' in (x as Record<string, unknown>)) {
+                    const b = x as {
+                      _bsontype: unknown;
+                      valueOf?: () => unknown;
+                      toNumber?: () => number;
+                      toString?: () => string;
+                    };
+                    if (b._bsontype === 'Int32' || b._bsontype === 'Double')
+                      return Number(b.valueOf?.());
+                    if (b._bsontype === 'Long') return b.toNumber?.() ?? String(b);
+                    return { $bson: String(b._bsontype), v: b.toString?.() ?? String(b) };
+                  }
+                  if (Array.isArray(x)) return x.map(normVal);
+                  if (x && typeof x === 'object') {
+                    const out: Record<string, unknown> = {};
+                    for (const ek of Object.keys(x as Record<string, unknown>).sort()) {
+                      const ev = (x as Record<string, unknown>)[ek];
+                      if (ev !== undefined) out[ek] = normVal(ev);
+                    }
+                    return out;
+                  }
+                  return x;
+                };
+                const sa = new Set(aa.map((x) => JSON.stringify(normVal(x))));
+                const sb = new Set(ba.map((x) => JSON.stringify(normVal(x))));
+                return sa.size === sb.size && Array.from(sa).every((s) => sb.has(s));
+              }
+              if ('$bsonSize' in op) {
+                const v = evalFilterExpr(op['$bsonSize'], vars);
+                try {
+                  return mongoose.mongo.BSON.calculateObjectSize(v as Record<string, unknown>);
+                } catch {
+                  return Buffer.byteLength(JSON.stringify(v ?? null), 'utf8');
+                }
+              }
+              if ('$allElementsTrue' in op) {
+                const arr = evalFilterExpr(op['$allElementsTrue'], vars);
+                return Array.isArray(arr) && arr.every(Boolean);
+              }
+              if ('$zip' in op) {
+                const spec = op['$zip'] as { inputs: unknown[] };
+                const inputs = spec.inputs.map((inp) => evalFilterExpr(inp, vars));
+                if (!inputs.every(Array.isArray)) return [];
+                const arrays = inputs as unknown[][];
+                const minLen = Math.min(...arrays.map((a) => a.length));
+                const out: unknown[][] = [];
+                for (let zi = 0; zi < minLen; zi += 1) {
+                  out.push(arrays.map((a) => a[zi]));
+                }
+                return out;
+              }
+              if ('$strLenBytes' in op) {
+                return Buffer.byteLength(String(evalFilterExpr(op['$strLenBytes'], vars)), 'utf8');
+              }
+              if ('$in' in op) {
+                const [needle, arr] = op['$in'] as [unknown, unknown];
+                const av = evalFilterExpr(arr, vars);
+                return Array.isArray(av) && av.includes(evalFilterExpr(needle, vars));
+              }
+              if ('$eq' in op) {
+                const av = evalFilterExpr((op['$eq'] as [unknown, unknown])[0], vars);
+                const bv = evalFilterExpr((op['$eq'] as [unknown, unknown])[1], vars);
+                const eqVal = (a: unknown, b: unknown): boolean => {
+                  const toNum = (x: unknown): number | null => {
+                    if (typeof x === 'number') return x;
+                    if (
+                      x &&
+                      typeof x === 'object' &&
+                      '_bsontype' in (x as Record<string, unknown>)
+                    ) {
+                      const bt = x as {
+                        _bsontype: unknown;
+                        valueOf?: () => unknown;
+                        toNumber?: () => number;
+                        toString?: () => string;
+                      };
+                      if (bt._bsontype === 'Int32' || bt._bsontype === 'Double')
+                        return Number(bt.valueOf?.());
+                      if (bt._bsontype === 'Long') return bt.toNumber?.() ?? null;
+                      if (bt._bsontype === 'Decimal128') return Number(bt.toString?.());
+                    }
+                    return null;
+                  };
+                  const an = toNum(a);
+                  const bn = toNum(b);
+                  if (an !== null && bn !== null) {
+                    return (Number.isNaN(an) && Number.isNaN(bn)) || an === bn;
+                  }
+                  if (a instanceof Date && b instanceof Date) return a.getTime() === b.getTime();
+                  if (Array.isArray(a) && Array.isArray(b)) {
+                    return a.length === b.length && a.every((el, idx) => eqVal(el, b[idx]));
+                  }
+                  const isObjOrMap = (
+                    x: unknown,
+                  ): x is Map<string, unknown> | Record<string, unknown> =>
+                    x instanceof Map ||
+                    (Boolean(x) &&
+                      typeof x === 'object' &&
+                      !Array.isArray(x) &&
+                      !(x instanceof Date) &&
+                      !('_bsontype' in (x as Record<string, unknown>)));
+                  const toEntries = (
+                    x: Map<string, unknown> | Record<string, unknown>,
+                  ): Array<[string, unknown]> =>
+                    x instanceof Map
+                      ? Array.from(x.entries())
+                      : Object.entries(x).filter(([, val]) => val !== undefined);
+                  if (isObjOrMap(a) && isObjOrMap(b)) {
+                    const ea = toEntries(a);
+                    const eb = toEntries(b);
+                    return (
+                      ea.length === eb.length &&
+                      ea.every(([ka, va], idx) => ka === eb[idx]![0] && eqVal(va, eb[idx]![1]))
+                    );
+                  }
+                  return a === b;
+                };
+                return eqVal(av, bv);
+              }
+              if ('$ne' in op) {
+                const [a, b] = op['$ne'] as [unknown, unknown];
+                return !evalFilterExpr({ $eq: [a, b] }, vars);
+              }
+              if ('$subtract' in op) {
+                const [a, b] = op['$subtract'] as [unknown, unknown];
+                return Number(evalFilterExpr(a, vars)) - Number(evalFilterExpr(b, vars));
+              }
+              if ('$floor' in op) return Math.floor(Number(evalFilterExpr(op['$floor'], vars)));
+              if ('$gt' in op || '$gte' in op || '$lt' in op || '$lte' in op) {
+                const ck = (
+                  '$gt' in op ? '$gt' : '$gte' in op ? '$gte' : '$lt' in op ? '$lt' : '$lte'
+                ) as '$gt' | '$gte' | '$lt' | '$lte';
+                const [a, b] = op[ck] as [unknown, unknown];
+                const av = evalFilterExpr(a, vars);
+                const bv = evalFilterExpr(b, vars);
+                const toCmpBigOrNum = (
+                  x: unknown,
+                ): { kind: 'big'; v: bigint } | { kind: 'num'; v: number } | null => {
+                  if (typeof x === 'number') return { kind: 'num', v: x };
+                  if (x && typeof x === 'object' && '_bsontype' in (x as Record<string, unknown>)) {
+                    const bt = x as {
+                      _bsontype: unknown;
+                      valueOf?: () => unknown;
+                      toString?: () => string;
+                    };
+                    if (bt._bsontype === 'Int32' || bt._bsontype === 'Double') {
+                      return { kind: 'num', v: Number(bt.valueOf?.()) };
+                    }
+                    if (bt._bsontype === 'Long' && typeof bt.toString === 'function') {
+                      return { kind: 'big', v: BigInt(bt.toString()) };
+                    }
+                  }
+                  return null;
+                };
+                const an = toCmpBigOrNum(av);
+                const bn = toCmpBigOrNum(bv);
+                if (an && bn) {
+                  if (an.kind === 'big' && bn.kind === 'big') {
+                    return ck === '$gt'
+                      ? an.v > bn.v
+                      : ck === '$gte'
+                        ? an.v >= bn.v
+                        : ck === '$lt'
+                          ? an.v < bn.v
+                          : an.v <= bn.v;
+                  }
+                  const xn = Number(an.v);
+                  const yn = Number(bn.v);
+                  return ck === '$gt'
+                    ? xn > yn
+                    : ck === '$gte'
+                      ? xn >= yn
+                      : ck === '$lt'
+                        ? xn < yn
+                        : xn <= yn;
+                }
+                if (typeof av === 'string' && typeof bv === 'string') {
+                  return ck === '$gt'
+                    ? av > bv
+                    : ck === '$gte'
+                      ? av >= bv
+                      : ck === '$lt'
+                        ? av < bv
+                        : av <= bv;
+                }
+                return false;
+              }
+              const opKeys = Object.keys(op);
+              if (opKeys.length > 0 && opKeys.every((ok) => !ok.startsWith('$'))) {
+                const projected: Record<string, unknown> = {};
+                for (const ok of opKeys) {
+                  const val = evalFilterExpr(op[ok], vars);
+                  if (val !== undefined) {
+                    projected[ok] = val;
+                  }
+                }
+                return projected;
+              }
+              return false;
+            };
+            if (!evalFilterExpr(cond, {})) return false;
+            continue;
+          }
           const val = k.includes('.') ? readDotPath(row, k) : row[k];
           if (cond && typeof cond === 'object' && !(cond instanceof Date)) {
             const c = cond as Record<string, unknown>;
@@ -20536,6 +20896,366 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
             if (!cond.some((sub) => matchFilter(row, sub as Record<string, unknown>))) return false;
             continue;
           }
+          if (k === '$expr') {
+            const evalFilterExpr = (expr: unknown, vars: Record<string, unknown>): unknown => {
+              if (typeof expr === 'string') {
+                if (expr.startsWith('$$')) {
+                  const parts = expr.slice(2).split('.');
+                  let cur: unknown = vars[parts[0]!];
+                  for (let i = 1; i < parts.length; i += 1) {
+                    cur =
+                      cur && typeof cur === 'object'
+                        ? (cur as Record<string, unknown>)[parts[i]!]
+                        : undefined;
+                  }
+                  return cur;
+                }
+                if (expr.startsWith('$')) {
+                  const path = expr.slice(1);
+                  return path.includes('.') ? readDotPath(row, path) : row[path];
+                }
+                return expr;
+              }
+              if (Array.isArray(expr)) return expr.map((item) => evalFilterExpr(item, vars));
+              if (
+                expr === null ||
+                typeof expr !== 'object' ||
+                expr instanceof Date ||
+                expr instanceof Map ||
+                '_bsontype' in (expr as Record<string, unknown>)
+              ) {
+                return expr;
+              }
+              const op = expr as Record<string, unknown>;
+              if ('$literal' in op) return op['$literal'];
+              if ('$let' in op) {
+                const spec = op['$let'] as { vars: Record<string, unknown>; in: unknown };
+                const nextVars: Record<string, unknown> = { ...vars };
+                for (const [vk, vv] of Object.entries(spec.vars)) {
+                  nextVars[vk] = evalFilterExpr(vv, vars);
+                }
+                return evalFilterExpr(spec.in, nextVars);
+              }
+              if ('$and' in op) {
+                return (op['$and'] as unknown[]).every((sub) => Boolean(evalFilterExpr(sub, vars)));
+              }
+              if ('$or' in op) {
+                return (op['$or'] as unknown[]).some((sub) => Boolean(evalFilterExpr(sub, vars)));
+              }
+              if ('$not' in op) {
+                return !evalFilterExpr((op['$not'] as unknown[])[0], vars);
+              }
+              if ('$cond' in op) {
+                const [t, a, b] = op['$cond'] as [unknown, unknown, unknown];
+                return evalFilterExpr(t, vars) ? evalFilterExpr(a, vars) : evalFilterExpr(b, vars);
+              }
+              if ('$type' in op) {
+                const v = evalFilterExpr(op['$type'], vars);
+                if (v === undefined) return 'missing';
+                if (v === null) return 'null';
+                if (Array.isArray(v)) return 'array';
+                if (v instanceof Date) return 'date';
+                if (v instanceof Map) return 'object';
+                if (typeof v === 'object' && '_bsontype' in (v as Record<string, unknown>)) {
+                  const bt = String((v as { _bsontype: unknown })._bsontype);
+                  if (bt === 'Decimal128') return 'decimal';
+                  if (bt === 'Long') return 'long';
+                  if (bt === 'Int32') return 'int';
+                  if (bt === 'Double') return 'double';
+                  if (bt === 'ObjectId') return 'objectId';
+                  if (bt === 'BSONSymbol' || bt === 'Symbol') return 'symbol';
+                  return bt.toLowerCase();
+                }
+                if (typeof v === 'boolean') return 'bool';
+                if (typeof v === 'number') return 'double';
+                return typeof v;
+              }
+              if ('$size' in op) {
+                const v = evalFilterExpr(op['$size'], vars);
+                return Array.isArray(v) ? v.length : 0;
+              }
+              if ('$isArray' in op) {
+                return Array.isArray(evalFilterExpr(op['$isArray'], vars));
+              }
+              if ('$objectToArray' in op) {
+                const v = evalFilterExpr(op['$objectToArray'], vars);
+                if (v instanceof Map) {
+                  return Array.from(v.entries()).map(([key, val]) => ({ k: key, v: val }));
+                }
+                if (!v || typeof v !== 'object' || Array.isArray(v)) return [];
+                return Object.entries(v as Record<string, unknown>)
+                  .filter(([, val]) => val !== undefined)
+                  .map(([key, val]) => ({ k: key, v: val }));
+              }
+              if ('$sortArray' in op) {
+                const spec = op['$sortArray'] as { input: unknown; sortBy: Record<string, 1 | -1> };
+                const arr = evalFilterExpr(spec.input, vars);
+                if (!Array.isArray(arr)) return [];
+                const sortEntries = Object.entries(spec.sortBy);
+                return [...arr].sort((a, b) => {
+                  for (const [field, dir] of sortEntries) {
+                    const av =
+                      a && typeof a === 'object'
+                        ? (a as Record<string, unknown>)[field]
+                        : undefined;
+                    const bv =
+                      b && typeof b === 'object'
+                        ? (b as Record<string, unknown>)[field]
+                        : undefined;
+                    if (av === bv) continue;
+                    if (typeof av === 'string' && typeof bv === 'string') {
+                      const cmp = Buffer.compare(Buffer.from(av, 'utf8'), Buffer.from(bv, 'utf8'));
+                      if (cmp !== 0) return cmp * dir;
+                    } else {
+                      return (String(av ?? '') < String(bv ?? '') ? -1 : 1) * dir;
+                    }
+                  }
+                  return 0;
+                });
+              }
+              if ('$arrayToObject' in op) {
+                const arr = evalFilterExpr(op['$arrayToObject'], vars);
+                if (!Array.isArray(arr)) return new Map<string, unknown>();
+                const out = new Map<string, unknown>();
+                for (const item of arr) {
+                  if (Array.isArray(item) && item.length >= 2) {
+                    out.set(String(item[0]), item[1]);
+                  } else if (item && typeof item === 'object') {
+                    const rec = item as { k?: unknown; v?: unknown };
+                    out.set(String(rec.k), rec.v);
+                  }
+                }
+                return out;
+              }
+              if ('$getField' in op) {
+                const spec = op['$getField'] as { field: unknown; input: unknown };
+                const fld = String(evalFilterExpr(spec.field, vars));
+                const inp = evalFilterExpr(spec.input, vars);
+                if (!inp || typeof inp !== 'object' || Array.isArray(inp)) return undefined;
+                return (inp as Record<string, unknown>)[fld];
+              }
+              if ('$arrayElemAt' in op) {
+                const [arrExpr, idxExpr] = op['$arrayElemAt'] as [unknown, unknown];
+                const av = evalFilterExpr(arrExpr, vars);
+                const iv = Number(evalFilterExpr(idxExpr, vars));
+                return Array.isArray(av) ? av[iv] : undefined;
+              }
+              if ('$map' in op) {
+                const spec = op['$map'] as { input: unknown; as: string; in: unknown };
+                const arr = evalFilterExpr(spec.input, vars);
+                if (!Array.isArray(arr)) return [];
+                return arr.map((item) => evalFilterExpr(spec.in, { ...vars, [spec.as]: item }));
+              }
+              if ('$setEquals' in op) {
+                const [aExpr, bExpr] = op['$setEquals'] as [unknown, unknown];
+                const aa = evalFilterExpr(aExpr, vars);
+                const ba = evalFilterExpr(bExpr, vars);
+                if (!Array.isArray(aa) || !Array.isArray(ba)) return false;
+                const normVal = (x: unknown): unknown => {
+                  if (x instanceof Date) return { $date: x.getTime() };
+                  if (x && typeof x === 'object' && '_bsontype' in (x as Record<string, unknown>)) {
+                    const b = x as {
+                      _bsontype: unknown;
+                      valueOf?: () => unknown;
+                      toNumber?: () => number;
+                      toString?: () => string;
+                    };
+                    if (b._bsontype === 'Int32' || b._bsontype === 'Double')
+                      return Number(b.valueOf?.());
+                    if (b._bsontype === 'Long') return b.toNumber?.() ?? String(b);
+                    return { $bson: String(b._bsontype), v: b.toString?.() ?? String(b) };
+                  }
+                  if (Array.isArray(x)) return x.map(normVal);
+                  if (x && typeof x === 'object') {
+                    const out: Record<string, unknown> = {};
+                    for (const ek of Object.keys(x as Record<string, unknown>).sort()) {
+                      const ev = (x as Record<string, unknown>)[ek];
+                      if (ev !== undefined) out[ek] = normVal(ev);
+                    }
+                    return out;
+                  }
+                  return x;
+                };
+                const sa = new Set(aa.map((x) => JSON.stringify(normVal(x))));
+                const sb = new Set(ba.map((x) => JSON.stringify(normVal(x))));
+                return sa.size === sb.size && Array.from(sa).every((s) => sb.has(s));
+              }
+              if ('$bsonSize' in op) {
+                const v = evalFilterExpr(op['$bsonSize'], vars);
+                try {
+                  return mongoose.mongo.BSON.calculateObjectSize(v as Record<string, unknown>);
+                } catch {
+                  return Buffer.byteLength(JSON.stringify(v ?? null), 'utf8');
+                }
+              }
+              if ('$allElementsTrue' in op) {
+                const arr = evalFilterExpr(op['$allElementsTrue'], vars);
+                return Array.isArray(arr) && arr.every(Boolean);
+              }
+              if ('$zip' in op) {
+                const spec = op['$zip'] as { inputs: unknown[] };
+                const inputs = spec.inputs.map((inp) => evalFilterExpr(inp, vars));
+                if (!inputs.every(Array.isArray)) return [];
+                const arrays = inputs as unknown[][];
+                const minLen = Math.min(...arrays.map((a) => a.length));
+                const out: unknown[][] = [];
+                for (let zi = 0; zi < minLen; zi += 1) {
+                  out.push(arrays.map((a) => a[zi]));
+                }
+                return out;
+              }
+              if ('$strLenBytes' in op) {
+                return Buffer.byteLength(String(evalFilterExpr(op['$strLenBytes'], vars)), 'utf8');
+              }
+              if ('$in' in op) {
+                const [needle, arr] = op['$in'] as [unknown, unknown];
+                const av = evalFilterExpr(arr, vars);
+                return Array.isArray(av) && av.includes(evalFilterExpr(needle, vars));
+              }
+              if ('$eq' in op) {
+                const av = evalFilterExpr((op['$eq'] as [unknown, unknown])[0], vars);
+                const bv = evalFilterExpr((op['$eq'] as [unknown, unknown])[1], vars);
+                const eqVal = (a: unknown, b: unknown): boolean => {
+                  const toNum = (x: unknown): number | null => {
+                    if (typeof x === 'number') return x;
+                    if (
+                      x &&
+                      typeof x === 'object' &&
+                      '_bsontype' in (x as Record<string, unknown>)
+                    ) {
+                      const bt = x as {
+                        _bsontype: unknown;
+                        valueOf?: () => unknown;
+                        toNumber?: () => number;
+                        toString?: () => string;
+                      };
+                      if (bt._bsontype === 'Int32' || bt._bsontype === 'Double')
+                        return Number(bt.valueOf?.());
+                      if (bt._bsontype === 'Long') return bt.toNumber?.() ?? null;
+                      if (bt._bsontype === 'Decimal128') return Number(bt.toString?.());
+                    }
+                    return null;
+                  };
+                  const an = toNum(a);
+                  const bn = toNum(b);
+                  if (an !== null && bn !== null) {
+                    return (Number.isNaN(an) && Number.isNaN(bn)) || an === bn;
+                  }
+                  if (a instanceof Date && b instanceof Date) return a.getTime() === b.getTime();
+                  if (Array.isArray(a) && Array.isArray(b)) {
+                    return a.length === b.length && a.every((el, idx) => eqVal(el, b[idx]));
+                  }
+                  const isObjOrMap = (
+                    x: unknown,
+                  ): x is Map<string, unknown> | Record<string, unknown> =>
+                    x instanceof Map ||
+                    (Boolean(x) &&
+                      typeof x === 'object' &&
+                      !Array.isArray(x) &&
+                      !(x instanceof Date) &&
+                      !('_bsontype' in (x as Record<string, unknown>)));
+                  const toEntries = (
+                    x: Map<string, unknown> | Record<string, unknown>,
+                  ): Array<[string, unknown]> =>
+                    x instanceof Map
+                      ? Array.from(x.entries())
+                      : Object.entries(x).filter(([, val]) => val !== undefined);
+                  if (isObjOrMap(a) && isObjOrMap(b)) {
+                    const ea = toEntries(a);
+                    const eb = toEntries(b);
+                    return (
+                      ea.length === eb.length &&
+                      ea.every(([ka, va], idx) => ka === eb[idx]![0] && eqVal(va, eb[idx]![1]))
+                    );
+                  }
+                  return a === b;
+                };
+                return eqVal(av, bv);
+              }
+              if ('$ne' in op) {
+                const [a, b] = op['$ne'] as [unknown, unknown];
+                return !evalFilterExpr({ $eq: [a, b] }, vars);
+              }
+              if ('$subtract' in op) {
+                const [a, b] = op['$subtract'] as [unknown, unknown];
+                return Number(evalFilterExpr(a, vars)) - Number(evalFilterExpr(b, vars));
+              }
+              if ('$floor' in op) return Math.floor(Number(evalFilterExpr(op['$floor'], vars)));
+              if ('$gt' in op || '$gte' in op || '$lt' in op || '$lte' in op) {
+                const ck = (
+                  '$gt' in op ? '$gt' : '$gte' in op ? '$gte' : '$lt' in op ? '$lt' : '$lte'
+                ) as '$gt' | '$gte' | '$lt' | '$lte';
+                const [a, b] = op[ck] as [unknown, unknown];
+                const av = evalFilterExpr(a, vars);
+                const bv = evalFilterExpr(b, vars);
+                const toCmpBigOrNum = (
+                  x: unknown,
+                ): { kind: 'big'; v: bigint } | { kind: 'num'; v: number } | null => {
+                  if (typeof x === 'number') return { kind: 'num', v: x };
+                  if (x && typeof x === 'object' && '_bsontype' in (x as Record<string, unknown>)) {
+                    const bt = x as {
+                      _bsontype: unknown;
+                      valueOf?: () => unknown;
+                      toString?: () => string;
+                    };
+                    if (bt._bsontype === 'Int32' || bt._bsontype === 'Double') {
+                      return { kind: 'num', v: Number(bt.valueOf?.()) };
+                    }
+                    if (bt._bsontype === 'Long' && typeof bt.toString === 'function') {
+                      return { kind: 'big', v: BigInt(bt.toString()) };
+                    }
+                  }
+                  return null;
+                };
+                const an = toCmpBigOrNum(av);
+                const bn = toCmpBigOrNum(bv);
+                if (an && bn) {
+                  if (an.kind === 'big' && bn.kind === 'big') {
+                    return ck === '$gt'
+                      ? an.v > bn.v
+                      : ck === '$gte'
+                        ? an.v >= bn.v
+                        : ck === '$lt'
+                          ? an.v < bn.v
+                          : an.v <= bn.v;
+                  }
+                  const xn = Number(an.v);
+                  const yn = Number(bn.v);
+                  return ck === '$gt'
+                    ? xn > yn
+                    : ck === '$gte'
+                      ? xn >= yn
+                      : ck === '$lt'
+                        ? xn < yn
+                        : xn <= yn;
+                }
+                if (typeof av === 'string' && typeof bv === 'string') {
+                  return ck === '$gt'
+                    ? av > bv
+                    : ck === '$gte'
+                      ? av >= bv
+                      : ck === '$lt'
+                        ? av < bv
+                        : av <= bv;
+                }
+                return false;
+              }
+              const opKeys = Object.keys(op);
+              if (opKeys.length > 0 && opKeys.every((ok) => !ok.startsWith('$'))) {
+                const projected: Record<string, unknown> = {};
+                for (const ok of opKeys) {
+                  const val = evalFilterExpr(op[ok], vars);
+                  if (val !== undefined) {
+                    projected[ok] = val;
+                  }
+                }
+                return projected;
+              }
+              return false;
+            };
+            if (!evalFilterExpr(cond, {})) return false;
+            continue;
+          }
           const val = k.includes('.') ? readDotPath(row, k) : row[k];
           if (cond && typeof cond === 'object' && !(cond instanceof Date)) {
             const c = cond as Record<string, unknown>;
@@ -20868,7 +21588,7 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
       let injected = false;
       eventCol.updateMany.mockImplementation(
         async (filter: Record<string, unknown>, update: Record<string, unknown>) => {
-          if (!injected && 'metadata.provenance.ingestedAt' in filter) {
+          if (!injected && '$expr' in filter && 'ongoing' in filter) {
             injected = true;
             const live = docs.find((d) => d['eventId'] === 'cf-r64-meta-prov')!;
             live['metadata'] = {
@@ -21624,6 +22344,12 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
                 return (op['$and'] as unknown[]).every((sub) => Boolean(evalFilterExpr(sub, vars)));
               if ('$or' in op)
                 return (op['$or'] as unknown[]).some((sub) => Boolean(evalFilterExpr(sub, vars)));
+              if ('$not' in op) {
+                return !evalFilterExpr((op['$not'] as unknown[])[0], vars);
+              }
+              if ('$strLenBytes' in op) {
+                return Buffer.byteLength(String(evalFilterExpr(op['$strLenBytes'], vars)), 'utf8');
+              }
               if ('$cond' in op) {
                 const [t, a, b] = op['$cond'] as [unknown, unknown, unknown];
                 return evalFilterExpr(t, vars) ? evalFilterExpr(a, vars) : evalFilterExpr(b, vars);
@@ -28274,6 +29000,12 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
               if ('$ne' in op) {
                 const [a, b] = op['$ne'] as [unknown, unknown];
                 return !evalFilterExpr({ $eq: [a, b] }, vars);
+              }
+              if ('$not' in op) {
+                return !evalFilterExpr((op['$not'] as unknown[])[0], vars);
+              }
+              if ('$strLenBytes' in op) {
+                return Buffer.byteLength(String(evalFilterExpr(op['$strLenBytes'], vars)), 'utf8');
               }
               if ('$cond' in op) {
                 const [test, tVal, fVal] = op['$cond'] as [unknown, unknown, unknown];
@@ -37041,6 +37773,15 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         );
         expect(wf['$expr']).toBeDefined();
         expect(() => EventProbe.find(wf).cast(EventProbe)).not.toThrow();
+        const wfNonObj = buildFn.buildWrittenConcurrencyFilter.call(
+          repo,
+          { eventId: 'cas-ev' },
+          { ongoing: false, metadata: { provenance: ['sensor-a'], collectorIngestedAt: [] } },
+          undefined,
+          2,
+        );
+        expect(wfNonObj['$expr']).toBeDefined();
+        expect(() => EventProbe.find(wfNonObj).cast(EventProbe)).not.toThrow();
         for (const rawSeq of [[2], mongoose.Types.Decimal128.fromString('2'), ['bad']]) {
           const liveFilter: Record<string, unknown> = { eventId: 'cas-ev' };
           const exprs: Array<Record<string, unknown>> = [];
@@ -47015,7 +47756,16 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         timestamp: tsIso,
         location: { lat: 32, lng: 53, label: 'Tehran', countryCode: 'IR' },
       };
-      for (const badKey of ['_bsontype', 'prototype', '__proto__', 'constructor']) {
+      for (const badKey of [
+        '_bsontype',
+        'prototype',
+        '__proto__',
+        'constructor',
+        'toString',
+        'valueOf',
+        'hasOwnProperty',
+        'toLocaleString',
+      ]) {
         const badMeta = Object.create(null) as Record<string, unknown>;
         badMeta[badKey] = badKey === '_bsontype' ? null : 'x';
         await expect(
@@ -47025,6 +47775,22 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
             async () => ({ accepted: 0, deduplicated: 0 }),
           ),
         ).rejects.toBeInstanceOf(BadRequestException);
+      }
+      for (const badKey of ['toString', 'valueOf', 'hasOwnProperty', 'toLocaleString']) {
+        const badMeta = Object.create(null) as Record<string, unknown>;
+        badMeta[badKey] = 'x';
+        await expect(
+          sidecar.ingestEvidenceSeeds('guard-node', {
+            investigationId: 'inv-guard',
+            seeds: [{ kind: 'domain', value: 'example.com', metadata: { x: badMeta } }],
+          }),
+        ).rejects.toBeInstanceOf(BadRequestException);
+        expect(() =>
+          sidecar.recordHeartbeat('guard-node', {
+            status: 'ok',
+            metrics: { x: badMeta },
+          }),
+        ).toThrow(BadRequestException);
       }
       const tooManySidecarNodes: Record<string, number> = {};
       for (let i = 0; i < MAX_SIDECAR_METADATA_NODES + 5; i += 1) {
@@ -47037,6 +47803,98 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
           async () => ({ accepted: 0, deduplicated: 0 }),
         ),
       ).rejects.toBeInstanceOf(BadRequestException);
+
+      // Batch byte cap counts the serialized wrapper and array comma separators.
+      {
+        const padItemBytes = (
+          item: Record<string, unknown>,
+          targetBytes: number,
+        ): Record<string, unknown> => {
+          const base = { ...item, metadata: { p: '' } };
+          const cur = Buffer.byteLength(JSON.stringify(base), 'utf8');
+          const need = targetBytes - cur;
+          expect(need).toBeGreaterThan(0);
+          return { ...item, metadata: { p: 'a'.repeat(need) } };
+        };
+        const perItemTarget = Math.floor(MAX_SIDECAR_BATCH_BYTES / 8);
+        const exactEvItems = Array.from({ length: 8 }, (_, idx) =>
+          padItemBytes({ ...baseSidecarEv, id: `ev-${idx}` }, perItemTarget),
+        );
+        const evBatch = { events: exactEvItems };
+        expect(
+          exactEvItems.reduce((sum, it) => sum + Buffer.byteLength(JSON.stringify(it), 'utf8'), 0),
+        ).toBe(MAX_SIDECAR_BATCH_BYTES);
+        expect(Buffer.byteLength(JSON.stringify(evBatch), 'utf8')).toBeGreaterThan(
+          MAX_SIDECAR_BATCH_BYTES,
+        );
+        await expect(
+          sidecar.ingestEvents('guard-node', evBatch as never, async () => ({
+            accepted: 0,
+            deduplicated: 0,
+          })),
+        ).rejects.toBeInstanceOf(BadRequestException);
+
+        const exactSeedItems = Array.from({ length: 8 }, (_, idx) =>
+          padItemBytes({ kind: 'domain', value: `host-${idx}.example.com` }, perItemTarget),
+        );
+        const seedBatch = { investigationId: 'inv-batch-cap', seeds: exactSeedItems };
+        expect(
+          exactSeedItems.reduce(
+            (sum, it) => sum + Buffer.byteLength(JSON.stringify(it), 'utf8'),
+            0,
+          ),
+        ).toBe(MAX_SIDECAR_BATCH_BYTES);
+        expect(Buffer.byteLength(JSON.stringify(seedBatch), 'utf8')).toBeGreaterThan(
+          MAX_SIDECAR_BATCH_BYTES,
+        );
+        await expect(
+          sidecar.ingestEvidenceSeeds('guard-node', seedBatch as never),
+        ).rejects.toBeInstanceOf(BadRequestException);
+      }
+
+      // Evidence seed with 20,000 metadata nodes and MAX_SIDECAR_SEED_ENTITIES extracted entities is accepted.
+      {
+        const sidecarWithEvidence = new SidecarIngestService(
+          {
+            findById: jest.fn(async (id: string) => ({
+              _id: id,
+              id,
+              title: 'Guard Investigation',
+              evidenceSeeds: [],
+            })),
+            addEvidenceSeed: jest.fn(async () => ({})),
+          } as never,
+          {
+            prepareSeed: jest.fn(async (seed: unknown) => seed),
+          } as never,
+          [
+            {
+              nodeId: 'guard-node',
+              name: 'Guard Node',
+              token: 'guard-secret-token',
+              collectorType: 'mesh-gateway',
+              defaultPrivacyScope: 'local-only',
+            },
+          ],
+        );
+        const maxMetaNodes = { arr: new Array<number>(MAX_SIDECAR_METADATA_NODES - 2).fill(0) };
+        const maxEntities = Array.from({ length: MAX_SIDECAR_SEED_ENTITIES }, (_, idx) => ({
+          type: 'domain',
+          value: `entity-${idx}.example.com`,
+        }));
+        const seedRes = await sidecarWithEvidence.ingestEvidenceSeeds('guard-node', {
+          investigationId: 'inv-max-nodes',
+          seeds: [
+            {
+              kind: 'domain',
+              value: 'max-nodes.example.com',
+              metadata: maxMetaNodes,
+              extractedEntities: maxEntities,
+            },
+          ],
+        });
+        expect(seedRes.accepted).toBe(1);
+      }
 
       const bigBlob = 'a'.repeat(Math.floor(MAX_SIDECAR_METADATA_BYTES * 0.9));
       const overBatchCount = Math.ceil(MAX_SIDECAR_BATCH_BYTES / bigBlob.length) + 1;
@@ -47077,6 +47935,12 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
       dunderMeta['__proto__'] = 'xx';
       const ctorMeta = Object.create(null) as Record<string, unknown>;
       ctorMeta['constructor'] = 'xx';
+      const toStringMeta = Object.create(null) as Record<string, unknown>;
+      toStringMeta['toString'] = [1, { a: 1 }];
+      const valueOfMeta = Object.create(null) as Record<string, unknown>;
+      valueOfMeta['valueOf'] = 1;
+      const hasOwnMeta = Object.create(null) as Record<string, unknown>;
+      hasOwnMeta['hasOwnProperty'] = true;
       const wideMeta: Record<string, number> = {};
       for (let i = 0; i < MAX_PERSISTED_METADATA_NODES + 10; i += 1) {
         wideMeta[`w${i}`] = i;
@@ -47086,6 +47950,9 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         { x: protoMeta },
         { x: dunderMeta },
         { x: ctorMeta },
+        { x: toStringMeta },
+        { x: valueOfMeta },
+        { x: hasOwnMeta },
         { x: Buffer.from('hi') },
         wideMeta,
       ]) {
@@ -47093,9 +47960,70 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
           InvalidEventPayloadError,
         );
       }
+      // Valid Date metadata whose raw BSON fits under 12 MiB but JSON-snapshot BSON exceeds 12 MiB is rejected before allocation.
+      {
+        const nowMs = Date.now();
+        const dates = Array.from({ length: 30_000 }, (_, i) => new Date(nowMs - i * 1000));
+        const dateOverflowMeta = { dates, pad: 'p'.repeat(11_750_000) };
+        expect(mongoose.mongo.BSON.calculateObjectSize(dateOverflowMeta)).toBeLessThan(
+          MAX_PERSISTED_EVENT_BSON_BYTES,
+        );
+        expect(
+          mongoose.mongo.BSON.calculateObjectSize(
+            JSON.parse(JSON.stringify(dateOverflowMeta)) as Record<string, unknown>,
+          ),
+        ).toBeGreaterThan(MAX_PERSISTED_EVENT_BSON_BYTES);
+        await expect(
+          repo.upsertEvent(mkBaseEv('guard-date-overflow', dateOverflowMeta)),
+        ).rejects.toBeInstanceOf(EventPayloadTooLargeError);
+      }
       expect(docs).toHaveLength(0);
       expect(closures).toHaveLength(0);
       expect(outboxRows).toHaveLength(0);
+
+      // Non-object/array metadata.provenance and metadata.collectorIngestedAt create, update, and close cleanly.
+      {
+        const baseMs = Date.now() - 60_000;
+        const shapes: Array<[string, Record<string, unknown>]> = [
+          ['arr-prov', { provenance: ['sensor-a'] }],
+          ['empty-arr-prov', { provenance: [] }],
+          [
+            'arr-obj-prov',
+            { provenance: [{ ingestedAt: new Date(baseMs - 30_000).toISOString() }] },
+          ],
+          ['empty-arr-col', { collectorIngestedAt: [] }],
+          ['num-prov-ingested', { provenance: { ingestedAt: 123 } }],
+        ];
+        for (const [label, extra] of shapes) {
+          const id = `guard-shape-${label}`;
+          const mkShapeEv = (title: string, offsetMs: number, ongoing: boolean) => ({
+            ...mkBaseEv(id, {
+              ...extra,
+              ongoing,
+              endDate: ongoing ? null : new Date(baseMs + offsetMs).toISOString(),
+            }),
+            title,
+            timestamp: new Date(baseMs - 10_000).toISOString(),
+            provenance: {
+              sourceTier: 'tier-1' as const,
+              observationType: 'sensor' as const,
+              observedAt: new Date(baseMs - 10_000).toISOString(),
+              ingestedAt: new Date(baseMs + offsetMs).toISOString(),
+              degradedMode: false,
+            },
+          });
+          const c = await repo.upsertEvent(mkShapeEv('v1', 1_000, true));
+          const u = await repo.upsertEvent(mkShapeEv('v2', 2_000, true));
+          const cl = await repo.upsertEvent(mkShapeEv('v3', 3_000, false));
+          expect(c.accepted).toBe(true);
+          expect(u.accepted).toBe(true);
+          expect(cl.accepted).toBe(true);
+          expect(cl.revisionSeq).toBe(3);
+          const ledger = closures.find((r) => r['eventId'] === id);
+          expect(ledger?.['liveCommittedSeq']).toBe(3);
+          expect(ledger?.['closed']).toBe(true);
+        }
+      }
 
       // Non-finite metadata numbers normalize to null instead of stranding staging promotion.
       const nonFiniteRes = await repo.upsertEvent(

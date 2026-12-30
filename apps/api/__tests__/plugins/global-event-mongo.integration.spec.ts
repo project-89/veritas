@@ -1,6 +1,7 @@
 import type { ModuleRef } from '@nestjs/core';
 import { GlobalEventAggregationService } from '@veritas/analysis';
 import {
+  EventPayloadTooLargeError,
   FoldJournalCursorModel,
   FoldJournalModel,
   FoldJournalRepository,
@@ -9,6 +10,7 @@ import {
   GlobalEventModel,
   GlobalEventRepository,
   InvalidEventPayloadError,
+  MAX_PERSISTED_EVENT_BSON_BYTES,
   MAX_PERSISTED_METADATA_NODES,
   ZoneAggregationReadError,
 } from '@veritas/ingestion';
@@ -4513,6 +4515,144 @@ describeMongo('GlobalEventRepository real MongoDB integration', () => {
           },
         );
         expect(await repo.reconcileStagingOutboxRow(eidTypes, typesRow as never)).toBe('committed');
+      }
+
+      // 18. Non-object/array provenance & collectorIngestedAt CAS lifecycle, Object.prototype key rejection, and Date snapshot BSON preflight.
+      {
+        await clearAll();
+        // 18a. Array/empty-array/non-string provenance & collectorIngestedAt create -> update -> close cleanly on real MongoDB 7.
+        const largeColArr = Array.from(
+          { length: 200 },
+          (_, idx) => `sensor-entry-${idx}-${'x'.repeat(12)}`,
+        );
+        const shapeCases: Array<[string, Record<string, unknown>]> = [
+          ['arr-prov', { provenance: ['sensor-a'] }],
+          ['empty-arr-prov', { provenance: [] }],
+          [
+            'arr-obj-prov',
+            { provenance: [{ ingestedAt: new Date(nowMs - 30_000).toISOString() }] },
+          ],
+          ['empty-arr-col', { collectorIngestedAt: [] }],
+          ['num-prov-ingested', { provenance: { ingestedAt: 123 } }],
+          ['large-arr-col', { collectorIngestedAt: largeColArr }],
+        ];
+        for (const [label, extraMeta] of shapeCases) {
+          const eid = `mongo-shape-${label}`;
+          const mkShapeEv = (title: string, offsetMs: number, ongoing: boolean) =>
+            mkEv(eid, title, nowMs - 40_000 + offsetMs, {
+              metadata: {
+                ...extraMeta,
+                ongoing,
+                endDate: ongoing ? null : new Date(nowMs - 40_000 + offsetMs).toISOString(),
+              },
+              provenance: {
+                sourceTier: 'tier-1',
+                observationType: 'sensor',
+                observedAt: new Date(nowMs - 50_000).toISOString(),
+                ingestedAt: new Date(nowMs - 40_000 + offsetMs).toISOString(),
+                degradedMode: false,
+              },
+            });
+          const r1 = await repo.upsertEvent(mkShapeEv(`${label}-v1`, 1_000, true));
+          const r2 = await repo.upsertEvent(mkShapeEv(`${label}-v2`, 2_000, true));
+          const r3 = await repo.upsertEvent(mkShapeEv(`${label}-v3`, 3_000, false));
+          expect(r1.accepted).toBe(true);
+          expect(r2.accepted).toBe(true);
+          expect(r3.accepted).toBe(true);
+          expect(r3.revisionSeq).toBe(3);
+          const ledger = await ClosureModel.findOne({ eventId: eid }).lean();
+          expect(ledger?.['liveCommittedSeq']).toBe(3);
+          expect(ledger?.['closed']).toBe(true);
+          expect((await OutboxModel.findOne({ outboxKey: `${eid}#3` }).lean())?.['status']).toBe(
+            'committed',
+          );
+          expect((await repo.getEventById(eid))?.title).toBe(`${label}-v3`);
+          const recent = await repo.getRecentEvents({ limit: 50 });
+          expect(recent.find((e) => e.id === eid)?.title).toBe(`${label}-v3`);
+        }
+
+        // Concurrent mutation of metadata.provenance from ['sensor-a'] to { ingestedAt: ... } must fail CAS.
+        const eidCasRace = 'mongo-shape-cas-race';
+        const raceEv = mkEv(eidCasRace, 'Race v1', nowMs - 20_000, {
+          metadata: { provenance: ['sensor-a'], ongoing: true, endDate: null },
+        });
+        expect((await repo.upsertEvent(raceEv)).accepted).toBe(true);
+        const liveBefore = await EventModel.findOne({ eventId: eidCasRace }).lean();
+        expect(liveBefore).not.toBeNull();
+        const buildFilterFn = (
+          repo as unknown as {
+            buildWrittenConcurrencyFilter: (
+              base: Record<string, unknown>,
+              written: Record<string, unknown>,
+              existing: Record<string, unknown> | undefined,
+              seq: number,
+            ) => Record<string, unknown>;
+          }
+        ).buildWrittenConcurrencyFilter.bind(repo);
+        const raceFilter = buildFilterFn(
+          { eventId: eidCasRace },
+          liveBefore as Record<string, unknown>,
+          undefined,
+          1,
+        );
+        await EventModel.collection.updateOne(
+          { eventId: eidCasRace },
+          {
+            $set: {
+              'metadata.provenance': { ingestedAt: new Date(nowMs + 60_000).toISOString() },
+            },
+          },
+        );
+        const mutatedRes = await EventModel.updateMany(raceFilter, {
+          $set: { title: 'Stale Overwrite' },
+        }).exec();
+        expect(mutatedRes.modifiedCount).toBe(0);
+
+        // 18b. Object.prototype property names are rejected before any durable rows are allocated.
+        await clearAll();
+        const protoPayloads: Array<Record<string, unknown>> = [
+          { n: { toString: [1, { a: 1 }] } },
+          { valueOf: 1 },
+          { hasOwnProperty: true },
+        ];
+        for (const meta of protoPayloads) {
+          await expect(
+            repo.upsertEvent(mkEv('mongo-proto-reject', 'Proto Reject', nowMs, { metadata: meta })),
+          ).rejects.toBeInstanceOf(InvalidEventPayloadError);
+        }
+        expect(await EventModel.countDocuments({})).toBe(0);
+        expect(await ClosureModel.countDocuments({})).toBe(0);
+        expect(await OutboxModel.countDocuments({})).toBe(0);
+
+        // 18c. Date metadata JSON-snapshot BSON overflow is rejected before durable allocation; smaller Date payload commits cleanly.
+        const dates = Array.from({ length: 30_000 }, (_, i) => new Date(nowMs - i * 1000));
+        const overflowMeta = { dates, pad: 'p'.repeat(11_750_000) };
+        expect(mongoose.mongo.BSON.calculateObjectSize(overflowMeta)).toBeLessThan(
+          MAX_PERSISTED_EVENT_BSON_BYTES,
+        );
+        expect(
+          mongoose.mongo.BSON.calculateObjectSize(
+            JSON.parse(JSON.stringify(overflowMeta)) as Record<string, unknown>,
+          ),
+        ).toBeGreaterThan(MAX_PERSISTED_EVENT_BSON_BYTES);
+        await expect(
+          repo.upsertEvent(
+            mkEv('mongo-date-overflow', 'Date Overflow', nowMs, { metadata: overflowMeta }),
+          ),
+        ).rejects.toBeInstanceOf(EventPayloadTooLargeError);
+        expect(await EventModel.countDocuments({})).toBe(0);
+        expect(await ClosureModel.countDocuments({})).toBe(0);
+        expect(await OutboxModel.countDocuments({})).toBe(0);
+
+        const safeDatesRes = await repo.upsertEvent(
+          mkEv('mongo-date-ok', 'Date OK', nowMs, {
+            metadata: { dates: dates.slice(0, 200), note: 'fits' },
+          }),
+        );
+        expect(safeDatesRes.accepted).toBe(true);
+        expect(
+          (await OutboxModel.findOne({ outboxKey: 'mongo-date-ok#1' }).lean())?.['status'],
+        ).toBe('committed');
       }
     } finally {
       restoreAll();
