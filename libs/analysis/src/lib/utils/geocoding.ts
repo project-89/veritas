@@ -148,15 +148,15 @@ const COUNTRY_NAME_ALIASES: Record<string, string> = {
   uk: 'GB',
   'republic of korea': 'KR',
   'korea, republic of': 'KR',
-  'korea, democratic people\'s republic of': 'KP',
+  "korea, democratic people's republic of": 'KP',
   'russian federation': 'RU',
   'syrian arab republic': 'SY',
   'iran, islamic republic of': 'IR',
   'viet nam': 'VN',
   czechia: 'CZ',
   uae: 'AE',
-  'turkiye': 'TR',
-  'türkiye': 'TR',
+  turkiye: 'TR',
+  türkiye: 'TR',
 };
 
 /**

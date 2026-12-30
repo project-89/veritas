@@ -2996,6 +2996,29 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
                   ? () => this.eventRepo!.verifyFoldDrainLease!(eventId, lease!, rowSeq)
                   : undefined;
               if (effectiveStatus === 'abandoned') {
+                if (
+                  Array.isArray(lifecycle.legacySnapshotSeqs) &&
+                  lifecycle.legacySnapshotSeqs.includes(rowSeq)
+                ) {
+                  const freshLc = await this.eventRepo
+                    .getLifecycleState?.(eventId, { includeSnapshots: false })
+                    .catch(() => null);
+                  if (
+                    !freshLc ||
+                    (Array.isArray(freshLc.legacySnapshotSeqs) &&
+                      freshLc.legacySnapshotSeqs.includes(rowSeq))
+                  ) {
+                    this.logger.warn(
+                      `Refusing to publish abandoned status for ${eventId}#${rowSeq} while authoritative legacy snapshot remains`,
+                    );
+                    await this.eventRepo
+                      .deferFoldOutboxRetry?.(eventId, rowSeq, 5_000)
+                      .catch(() => undefined);
+                    stopDrain = true;
+                    break;
+                  }
+                  lifecycle = freshLc;
+                }
                 if (assertFence && !(await assertFence().catch(() => false))) {
                   stopDrain = true;
                   break;

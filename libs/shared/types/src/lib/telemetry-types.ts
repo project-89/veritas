@@ -236,8 +236,7 @@ export function buildNetworkEventSignatureSuffix(
       ? rawSourceEventId.trim()
       : eventId;
   const rawAsn = meta['asn'];
-  const asn =
-    typeof rawAsn === 'string' || typeof rawAsn === 'number' ? String(rawAsn).trim() : '';
+  const asn = typeof rawAsn === 'string' || typeof rawAsn === 'number' ? String(rawAsn).trim() : '';
   const rawDatasource = meta['iodaDatasource'];
   const iodaDatasource =
     typeof rawDatasource === 'string' ? rawDatasource.trim().toLowerCase() : '';
@@ -401,7 +400,9 @@ export function resolveOngoingEventUntilMs(
   const explicitUntilMs = parseMs(meta['ongoingUntil']);
   const expiresMs = parseMs(event.expiresAt);
   const metaProv =
-    meta['provenance'] && typeof meta['provenance'] === 'object' && !Array.isArray(meta['provenance'])
+    meta['provenance'] &&
+    typeof meta['provenance'] === 'object' &&
+    !Array.isArray(meta['provenance'])
       ? (meta['provenance'] as Record<string, unknown>)
       : undefined;
   const rawIngestedMs = parseMs(event.provenance?.ingestedAt ?? metaProv?.['ingestedAt']);

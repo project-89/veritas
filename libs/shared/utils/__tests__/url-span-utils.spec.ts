@@ -59,7 +59,10 @@ describe('url-span-utils and country-codes', () => {
         ['https://example.com\u{1F6A8}', ['https://example.com']],
         ['https://1.1.1.1\u{1F6A8}', ['https://1.1.1.1']],
         ['https://example.com\u2705Iran outage', ['https://example.com']],
-        ['https://reuters.com\u{1F449}https://site.net', ['https://reuters.com', 'https://site.net']],
+        [
+          'https://reuters.com\u{1F449}https://site.net',
+          ['https://reuters.com', 'https://site.net'],
+        ],
         ['https://\u2603.net/$IT', ['https://\u2603.net/$IT']],
         ["https://example.org/O'Reilly/Iran/$IT", ["https://example.org/O'Reilly/Iran/$IT"]],
         ["'https://example.org/path'", ['https://example.org/path']],
@@ -153,7 +156,9 @@ describe('url-span-utils and country-codes', () => {
       expect(resolveCountryIso2('IRQ', { allowThreeLetterCode: true })).toBe('iq');
       expect([...(resolveCountryIso2Candidates('Korea') ?? [])].sort()).toEqual(['kp', 'kr']);
       expect([...(resolveCountryIso2Candidates('Congo') ?? [])].sort()).toEqual(['cd', 'cg']);
-      expect([...(resolveCountryIso2Candidates('Iraqi', { includeDemonyms: true }) ?? [])]).toEqual(['iq']);
+      expect([...(resolveCountryIso2Candidates('Iraqi', { includeDemonyms: true }) ?? [])]).toEqual(
+        ['iq'],
+      );
       expect(resolveCountryIso2('Hong Kong SAR China')).toBe('hk');
       expect(resolveCountryIso2('Macao SAR China')).toBe('mo');
 
@@ -167,7 +172,9 @@ describe('url-span-utils and country-codes', () => {
           }),
         ).toBeNull();
       }
-      expect([...(resolveCountryIso2Candidates('Bangladeshi', { includeDemonyms: true }) ?? [])]).toEqual(['bd']);
+      expect([
+        ...(resolveCountryIso2Candidates('Bangladeshi', { includeDemonyms: true }) ?? []),
+      ]).toEqual(['bd']);
       for (const [territory, iso] of [
         ['French Polynesia', 'pf'],
         ['American Samoa', 'as'],
@@ -179,11 +186,21 @@ describe('url-span-utils and country-codes', () => {
         expect(scanMentionedCountries(territory)).toEqual({ codes: [iso], unmatchedTokens: [] });
       }
       // R17 demonyms & plural demonyms (Claude P2-5).
-      expect([...(resolveCountryIso2Candidates('Dominican', { includeDemonyms: true }) ?? [])].sort()).toEqual(['dm', 'do']);
-      expect([...(resolveCountryIso2Candidates('Papua New Guinean', { includeDemonyms: true }) ?? [])]).toEqual(['pg']);
-      expect([...(resolveCountryIso2Candidates('Philippine', { includeDemonyms: true }) ?? [])]).toEqual(['ph']);
-      expect([...(resolveCountryIso2Candidates('Turkmenistani', { includeDemonyms: true }) ?? [])]).toEqual(['tm']);
-      expect([...(resolveCountryIso2Candidates('Iraqis', { includeDemonyms: true }) ?? [])]).toEqual(['iq']);
+      expect(
+        [...(resolveCountryIso2Candidates('Dominican', { includeDemonyms: true }) ?? [])].sort(),
+      ).toEqual(['dm', 'do']);
+      expect([
+        ...(resolveCountryIso2Candidates('Papua New Guinean', { includeDemonyms: true }) ?? []),
+      ]).toEqual(['pg']);
+      expect([
+        ...(resolveCountryIso2Candidates('Philippine', { includeDemonyms: true }) ?? []),
+      ]).toEqual(['ph']);
+      expect([
+        ...(resolveCountryIso2Candidates('Turkmenistani', { includeDemonyms: true }) ?? []),
+      ]).toEqual(['tm']);
+      expect([
+        ...(resolveCountryIso2Candidates('Iraqis', { includeDemonyms: true }) ?? []),
+      ]).toEqual(['iq']);
       // R18 noun & variant demonyms (plural lookup supported automatically).
       for (const [term, expected] of [
         ['Swedes', ['se']],
@@ -198,7 +215,9 @@ describe('url-span-utils and country-codes', () => {
         ['Koreans', ['kp', 'kr']],
         ['Congolese', ['cd', 'cg']],
       ] as const) {
-        expect([...(resolveCountryIso2Candidates(term, { includeDemonyms: true }) ?? [])].sort()).toEqual(expected);
+        expect(
+          [...(resolveCountryIso2Candidates(term, { includeDemonyms: true }) ?? [])].sort(),
+        ).toEqual(expected);
       }
       for (const excluded of ['English', 'Dane', 'pole', 'Finn', 'Brit']) {
         expect(resolveCountryIso2Candidates(excluded, { includeDemonyms: true })).toBeNull();

@@ -900,7 +900,10 @@ export function resolveCountryIso2(
     if (directNoThe) return directNoThe;
   }
 
-  const stripped = withoutThe.replace(OFFICIAL_PREFIX_RE, '').replace(/^the\s+/, '').trim();
+  const stripped = withoutThe
+    .replace(OFFICIAL_PREFIX_RE, '')
+    .replace(/^the\s+/, '')
+    .trim();
   if (stripped && stripped !== withoutThe && !AMBIGUOUS_PREFIX_STRIP_BASES.has(stripped)) {
     return map.get(stripped) ?? null;
   }
@@ -913,7 +916,11 @@ export function resolveCountryIso2(
  */
 export function resolveCountryIso2Candidates(
   input: string | null | undefined,
-  options: { allowTwoLetterCode?: boolean; allowThreeLetterCode?: boolean; includeDemonyms?: boolean } = {},
+  options: {
+    allowTwoLetterCode?: boolean;
+    allowThreeLetterCode?: boolean;
+    includeDemonyms?: boolean;
+  } = {},
 ): ReadonlySet<string> | null {
   if (typeof input !== 'string') return null;
   const trimmed = input.trim();

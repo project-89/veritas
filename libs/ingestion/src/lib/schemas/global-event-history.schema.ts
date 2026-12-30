@@ -389,9 +389,7 @@ export class GlobalEventFoldOutboxSchema {
   nextAttemptAt?: Date;
 }
 
-export const GlobalEventFoldOutboxModel = SchemaFactory.createForClass(
-  GlobalEventFoldOutboxSchema,
-);
+export const GlobalEventFoldOutboxModel = SchemaFactory.createForClass(GlobalEventFoldOutboxSchema);
 GlobalEventFoldOutboxModel.index({ eventId: 1, seq: 1 }, { unique: true });
 GlobalEventFoldOutboxModel.index({ status: 1, nextAttemptAt: 1, seq: 1, eventId: 1 });
 GlobalEventFoldOutboxModel.index({ eventId: 1, status: 1, seq: 1 });

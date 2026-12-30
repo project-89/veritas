@@ -183,7 +183,9 @@ export function NetOpsGlobeLayer({
       }, NETOPS_REQUEST_TIMEOUT_MS);
       setLoading(true);
       try {
-        const sinceMs = Math.floor((Date.now() - NETOPS_LOOKBACK_MS) / NETOPS_SINCE_BUCKET_MS) * NETOPS_SINCE_BUCKET_MS;
+        const sinceMs =
+          Math.floor((Date.now() - NETOPS_LOOKBACK_MS) / NETOPS_SINCE_BUCKET_MS) *
+          NETOPS_SINCE_BUCKET_MS;
         const since = new Date(sinceMs).toISOString();
         let payload: unknown;
         if (fetchEventsRef.current) {
@@ -255,7 +257,8 @@ export function NetOpsGlobeLayer({
       id: NETOPS_LAYER_ID,
       name: 'Network Outages (24h)',
       shortLabel: 'NETOPS',
-      description: 'Recent 24h internet outage alerts and BGP routing anomalies (IODA, RIPEstat, Cloudflare Radar).',
+      description:
+        'Recent 24h internet outage alerts and BGP routing anomalies (IODA, RIPEstat, Cloudflare Radar).',
       kind: 'points',
       accentColor: DEFAULT_ACCENT,
       enabled: Boolean(active),

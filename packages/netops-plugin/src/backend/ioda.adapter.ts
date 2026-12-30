@@ -273,7 +273,9 @@ export function mapIodaAlertsWithStats(
 
   for (const alert of activeAlerts) {
     if (!alert.entity) continue;
-    const level = String(alert.level ?? '').toLowerCase().trim() as 'warning' | 'critical';
+    const level = String(alert.level ?? '')
+      .toLowerCase()
+      .trim() as 'warning' | 'critical';
     const location = resolveIodaLocation(alert.entity, asnCountryMap);
     if (!location) {
       unlocatedCount += 1;
@@ -387,7 +389,10 @@ export class IodaSignalAdapter implements SignalAdapter {
   private readonly pollBudgetMs: number;
   private readonly backgroundBackfill: boolean;
   private readonly maxBackgroundBackfill: number;
-  private readonly resolvedAsnCountries = new Map<string, { cc: string | null; expiresAt: number }>();
+  private readonly resolvedAsnCountries = new Map<
+    string,
+    { cc: string | null; expiresAt: number }
+  >();
   private readonly recentlyFailedAsns = new Set<string>();
   private backfillInFlight: Promise<void> | null = null;
   private backfillAbort: AbortController | null = null;
@@ -645,7 +650,9 @@ export class IodaSignalAdapter implements SignalAdapter {
     }
 
     // Order fresh ASNs ahead of recently failed ones so persistent failures never starve backfill.
-    allUnresolved.sort((a, b) => Number(this.recentlyFailedAsns.has(a)) - Number(this.recentlyFailedAsns.has(b)));
+    allUnresolved.sort(
+      (a, b) => Number(this.recentlyFailedAsns.has(a)) - Number(this.recentlyFailedAsns.has(b)),
+    );
 
     const inlineUnresolved = allUnresolved.slice(0, this.maxAsnLookups);
     const overflowUnresolved = allUnresolved.slice(this.maxAsnLookups);
@@ -720,7 +727,10 @@ export class IodaSignalAdapter implements SignalAdapter {
           enrichmentFailures += 1;
           this.markAsnFailed(asn);
           const errMsg = err instanceof Error ? err.message : String(err);
-          if (!lastEnrichmentError || (err instanceof Error && err.name !== 'RateLimitCooldownError')) {
+          if (
+            !lastEnrichmentError ||
+            (err instanceof Error && err.name !== 'RateLimitCooldownError')
+          ) {
             lastEnrichmentError = errMsg;
           }
           this.logger.debug(`RIPEstat rir-stats-country lookup failed for AS${asn}: ${errMsg}`);
@@ -795,7 +805,9 @@ export class IodaSignalAdapter implements SignalAdapter {
           return cached.signals;
         }
       } catch (err) {
-        this.logger.warn(`IODA cacheStore read failed: ${err instanceof Error ? err.message : String(err)}`);
+        this.logger.warn(
+          `IODA cacheStore read failed: ${err instanceof Error ? err.message : String(err)}`,
+        );
       }
     }
 
@@ -983,7 +995,9 @@ export class IodaSignalAdapter implements SignalAdapter {
         ? 'IODA poll budget elapsed during ASN enrichment'
         : 'IODA poll timed out or aborted during ASN enrichment'
       : failedRequests > 0
-        ? (lastError instanceof Error ? lastError.message : String(lastError))
+        ? lastError instanceof Error
+          ? lastError.message
+          : String(lastError)
         : enrichmentStalled
           ? 'ASN country enrichment budget elapsed with no lookups completed'
           : enrichmentFailures > 0
@@ -1022,7 +1036,9 @@ export class IodaSignalAdapter implements SignalAdapter {
           maxAgeMs: this.maxAgeMs,
         });
       } catch (err) {
-        this.logger.warn(`IODA cacheStore write failed: ${err instanceof Error ? err.message : String(err)}`);
+        this.logger.warn(
+          `IODA cacheStore write failed: ${err instanceof Error ? err.message : String(err)}`,
+        );
       }
     }
 

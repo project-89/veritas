@@ -2,17 +2,9 @@ import { createHash } from 'crypto';
 import { Logger } from '@nestjs/common';
 import type { ExternalSignal, SignalAdapter } from '@veritas/analysis';
 import type { TelemetryProvenance } from '@veritas/shared/types';
-import {
-  resolveCountryCentroid,
-  WELL_KNOWN_ASN_COUNTRIES,
-} from './country-centroids';
+import { resolveCountryCentroid, WELL_KNOWN_ASN_COUNTRIES } from './country-centroids';
 import type { NetOpsAdapterHealth } from './ioda.adapter';
-import {
-  isAbortError,
-  NetOpsHttpClient,
-  NetOpsHttpError,
-  redactSecretToken,
-} from './netops-http';
+import { isAbortError, NetOpsHttpClient, NetOpsHttpError, redactSecretToken } from './netops-http';
 import { normalizeAsn, parseStrictIsoDate } from './netops-validation';
 
 const CF_OUTAGES_URL = 'https://api.cloudflare.com/client/v4/radar/annotations/outages';
@@ -87,9 +79,7 @@ function sanitizeCloudflareError(err: unknown, token: string): Error {
   const rawMsg =
     err instanceof Error
       ? err.message
-      : err &&
-          typeof err === 'object' &&
-          typeof (err as { message?: unknown }).message === 'string'
+      : err && typeof err === 'object' && typeof (err as { message?: unknown }).message === 'string'
         ? (err as { message: string }).message
         : String(err);
   const safeMsg = redactToken(rawMsg, token);
@@ -214,7 +204,10 @@ export function mapCloudflareOutages(
   options?: { minObservedMs?: number; maxObservedMs?: number },
 ): ExternalSignal[] {
   const out: ExternalSignal[] = [];
-  const { minObservedMs, maxObservedMs, futureBoundMs } = resolveObservedBoundsMs(ingestedAt, options);
+  const { minObservedMs, maxObservedMs, futureBoundMs } = resolveObservedBoundsMs(
+    ingestedAt,
+    options,
+  );
 
   for (const item of annotations) {
     if (!item || typeof item !== 'object') continue;
@@ -238,7 +231,11 @@ export function mapCloudflareOutages(
     ) {
       continue;
     }
-    if (item.eventType !== undefined && item.eventType !== null && typeof item.eventType !== 'string') {
+    if (
+      item.eventType !== undefined &&
+      item.eventType !== null &&
+      typeof item.eventType !== 'string'
+    ) {
       continue;
     }
 
@@ -253,8 +250,9 @@ export function mapCloudflareOutages(
     const asnsWithExplicitLoc = new Set<string>();
     const asnsInDetails = new Set<string>();
     const unlocatedSlotAsns = new Set<string>();
-    const orderedSlots: Array<{ kind: 'explicit'; key: string } | { kind: 'unlocated'; asn: string }> =
-      [];
+    const orderedSlots: Array<
+      { kind: 'explicit'; key: string } | { kind: 'unlocated'; asn: string }
+    > = [];
     if (Array.isArray(item.asnsDetails)) {
       for (const detail of item.asnsDetails) {
         if (!detail || typeof detail !== 'object') continue;
@@ -326,7 +324,8 @@ export function mapCloudflareOutages(
 
     if (Array.isArray(item.locationsDetails)) {
       for (const detail of item.locationsDetails) {
-        const centroid = resolveCountryCentroid(detail?.code) ?? resolveCountryCentroid(detail?.name);
+        const centroid =
+          resolveCountryCentroid(detail?.code) ?? resolveCountryCentroid(detail?.name);
         if (centroid && !targets.has(centroid.code)) {
           targets.set(centroid.code, centroid);
         }
@@ -380,8 +379,7 @@ export function mapCloudflareOutages(
       const inferredFallback = !multiCountry
         ? parsedAsns.find((entry) => !entry.hasExplicitLocation)
         : undefined;
-      const selectedAsn =
-        explicitMatch ?? inferredMatch ?? unlocatedFallback ?? inferredFallback;
+      const selectedAsn = explicitMatch ?? inferredMatch ?? unlocatedFallback ?? inferredFallback;
       const countryAsn = selectedAsn?.asn;
       const countryAsnName = selectedAsn?.name;
       const outageTypeSlug = normalizeIdSlug(outageType) || 'outage';
@@ -449,7 +447,10 @@ export function mapCloudflareAnomalies(
   options?: { minObservedMs?: number; maxObservedMs?: number },
 ): ExternalSignal[] {
   const out: ExternalSignal[] = [];
-  const { minObservedMs, maxObservedMs, futureBoundMs } = resolveObservedBoundsMs(ingestedAt, options);
+  const { minObservedMs, maxObservedMs, futureBoundMs } = resolveObservedBoundsMs(
+    ingestedAt,
+    options,
+  );
 
   for (const item of anomalies) {
     if (!item || typeof item !== 'object') continue;
@@ -503,7 +504,9 @@ export function mapCloudflareAnomalies(
     const effectiveAsnName = isExplicitlyForeignAsn ? undefined : asnName;
 
     const rawUuid =
-      typeof item.uuid === 'string' || typeof item.uuid === 'number' ? String(item.uuid).trim() : '';
+      typeof item.uuid === 'string' || typeof item.uuid === 'number'
+        ? String(item.uuid).trim()
+        : '';
     const rawLocName =
       typeof item.locationDetails?.name === 'string' && item.locationDetails.name.trim()
         ? item.locationDetails.name.trim()
@@ -645,9 +648,7 @@ export class CloudflareRadarSignalAdapter implements SignalAdapter {
       return [];
     }
     const effectiveEndMs = hasParsedEnd ? Math.min(parsedEnd, nowMs) : nowMs;
-    const effectiveStartMs = hasParsedStart
-      ? parsedStart
-      : effectiveEndMs - 24 * 60 * 60 * 1000;
+    const effectiveStartMs = hasParsedStart ? parsedStart : effectiveEndMs - 24 * 60 * 60 * 1000;
     const hasExplicitWindow = hasParsedStart || hasParsedEnd;
     const startIso = new Date(effectiveStartMs).toISOString();
     const endIso = new Date(effectiveEndMs).toISOString();

@@ -106,7 +106,11 @@ import {
   shouldPreferCrossIdDuplicateEvent,
   validateTelemetryProvenance,
 } from '@veritas/shared/types';
-import { RateLimitCooldownError, resolveCountryIso2, SourceRateLimiter } from '@veritas/shared/utils';
+import {
+  RateLimitCooldownError,
+  resolveCountryIso2,
+  SourceRateLimiter,
+} from '@veritas/shared/utils';
 import mongoose from 'mongoose';
 import {
   CAPABILITY_PROVIDER_TIMEOUT_MS,
@@ -142,7 +146,11 @@ function jsonResponse(body: unknown, status = 200, headers: Record<string, strin
 
 function streamResponse(
   chunks: string[],
-  options: { status?: number; headers?: Record<string, string>; onChunk?: () => Promise<void> } = {},
+  options: {
+    status?: number;
+    headers?: Record<string, string>;
+    onChunk?: () => Promise<void>;
+  } = {},
 ): { response: Response; cancelSpy: jest.Mock } {
   const cancelSpy = jest.fn().mockResolvedValue(undefined);
   const encoder = new TextEncoder();
@@ -243,7 +251,9 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
 
       expect(normalizeDomain('https://Sub.Example.COM/path')).toBe('sub.example.com');
       expect(normalizeDomain('https://crt.sh/', { fromUrl: true })).toBe('crt.sh');
-      expect(normalizeDomain('https://docs.example.md/', { fromUrl: true })).toBe('docs.example.md');
+      expect(normalizeDomain('https://docs.example.md/', { fromUrl: true })).toBe(
+        'docs.example.md',
+      );
       expect(normalizeDomain('xn--e1afmkfd.xn--p1ai')).toBe('xn--e1afmkfd.xn--p1ai');
       expect(normalizeDomain('localhost')).toBeNull();
       expect(normalizeDomain('api.internal')).toBeNull();
@@ -265,21 +275,37 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
       expect(extractRegistrableDomain('ioda.inetintel.cc.gatech.edu')).toBe('gatech.edu');
 
       // Country disambiguation & ISO territory coverage (R3)
-      expect(extractMentionedCountryCodes('Nationwide internet blackout in South Sudan')).toEqual(['SS']);
+      expect(extractMentionedCountryCodes('Nationwide internet blackout in South Sudan')).toEqual([
+        'SS',
+      ]);
       expect(extractMentionedCountryCodes('Outage reported in DR Congo')).toEqual(['CD']);
       expect(extractMentionedCountryCodes('Fiber cut in Papua New Guinea')).toEqual(['PG']);
       expect(extractMentionedCountryCodes('Shutdown in Equatorial Guinea')).toEqual(['GQ']);
-      expect(extractMentionedCountryCodes('Outage in New Jersey, New Mexico, Northern Ireland, and Atlanta, Georgia')).toEqual([]);
+      expect(
+        extractMentionedCountryCodes(
+          'Outage in New Jersey, New Mexico, Northern Ireland, and Atlanta, Georgia',
+        ),
+      ).toEqual([]);
       expect(extractMentionedCountryCodes('Outage in Republic of Georgia')).toEqual(['GE']);
-      expect(extractMentionedCountryCodes("Iran's nationwide internet shutdown continues")).toEqual(['IR']);
-      expect(extractMentionedCountryCodes('Iran\u2019s nationwide internet shutdown continues')).toEqual(['IR']);
+      expect(extractMentionedCountryCodes("Iran's nationwide internet shutdown continues")).toEqual(
+        ['IR'],
+      );
+      expect(
+        extractMentionedCountryCodes('Iran\u2019s nationwide internet shutdown continues'),
+      ).toEqual(['IR']);
       expect(extractMentionedCountryCodes('Internet blackout in T\u00fcrkiye')).toEqual(['TR']);
       expect(extractMentionedCountryCodes("C\u00f4te d'Ivoire's outage")).toEqual(['CI']);
       expect(extractMentionedCountryCodes('Outage reported in Tbilisi, Georgia')).toEqual(['GE']);
       expect(extractMentionedCountryCodes('Power outage in Jersey City')).toEqual([]);
-      expect(extractMentionedCountryCodes("Belarus' nationwide internet shutdown is ongoing")).toEqual(['BY']);
-      expect(extractMentionedCountryCodes('Honduras\u2019 internet outage continues')).toEqual(['HN']);
-      expect(extractMentionedCountryCodes('An Iran-wide internet shutdown is ongoing')).toEqual(['IR']);
+      expect(
+        extractMentionedCountryCodes("Belarus' nationwide internet shutdown is ongoing"),
+      ).toEqual(['BY']);
+      expect(extractMentionedCountryCodes('Honduras\u2019 internet outage continues')).toEqual([
+        'HN',
+      ]);
+      expect(extractMentionedCountryCodes('An Iran-wide internet shutdown is ongoing')).toEqual([
+        'IR',
+      ]);
       expect(extractMentionedCountryCodes("'Iran is under internet blackout'")).toEqual(['IR']);
       expect(extractMentionedCountryCodes('Outage reported in UAE')).toEqual(['AE']);
       expect(extractMentionedCountryCodes('Iran-Iraq internet outage')).toEqual(
@@ -291,7 +317,9 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
       expect(extractMentionedCountryCodes('Timor-Leste internet outage')).toEqual(['TL']);
       // Repeated adjacent multi-word countries & sentinel-masked ambiguous phrases.
       expect(extractMentionedCountryCodes('South Sudan, South Sudan')).toEqual(['SS']);
-      expect(extractMentionedCountryCodes('South Sudan. South Sudan officials confirm outage')).toEqual(['SS']);
+      expect(
+        extractMentionedCountryCodes('South Sudan. South Sudan officials confirm outage'),
+      ).toEqual(['SS']);
       expect(extractMentionedCountryCodes('Guinea-Bissau/Guinea-Bissau')).toEqual(['GW']);
       expect(extractMentionedCountryCodes('Guinea-Bissau (Guinea-Bissau)')).toEqual(['GW']);
       expect(extractMentionedCountryCodes('Papua New Guinea (Papua New Guinea)')).toEqual(['PG']);
@@ -331,16 +359,26 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
       ).toEqual([]);
       expect(Date.now() - advStart).toBeLessThan(2000);
       expect(advTargets.domains).toEqual([]);
-      expect(extractNetOpsTargets('Report from bbc.co.uk about outages', []).countryCodes).toEqual([]);
+      expect(extractNetOpsTargets('Report from bbc.co.uk about outages', []).countryCodes).toEqual(
+        [],
+      );
 
       // Entity truncation & cap guards must never manufacture partial targets or exceed bounds.
-      expect(extractNetOpsTargets('check', [`${'x'.repeat(500)}/example.com.au`]).domains).toEqual([]);
+      expect(extractNetOpsTargets('check', [`${'x'.repeat(500)}/example.com.au`]).domains).toEqual(
+        [],
+      );
       expect(extractNetOpsTargets('check', [`${'x'.repeat(504)}/AS12345678`]).asns).toEqual([]);
-      expect(extractNetOpsTargets('check', [`https://example.com/${'a'.repeat(2100)}`]).domains).toEqual([]);
+      expect(
+        extractNetOpsTargets('check', [`https://example.com/${'a'.repeat(2100)}`]).domains,
+      ).toEqual([]);
       expect(extractNetOpsTargets(`${' '.repeat(65_526)}example.com.au`, []).domains).toEqual([]);
       expect(extractNetOpsTargets(`${'a '.repeat(33_000)}example.com`, []).domains).toEqual([]);
-      expect(extractNetOpsTargets('check', [...Array(100).fill('noise'), 'example.com']).domains).toEqual([]);
-      expect(extractNetOpsTargets('check', [...Array(99).fill('noise'), 'example.com']).domains).toEqual(['example.com']);
+      expect(
+        extractNetOpsTargets('check', [...Array(100).fill('noise'), 'example.com']).domains,
+      ).toEqual([]);
+      expect(
+        extractNetOpsTargets('check', [...Array(99).fill('noise'), 'example.com']).domains,
+      ).toEqual(['example.com']);
       expect(extractNetOpsTargets('check', [`${'x'.repeat(513)} Iran`]).countryCodes).toEqual([]);
 
       // Free-text IPv6 extraction (bare, bracketed+port, URL, trailing dot) and masking of non-public IPv6 / timestamps.
@@ -350,13 +388,15 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
       expect(extractNetOpsTargets('Check [2606:4700:4700::1111]:443 now', []).ips).toEqual([
         '2606:4700:4700::1111',
       ]);
-      expect(extractNetOpsTargets('Status at https://[2606:4700:4700::1111]/status', []).ips).toEqual([
-        '2606:4700:4700::1111',
-      ]);
+      expect(
+        extractNetOpsTargets('Status at https://[2606:4700:4700::1111]/status', []).ips,
+      ).toEqual(['2606:4700:4700::1111']);
       expect(extractNetOpsTargets('Reached 2606:4700:4700::1111.', []).ips).toEqual([
         '2606:4700:4700::1111',
       ]);
-      expect(extractNetOpsTargets('Ignore ::ffff:1.1.1.1 and 2001:db8::1.1.1.1 at 12:34:56', []).ips).toEqual([]);
+      expect(
+        extractNetOpsTargets('Ignore ::ffff:1.1.1.1 and 2001:db8::1.1.1.1 at 12:34:56', []).ips,
+      ).toEqual([]);
       // IPv6 labels, unbalanced brackets, zone IDs, and RFC 5952 canonicalization.
       expect(extractNetOpsTargets('IPv6:2606:4700:4700::1111', []).ips).toEqual([
         '2606:4700:4700::1111',
@@ -375,10 +415,8 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
       expect(extractNetOpsTargets('[see ::ffff:8.8.8.8]', []).ips).toEqual([]);
       expect(extractNetOpsTargets('::ffff:8.8.8.8%eth0', []).ips).toEqual([]);
       expect(
-        extractNetOpsTargets(
-          '2606:4700:4700:0000:0000:0000:0000:1111 and 2606:4700:4700::1111',
-          [],
-        ).ips,
+        extractNetOpsTargets('2606:4700:4700:0000:0000:0000:0000:1111 and 2606:4700:4700::1111', [])
+          .ips,
       ).toEqual(['2606:4700:4700::1111']);
 
       // URL path/query/fragment ASN & IP extraction (plus masking of non-public IPv6 inside URLs).
@@ -452,9 +490,10 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
       ]) {
         expect(extractNetOpsTargets(wrappedV6, []).ips).toEqual(['2606:4700:4700::1111']);
       }
-      expect(
-        extractNetOpsTargets('2606:4700:4700::1111-2606:4700:4700::1112', []).ips,
-      ).toEqual(['2606:4700:4700::1111', '2606:4700:4700::1112']);
+      expect(extractNetOpsTargets('2606:4700:4700::1111-2606:4700:4700::1112', []).ips).toEqual([
+        '2606:4700:4700::1111',
+        '2606:4700:4700::1112',
+      ]);
       expect(extractNetOpsTargets('**::ffff:8.8.8.8**', []).ips).toEqual([]);
       expect(extractNetOpsTargets('x=y=::ffff:8.8.8.8', []).ips).toEqual([]);
       expect(
@@ -488,7 +527,9 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
       expect(extractNetOpsTargets('2001:db8::1.1.1.1/129', []).ips).toEqual([]);
       expect(extractNetOpsTargets('::ffff:8.8.8.8:443', []).ips).toEqual([]);
       expect(extractNetOpsTargets('@::ffff:8.8.8.8', []).ips).toEqual([]);
-      expect(extractNetOpsTargets('https://example.org/?ip=%7B::ffff:8.8.8.8%7D', []).ips).toEqual([]);
+      expect(extractNetOpsTargets('https://example.org/?ip=%7B::ffff:8.8.8.8%7D', []).ips).toEqual(
+        [],
+      );
       expect(extractNetOpsTargets('Local 2606:4700:4700::1111%eth0 link', []).ips).toEqual([]);
 
       // Safe percent-decoding (%20), balanced URL delimiters, URL-tail masking, and token-boundary entity skip.
@@ -518,15 +559,21 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
       const commaAsn = extractNetOpsTargets('https://example.com,AS13335 is down', []);
       expect(commaAsn.domains).toEqual(['example.com']);
       expect(commaAsn.asns).toEqual(['13335']);
-      expect(infraPivotEvidenceAdapter.canVerify('https://example.com,AS13335 is down', [])).toBe(true);
+      expect(infraPivotEvidenceAdapter.canVerify('https://example.com,AS13335 is down', [])).toBe(
+        true,
+      );
 
       const mdLink = extractNetOpsTargets('[https://example.com](https://example.com)', []);
       expect(mdLink.domains).toEqual(['example.com']);
-      expect(infraPivotEvidenceAdapter.canVerify('[https://example.com](https://example.com)', [])).toBe(true);
+      expect(
+        infraPivotEvidenceAdapter.canVerify('[https://example.com](https://example.com)', []),
+      ).toBe(true);
 
       const parenPair = extractNetOpsTargets('(https://example.com),(https://cloudflare.com)', []);
       expect(parenPair.domains).toEqual(['example.com', 'cloudflare.com']);
-      expect(infraPivotEvidenceAdapter.canVerify('(https://example.com),(https://cloudflare.com)', [])).toBe(true);
+      expect(
+        infraPivotEvidenceAdapter.canVerify('(https://example.com),(https://cloudflare.com)', []),
+      ).toBe(true);
 
       const v6CommaV4 = extractNetOpsTargets('https://[2606:4700:4700::1111],8.8.8.8', []);
       expect(v6CommaV4.ips).toEqual(['2606:4700:4700::1111', '8.8.8.8']);
@@ -557,9 +604,9 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
       expect(extractNetOpsTargets('https://example.org/ip/2606:4700:4700::/999', []).ips).toEqual(
         [],
       );
-      expect(extractNetOpsTargets('https://example.org/?q=%FF%3A%3Affff%3A8.8.8.8', []).ips).toEqual(
-        [],
-      );
+      expect(
+        extractNetOpsTargets('https://example.org/?q=%FF%3A%3Affff%3A8.8.8.8', []).ips,
+      ).toEqual([]);
       expect(extractNetOpsTargets('https://example.org/?q=%FF%208.8.8.8', []).ips).toEqual([
         '8.8.8.8',
       ]);
@@ -601,10 +648,15 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
       expect(extractNetOpsTargets('https://ex%61mple.com/ down', []).domains).toEqual([
         'example.com',
       ]);
-      expect(extractNetOpsTargets('https://\u043f\u0440\u0438\u043c\u0435\u0440.\u0440\u0444/ is down', []).domains).toEqual([
-        'xn--e1afmkfd.xn--p1ai',
-      ]);
-      expect(extractNetOpsTargets('https://my_host.example.com/config.io/evil.com', []).domains).toEqual([]);
+      expect(
+        extractNetOpsTargets(
+          'https://\u043f\u0440\u0438\u043c\u0435\u0440.\u0440\u0444/ is down',
+          [],
+        ).domains,
+      ).toEqual(['xn--e1afmkfd.xn--p1ai']);
+      expect(
+        extractNetOpsTargets('https://my_host.example.com/config.io/evil.com', []).domains,
+      ).toEqual([]);
 
       // $TICKER spans masked before free-text country scanning & 2-char entity guard (Codex P2-7, Claude P2-4).
       for (const tickerClaim of [
@@ -642,10 +694,10 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
       ).toEqual(['2606:4700:4700::1111']);
 
       // NetOps mutant killers: deterministic entity dedupe, comma-in-path, unbalanced }/), userinfo @, bracketed port, $a timing.
-      const dedupeTargets = extractNetOpsTargets(
-        'x'.repeat(20_000),
-        [...Array.from({ length: 99 }, () => 'q'.repeat(500)), 'Iran'],
-      );
+      const dedupeTargets = extractNetOpsTargets('x'.repeat(20_000), [
+        ...Array.from({ length: 99 }, () => 'q'.repeat(500)),
+        'Iran',
+      ]);
       expect(dedupeTargets.countryCodes).toEqual(['IR']);
       expect(
         extractNetOpsTargets('https://example.com/path,https://cloudflare.com', []).domains,
@@ -659,9 +711,9 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
       expect(extractNetOpsTargets('https://user@example.com/path', []).domains).toEqual([
         'example.com',
       ]);
-      expect(
-        extractNetOpsTargets('https://[2606:4700:4700::1111]:443/status', []).ips,
-      ).toEqual(['2606:4700:4700::1111']);
+      expect(extractNetOpsTargets('https://[2606:4700:4700::1111]:443/status', []).ips).toEqual([
+        '2606:4700:4700::1111',
+      ]);
       const dollarStart = Date.now();
       expect(
         extractNetOpsTargets(
@@ -728,21 +780,25 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         'IR',
         'IQ',
       ]);
-      expect(extractNetOpsTargets('xiran '.repeat(2050), ['Iran', 'Iraq']).countryCodes).toEqual([]);
+      expect(extractNetOpsTargets('xiran '.repeat(2050), ['Iran', 'Iraq']).countryCodes).toEqual(
+        [],
+      );
       expect(extractNetOpsTargets(`${'$ITx '.repeat(2048)}$IT`, ['IT']).countryCodes).toEqual([]);
       const exhaustStart = Date.now();
       expect(
-        extractNetOpsTargets(
-          '$a'.repeat(32_768),
-          [...Array.from({ length: 99 }, (_, i) => `a${i}${'a'.repeat(200)}`), 'Iran'],
-        ).countryCodes,
+        extractNetOpsTargets('$a'.repeat(32_768), [
+          ...Array.from({ length: 99 }, (_, i) => `a${i}${'a'.repeat(200)}`),
+          'Iran',
+        ]).countryCodes,
       ).toEqual([]);
       expect(Date.now() - exhaustStart).toBeLessThan(2000);
 
       // Shared free-text country extraction parity (Codex P2-6, Claude P2-3 & Minor).
       expect(extractNetOpsTargets('Outage in Republic of China', []).countryCodes).toEqual(['TW']);
       expect(extractNetOpsTargets('Outage in Congo-Kinshasa', []).countryCodes).toEqual(['CD']);
-      expect(extractNetOpsTargets('Outage in Bosnia & Herzegovina', []).countryCodes).toEqual(['BA']);
+      expect(extractNetOpsTargets('Outage in Bosnia & Herzegovina', []).countryCodes).toEqual([
+        'BA',
+      ]);
       expect(extractNetOpsTargets('Outage in St. Lucia', []).countryCodes).toEqual(['LC']);
       expect(extractNetOpsTargets('Outage in Trinidad & Tobago', []).countryCodes).toEqual(['TT']);
       expect(extractNetOpsTargets('Outage in State of Georgia', []).countryCodes).toEqual([]);
@@ -785,7 +841,9 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
       expect(extractNetOpsTargets('AS 13335 OUTAGE', []).asns).toEqual(['13335']);
 
       // Trailing emojis/symbols stop bare-host URLs (Claude P2-4); internal apostrophes stay inside paths (Codex P2-9).
-      expect(extractNetOpsTargets('https://example.com\u{1F6A8}', []).domains).toEqual(['example.com']);
+      expect(extractNetOpsTargets('https://example.com\u{1F6A8}', []).domains).toEqual([
+        'example.com',
+      ]);
       expect(extractNetOpsTargets('https://1.1.1.1\u{1F6A8}', []).ips).toEqual(['1.1.1.1']);
       const emojiCheck = extractNetOpsTargets('https://example.com\u2705Iran outage', []);
       expect(emojiCheck.domains).toEqual(['example.com']);
@@ -811,8 +869,12 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
       expect(() => assertSafeHttpsUrl('https://[fec0::1]/secret')).toThrow(/IPv6/);
       expect(() => assertSafeHttpsUrl('https://localhost/secret')).toThrow(/reserved/);
       expect(() => assertSafeHttpsUrl('https://intranet/secret')).toThrow(/single-label/);
-      expect(() => assertSafeHttpsUrl('https://127.0.0.1.nip.io/secret')).toThrow(/local\/internal/);
-      expect(() => assertSafeHttpsUrl('https://kubernetes.default.svc/secret')).toThrow(/local\/internal/);
+      expect(() => assertSafeHttpsUrl('https://127.0.0.1.nip.io/secret')).toThrow(
+        /local\/internal/,
+      );
+      expect(() => assertSafeHttpsUrl('https://kubernetes.default.svc/secret')).toThrow(
+        /local\/internal/,
+      );
       expect(() => assertSafeHttpsUrl('https://printer.lan/secret')).toThrow(/local\/internal/);
       expect(() => assertSafeHttpsUrl('https://rdap.arin.net:8443/autnum/14593')).toThrow(/port/);
       expect(assertSafeHttpsUrl('https://rdap.arin.net/registry/autnum/14593').hostname).toBe(
@@ -825,8 +887,12 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
       );
       expect(targets.asns).toEqual(['14593']);
       expect(targets.ips).toEqual(['1.1.1.1']);
-      expect(targets.domains).toEqual(expect.arrayContaining(['crt.sh', 'xn--e1afmkfd.xn--p1ai', 'starlink.com']));
-      expect(targets.domains).not.toEqual(expect.arrayContaining(['down.the', 'main.go', 'app.rs']));
+      expect(targets.domains).toEqual(
+        expect.arrayContaining(['crt.sh', 'xn--e1afmkfd.xn--p1ai', 'starlink.com']),
+      );
+      expect(targets.domains).not.toEqual(
+        expect.arrayContaining(['down.the', 'main.go', 'app.rs']),
+      );
       expect(targets.countryCodes).toEqual(expect.arrayContaining(['DE', 'IR']));
     });
   });
@@ -848,7 +914,12 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         return jsonResponse({ ok: true, n: callCount });
       }) as unknown as typeof fetch;
 
-      const client = new NetOpsHttpClient({ fetchFn, rateLimiter: limiter, cache, nowFn: () => now });
+      const client = new NetOpsHttpClient({
+        fetchFn,
+        rateLimiter: limiter,
+        cache,
+        nowFn: () => now,
+      });
 
       const first = await client.getJson<{ ok: boolean; n: number }>({
         platform: 'ioda',
@@ -919,7 +990,10 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
       let releaseFirst!: () => void;
       const p1 = limiter.schedule(
         'ripestat',
-        () => new Promise<string>((resolve) => { releaseFirst = () => resolve('first'); }),
+        () =>
+          new Promise<string>((resolve) => {
+            releaseFirst = () => resolve('first');
+          }),
       );
       const qAbort = new AbortController();
       const queuedFn = jest.fn(async () => 'should-not-run');
@@ -1152,7 +1226,10 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
       let releaseHolder!: () => void;
       const holder = tightLimiter.schedule(
         'rdap',
-        () => new Promise<void>((resolve) => { releaseHolder = resolve; }),
+        () =>
+          new Promise<void>((resolve) => {
+            releaseHolder = resolve;
+          }),
       );
       const t0 = Date.now();
       await expect(
@@ -1188,7 +1265,12 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
       {
         // Tiny dip (1.3%) labeled critical by IODA should stay low magnitude.
         datasource: 'bgp',
-        entity: { code: 'CD', name: 'Democratic Republic of the Congo', type: 'country', attrs: {} },
+        entity: {
+          code: 'CD',
+          name: 'Democratic Republic of the Congo',
+          type: 'country',
+          attrs: {},
+        },
         time: 1798434600,
         level: 'critical',
         condition: '< 0.99',
@@ -1277,7 +1359,9 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
           }
           return jsonResponse({ data: [] });
         }
-        return jsonResponse({ data: page === '0' ? [frozenIodaAlerts[3], frozenIodaAlerts[4]] : [] });
+        return jsonResponse({
+          data: page === '0' ? [frozenIodaAlerts[3], frozenIodaAlerts[4]] : [],
+        });
       }) as unknown as typeof fetch;
 
       const adapter = new IodaSignalAdapter({
@@ -1292,7 +1376,12 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         endDate: '2026-12-28T05:40:00.000Z',
       });
       expect(requestedCountryPages).toEqual(['0', '1', '2']);
-      expect(signals.map((s) => s.metadata['countryCode']).sort()).toEqual(['BR', 'CD', 'UA', 'US']);
+      expect(signals.map((s) => s.metadata['countryCode']).sort()).toEqual([
+        'BR',
+        'CD',
+        'UA',
+        'US',
+      ]);
       expect(adapter.getHealth().degraded).toBe(false);
 
       // Reaching maxPages with a full last page marks health degraded due to truncation.
@@ -1393,7 +1482,11 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
               return jsonResponse({
                 status: 'ok',
                 status_code: 200,
-                data: { located_resources: [{ resource: asnNum, location: asnNum === '262663' ? 'BR' : 'DE' }] },
+                data: {
+                  located_resources: [
+                    { resource: asnNum, location: asnNum === '262663' ? 'BR' : 'DE' },
+                  ],
+                },
               });
             }
             if (u.searchParams.get('entityType') === 'country') {
@@ -1453,7 +1546,11 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
                 return jsonResponse({ status_code: 500, data: {} });
               }
               if (asnAttempt === 2) {
-                return jsonResponse({ status: 'ok', status_code: 200, data: { located_resources: [] } });
+                return jsonResponse({
+                  status: 'ok',
+                  status_code: 200,
+                  data: { located_resources: [] },
+                });
               }
               return jsonResponse({
                 status: 'ok',
@@ -1479,17 +1576,29 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
           }) as unknown as typeof fetch,
         }),
       });
-      await ttlAdapter.fetchSignals({ keywords: [], startDate: '2026-12-28T00:00:00Z', endDate: '2026-12-28T05:40:00Z' });
+      await ttlAdapter.fetchSignals({
+        keywords: [],
+        startDate: '2026-12-28T00:00:00Z',
+        endDate: '2026-12-28T05:40:00Z',
+      });
       expect(asnAttempt).toBe(1);
       expect(ttlAdapter.getHealth().degraded).toBe(true);
       // Advance 10m (past IODA 5m alert cache): malformed response must retry immediately.
       simNow += 10 * 60 * 1000;
-      await ttlAdapter.fetchSignals({ keywords: [], startDate: '2026-12-28T00:00:00Z', endDate: '2026-12-28T05:50:00Z' });
+      await ttlAdapter.fetchSignals({
+        keywords: [],
+        startDate: '2026-12-28T00:00:00Z',
+        endDate: '2026-12-28T05:50:00Z',
+      });
       expect(asnAttempt).toBe(2);
       expect(ttlAdapter.getHealth().degraded).toBe(false);
       // Advance 30m: legitimate negative cache (1h TTL) still hits.
       simNow += 30 * 60 * 1000;
-      await ttlAdapter.fetchSignals({ keywords: [], startDate: '2026-12-28T00:00:00Z', endDate: '2026-12-28T06:20:00Z' });
+      await ttlAdapter.fetchSignals({
+        keywords: [],
+        startDate: '2026-12-28T00:00:00Z',
+        endDate: '2026-12-28T06:20:00Z',
+      });
       expect(asnAttempt).toBe(2);
       // Advance 40m more (70m total): negative TTL expired -> retries and resolves DE.
       simNow += 40 * 60 * 1000;
@@ -1522,7 +1631,11 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
             if (u.hostname === 'stat.ripe.net') {
               exactCalls += 1;
               if (exactCalls === 1) exactNow += 400;
-              return jsonResponse({ status: 'ok', status_code: 200, data: { located_resources: [] } });
+              return jsonResponse({
+                status: 'ok',
+                status_code: 200,
+                data: { located_resources: [] },
+              });
             }
             if (u.searchParams.get('entityType') === 'country') return jsonResponse({ data: [] });
             return jsonResponse({
@@ -1540,17 +1653,33 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
           }) as unknown as typeof fetch,
         }),
       });
-      await exactNegAdapter.fetchSignals({ keywords: [], startDate: '2026-12-28T02:00:00Z', endDate: '2026-12-28T08:00:00Z' });
+      await exactNegAdapter.fetchSignals({
+        keywords: [],
+        startDate: '2026-12-28T02:00:00Z',
+        endDate: '2026-12-28T08:00:00Z',
+      });
       expect(exactCalls).toBe(1);
       exactNow += 60 * 60 * 1000 + 1;
-      await exactNegAdapter.fetchSignals({ keywords: [], startDate: '2026-12-28T03:00:00Z', endDate: '2026-12-28T09:00:00Z' });
+      await exactNegAdapter.fetchSignals({
+        keywords: [],
+        startDate: '2026-12-28T03:00:00Z',
+        endDate: '2026-12-28T09:00:00Z',
+      });
       expect(exactCalls).toBe(2);
 
       // Malformed located_resources entries ([null], mismatched ASN, bogus country code, missing status_code) fail validation without caching.
       for (const badPayload of [
         { status: 'ok', status_code: 200, data: { located_resources: [null] } },
-        { status: 'ok', status_code: 200, data: { located_resources: [{ resource: 'AS99999', location: 'US' }] } },
-        { status: 'ok', status_code: 200, data: { located_resources: [{ resource: 'AS61001', location: 'bogus' }] } },
+        {
+          status: 'ok',
+          status_code: 200,
+          data: { located_resources: [{ resource: 'AS99999', location: 'US' }] },
+        },
+        {
+          status: 'ok',
+          status_code: 200,
+          data: { located_resources: [{ resource: 'AS61001', location: 'bogus' }] },
+        },
         { status: 'ok', data: { located_resources: [] } },
       ]) {
         let badCalls = 0;
@@ -1610,7 +1739,8 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
             if (u.hostname === 'stat.ripe.net') {
               const asnNum = (u.searchParams.get('resource') ?? '').replace(/^AS/i, '');
               deprioCalls.push(asnNum);
-              if (asnNum === '62001') return jsonResponse({ status: 'error', status_code: 500, data: {} });
+              if (asnNum === '62001')
+                return jsonResponse({ status: 'error', status_code: 500, data: {} });
               return jsonResponse({
                 status: 'ok',
                 status_code: 200,
@@ -1631,8 +1761,16 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
           }) as unknown as typeof fetch,
         }),
       });
-      await deprioAdapter.fetchSignals({ keywords: [], startDate: '2026-12-28T00:00:00Z', endDate: '2026-12-28T05:40:00Z' });
-      const deprioSecond = await deprioAdapter.fetchSignals({ keywords: [], startDate: '2026-12-28T00:00:00Z', endDate: '2026-12-28T05:40:00Z' });
+      await deprioAdapter.fetchSignals({
+        keywords: [],
+        startDate: '2026-12-28T00:00:00Z',
+        endDate: '2026-12-28T05:40:00Z',
+      });
+      const deprioSecond = await deprioAdapter.fetchSignals({
+        keywords: [],
+        startDate: '2026-12-28T00:00:00Z',
+        endDate: '2026-12-28T05:40:00Z',
+      });
       expect(deprioCalls).toEqual(['62001', '62002']);
       expect(deprioSecond).toHaveLength(1);
       expect(deprioSecond[0]?.metadata['asn']).toBe('62002');
@@ -2096,7 +2234,11 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
       });
       syncLockAdapter.stopBackgroundBackfill();
       expect(syncLockAdapter.getHealth().backfillPending).toBe(false);
-      expect(syncLockFinal.map((s) => s.metadata['asn']).sort()).toEqual(['64001', '64003', '64004']);
+      expect(syncLockFinal.map((s) => s.metadata['asn']).sort()).toEqual([
+        '64001',
+        '64003',
+        '64004',
+      ]);
 
       // Background backfill failure must call markAsnFailed so fresh ASNs take precedence on next poll.
       const bgDeprioCalls: string[] = [];
@@ -2217,7 +2359,13 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
           {
             id: 'ann-asn-only',
             startDate: '2026-12-28T01:30:00Z',
-            asnsDetails: [{ asn: '5384', name: 'EMIRATES-INTERNET', location: { code: 'AE', name: 'United Arab Emirates' } }],
+            asnsDetails: [
+              {
+                asn: '5384',
+                name: 'EMIRATES-INTERNET',
+                location: { code: 'AE', name: 'United Arab Emirates' },
+              },
+            ],
             outage: { outageType: 'NETWORK' },
           },
         ],
@@ -2302,7 +2450,9 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
       expect(unattrUs.metadata['asn']).toBeUndefined();
       expect(unattrDe.metadata['asn']).toBeUndefined();
 
-      const singleDe = multiPerCountry.find((s) => s.id === 'cf-outage-single-country-unlocated-DE')!;
+      const singleDe = multiPerCountry.find(
+        (s) => s.id === 'cf-outage-single-country-unlocated-DE',
+      )!;
       expect(singleDe.metadata['asn']).toBe('3320');
       expect(singleDe.metadata['place']).toContain('DTAG (AS3320');
 
@@ -2329,10 +2479,7 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
           {
             id: 'dup-override-inferred',
             startDate: '2026-01-01T00:00:00Z',
-            asnsDetails: [
-              { asn: 13335 },
-              { asn: 13335, name: 'CF', location: { code: 'DE' } },
-            ],
+            asnsDetails: [{ asn: 13335 }, { asn: 13335, name: 'CF', location: { code: 'DE' } }],
           },
           {
             id: 'multi-country-same-asn-explicit',
@@ -2365,7 +2512,10 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
       expect(overridden.metadata['asn']).toBe('13335');
       expect(overridden.metadata['place']).toContain('CF (AS13335');
 
-      for (const prefix of ['cf-outage-multi-country-same-asn-explicit', 'cf-outage-multi-country-same-asn-implicit']) {
+      for (const prefix of [
+        'cf-outage-multi-country-same-asn-explicit',
+        'cf-outage-multi-country-same-asn-implicit',
+      ]) {
         const us = mergedAsns.find((x) => x.id === `${prefix}-US`)!;
         const de = mergedAsns.find((x) => x.id === `${prefix}-DE`)!;
         expect(us.metadata['asn']).toBe('13335');
@@ -2437,10 +2587,14 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         ],
         '2026-01-01T00:10:00.000Z',
       );
-      const deExplicit = tieredOrder.find((x) => x.id === 'cf-outage-de-explicit-beats-inferred-DE')!;
+      const deExplicit = tieredOrder.find(
+        (x) => x.id === 'cf-outage-de-explicit-beats-inferred-DE',
+      )!;
       expect(deExplicit.metadata['asn']).toBe('64512');
       expect(deExplicit.metadata['place']).toBe('Explicit DE (AS64512, Germany)');
-      const irUnlocated = tieredOrder.find((x) => x.id === 'cf-outage-ir-unlocated-beats-inferred-foreign-IR')!;
+      const irUnlocated = tieredOrder.find(
+        (x) => x.id === 'cf-outage-ir-unlocated-beats-inferred-foreign-IR',
+      )!;
       expect(irUnlocated.metadata['asn']).toBe('64512');
       expect(irUnlocated.metadata['place']).toBe('Local ISP (AS64512, Iran)');
 
@@ -2465,9 +2619,13 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
       const irBlank = blankCodeOrder.find((x) => x.id === 'cf-outage-ir-blank-code-alpha2-fr-IR')!;
       expect(irBlank.metadata['asn']).toBeUndefined();
       expect(irBlank.metadata['place']).toBe('Iran');
-      const deBlank = blankCodeOrder.find((x) => x.id === 'cf-outage-de-fr-blank-code-alpha2-fr-DE')!;
+      const deBlank = blankCodeOrder.find(
+        (x) => x.id === 'cf-outage-de-fr-blank-code-alpha2-fr-DE',
+      )!;
       expect(deBlank.metadata['asn']).toBeUndefined();
-      const frBlank = blankCodeOrder.find((x) => x.id === 'cf-outage-de-fr-blank-code-alpha2-fr-FR')!;
+      const frBlank = blankCodeOrder.find(
+        (x) => x.id === 'cf-outage-de-fr-blank-code-alpha2-fr-FR',
+      )!;
       expect(frBlank.metadata['asn']).toBe('3320');
       expect(frBlank.metadata['place']).toBe('Test (AS3320, France)');
 
@@ -2509,12 +2667,35 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         ],
         '2026-01-01T00:10:00.000Z',
       );
-      expect(singularWinsOrder.find((x) => x.id === 'cf-outage-de-fr-singular-name-france-DE')!.metadata['asn']).toBeUndefined();
-      expect(singularWinsOrder.find((x) => x.id === 'cf-outage-de-fr-singular-name-france-FR')!.metadata['asn']).toBe('3320');
-      expect(singularWinsOrder.find((x) => x.id === 'cf-outage-de-only-singular-name-france-DE')!.metadata['asn']).toBeUndefined();
-      expect(singularWinsOrder.find((x) => x.id === 'cf-outage-ir-only-singular-name-iran-IR')!.metadata['asn']).toBe('64512');
-      expect(singularWinsOrder.find((x) => x.id === 'cf-outage-ir-fr-singular-name-iran-IR')!.metadata['asn']).toBe('64512');
-      expect(singularWinsOrder.find((x) => x.id === 'cf-outage-ir-fr-singular-name-iran-FR')!.metadata['asn']).toBeUndefined();
+      expect(
+        singularWinsOrder.find((x) => x.id === 'cf-outage-de-fr-singular-name-france-DE')!.metadata[
+          'asn'
+        ],
+      ).toBeUndefined();
+      expect(
+        singularWinsOrder.find((x) => x.id === 'cf-outage-de-fr-singular-name-france-FR')!.metadata[
+          'asn'
+        ],
+      ).toBe('3320');
+      expect(
+        singularWinsOrder.find((x) => x.id === 'cf-outage-de-only-singular-name-france-DE')!
+          .metadata['asn'],
+      ).toBeUndefined();
+      expect(
+        singularWinsOrder.find((x) => x.id === 'cf-outage-ir-only-singular-name-iran-IR')!.metadata[
+          'asn'
+        ],
+      ).toBe('64512');
+      expect(
+        singularWinsOrder.find((x) => x.id === 'cf-outage-ir-fr-singular-name-iran-IR')!.metadata[
+          'asn'
+        ],
+      ).toBe('64512');
+      expect(
+        singularWinsOrder.find((x) => x.id === 'cf-outage-ir-fr-singular-name-iran-FR')!.metadata[
+          'asn'
+        ],
+      ).toBeUndefined();
 
       const singularWinsAnom = mapCloudflareAnomalies(
         [
@@ -2583,11 +2764,15 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
       expect(aDe.metadata['countryCode']).toBe('DE');
       expect(aDe.metadata['place']).toBe('Germany');
       expect(aDe.metadata['asn']).toBeUndefined();
-      const aIrName = anomalyForeignExcluded.find((x) => x.id === 'cf-anomaly-anom-loc-name-iran-foreign-fr')!;
+      const aIrName = anomalyForeignExcluded.find(
+        (x) => x.id === 'cf-anomaly-anom-loc-name-iran-foreign-fr',
+      )!;
       expect(aIrName.metadata['countryCode']).toBe('IR');
       expect(aIrName.metadata['place']).toBe('Iran');
       expect(aIrName.metadata['asn']).toBeUndefined();
-      const aIrCode = anomalyForeignExcluded.find((x) => x.id === 'cf-anomaly-anom-loc-code-ir-foreign-fr')!;
+      const aIrCode = anomalyForeignExcluded.find(
+        (x) => x.id === 'cf-anomaly-anom-loc-code-ir-foreign-fr',
+      )!;
       expect(aIrCode.metadata['countryCode']).toBe('IR');
       expect(aIrCode.metadata['place']).toBe('Iran');
       expect(aIrCode.metadata['asn']).toBeUndefined();
@@ -2640,7 +2825,9 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
       expect(r41As1.metadata['countryCode']).toBe('DE');
       expect(r41As1.metadata['place']).toBe('Cloudflare (AS13335, Germany)');
       expect(r41As1.id).not.toBe(r41As2.id);
-      const r41BadLoc = round41Anomalies.find((x) => x.id === 'cf-anomaly-anom-loc-de-bad-name-fr')!;
+      const r41BadLoc = round41Anomalies.find(
+        (x) => x.id === 'cf-anomaly-anom-loc-de-bad-name-fr',
+      )!;
       expect(r41BadLoc.metadata['countryCode']).toBe('DE');
       expect(r41BadLoc.metadata['asn']).toBeUndefined();
       expect(r41BadLoc.metadata['place']).toBe('Germany');
@@ -2682,7 +2869,9 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
       );
       expect(round42FallbackIds).toHaveLength(2);
       expect(round42FallbackIds[0]?.id).toBe('cf-anomaly-as-DE-13335-2026-01-01T00:00:00.000Z');
-      expect(round42FallbackIds[1]?.id).toBe('cf-anomaly-location-DE-13335-2026-01-01T00:00:00.000Z');
+      expect(round42FallbackIds[1]?.id).toBe(
+        'cf-anomaly-location-DE-13335-2026-01-01T00:00:00.000Z',
+      );
 
       // Round 43: UUID-less LOCATION anomalies distinguish subnational names and excluded foreign ASNs (Codex P2-7, Claude P2-7).
       const round43FallbackIds = mapCloudflareAnomalies(
@@ -2717,10 +2906,18 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         '2026-01-01T00:10:00.000Z',
       );
       expect(round43FallbackIds).toHaveLength(4);
-      expect(round43FallbackIds[0]?.id).toBe('cf-anomaly-location-IR-tehran-loc-2026-01-01T00:00:00.000Z');
-      expect(round43FallbackIds[1]?.id).toBe('cf-anomaly-location-IR-shiraz-loc-2026-01-01T00:00:00.000Z');
-      expect(round43FallbackIds[2]?.id).toBe('cf-anomaly-location-DE-rawas13335-2026-01-01T00:00:00.000Z');
-      expect(round43FallbackIds[3]?.id).toBe('cf-anomaly-location-DE-rawas15169-2026-01-01T00:00:00.000Z');
+      expect(round43FallbackIds[0]?.id).toBe(
+        'cf-anomaly-location-IR-tehran-loc-2026-01-01T00:00:00.000Z',
+      );
+      expect(round43FallbackIds[1]?.id).toBe(
+        'cf-anomaly-location-IR-shiraz-loc-2026-01-01T00:00:00.000Z',
+      );
+      expect(round43FallbackIds[2]?.id).toBe(
+        'cf-anomaly-location-DE-rawas13335-2026-01-01T00:00:00.000Z',
+      );
+      expect(round43FallbackIds[3]?.id).toBe(
+        'cf-anomaly-location-DE-rawas15169-2026-01-01T00:00:00.000Z',
+      );
       expect(round43FallbackIds[2]?.metadata['asn']).toBeUndefined();
       expect(round43FallbackIds[3]?.metadata['asn']).toBeUndefined();
 
@@ -2807,7 +3004,9 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
           nowFn: fixedNowFn,
           cache: cfBadCache,
           rateLimiter: fastLimiter(),
-          fetchFn: jest.fn(async () => jsonResponse({ success: false, errors: [{}] })) as unknown as typeof fetch,
+          fetchFn: jest.fn(async () =>
+            jsonResponse({ success: false, errors: [{}] }),
+          ) as unknown as typeof fetch,
         }),
       });
       await expect(
@@ -2976,11 +3175,17 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
 
       // Tight trigger rejects off-topic claims.
       expect(evAdapter.canVerify('Russia blocked Telegram and WhatsApp', [])).toBe(false);
-      expect(evAdapter.canVerify('Ukraine internet startups raised record funding', [])).toBe(false);
+      expect(evAdapter.canVerify('Ukraine internet startups raised record funding', [])).toBe(
+        false,
+      );
       expect(evAdapter.canVerify('Oil exports drop sharply in Iran', [])).toBe(false);
       expect(evAdapter.canVerify('Iran has an internet outage', [])).toBe(true);
-      expect(evAdapter.canVerify('Iran is experiencing widespread internet outages', [])).toBe(true);
-      expect(evAdapter.canVerify("Belarus' nationwide internet shutdown is ongoing", [])).toBe(true);
+      expect(evAdapter.canVerify('Iran is experiencing widespread internet outages', [])).toBe(
+        true,
+      );
+      expect(evAdapter.canVerify("Belarus' nationwide internet shutdown is ongoing", [])).toBe(
+        true,
+      );
       expect(evAdapter.canVerify('Honduras\u2019 internet outage continues', [])).toBe(true);
       expect(evAdapter.canVerify('An Iran-wide internet shutdown is ongoing', [])).toBe(true);
       expect(evAdapter.canVerify("'Iran is under internet blackout'", [])).toBe(true);
@@ -3025,7 +3230,11 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
       }) as unknown as typeof fetch;
       const sigAdapter = new RipeStatSignalAdapter({
         nowFn: fixedNowFn,
-        http: new NetOpsHttpClient({ nowFn: fixedNowFn, fetchFn: sigFetch, rateLimiter: fastLimiter() }),
+        http: new NetOpsHttpClient({
+          nowFn: fixedNowFn,
+          fetchFn: sigFetch,
+          rateLimiter: fastLimiter(),
+        }),
         watchlist: () => ['IR', 'UA', 'DE'],
       });
       const ac = new AbortController();
@@ -3051,7 +3260,11 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
           fetchFn: jest.fn(async (url: string | URL | Request, init?: RequestInit) => {
             const cc = new URL(String(url)).searchParams.get('resource');
             if (cc === 'IR') {
-              return jsonResponse({ status: 'ok', status_code: 200, data: { stats: makeStats(5000, 350) } });
+              return jsonResponse({
+                status: 'ok',
+                status_code: 200,
+                data: { stats: makeStats(5000, 350) },
+              });
             }
             midAbort.abort();
             return await new Promise<Response>((_, reject) => {
@@ -3081,7 +3294,11 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
           fetchFn: jest.fn(async (url: string | URL | Request, init?: RequestInit) => {
             const cc = new URL(String(url)).searchParams.get('resource');
             if (cc === 'IR') {
-              return jsonResponse({ status: 'ok', status_code: 200, data: { stats: makeStats(5000, 350) } });
+              return jsonResponse({
+                status: 'ok',
+                status_code: 200,
+                data: { stats: makeStats(5000, 350) },
+              });
             }
             return await new Promise<Response>((_, reject) => {
               init?.signal?.addEventListener('abort', () =>
@@ -3109,7 +3326,9 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
           fetchFn: jest.fn(async () => jsonResponse({}, 500)) as unknown as typeof fetch,
         }),
       });
-      expect(await totalFailRipe.fetchEvidence({ claim: 'Check 1.1.1.1', entities: [] })).toEqual([]);
+      expect(await totalFailRipe.fetchEvidence({ claim: 'Check 1.1.1.1', entities: [] })).toEqual(
+        [],
+      );
       expect(totalFailRipe.getHealth().degraded).toBe(true);
       expect(totalFailRipe.getHealth().lastError).toBeTruthy();
 
@@ -3119,10 +3338,14 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         http: new NetOpsHttpClient({
           nowFn: fixedNowFn,
           rateLimiter: fastLimiter(),
-          fetchFn: jest.fn(async () => jsonResponse({ status: 'ok', status_code: 200, data: {} })) as unknown as typeof fetch,
+          fetchFn: jest.fn(async () =>
+            jsonResponse({ status: 'ok', status_code: 200, data: {} }),
+          ) as unknown as typeof fetch,
         }),
       });
-      expect(await emptyOkRipe.fetchEvidence({ claim: 'Check 1.1.1.1 and AS12345', entities: [] })).toEqual([]);
+      expect(
+        await emptyOkRipe.fetchEvidence({ claim: 'Check 1.1.1.1 and AS12345', entities: [] }),
+      ).toEqual([]);
       expect(emptyOkRipe.getHealth().degraded).toBe(false);
     });
   });
@@ -3146,9 +3369,9 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
       expect(crt.certificateCount).toBe(1);
       expect(crt.uniqueHostnameCount).toBe(31); // example.com + h0..h29
       expect(crt.subdomains).toHaveLength(25);
-      expect(crt.subdomains.some((h) => h.includes('@') || h.includes(' ') || h === 'evil.com')).toBe(
-        false,
-      );
+      expect(
+        crt.subdomains.some((h) => h.includes('@') || h.includes(' ') || h === 'evil.com'),
+      ).toBe(false);
 
       const safeRdap = summarizeRdapRecord({
         objectClassName: 'domain',
@@ -3215,7 +3438,9 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
       expect((ipEv.data['provenance'] as { degradedMode: boolean }).degradedMode).toBe(false);
       expect(adapter.getHealth().degraded).toBe(true);
       expect(ipEv.url).toBe('https://rdap.org/ip/1.1.1.1');
-      expect(evidence.find((e) => e.source === 'Infra Pivot (RIPEstat IP): 1.1.1.1')).toBeUndefined();
+      expect(
+        evidence.find((e) => e.source === 'Infra Pivot (RIPEstat IP): 1.1.1.1'),
+      ).toBeUndefined();
 
       // Malformed RDAP entities: [null] must not throw, and RDAP 404 on IP/ASN must not degrade when RIPEstat succeeds.
       expect(
@@ -3236,10 +3461,18 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
           fetchFn: jest.fn(async (url: string | URL | Request) => {
             const s = String(url);
             if (s.includes('network-info')) {
-              return jsonResponse({ status: 'ok', status_code: 200, data: { asns: ['13335'], prefix: '1.1.1.0/24' } });
+              return jsonResponse({
+                status: 'ok',
+                status_code: 200,
+                data: { asns: ['13335'], prefix: '1.1.1.0/24' },
+              });
             }
             if (s.includes('as-overview')) {
-              return jsonResponse({ status: 'ok', status_code: 200, data: { resource: '13335', holder: 'CLOUDFLARENET', announced: true } });
+              return jsonResponse({
+                status: 'ok',
+                status_code: 200,
+                data: { resource: '13335', holder: 'CLOUDFLARENET', announced: true },
+              });
             }
             return jsonResponse({}, 404);
           }) as unknown as typeof fetch,
@@ -3264,11 +3497,18 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
           fetchFn: jest.fn(async (url: string | URL | Request) => {
             const s = String(url);
             if (s.includes('crt.sh')) return jsonResponse({}, 500);
-            return jsonResponse({ objectClassName: 'domain', ldhName: 'EXAMPLE.COM', handle: 'DOM-1' });
+            return jsonResponse({
+              objectClassName: 'domain',
+              ldhName: 'EXAMPLE.COM',
+              handle: 'DOM-1',
+            });
           }) as unknown as typeof fetch,
         }),
       });
-      const noSelfOut = await noSelfRdapDomainPivot.fetchEvidence({ claim: 'Check example.com', entities: [] });
+      const noSelfOut = await noSelfRdapDomainPivot.fetchEvidence({
+        claim: 'Check example.com',
+        entities: [],
+      });
       expect(noSelfOut).toHaveLength(1);
       expect(noSelfOut[0]?.source).toBe('Infra Pivot (RDAP Domain): example.com');
       expect(noSelfOut[0]?.url).toBe('https://rdap.org/domain/example.com');
@@ -3281,13 +3521,27 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
           fetchFn: jest.fn(async (url: string | URL | Request) => {
             const s = String(url);
             if (s.includes('crt.sh')) {
-              return jsonResponse([{ issuer_name: 'CA', common_name: 'example.com', not_before: '2026-01-01T00:00:00', not_after: '2035-01-01T00:00:00' }]);
+              return jsonResponse([
+                {
+                  issuer_name: 'CA',
+                  common_name: 'example.com',
+                  not_before: '2026-01-01T00:00:00',
+                  not_after: '2035-01-01T00:00:00',
+                },
+              ]);
             }
-            return jsonResponse({ objectClassName: 'domain', ldhName: 'EXAMPLE.COM', handle: 'DOM-1' });
+            return jsonResponse({
+              objectClassName: 'domain',
+              ldhName: 'EXAMPLE.COM',
+              handle: 'DOM-1',
+            });
           }) as unknown as typeof fetch,
         }),
       });
-      const bothOut = await bothDomainPivot.fetchEvidence({ claim: 'Check example.com', entities: [] });
+      const bothOut = await bothDomainPivot.fetchEvidence({
+        claim: 'Check example.com',
+        entities: [],
+      });
       expect(bothOut.map((e) => e.source)).toEqual([
         'Infra Pivot (RDAP Domain): example.com',
         'Infra Pivot (crt.sh): example.com',
@@ -3303,7 +3557,9 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
           fetchFn: jest.fn(async () => jsonResponse({}, 500)) as unknown as typeof fetch,
         }),
       });
-      expect(await allDownPivot.fetchEvidence({ claim: 'Check 1.1.1.1', entities: [] })).toEqual([]);
+      expect(await allDownPivot.fetchEvidence({ claim: 'Check 1.1.1.1', entities: [] })).toEqual(
+        [],
+      );
       expect(allDownPivot.getHealth().degraded).toBe(true);
       expect(allDownPivot.getHealth().lastError).toBeTruthy();
 
@@ -3318,10 +3574,15 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
           }) as unknown as typeof fetch,
         }),
       });
-      const badRdapRes = await badRdapPivot.fetchEvidence({ claim: 'Check example.com', entities: [] });
+      const badRdapRes = await badRdapPivot.fetchEvidence({
+        claim: 'Check example.com',
+        entities: [],
+      });
       expect(badRdapRes).toHaveLength(1);
       expect(badRdapRes[0]?.data['provider']).toBe('crtsh');
-      expect((badRdapRes[0]?.data['provenance'] as { degradedMode: boolean }).degradedMode).toBe(false);
+      expect((badRdapRes[0]?.data['provenance'] as { degradedMode: boolean }).degradedMode).toBe(
+        false,
+      );
       expect(badRdapPivot.getHealth().degraded).toBe(true);
 
       // Unallocated ASN ({ holder: '', announced: false } + RDAP 404) produces non-empty excerpt and healthy status.
@@ -3331,7 +3592,11 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
           rateLimiter: fastLimiter(),
           fetchFn: jest.fn(async (url: string | URL | Request) => {
             if (String(url).includes('as-overview')) {
-              return jsonResponse({ status: 'ok', status_code: 200, data: { holder: '', announced: false } });
+              return jsonResponse({
+                status: 'ok',
+                status_code: 200,
+                data: { holder: '', announced: false },
+              });
             }
             return jsonResponse({}, 404);
           }) as unknown as typeof fetch,
@@ -3350,11 +3615,18 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
           rateLimiter: fastLimiter(),
           fetchFn: jest.fn(async (url: string | URL | Request) => {
             if (String(url).includes('rdap.org')) return jsonResponse({});
-            return jsonResponse({ status: 'ok', status_code: 200, data: { holder: 'TEST', announced: true } });
+            return jsonResponse({
+              status: 'ok',
+              status_code: 200,
+              data: { holder: 'TEST', announced: true },
+            });
           }) as unknown as typeof fetch,
         }),
       });
-      const emptyObjRes = await emptyObjRdap.fetchEvidence({ claim: 'Check AS12345', entities: [] });
+      const emptyObjRes = await emptyObjRdap.fetchEvidence({
+        claim: 'Check AS12345',
+        entities: [],
+      });
       expect(emptyObjRes).toHaveLength(1);
       expect(emptyObjRes[0]?.data['provider']).toBe('ripestat');
       expect(emptyObjRdap.getHealth().degraded).toBe(true);
@@ -3364,8 +3636,13 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         http: new NetOpsHttpClient({
           rateLimiter: fastLimiter(),
           fetchFn: jest.fn(async (url: string | URL | Request) => {
-            if (String(url).includes('rdap.org')) return jsonResponse({ errorCode: 404, title: 'Not Found' });
-            return jsonResponse({ status: 'ok', status_code: 200, data: { holder: 'TEST', announced: true } });
+            if (String(url).includes('rdap.org'))
+              return jsonResponse({ errorCode: 404, title: 'Not Found' });
+            return jsonResponse({
+              status: 'ok',
+              status_code: 200,
+              data: { holder: 'TEST', announced: true },
+            });
           }) as unknown as typeof fetch,
         }),
       });
@@ -3397,7 +3674,9 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
             }) as unknown as typeof fetch,
           }),
         });
-        expect(await placeholderAdapter.fetchEvidence({ claim: 'Check AS61001', entities: [] })).toEqual([]);
+        expect(
+          await placeholderAdapter.fetchEvidence({ claim: 'Check AS61001', entities: [] }),
+        ).toEqual([]);
         expect(placeholderAdapter.getHealth().degraded).toBe(true);
         await placeholderAdapter.fetchEvidence({ claim: 'Check AS61001', entities: [] });
         expect(rdapCalls).toBe(2);
@@ -3411,15 +3690,31 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
           fetchFn: jest.fn(async (url: string | URL | Request) => {
             const s = String(url);
             if (s.includes('network-info')) {
-              return jsonResponse({ status: 'ok', status_code: 200, data: { prefix: '1.1.1.0/24', asns: '13335' } });
+              return jsonResponse({
+                status: 'ok',
+                status_code: 200,
+                data: { prefix: '1.1.1.0/24', asns: '13335' },
+              });
             }
             if (s.includes('as-overview')) {
-              return jsonResponse({ status: 'ok', status_code: 200, data: { holder: 5, announced: true } });
+              return jsonResponse({
+                status: 'ok',
+                status_code: 200,
+                data: { holder: 5, announced: true },
+              });
             }
             if (s.includes('rdap.org/ip/')) {
-              return jsonResponse({ objectClassName: 'ip network', name: 'APNIC-LABS', handle: 'NET-1-1-1-0-1' });
+              return jsonResponse({
+                objectClassName: 'ip network',
+                name: 'APNIC-LABS',
+                handle: 'NET-1-1-1-0-1',
+              });
             }
-            return jsonResponse({ objectClassName: 'autnum', name: 'CLOUDFLARENET', handle: 'AS13335' });
+            return jsonResponse({
+              objectClassName: 'autnum',
+              name: 'CLOUDFLARENET',
+              handle: 'AS13335',
+            });
           }) as unknown as typeof fetch,
         }),
       });
@@ -3428,8 +3723,12 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         entities: [],
       });
       expect(malformedPivotOut).toHaveLength(4);
-      expect(malformedPivotOut.find((e) => e.source === 'Infra Pivot (RDAP IP): 1.1.1.1')?.excerpt).toContain('RDAP: APNIC-LABS');
-      expect(malformedPivotOut.find((e) => e.source === 'Infra Pivot (RDAP ASN): AS13335')?.excerpt).toContain('RDAP: CLOUDFLARENET');
+      expect(
+        malformedPivotOut.find((e) => e.source === 'Infra Pivot (RDAP IP): 1.1.1.1')?.excerpt,
+      ).toContain('RDAP: APNIC-LABS');
+      expect(
+        malformedPivotOut.find((e) => e.source === 'Infra Pivot (RDAP ASN): AS13335')?.excerpt,
+      ).toContain('RDAP: CLOUDFLARENET');
       expect(malformedRipePivot.getHealth().degraded).toBe(false);
 
       const malformedRipeEv = new RipeStatEvidenceAdapter({
@@ -3439,12 +3738,24 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
           fetchFn: jest.fn(async (url: string | URL | Request) => {
             const s = String(url);
             if (s.includes('network-info')) {
-              return jsonResponse({ status: 'ok', status_code: 200, data: { prefix: '1.1.1.0/24', asns: '13335' } });
+              return jsonResponse({
+                status: 'ok',
+                status_code: 200,
+                data: { prefix: '1.1.1.0/24', asns: '13335' },
+              });
             }
             if (s.includes('as-overview')) {
-              return jsonResponse({ status: 'ok', status_code: 200, data: { holder: 5, announced: true } });
+              return jsonResponse({
+                status: 'ok',
+                status_code: 200,
+                data: { holder: 5, announced: true },
+              });
             }
-            return jsonResponse({ status: 'ok', status_code: 200, data: { counts: { v4: { originating: 1 } } } });
+            return jsonResponse({
+              status: 'ok',
+              status_code: 200,
+              data: { counts: { v4: { originating: 1 } } },
+            });
           }) as unknown as typeof fetch,
         }),
       });
@@ -3453,7 +3764,9 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         entities: [],
       });
       expect(malformedRipeOut).toHaveLength(2);
-      expect(malformedRipeOut.find((e) => e.source === 'RIPEstat: AS13335')?.excerpt).toContain('Unknown holder');
+      expect(malformedRipeOut.find((e) => e.source === 'RIPEstat: AS13335')?.excerpt).toContain(
+        'Unknown holder',
+      );
 
       // Malformed `announced` object alongside valid holder and non-string `prefix` must normalize cleanly.
       const badAnnouncedHttp = new NetOpsHttpClient({
@@ -3461,20 +3774,41 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         fetchFn: jest.fn(async (url: string | URL | Request) => {
           const s = String(url);
           if (s.includes('network-info')) {
-            return jsonResponse({ status: 'ok', status_code: 200, data: { prefix: 123, asns: ['13335'] } });
+            return jsonResponse({
+              status: 'ok',
+              status_code: 200,
+              data: { prefix: 123, asns: ['13335'] },
+            });
           }
           if (s.includes('as-overview')) {
-            return jsonResponse({ status: 'ok', status_code: 200, data: { holder: 'CLOUDFLARENET', announced: { bad: true } } });
+            return jsonResponse({
+              status: 'ok',
+              status_code: 200,
+              data: { holder: 'CLOUDFLARENET', announced: { bad: true } },
+            });
           }
           if (s.includes('ris-prefixes')) {
-            return jsonResponse({ status: 'ok', status_code: 200, data: { counts: { v4: { originating: 1 } } } });
+            return jsonResponse({
+              status: 'ok',
+              status_code: 200,
+              data: { counts: { v4: { originating: 1 } } },
+            });
           }
           return jsonResponse({}, 404);
         }) as unknown as typeof fetch,
       });
-      const badAnnRipe = new RipeStatEvidenceAdapter({ http: badAnnouncedHttp, nowFn: () => Date.parse(fixedNow) });
-      const badAnnPivot = new InfraPivotEvidenceAdapter({ http: badAnnouncedHttp, nowFn: () => Date.parse(fixedNow) });
-      const badAnnRipeOut = await badAnnRipe.fetchEvidence({ claim: 'Check 1.1.1.1 and AS13335', entities: [] });
+      const badAnnRipe = new RipeStatEvidenceAdapter({
+        http: badAnnouncedHttp,
+        nowFn: () => Date.parse(fixedNow),
+      });
+      const badAnnPivot = new InfraPivotEvidenceAdapter({
+        http: badAnnouncedHttp,
+        nowFn: () => Date.parse(fixedNow),
+      });
+      const badAnnRipeOut = await badAnnRipe.fetchEvidence({
+        claim: 'Check 1.1.1.1 and AS13335',
+        entities: [],
+      });
       const badAnnRipeAsn = badAnnRipeOut.find((e) => e.source === 'RIPEstat: AS13335')!;
       expect(badAnnRipeAsn.data['announced']).toBeNull();
       expect(badAnnRipeAsn.excerpt).toContain('announced=unknown');
@@ -3483,11 +3817,20 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
       expect(badAnnRipeIp.data['prefix']).toBeNull();
       expect(badAnnRipeIp.excerpt).toContain('prefix unknown');
 
-      const badAnnPivotOut = await badAnnPivot.fetchEvidence({ claim: 'Check 1.1.1.1 and AS13335', entities: [] });
-      const badAnnPivotAsn = badAnnPivotOut.find((e) => e.source === 'Infra Pivot (RIPEstat ASN): AS13335')!;
-      expect((badAnnPivotAsn.data['ripestat'] as { announced?: unknown }).announced).toBeUndefined();
+      const badAnnPivotOut = await badAnnPivot.fetchEvidence({
+        claim: 'Check 1.1.1.1 and AS13335',
+        entities: [],
+      });
+      const badAnnPivotAsn = badAnnPivotOut.find(
+        (e) => e.source === 'Infra Pivot (RIPEstat ASN): AS13335',
+      )!;
+      expect(
+        (badAnnPivotAsn.data['ripestat'] as { announced?: unknown }).announced,
+      ).toBeUndefined();
       expect(badAnnPivotAsn.excerpt).toContain('announced=unknown');
-      const badAnnPivotIp = badAnnPivotOut.find((e) => e.source === 'Infra Pivot (RIPEstat IP): 1.1.1.1')!;
+      const badAnnPivotIp = badAnnPivotOut.find(
+        (e) => e.source === 'Infra Pivot (RIPEstat IP): 1.1.1.1',
+      )!;
       expect((badAnnPivotIp.data['ripestat'] as { prefix?: unknown }).prefix).toBeUndefined();
       expect(badAnnPivotIp.excerpt).toContain('prefix unknown');
 
@@ -3497,16 +3840,30 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         fetchFn: jest.fn(async (url: string | URL | Request) => {
           const s = String(url);
           if (s.includes('as-overview')) {
-            return jsonResponse({ status: 'ok', status_code: 200, data: { holder: 'CLOUDFLARENET', announced: true } });
+            return jsonResponse({
+              status: 'ok',
+              status_code: 200,
+              data: { holder: 'CLOUDFLARENET', announced: true },
+            });
           }
           if (s.includes('ris-prefixes')) {
-            return jsonResponse({ status: 'ok', status_code: 200, data: { counts: { v4: { originating: 2000 } } } });
+            return jsonResponse({
+              status: 'ok',
+              status_code: 200,
+              data: { counts: { v4: { originating: 2000 } } },
+            });
           }
           return jsonResponse({}, 404);
         }) as unknown as typeof fetch,
       });
-      const urlAsnRipe = new RipeStatEvidenceAdapter({ http: urlAsnHttp, nowFn: () => Date.parse(fixedNow) });
-      const urlAsnPivot = new InfraPivotEvidenceAdapter({ http: urlAsnHttp, nowFn: () => Date.parse(fixedNow) });
+      const urlAsnRipe = new RipeStatEvidenceAdapter({
+        http: urlAsnHttp,
+        nowFn: () => Date.parse(fixedNow),
+      });
+      const urlAsnPivot = new InfraPivotEvidenceAdapter({
+        http: urlAsnHttp,
+        nowFn: () => Date.parse(fixedNow),
+      });
       const urlAsnVerifier = new ClaimVerificationService(
         { get: () => undefined } as unknown as ConfigService,
         undefined,
@@ -3539,20 +3896,35 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         { claim: 'Block ::ffff:8.8.8.8/96 now', expectedResources: [] },
         { claim: '::ffff:8.8.8.8/128', expectedResources: [] },
         { claim: 'Docs use 2001:db8::1.1.1.1/64 only', expectedResources: [] },
-        { claim: 'Network outage reported at https://bbc.co.uk/news/iran/turkey', expectedResources: [] },
+        {
+          claim: 'Network outage reported at https://bbc.co.uk/news/iran/turkey',
+          expectedResources: [],
+        },
         { claim: 'Reported **::ffff:1.1.1.1** outage', expectedResources: [] },
-        { claim: 'Reported **2606:4700:4700::1111** outage', expectedResources: ['2606:4700:4700::1111'] },
-        { claim: 'Network outage at https://example.org/wiki/Example_(topic)/iran/turkey', expectedResources: [] },
+        {
+          claim: 'Reported **2606:4700:4700::1111** outage',
+          expectedResources: ['2606:4700:4700::1111'],
+        },
+        {
+          claim: 'Network outage at https://example.org/wiki/Example_(topic)/iran/turkey',
+          expectedResources: [],
+        },
         { claim: 'Block ::ffff:8.8.8.8/999 now', expectedResources: [] },
         { claim: 'Check 2606:4700:4700::/999.', expectedResources: [] },
-        { claim: 'See https://www.google.com/search?q=whois%208.8.8.8', expectedResources: ['8.8.8.8'] },
+        {
+          claim: 'See https://www.google.com/search?q=whois%208.8.8.8',
+          expectedResources: ['8.8.8.8'],
+        },
         { claim: 'Network outage https://example.org/a/$IT', expectedResources: [] },
         { claim: 'Network outage https://example.org/a/$US', expectedResources: [] },
         { claim: 'Network outage https://example.org/a/$IR', expectedResources: [] },
         { claim: 'Check [2606:4700:4700::]/999 now', expectedResources: [] },
         { claim: 'https://example.org/?prefix=2606:4700:4700::%2F999', expectedResources: [] },
         { claim: 'https://example.org/?q=%FF%3A%3Affff%3A8.8.8.8', expectedResources: [] },
-        { claim: 'https://example.org/?prefix=2606:4700:4700::%2F48', expectedResources: ['2606:4700:4700::'] },
+        {
+          claim: 'https://example.org/?prefix=2606:4700:4700::%2F48',
+          expectedResources: ['2606:4700:4700::'],
+        },
       ];
       for (const mc of maskingCases) {
         const seenResources: string[] = [];
@@ -3623,8 +3995,14 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
           return jsonResponse({}, 404);
         }) as unknown as typeof fetch,
       });
-      const ipv6Ripe = new RipeStatEvidenceAdapter({ http: ipv6Http, nowFn: () => Date.parse(fixedNow) });
-      const ipv6Pivot = new InfraPivotEvidenceAdapter({ http: ipv6Http, nowFn: () => Date.parse(fixedNow) });
+      const ipv6Ripe = new RipeStatEvidenceAdapter({
+        http: ipv6Http,
+        nowFn: () => Date.parse(fixedNow),
+      });
+      const ipv6Pivot = new InfraPivotEvidenceAdapter({
+        http: ipv6Http,
+        nowFn: () => Date.parse(fixedNow),
+      });
       expect(ipv6Ripe.canVerify(ipv6Claim, [])).toBe(true);
       expect(ipv6Pivot.canVerify(ipv6Claim, [])).toBe(true);
       const ipv6Verifier = new ClaimVerificationService(
@@ -3815,8 +4193,17 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
           verifier as unknown as {
             applyGroundingCheck: (
               r: Record<string, unknown>,
-              snippets: Array<{ text: string; source: string; credibility: 'high'; stance?: 'neutral' | 'supports' | 'contradicts' }>,
-            ) => { status: string; evidence: { supporting: unknown[]; contradicting: unknown[] }; droppedUngroundedCitations: number };
+              snippets: Array<{
+                text: string;
+                source: string;
+                credibility: 'high';
+                stance?: 'neutral' | 'supports' | 'contradicts';
+              }>,
+            ) => {
+              status: string;
+              evidence: { supporting: unknown[]; contradicting: unknown[] };
+              droppedUngroundedCitations: number;
+            };
           }
         ).applyGroundingCheck(
           {
@@ -3826,7 +4213,11 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
             analysisMode: 'llm',
             evidence: {
               supporting: [
-                { source: 'RIPEstat', excerpt: 'Iran routing health is stable.', credibility: 'high' },
+                {
+                  source: 'RIPEstat',
+                  excerpt: 'Iran routing health is stable.',
+                  credibility: 'high',
+                },
                 { source: 'RIPEstat', excerpt: 'Contrary observation.', credibility: 'high' },
               ],
               contradicting: [
@@ -3838,9 +4229,24 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
             sourcesChecked: ['RIPEstat'],
           },
           [
-            { text: 'Iran routing health is stable.', source: 'RIPEstat', credibility: 'high', stance: 'neutral' },
-            { text: 'Contrary observation.', source: 'RIPEstat', credibility: 'high', stance: 'contradicts' },
-            { text: 'Supporting observation.', source: 'RIPEstat', credibility: 'high', stance: 'supports' },
+            {
+              text: 'Iran routing health is stable.',
+              source: 'RIPEstat',
+              credibility: 'high',
+              stance: 'neutral',
+            },
+            {
+              text: 'Contrary observation.',
+              source: 'RIPEstat',
+              credibility: 'high',
+              stance: 'contradicts',
+            },
+            {
+              text: 'Supporting observation.',
+              source: 'RIPEstat',
+              credibility: 'high',
+              stance: 'supports',
+            },
           ],
         );
         expect(groundingCheck.status).toBe('verified');
@@ -3888,8 +4294,12 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
           partialRipe,
           nonCooperative,
         ];
-        (timeoutVerifier as unknown as { adapterTimeoutMs: number; adapterGraceMs: number }).adapterTimeoutMs = 150;
-        (timeoutVerifier as unknown as { adapterTimeoutMs: number; adapterGraceMs: number }).adapterGraceMs = 60;
+        (
+          timeoutVerifier as unknown as { adapterTimeoutMs: number; adapterGraceMs: number }
+        ).adapterTimeoutMs = 150;
+        (
+          timeoutVerifier as unknown as { adapterTimeoutMs: number; adapterGraceMs: number }
+        ).adapterGraceMs = 60;
         jest.spyOn(timeoutVerifier, 'searchWikipedia').mockResolvedValue([]);
         jest.spyOn(timeoutVerifier, 'searchGdelt').mockResolvedValue([]);
         const partialRes = await timeoutVerifier.verifySingleClaim({
@@ -3927,26 +4337,28 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         ]);
         expect(blended).toBe(0.1);
 
-      // NetOpsHttpClient resolves globalThis.fetch dynamically at call time (not constructor capture).
-      const prevFetch = globalThis.fetch;
-      const sentinelFetch = jest.fn(async () => {
-        throw new Error('Sentinel fetch should not be captured at construction');
-      }) as unknown as typeof fetch;
-      const dynamicFetch = jest.fn(async () => jsonResponse({ dynamic: true })) as unknown as typeof fetch;
-      try {
-        globalThis.fetch = sentinelFetch;
-        const dynamicClient = new NetOpsHttpClient({ rateLimiter: fastLimiter() });
-        globalThis.fetch = dynamicFetch;
-        const payload = await dynamicClient.getJson<{ dynamic: boolean }>({
-          platform: 'ripestat',
-          url: 'https://stat.ripe.net/data/network-info/data.json?resource=1.1.1.1',
-        });
-        expect(payload).toEqual({ dynamic: true });
-        expect(sentinelFetch).not.toHaveBeenCalled();
-        expect(dynamicFetch).toHaveBeenCalledTimes(1);
-      } finally {
-        globalThis.fetch = prevFetch;
-      }
+        // NetOpsHttpClient resolves globalThis.fetch dynamically at call time (not constructor capture).
+        const prevFetch = globalThis.fetch;
+        const sentinelFetch = jest.fn(async () => {
+          throw new Error('Sentinel fetch should not be captured at construction');
+        }) as unknown as typeof fetch;
+        const dynamicFetch = jest.fn(async () =>
+          jsonResponse({ dynamic: true }),
+        ) as unknown as typeof fetch;
+        try {
+          globalThis.fetch = sentinelFetch;
+          const dynamicClient = new NetOpsHttpClient({ rateLimiter: fastLimiter() });
+          globalThis.fetch = dynamicFetch;
+          const payload = await dynamicClient.getJson<{ dynamic: boolean }>({
+            platform: 'ripestat',
+            url: 'https://stat.ripe.net/data/network-info/data.json?resource=1.1.1.1',
+          });
+          expect(payload).toEqual({ dynamic: true });
+          expect(sentinelFetch).not.toHaveBeenCalled();
+          expect(dynamicFetch).toHaveBeenCalledTimes(1);
+        } finally {
+          globalThis.fetch = prevFetch;
+        }
       } finally {
         await moduleRef.close();
       }
@@ -3960,32 +4372,59 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
       expect(extractNetOpsTargets('INTERNET DOWN AS 1,000 PROTEST', []).asns).toEqual([]);
       expect(extractNetOpsTargets('AS 100,000 LOSE ACCESS', []).asns).toEqual([]);
       expect(extractNetOpsTargets('IRAN OUTAGE AS 2.5M OFFLINE', []).asns).toEqual([]);
-      expect(extractNetOpsTargets('m\u00fcnchen.de outage', []).domains).toEqual(['xn--mnchen-3ya.de']);
-      expect(extractNetOpsTargets('https://EXAMPLE.com%2Fevil.com', []).domains).toEqual(['example.com']);
+      expect(extractNetOpsTargets('m\u00fcnchen.de outage', []).domains).toEqual([
+        'xn--mnchen-3ya.de',
+      ]);
+      expect(extractNetOpsTargets('https://EXAMPLE.com%2Fevil.com', []).domains).toEqual([
+        'example.com',
+      ]);
 
       // 2. RIPEstat data.resource mismatch rejected & not cached, partial/non-integer ris-prefixes handled accurately (Codex P1-5, P2-10).
       const mismatchFetch = jest.fn(async (url: string | URL | Request) => {
         const s = String(url);
         if (s.includes('as-overview')) {
-          return jsonResponse({ status: 'ok', status_code: 200, data: { resource: '16509', holder: 'AMAZON-02', announced: true } });
+          return jsonResponse({
+            status: 'ok',
+            status_code: 200,
+            data: { resource: '16509', holder: 'AMAZON-02', announced: true },
+          });
         }
         if (s.includes('ris-prefixes')) {
-          return jsonResponse({ status: 'ok', status_code: 200, data: { resource: '16509', counts: { v4: { originating: 280 }, v6: { originating: 20 } } } });
+          return jsonResponse({
+            status: 'ok',
+            status_code: 200,
+            data: {
+              resource: '16509',
+              counts: { v4: { originating: 280 }, v6: { originating: 20 } },
+            },
+          });
         }
         return jsonResponse({}, 404);
       }) as unknown as typeof fetch;
       const mismatchRipe = new RipeStatEvidenceAdapter({
         nowFn: fixedNowFn,
-        http: new NetOpsHttpClient({ nowFn: fixedNowFn, fetchFn: mismatchFetch, rateLimiter: fastLimiter() }),
+        http: new NetOpsHttpClient({
+          nowFn: fixedNowFn,
+          fetchFn: mismatchFetch,
+          rateLimiter: fastLimiter(),
+        }),
       });
-      expect(await mismatchRipe.fetchEvidence({ claim: 'Check AS14593', entities: [] })).toEqual([]);
+      expect(await mismatchRipe.fetchEvidence({ claim: 'Check AS14593', entities: [] })).toEqual(
+        [],
+      );
       expect(mismatchRipe.getHealth().degraded).toBe(true);
 
       const mismatchPivot = new InfraPivotEvidenceAdapter({
         nowFn: fixedNowFn,
-        http: new NetOpsHttpClient({ nowFn: fixedNowFn, fetchFn: mismatchFetch, rateLimiter: fastLimiter() }),
+        http: new NetOpsHttpClient({
+          nowFn: fixedNowFn,
+          fetchFn: mismatchFetch,
+          rateLimiter: fastLimiter(),
+        }),
       });
-      expect(await mismatchPivot.fetchEvidence({ claim: 'Check AS14593', entities: [] })).toEqual([]);
+      expect(await mismatchPivot.fetchEvidence({ claim: 'Check AS14593', entities: [] })).toEqual(
+        [],
+      );
       expect(mismatchPivot.getHealth().degraded).toBe(true);
 
       const partialPrefixAdapter = new RipeStatEvidenceAdapter({
@@ -3996,16 +4435,30 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
           fetchFn: jest.fn(async (url: string | URL | Request) => {
             const s = String(url);
             if (s.includes('as-overview')) {
-              return jsonResponse({ status: 'ok', status_code: 200, data: { resource: '13335', holder: 'CLOUDFLARENET', announced: true } });
+              return jsonResponse({
+                status: 'ok',
+                status_code: 200,
+                data: { resource: '13335', holder: 'CLOUDFLARENET', announced: true },
+              });
             }
             if (s.includes('ris-prefixes')) {
-              return jsonResponse({ status: 'ok', status_code: 200, data: { resource: '13335', counts: { v4: { originating: 280 }, v6: { originating: null } } } });
+              return jsonResponse({
+                status: 'ok',
+                status_code: 200,
+                data: {
+                  resource: '13335',
+                  counts: { v4: { originating: 280 }, v6: { originating: null } },
+                },
+              });
             }
             return jsonResponse({}, 404);
           }) as unknown as typeof fetch,
         }),
       });
-      const partialRes = await partialPrefixAdapter.fetchEvidence({ claim: 'Check AS13335', entities: [] });
+      const partialRes = await partialPrefixAdapter.fetchEvidence({
+        claim: 'Check AS13335',
+        entities: [],
+      });
       expect(partialRes).toHaveLength(1);
       expect(partialRes[0]?.excerpt).toContain('v4=280, v6=unknown');
       expect(partialRes[0]?.excerpt).not.toContain('v6=0');
@@ -4019,16 +4472,30 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
           fetchFn: jest.fn(async (url: string | URL | Request) => {
             const s = String(url);
             if (s.includes('as-overview')) {
-              return jsonResponse({ status: 'ok', status_code: 200, data: { resource: '13335', holder: 'CLOUDFLARENET', announced: true } });
+              return jsonResponse({
+                status: 'ok',
+                status_code: 200,
+                data: { resource: '13335', holder: 'CLOUDFLARENET', announced: true },
+              });
             }
             if (s.includes('ris-prefixes')) {
-              return jsonResponse({ status: 'ok', status_code: 200, data: { resource: '13335', counts: { v4: { originating: -1 }, v6: { originating: 2.5 } } } });
+              return jsonResponse({
+                status: 'ok',
+                status_code: 200,
+                data: {
+                  resource: '13335',
+                  counts: { v4: { originating: -1 }, v6: { originating: 2.5 } },
+                },
+              });
             }
             return jsonResponse({}, 404);
           }) as unknown as typeof fetch,
         }),
       });
-      const invalidRes = await invalidPrefixAdapter.fetchEvidence({ claim: 'Check AS13335', entities: [] });
+      const invalidRes = await invalidPrefixAdapter.fetchEvidence({
+        claim: 'Check AS13335',
+        entities: [],
+      });
       expect(invalidRes[0]?.excerpt).toContain('prefix count unavailable');
       expect(invalidRes[0]?.data['announcedPrefixCount']).toBeNull();
 
@@ -4039,9 +4506,24 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         [
           null as never,
           {},
-          { issuer_name: 'OtherCA', common_name: 'different.org', not_before: '2025-01-01T00:00:00', not_after: '2035-01-01T00:00:00' },
-          { issuer_name: 'ExpiredCA', common_name: 'old.example.com', not_before: '2016-01-01T00:00:00', not_after: '2018-01-01T00:00:00' },
-          { issuer_name: 'ActiveCA', common_name: 'api.example.com', not_before: '2026-01-01T00:00:00', not_after: '2035-01-01T00:00:00' },
+          {
+            issuer_name: 'OtherCA',
+            common_name: 'different.org',
+            not_before: '2025-01-01T00:00:00',
+            not_after: '2035-01-01T00:00:00',
+          },
+          {
+            issuer_name: 'ExpiredCA',
+            common_name: 'old.example.com',
+            not_before: '2016-01-01T00:00:00',
+            not_after: '2018-01-01T00:00:00',
+          },
+          {
+            issuer_name: 'ActiveCA',
+            common_name: 'api.example.com',
+            not_before: '2026-01-01T00:00:00',
+            not_after: '2035-01-01T00:00:00',
+          },
         ],
         fixedNowMs,
       );
@@ -4055,7 +4537,11 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
           rateLimiter: fastLimiter(),
           fetchFn: jest.fn(async (url: string | URL | Request) => {
             if (String(url).includes('crt.sh')) return jsonResponse([], 500);
-            return jsonResponse({ objectClassName: 'domain', ldhName: 'EXAMPLE.COM', handle: 'DOM-1' });
+            return jsonResponse({
+              objectClassName: 'domain',
+              ldhName: 'EXAMPLE.COM',
+              handle: 'DOM-1',
+            });
           }) as unknown as typeof fetch,
         }),
       });
@@ -4068,9 +4554,24 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
       const validSec = 1766800000;
       const activeIoda = selectActiveIodaAlerts(
         [
-          { datasource: 'bgp', entity: { type: 'country', code: 'IR', name: 'Iran' }, time: validSec, level: 'critical' },
-          { datasource: 'bgp', entity: { type: 'country', code: 'IR', name: 'Iran' }, time: 1766900000000, level: 'normal' },
-          { datasource: 'bgp', entity: { type: 'country', code: 'IQ', name: 'Iraq' }, time: 1766800000000, level: 'critical' },
+          {
+            datasource: 'bgp',
+            entity: { type: 'country', code: 'IR', name: 'Iran' },
+            time: validSec,
+            level: 'critical',
+          },
+          {
+            datasource: 'bgp',
+            entity: { type: 'country', code: 'IR', name: 'Iran' },
+            time: 1766900000000,
+            level: 'normal',
+          },
+          {
+            datasource: 'bgp',
+            entity: { type: 'country', code: 'IQ', name: 'Iraq' },
+            time: 1766800000000,
+            level: 'critical',
+          },
         ],
         { maxEpochSec: validSec + 60 },
       );
@@ -4081,9 +4582,26 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
       // 5. Cloudflare anomalies skip UNVERIFIED entries while accepting VERIFIED and omitted statuses (Codex P2-12).
       const cfMapped = mapCloudflareAnomalies(
         [
-          { uuid: 'u1', type: 'LOCATION', status: 'UNVERIFIED', startDate: '2026-12-28T04:00:00Z', locationDetails: { code: 'IR', name: 'Iran' } },
-          { uuid: 'v1', type: 'LOCATION', status: 'VERIFIED', startDate: '2026-12-28T04:00:00Z', locationDetails: { code: 'IR', name: 'Iran' } },
-          { uuid: 'n1', type: 'LOCATION', startDate: '2026-12-28T04:00:00Z', locationDetails: { code: 'DE', name: 'Germany' } },
+          {
+            uuid: 'u1',
+            type: 'LOCATION',
+            status: 'UNVERIFIED',
+            startDate: '2026-12-28T04:00:00Z',
+            locationDetails: { code: 'IR', name: 'Iran' },
+          },
+          {
+            uuid: 'v1',
+            type: 'LOCATION',
+            status: 'VERIFIED',
+            startDate: '2026-12-28T04:00:00Z',
+            locationDetails: { code: 'IR', name: 'Iran' },
+          },
+          {
+            uuid: 'n1',
+            type: 'LOCATION',
+            startDate: '2026-12-28T04:00:00Z',
+            locationDetails: { code: 'DE', name: 'Germany' },
+          },
         ],
         '2026-12-28T05:00:00.000Z',
       );
@@ -4102,7 +4620,10 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
             markStarted();
           }),
       ) as unknown as typeof fetch;
-      const validatingClient = new NetOpsHttpClient({ fetchFn: deferredFetch, rateLimiter: fastLimiter() });
+      const validatingClient = new NetOpsHttpClient({
+        fetchFn: deferredFetch,
+        rateLimiter: fastLimiter(),
+      });
       const firstInFlight = validatingClient.getJson<{ resource: string }>({
         platform: 'ripestat',
         url: 'https://stat.ripe.net/data/as-overview/data.json?resource=AS14593',
@@ -4137,8 +4658,12 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
 
     it('enforces Round 17 script-aware domain scanning, ASN comma/prose guards, IP/country/RDAP reconciliation, active crt.sh dates, and IODA bounds', async () => {
       // 1. Script-aware domain extraction and ASN comma/prose guards (Claude P2-7, P2-8).
-      expect(extractNetOpsTargets('\u8bbf\u95eeexample.com\u5931\u8d25', []).domains).toEqual(['example.com']);
-      expect(extractNetOpsTargets('\u0441\u0430\u0439\u0442example.com', []).domains).toEqual(['example.com']);
+      expect(extractNetOpsTargets('\u8bbf\u95eeexample.com\u5931\u8d25', []).domains).toEqual([
+        'example.com',
+      ]);
+      expect(extractNetOpsTargets('\u0441\u0430\u0439\u0442example.com', []).domains).toEqual([
+        'example.com',
+      ]);
       expect(extractNetOpsTargets('see example.com%', []).domains).toEqual(['example.com']);
       expect(extractNetOpsTargets('AS13335,15169 leaked', []).asns).toEqual(['13335']);
       expect(extractNetOpsTargets('STRIKE AS 5000 WERE AFFECTED BY LAYOFFS', []).asns).toEqual([]);
@@ -4153,47 +4678,85 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
 
       // 3. RIPEstat network-info mismatch rejected & not cached in both adapters (Codex P1-6).
       const mismatchedIpFetch = jest.fn(async () =>
-        jsonResponse({ status: 'ok', status_code: 200, data: { resource: '1.1.1.1', prefix: '1.1.1.0/24', asns: ['13335'] } }),
+        jsonResponse({
+          status: 'ok',
+          status_code: 200,
+          data: { resource: '1.1.1.1', prefix: '1.1.1.0/24', asns: ['13335'] },
+        }),
       ) as unknown as typeof fetch;
       const ripeIpMismatch = new RipeStatEvidenceAdapter({
         nowFn: fixedNowFn,
-        http: new NetOpsHttpClient({ nowFn: fixedNowFn, fetchFn: mismatchedIpFetch, rateLimiter: fastLimiter() }),
+        http: new NetOpsHttpClient({
+          nowFn: fixedNowFn,
+          fetchFn: mismatchedIpFetch,
+          rateLimiter: fastLimiter(),
+        }),
       });
-      expect(await ripeIpMismatch.fetchEvidence({ claim: 'Check 8.8.8.8', entities: [] })).toEqual([]);
+      expect(await ripeIpMismatch.fetchEvidence({ claim: 'Check 8.8.8.8', entities: [] })).toEqual(
+        [],
+      );
       expect(ripeIpMismatch.getHealth().degraded).toBe(true);
 
       const pivotIpMismatch = new InfraPivotEvidenceAdapter({
         nowFn: fixedNowFn,
-        http: new NetOpsHttpClient({ nowFn: fixedNowFn, fetchFn: mismatchedIpFetch, rateLimiter: fastLimiter() }),
+        http: new NetOpsHttpClient({
+          nowFn: fixedNowFn,
+          fetchFn: mismatchedIpFetch,
+          rateLimiter: fastLimiter(),
+        }),
       });
-      expect(await pivotIpMismatch.fetchEvidence({ claim: 'Check 8.8.8.8', entities: [] })).toEqual([]);
+      expect(await pivotIpMismatch.fetchEvidence({ claim: 'Check 8.8.8.8', entities: [] })).toEqual(
+        [],
+      );
       expect(pivotIpMismatch.getHealth().degraded).toBe(true);
 
       // 4. RIPEstat country resource mismatch (string 'IQ' and non-string ['IQ']) rejected in both Signal & Evidence adapters (Claude P2-10, P2-13).
       const sampleStats = Array.from({ length: 6 }, (_, idx) => ({
-        timeline: [{ endtime: new Date(Date.parse('2026-12-22T00:00:00Z') + idx * 86_400_000).toISOString() }],
+        timeline: [
+          {
+            endtime: new Date(Date.parse('2026-12-22T00:00:00Z') + idx * 86_400_000).toISOString(),
+          },
+        ],
         v4_prefixes_ris: 5000,
         asns_ris: 350,
       }));
       for (const badResource of ['IQ', ['IQ']]) {
         const badCcFetch = jest.fn(async () =>
-          jsonResponse({ status: 'ok', status_code: 200, data: { resource: badResource, stats: sampleStats } }),
+          jsonResponse({
+            status: 'ok',
+            status_code: 200,
+            data: { resource: badResource, stats: sampleStats },
+          }),
         ) as unknown as typeof fetch;
         const badCcSig = new RipeStatSignalAdapter({
           nowFn: fixedNowFn,
-          http: new NetOpsHttpClient({ nowFn: fixedNowFn, fetchFn: badCcFetch, rateLimiter: fastLimiter() }),
+          http: new NetOpsHttpClient({
+            nowFn: fixedNowFn,
+            fetchFn: badCcFetch,
+            rateLimiter: fastLimiter(),
+          }),
           watchlist: () => ['IR'],
         });
         await expect(
-          badCcSig.fetchSignals({ keywords: [], startDate: '2026-12-21T00:00:00Z', endDate: '2026-12-28T00:00:00Z' }),
+          badCcSig.fetchSignals({
+            keywords: [],
+            startDate: '2026-12-21T00:00:00Z',
+            endDate: '2026-12-28T00:00:00Z',
+          }),
         ).rejects.toThrow(/resource mismatch/);
         expect(badCcSig.getHealth().degraded).toBe(true);
 
         const badCcEv = new RipeStatEvidenceAdapter({
           nowFn: fixedNowFn,
-          http: new NetOpsHttpClient({ nowFn: fixedNowFn, fetchFn: badCcFetch, rateLimiter: fastLimiter() }),
+          http: new NetOpsHttpClient({
+            nowFn: fixedNowFn,
+            fetchFn: badCcFetch,
+            rateLimiter: fastLimiter(),
+          }),
         });
-        expect(await badCcEv.fetchEvidence({ claim: 'Internet outage in Iran', entities: [] })).toEqual([]);
+        expect(
+          await badCcEv.fetchEvidence({ claim: 'Internet outage in Iran', entities: [] }),
+        ).toEqual([]);
         expect(badCcEv.getHealth().degraded).toBe(true);
       }
 
@@ -4205,16 +4768,25 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
           rateLimiter: fastLimiter(),
           fetchFn: jest.fn(async (url: string | URL | Request) => {
             if (String(url).includes('as-overview')) {
-              return jsonResponse({ status: 'ok', status_code: 200, data: { resource: '13335', holder: 'CLOUDFLARENET', announced: true } });
+              return jsonResponse({
+                status: 'ok',
+                status_code: 200,
+                data: { resource: '13335', holder: 'CLOUDFLARENET', announced: true },
+              });
             }
             return jsonResponse({ status: 'ok', status_code: 200, data: {} });
           }) as unknown as typeof fetch,
         }),
       });
-      const emptyCountsOut = await emptyCountsRipe.fetchEvidence({ claim: 'Check AS13335', entities: [] });
+      const emptyCountsOut = await emptyCountsRipe.fetchEvidence({
+        claim: 'Check AS13335',
+        entities: [],
+      });
       expect(emptyCountsOut[0]?.excerpt).toContain('prefix count not reported');
       expect(emptyCountsOut[0]?.excerpt).not.toContain('lookup degraded');
-      expect((emptyCountsOut[0]?.data['provenance'] as { degradedMode: boolean }).degradedMode).toBe(false);
+      expect(
+        (emptyCountsOut[0]?.data['provenance'] as { degradedMode: boolean }).degradedMode,
+      ).toBe(false);
 
       // 6. RDAP domain / autnum / IP mismatches rejected before caching (Claude P2-11).
       const badRdapAll = new InfraPivotEvidenceAdapter({
@@ -4225,19 +4797,38 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
           fetchFn: jest.fn(async (url: string | URL | Request) => {
             const s = String(url);
             if (s.includes('rdap.org/domain/example.com')) {
-              return jsonResponse({ objectClassName: 'domain', ldhName: 'EVIL.ORG', handle: 'BAD-1' });
+              return jsonResponse({
+                objectClassName: 'domain',
+                ldhName: 'EVIL.ORG',
+                handle: 'BAD-1',
+              });
             }
             if (s.includes('rdap.org/autnum/13335')) {
-              return jsonResponse({ objectClassName: 'autnum', startAutnum: 999, endAutnum: 999, handle: 'AS999' });
+              return jsonResponse({
+                objectClassName: 'autnum',
+                startAutnum: 999,
+                endAutnum: 999,
+                handle: 'AS999',
+              });
             }
             if (s.includes('rdap.org/ip/1.1.1.1')) {
-              return jsonResponse({ objectClassName: 'ip network', startAddress: '8.8.8.0', endAddress: '8.8.8.255', name: 'WRONG' });
+              return jsonResponse({
+                objectClassName: 'ip network',
+                startAddress: '8.8.8.0',
+                endAddress: '8.8.8.255',
+                name: 'WRONG',
+              });
             }
             return jsonResponse({}, 404);
           }) as unknown as typeof fetch,
         }),
       });
-      expect(await badRdapAll.fetchEvidence({ claim: 'Check example.com AS13335 1.1.1.1', entities: [] })).toEqual([]);
+      expect(
+        await badRdapAll.fetchEvidence({
+          claim: 'Check example.com AS13335 1.1.1.1',
+          entities: [],
+        }),
+      ).toEqual([]);
       expect(badRdapAll.getHealth().degraded).toBe(true);
 
       // 7. crt.sh excludes undated, invalid-date, and not-yet-valid certs (Codex P2-9; Claude P2-9, P2-13).
@@ -4246,9 +4837,24 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         'example.com',
         [
           { issuer_name: 'NoAfter', common_name: 'a.example.com', not_after: null as never },
-          { issuer_name: 'BadDate', common_name: 'b.example.com', not_before: 'bad', not_after: 'bad' },
-          { issuer_name: 'FutureCert', common_name: 'c.example.com', not_before: '2030-01-01T00:00:00', not_after: '2035-01-01T00:00:00' },
-          { issuer_name: 'ValidCA', common_name: 'ok.example.com', not_before: '2026-01-01T00:00:00', not_after: '2035-01-01T00:00:00' },
+          {
+            issuer_name: 'BadDate',
+            common_name: 'b.example.com',
+            not_before: 'bad',
+            not_after: 'bad',
+          },
+          {
+            issuer_name: 'FutureCert',
+            common_name: 'c.example.com',
+            not_before: '2030-01-01T00:00:00',
+            not_after: '2035-01-01T00:00:00',
+          },
+          {
+            issuer_name: 'ValidCA',
+            common_name: 'ok.example.com',
+            not_before: '2026-01-01T00:00:00',
+            not_after: '2035-01-01T00:00:00',
+          },
         ],
         fixedNowMs,
       );
@@ -4260,9 +4866,24 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
       expect(
         selectActiveIodaAlerts(
           [
-            { datasource: 'bgp', entity: { type: 'country', code: 'IR', name: 'Iran' }, time: 100, level: 'critical' },
-            { datasource: 'bgp', entity: { type: 'country', code: 'IQ', name: 'Iraq' }, time: nowSec + 600, level: 'critical' },
-            { datasource: 'bgp', entity: { type: 'country', code: 'DE', name: 'Germany' }, time: nowSec, level: 'critical' },
+            {
+              datasource: 'bgp',
+              entity: { type: 'country', code: 'IR', name: 'Iran' },
+              time: 100,
+              level: 'critical',
+            },
+            {
+              datasource: 'bgp',
+              entity: { type: 'country', code: 'IQ', name: 'Iraq' },
+              time: nowSec + 600,
+              level: 'critical',
+            },
+            {
+              datasource: 'bgp',
+              entity: { type: 'country', code: 'DE', name: 'Germany' },
+              time: nowSec,
+              level: 'critical',
+            },
           ],
           { maxEpochSec: nowSec },
         ).map((a) => a.entity?.code),
@@ -4272,7 +4893,10 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
     it('enforces Round 18 non-Latin IDNs, ASN comma-grouping guards, isolated RDAP/RIPEstat mutant killers, strict calendar dates, and IODA wall-clock bounds', async () => {
       // 1. Non-Latin IDN free-text extraction alongside glued script transitions (Codex P2-10; Claude P1-3).
       for (const [text, expectedDomain] of [
-        ['outage at \u044f\u043d\u0434\u0435\u043a\u0441.\u0440\u0444 today', 'xn--d1acpjx3f.xn--p1ai'],
+        [
+          'outage at \u044f\u043d\u0434\u0435\u043a\u0441.\u0440\u0444 today',
+          'xn--d1acpjx3f.xn--p1ai',
+        ],
         ['\u4f8b\u3048.jp is down', 'xn--r8jz45g.jp'],
         ['see \u043f\u0440\u0438\u043c\u0435\u0440.com now', 'xn--e1afmkfd.com'],
         ['\u043f\u0440\u0438\u043c\u0435\u0440.\u0440\u0444', 'xn--e1afmkfd.xn--p1ai'],
@@ -4300,24 +4924,44 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
 
       // 3. Isolated RIPEstat prefix containment mutant killer (matching resource, wrong prefix).
       const prefixOnlyMismatchFetch = jest.fn(async () =>
-        jsonResponse({ status: 'ok', status_code: 200, data: { resource: '1.1.1.1', prefix: '8.8.8.0/24', asns: ['13335'] } }),
+        jsonResponse({
+          status: 'ok',
+          status_code: 200,
+          data: { resource: '1.1.1.1', prefix: '8.8.8.0/24', asns: ['13335'] },
+        }),
       ) as unknown as typeof fetch;
       const ripePrefixMismatch = new RipeStatEvidenceAdapter({
         nowFn: fixedNowFn,
-        http: new NetOpsHttpClient({ nowFn: fixedNowFn, fetchFn: prefixOnlyMismatchFetch, rateLimiter: fastLimiter() }),
+        http: new NetOpsHttpClient({
+          nowFn: fixedNowFn,
+          fetchFn: prefixOnlyMismatchFetch,
+          rateLimiter: fastLimiter(),
+        }),
       });
-      expect(await ripePrefixMismatch.fetchEvidence({ claim: 'Check 1.1.1.1', entities: [] })).toEqual([]);
+      expect(
+        await ripePrefixMismatch.fetchEvidence({ claim: 'Check 1.1.1.1', entities: [] }),
+      ).toEqual([]);
       expect(ripePrefixMismatch.getHealth().degraded).toBe(true);
 
       const pivotPrefixMismatch = new InfraPivotEvidenceAdapter({
         nowFn: fixedNowFn,
-        http: new NetOpsHttpClient({ nowFn: fixedNowFn, fetchFn: prefixOnlyMismatchFetch, rateLimiter: fastLimiter() }),
+        http: new NetOpsHttpClient({
+          nowFn: fixedNowFn,
+          fetchFn: prefixOnlyMismatchFetch,
+          rateLimiter: fastLimiter(),
+        }),
       });
-      expect(await pivotPrefixMismatch.fetchEvidence({ claim: 'Check 1.1.1.1', entities: [] })).toEqual([]);
+      expect(
+        await pivotPrefixMismatch.fetchEvidence({ claim: 'Check 1.1.1.1', entities: [] }),
+      ).toEqual([]);
       expect(pivotPrefixMismatch.getHealth().degraded).toBe(true);
 
       // 4. Isolated RDAP domain / IP / autnum validation mutant killers (Codex P1-5; Claude P2-6).
-      const rdapRejectCases: Array<{ label: string; claim: string; body: Record<string, unknown> }> = [
+      const rdapRejectCases: Array<{
+        label: string;
+        claim: string;
+        body: Record<string, unknown>;
+      }> = [
         {
           label: 'domain wrong objectClassName with matching ldhName',
           claim: 'Check example.com',
@@ -4335,7 +4979,12 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         {
           label: 'ip wrong objectClassName with matching range',
           claim: 'Check 1.1.1.1',
-          body: { objectClassName: 'domain', startAddress: '1.1.1.0', endAddress: '1.1.1.255', name: 'NET' },
+          body: {
+            objectClassName: 'domain',
+            startAddress: '1.1.1.0',
+            endAddress: '1.1.1.255',
+            name: 'NET',
+          },
         },
         {
           label: 'ip partial startAddress without endAddress',
@@ -4345,7 +4994,11 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         {
           label: 'ip cidr0_cidrs-only mismatch',
           claim: 'Check 1.1.1.1',
-          body: { objectClassName: 'ip network', cidr0_cidrs: [{ v4prefix: '8.8.8.0', length: 24 }], name: 'NET' },
+          body: {
+            objectClassName: 'ip network',
+            cidr0_cidrs: [{ v4prefix: '8.8.8.0', length: 24 }],
+            name: 'NET',
+          },
         },
         {
           label: 'ip handle-CIDR-only mismatch',
@@ -4365,7 +5018,12 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         {
           label: 'autnum wrong objectClassName with matching range',
           claim: 'Check AS13335',
-          body: { objectClassName: 'entity', startAutnum: 13335, endAutnum: 13335, handle: 'AS13335' },
+          body: {
+            objectClassName: 'entity',
+            startAutnum: 13335,
+            endAutnum: 13335,
+            handle: 'AS13335',
+          },
         },
         {
           label: 'autnum handle-only mismatch',
@@ -4375,7 +5033,12 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         {
           label: 'autnum matching range with conflicting handle',
           claim: 'Check AS13335',
-          body: { objectClassName: 'autnum', startAutnum: 13335, endAutnum: 13335, handle: 'AS999' },
+          body: {
+            objectClassName: 'autnum',
+            startAutnum: 13335,
+            endAutnum: 13335,
+            handle: 'AS999',
+          },
         },
         {
           label: 'autnum matching range with conflicting self link',
@@ -4413,9 +5076,24 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
       const strictDatesCrt = summarizeCrtShRecords(
         'example.com',
         [
-          { issuer_name: 'BadBefore', common_name: 'a.example.com', not_before: 'bad', not_after: '2035-01-01T00:00:00' },
-          { issuer_name: 'Rollover', common_name: 'b.example.com', not_before: '2026-01-01T00:00:00', not_after: '2030-02-31T00:00:00' },
-          { issuer_name: 'ValidCA', common_name: 'ok.example.com', not_before: '2026-01-01T00:00:00', not_after: '2035-01-01T00:00:00' },
+          {
+            issuer_name: 'BadBefore',
+            common_name: 'a.example.com',
+            not_before: 'bad',
+            not_after: '2035-01-01T00:00:00',
+          },
+          {
+            issuer_name: 'Rollover',
+            common_name: 'b.example.com',
+            not_before: '2026-01-01T00:00:00',
+            not_after: '2030-02-31T00:00:00',
+          },
+          {
+            issuer_name: 'ValidCA',
+            common_name: 'ok.example.com',
+            not_before: '2026-01-01T00:00:00',
+            not_after: '2035-01-01T00:00:00',
+          },
         ],
         fixedNowMs,
       );
@@ -4473,7 +5151,11 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
       expect(extractNetOpsTargets('ASN: 13,335 leaked', []).asns).toEqual([]);
 
       // 2. Live ARIN & AFRINIC RDAP record shapes accepted with degraded: false (Claude P1-1).
-      const realRdapCases: Array<{ claim: string; expectedSource: string; body: Record<string, unknown> }> = [
+      const realRdapCases: Array<{
+        claim: string;
+        expectedSource: string;
+        body: Record<string, unknown>;
+      }> = [
         {
           claim: '8.8.8.8 is down',
           expectedSource: 'Infra Pivot (RDAP IP): 8.8.8.8',
@@ -4504,7 +5186,9 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
             startAddress: '196.216.2.0',
             endAddress: '196.216.3.255',
             name: 'AFRINIC-ZA',
-            links: [{ rel: 'self', href: 'https://rdap.afrinic.net/rdap/ip/196.216.2.0 - 196.216.3.255' }],
+            links: [
+              { rel: 'self', href: 'https://rdap.afrinic.net/rdap/ip/196.216.2.0 - 196.216.3.255' },
+            ],
           },
         },
         {
@@ -4561,7 +5245,9 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
               return jsonResponse({
                 objectClassName: 'domain',
                 ldhName: 'EXAMPLE.COM',
-                entities: [{ roles: ['abuse'], vcardArray: ['vcard', [['fn', {}, 'text', 'Abuse Desk']]] }],
+                entities: [
+                  { roles: ['abuse'], vcardArray: ['vcard', [['fn', {}, 'text', 'Abuse Desk']]] },
+                ],
               });
             }
             return jsonResponse({}, 404);
@@ -4587,10 +5273,26 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
               data: {
                 resource: 'IR',
                 stats: [
-                  { timeline: [{ endtime: '2026-12-28T09:50:00Z' }], v4_prefixes_ris: 1000, asns_ris: 100 },
-                  { timeline: [{ endtime: '2026-12-28T10:00:00Z' }], v4_prefixes_ris: 1000, asns_ris: 100 },
-                  { timeline: [{ endtime: '2026-12-28T10:55:00Z' }], v4_prefixes_ris: 300, asns_ris: 30 },
-                  { timeline: [{ endtime: '2030-02-31T00:00:00Z' }], v4_prefixes_ris: 100, asns_ris: 10 },
+                  {
+                    timeline: [{ endtime: '2026-12-28T09:50:00Z' }],
+                    v4_prefixes_ris: 1000,
+                    asns_ris: 100,
+                  },
+                  {
+                    timeline: [{ endtime: '2026-12-28T10:00:00Z' }],
+                    v4_prefixes_ris: 1000,
+                    asns_ris: 100,
+                  },
+                  {
+                    timeline: [{ endtime: '2026-12-28T10:55:00Z' }],
+                    v4_prefixes_ris: 300,
+                    asns_ris: 30,
+                  },
+                  {
+                    timeline: [{ endtime: '2030-02-31T00:00:00Z' }],
+                    v4_prefixes_ris: 100,
+                    asns_ris: 10,
+                  },
                 ],
               },
             });
@@ -4624,8 +5326,18 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
       const t1002 = Math.floor(Date.parse('2026-12-28T10:02:00Z') / 1000);
       expect(
         selectActiveIodaAlerts([
-          { datasource: 'bgp', entity: { type: 'country', code: 'IR', name: 'Iran' }, time: t1002, level: 'critical' },
-          { datasource: 'bgp', entity: { type: 'country', code: 'ir', name: 'Iran' }, time: t1002 + 50, level: 'normal' },
+          {
+            datasource: 'bgp',
+            entity: { type: 'country', code: 'IR', name: 'Iran' },
+            time: t1002,
+            level: 'critical',
+          },
+          {
+            datasource: 'bgp',
+            entity: { type: 'country', code: 'ir', name: 'Iran' },
+            time: t1002 + 50,
+            level: 'normal',
+          },
         ]),
       ).toEqual([]);
 
@@ -4639,7 +5351,14 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
             if (new URL(String(url)).searchParams.get('entityType') === 'country') {
               return jsonResponse({
                 data: [
-                  { datasource: 'bgp', entity: { type: 'country', code: 'IR', name: 'Iran' }, time: t1003, level: 'critical', value: 10, historyValue: 100 },
+                  {
+                    datasource: 'bgp',
+                    entity: { type: 'country', code: 'IR', name: 'Iran' },
+                    time: t1003,
+                    level: 'critical',
+                    value: 10,
+                    historyValue: 100,
+                  },
                 ],
               });
             }
@@ -4664,9 +5383,24 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
       // 6. Cloudflare Radar isolates malformed rows, rejects rollover/future dates, and sets lastSuccessAt after mapping (Codex P2-8, P2-9).
       const cfOut = mapCloudflareOutages(
         [
-          { id: 'de-ok', startDate: '2026-12-28T04:00:00Z', locations: ['DE'], outage: { outageType: 'REGIONAL' } },
-          { id: 'ir-bad', startDate: '2026-12-28T04:00:00Z', locations: ['IR'], eventType: 3 as unknown as string },
-          { id: 'rollover', startDate: '2030-02-31T00:00:00Z', locations: ['US'], outage: { outageType: 'REGIONAL' } },
+          {
+            id: 'de-ok',
+            startDate: '2026-12-28T04:00:00Z',
+            locations: ['DE'],
+            outage: { outageType: 'REGIONAL' },
+          },
+          {
+            id: 'ir-bad',
+            startDate: '2026-12-28T04:00:00Z',
+            locations: ['IR'],
+            eventType: 3 as unknown as string,
+          },
+          {
+            id: 'rollover',
+            startDate: '2030-02-31T00:00:00Z',
+            locations: ['US'],
+            outage: { outageType: 'REGIONAL' },
+          },
         ],
         '2026-12-28T05:00:00.000Z',
       );
@@ -4683,8 +5417,18 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
                 success: true,
                 result: {
                   annotations: [
-                    { id: 'de-ok', startDate: '2026-12-28T04:00:00Z', locations: ['DE'], outage: { outageType: 'REGIONAL' } },
-                    { id: 'ir-bad', startDate: '2026-12-28T04:00:00Z', locations: ['IR'], eventType: 3 },
+                    {
+                      id: 'de-ok',
+                      startDate: '2026-12-28T04:00:00Z',
+                      locations: ['DE'],
+                      outage: { outageType: 'REGIONAL' },
+                    },
+                    {
+                      id: 'ir-bad',
+                      startDate: '2026-12-28T04:00:00Z',
+                      locations: ['IR'],
+                      eventType: 3,
+                    },
                   ],
                 },
               });
@@ -4717,9 +5461,7 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         {
           v4_prefixes_ris: 300,
           asns_ris: 30,
-          timeline: [
-            { starttime: '2026-12-24T00:00:00Z', endtime: '2026-12-25T00:00:00Z' },
-          ],
+          timeline: [{ starttime: '2026-12-24T00:00:00Z', endtime: '2026-12-25T00:00:00Z' }],
         },
       ])!;
       expect(recoveredHealth.sampleCount).toBe(3);
@@ -4767,7 +5509,11 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
       });
       expect(
         analyzeCountryRoutingHealth('IR', [
-          { v4_prefixes_ris: 1000, asns_ris: 100, timeline: [{ starttime: '2026-12-28T00:00:00Z' }] },
+          {
+            v4_prefixes_ris: 1000,
+            asns_ris: 100,
+            timeline: [{ starttime: '2026-12-28T00:00:00Z' }],
+          },
         ]),
       ).toBeNull();
 
@@ -4803,10 +5549,26 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
               data: {
                 resource: 'IR',
                 stats: [
-                  { v4_prefixes_ris: 1000, asns_ris: 100, timeline: [{ endtime: '2026-12-21T00:00:00Z' }] },
-                  { v4_prefixes_ris: 1000, asns_ris: 100, timeline: [{ endtime: '2026-12-22T00:00:00Z' }] },
-                  { v4_prefixes_ris: 1000, asns_ris: 100, timeline: [{ endtime: '2026-12-23T00:00:00Z' }] },
-                  { v4_prefixes_ris: 100, asns_ris: 10, timeline: [{ endtime: '2027-01-04T00:00:00Z' }] },
+                  {
+                    v4_prefixes_ris: 1000,
+                    asns_ris: 100,
+                    timeline: [{ endtime: '2026-12-21T00:00:00Z' }],
+                  },
+                  {
+                    v4_prefixes_ris: 1000,
+                    asns_ris: 100,
+                    timeline: [{ endtime: '2026-12-22T00:00:00Z' }],
+                  },
+                  {
+                    v4_prefixes_ris: 1000,
+                    asns_ris: 100,
+                    timeline: [{ endtime: '2026-12-23T00:00:00Z' }],
+                  },
+                  {
+                    v4_prefixes_ris: 100,
+                    asns_ris: 10,
+                    timeline: [{ endtime: '2027-01-04T00:00:00Z' }],
+                  },
                 ],
               },
             }),
@@ -4839,7 +5601,10 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
           fetchFn: jest.fn(async () => jsonResponse(netInfoPayload)) as unknown as typeof fetch,
         }),
       });
-      const ipEvidence = await ripeIpEv.fetchEvidence({ claim: 'Check 8.8.8.8', entities: ['8.8.8.8'] });
+      const ipEvidence = await ripeIpEv.fetchEvidence({
+        claim: 'Check 8.8.8.8',
+        entities: ['8.8.8.8'],
+      });
       expect(ipEvidence[0]?.data['originAsns']).toEqual(['15169']);
       expect(ipEvidence[0]?.excerpt).toContain('AS15169');
       expect(ipEvidence[0]?.excerpt).not.toContain('ASAS');
@@ -4849,7 +5614,9 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
       const rdapSummary = summarizeRdapRecord({
         objectClassName: 'ip network',
         handle: 'NET-8',
-        entities: [{ roles: ['REGISTRANT'], vcardArray: ['vcard', [['fn', {}, 'text', 'Example Org']]] }],
+        entities: [
+          { roles: ['REGISTRANT'], vcardArray: ['vcard', [['fn', {}, 'text', 'Example Org']]] },
+        ],
       });
       expect(rdapSummary.registrarOrOrg).toBe('Example Org');
 
@@ -4875,9 +5642,14 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
           }) as unknown as typeof fetch,
         }),
       });
-      const badSelfOut = await badSelfPivot.fetchEvidence({ claim: 'Check 8.8.8.8', entities: ['8.8.8.8'] });
+      const badSelfOut = await badSelfPivot.fetchEvidence({
+        claim: 'Check 8.8.8.8',
+        entities: ['8.8.8.8'],
+      });
       const badSelfRipe = badSelfOut.find((e) => e.source.includes('RIPEstat'));
-      expect(((badSelfRipe?.data['ripestat'] as { asns?: string[] } | undefined)?.asns) ?? []).toEqual(['15169']);
+      expect(
+        (badSelfRipe?.data['ripestat'] as { asns?: string[] } | undefined)?.asns ?? [],
+      ).toEqual(['15169']);
       expect(badSelfRipe?.excerpt).toContain('AS15169');
       expect(badSelfRipe?.excerpt).not.toContain('ASAS');
       expect(badSelfOut.some((e) => e.source.includes('RDAP'))).toBe(false);
@@ -4901,7 +5673,10 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
           }) as unknown as typeof fetch,
         }),
       });
-      const goodSelfOut = await goodSelfPivot.fetchEvidence({ claim: 'Check 8.8.8.8', entities: ['8.8.8.8'] });
+      const goodSelfOut = await goodSelfPivot.fetchEvidence({
+        claim: 'Check 8.8.8.8',
+        entities: ['8.8.8.8'],
+      });
       expect(goodSelfOut.some((e) => e.source.includes('RDAP'))).toBe(true);
 
       // 4. IODA malformed level, windowStartSec, ASN/datasource normalization, and enrichment window (Codex P2-9, P2-10; Claude P2-4, P2-9).
@@ -4910,19 +5685,46 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
       const t1030 = Math.floor(Date.parse('2026-12-28T10:30:00Z') / 1000);
       expect(
         selectActiveIodaAlerts([
-          { datasource: 'BGP', entity: { type: 'country', code: 'IR', name: 'Iran' }, time: t0930, level: 'critical' },
-          { datasource: 'bgp', entity: { type: 'country', code: 'IR', name: 'Iran' }, time: t0930 + 60, level: 'bogus' as 'normal' },
+          {
+            datasource: 'BGP',
+            entity: { type: 'country', code: 'IR', name: 'Iran' },
+            time: t0930,
+            level: 'critical',
+          },
+          {
+            datasource: 'bgp',
+            entity: { type: 'country', code: 'IR', name: 'Iran' },
+            time: t0930 + 60,
+            level: 'bogus' as 'normal',
+          },
         ]),
       ).toHaveLength(1);
       expect(
         selectActiveIodaAlerts([
-          { datasource: 'BGP', entity: { type: 'asn', code: 'AS13335', name: 'AS13335' }, time: t0930, level: 'critical' },
-          { datasource: 'bgp', entity: { type: 'asn', code: '13335', name: 'AS13335' }, time: t0930 + 60, level: 'normal' },
+          {
+            datasource: 'BGP',
+            entity: { type: 'asn', code: 'AS13335', name: 'AS13335' },
+            time: t0930,
+            level: 'critical',
+          },
+          {
+            datasource: 'bgp',
+            entity: { type: 'asn', code: '13335', name: 'AS13335' },
+            time: t0930 + 60,
+            level: 'normal',
+          },
         ]),
       ).toEqual([]);
       expect(
         selectActiveIodaAlerts(
-          [{ datasource: 'bgp', entity: { type: 'country', code: 'IR', name: 'Iran' }, time: t0800, level: 'critical' }],
+          [
+            {
+              datasource: 'bgp',
+              entity: { type: 'country', code: 'IR', name: 'Iran' },
+              time: t0800,
+              level: 'critical',
+            },
+          ],
           { windowStartSec: Math.floor(Date.parse('2026-12-28T09:00:00Z') / 1000) },
         ),
       ).toEqual([]);
@@ -4945,8 +5747,22 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
             if (u.searchParams.get('entityType') === 'asn') {
               return jsonResponse({
                 data: [
-                  { datasource: 'bgp', entity: { type: 'asn', code: '55555', name: 'AS55555' }, time: t0930, level: 'critical', value: 10, historyValue: 100 },
-                  { datasource: 'bgp', entity: { type: 'asn', code: '55555', name: 'AS55555' }, time: t1030, level: 'normal', value: 100, historyValue: 100 },
+                  {
+                    datasource: 'bgp',
+                    entity: { type: 'asn', code: '55555', name: 'AS55555' },
+                    time: t0930,
+                    level: 'critical',
+                    value: 10,
+                    historyValue: 100,
+                  },
+                  {
+                    datasource: 'bgp',
+                    entity: { type: 'asn', code: '55555', name: 'AS55555' },
+                    time: t1030,
+                    level: 'normal',
+                    value: 100,
+                    historyValue: 100,
+                  },
                 ],
               });
             }
@@ -4980,8 +5796,19 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
 
       const cfAnom = mapCloudflareAnomalies(
         [
-          { uuid: 'null-type', startDate: '2026-12-28T04:00:00Z', locationDetails: { code: 'DE' }, type: null as unknown as string, status: 'VERIFIED' },
-          { uuid: 'future-anom', startDate: '2026-12-29T04:00:00Z', locationDetails: { code: 'FR' }, status: 'VERIFIED' },
+          {
+            uuid: 'null-type',
+            startDate: '2026-12-28T04:00:00Z',
+            locationDetails: { code: 'DE' },
+            type: null as unknown as string,
+            status: 'VERIFIED',
+          },
+          {
+            uuid: 'future-anom',
+            startDate: '2026-12-29T04:00:00Z',
+            locationDetails: { code: 'FR' },
+            status: 'VERIFIED',
+          },
         ],
         '2026-12-28T05:00:00.000Z',
       );
@@ -5163,30 +5990,55 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
 
       // 4. US punctuation and case-insensitive suffix exclusions via extractNetOpsTargets (Codex P2-4, Claude P2-7).
       expect(extractNetOpsTargets('Internet outage in the US.', []).countryCodes).toEqual(['US']);
-      expect(extractNetOpsTargets('Internet outage in US Virgin Islands', []).countryCodes).toEqual(['VI']);
-      expect(extractNetOpsTargets('Internet outage cost 50 million US Dollars', []).countryCodes).toEqual([]);
-      expect(extractNetOpsTargets('Internet outage, US GDP unchanged', []).countryCodes).toEqual([]);
+      expect(extractNetOpsTargets('Internet outage in US Virgin Islands', []).countryCodes).toEqual(
+        ['VI'],
+      );
+      expect(
+        extractNetOpsTargets('Internet outage cost 50 million US Dollars', []).countryCodes,
+      ).toEqual([]);
+      expect(extractNetOpsTargets('Internet outage, US GDP unchanged', []).countryCodes).toEqual(
+        [],
+      );
       // Round 22: RIPEstat timeline-compression invariance (Codex P1-5) & dotted U.S. currency guard.
       const baseMs = Date.parse('2026-12-27T00:00:00Z');
-      const expanded24 = [990, 1000, 1010, ...Array.from({ length: 21 }, () => 100)].map((v4, h) => ({
-        v4_prefixes_ris: v4,
-        asns_ris: Math.round(v4 / 10),
-        timeline: [{ starttime: new Date(baseMs + h * 3_600_000).toISOString(), endtime: new Date(baseMs + h * 3_600_000).toISOString() }],
-      }));
+      const expanded24 = [990, 1000, 1010, ...Array.from({ length: 21 }, () => 100)].map(
+        (v4, h) => ({
+          v4_prefixes_ris: v4,
+          asns_ris: Math.round(v4 / 10),
+          timeline: [
+            {
+              starttime: new Date(baseMs + h * 3_600_000).toISOString(),
+              endtime: new Date(baseMs + h * 3_600_000).toISOString(),
+            },
+          ],
+        }),
+      );
       const compressed4 = [
         ...[990, 1000, 1010].map((v4, h) => ({
           v4_prefixes_ris: v4,
           asns_ris: Math.round(v4 / 10),
-          timeline: [{ starttime: new Date(baseMs + h * 3_600_000).toISOString(), endtime: new Date(baseMs + h * 3_600_000).toISOString() }],
+          timeline: [
+            {
+              starttime: new Date(baseMs + h * 3_600_000).toISOString(),
+              endtime: new Date(baseMs + h * 3_600_000).toISOString(),
+            },
+          ],
         })),
         {
           v4_prefixes_ris: 100,
           asns_ris: 10,
-          timeline: [{ starttime: new Date(baseMs + 3 * 3_600_000).toISOString(), endtime: new Date(baseMs + 23 * 3_600_000).toISOString() }],
+          timeline: [
+            {
+              starttime: new Date(baseMs + 3 * 3_600_000).toISOString(),
+              endtime: new Date(baseMs + 23 * 3_600_000).toISOString(),
+            },
+          ],
         },
       ];
       const expandedHealth = analyzeCountryRoutingHealth('IR', expanded24, { resolution: '1h' })!;
-      const compressedHealth = analyzeCountryRoutingHealth('IR', compressed4, { resolution: '1h' })!;
+      const compressedHealth = analyzeCountryRoutingHealth('IR', compressed4, {
+        resolution: '1h',
+      })!;
       expect(expandedHealth.baselineV4Prefixes).toBe(100);
       expect(compressedHealth.baselineV4Prefixes).toBe(100);
       expect(compressedHealth.prefixDropPct).toBe(0);
@@ -5274,7 +6126,11 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
       ];
       for (const opts of [
         { minObservedMs: baseMs + 30 * 60_000, maxObservedMs: baseMs + 5 * 3_600_000 },
-        { minObservedMs: baseMs + 30 * 60_000, maxObservedMs: baseMs + 5 * 3_600_000, resolution: '1h' },
+        {
+          minObservedMs: baseMs + 30 * 60_000,
+          maxObservedMs: baseMs + 5 * 3_600_000,
+          resolution: '1h',
+        },
       ]) {
         const indH = analyzeCountryRoutingHealth('IR', clipInd, opts)!;
         const cmpH = analyzeCountryRoutingHealth('IR', clipCmp, opts)!;
@@ -5296,14 +6152,16 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
             },
           ],
         },
-        ...([
-          [2 * 3_600_000 + 60_000, 1000],
-          [3 * 3_600_000, 1000],
-          [4 * 3_600_000, 1000],
-          [5 * 3_600_000, 1000],
-          [6 * 3_600_000, 1000],
-          [7 * 3_600_000, 100],
-        ] as const).map(([offset, v4]) => ({
+        ...(
+          [
+            [2 * 3_600_000 + 60_000, 1000],
+            [3 * 3_600_000, 1000],
+            [4 * 3_600_000, 1000],
+            [5 * 3_600_000, 1000],
+            [6 * 3_600_000, 1000],
+            [7 * 3_600_000, 100],
+          ] as const
+        ).map(([offset, v4]) => ({
           v4_prefixes_ris: v4,
           asns_ris: Math.round(v4 / 10),
           timeline: [
@@ -5329,18 +6187,33 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         {
           v4_prefixes_ris: 1000,
           asns_ris: 100,
-          timeline: [{ starttime: new Date(baseMs).toISOString(), endtime: new Date(baseMs + 2 * 3_600_000).toISOString() }],
+          timeline: [
+            {
+              starttime: new Date(baseMs).toISOString(),
+              endtime: new Date(baseMs + 2 * 3_600_000).toISOString(),
+            },
+          ],
         },
         {
           v4_prefixes_ris: 870,
           asns_ris: 100,
-          timeline: [{ starttime: new Date(baseMs + 2 * 3_600_000).toISOString(), endtime: new Date(baseMs + 4 * 3_600_000).toISOString() }],
+          timeline: [
+            {
+              starttime: new Date(baseMs + 2 * 3_600_000).toISOString(),
+              endtime: new Date(baseMs + 4 * 3_600_000).toISOString(),
+            },
+          ],
         },
       ];
       const overlapExp = [1000, 1000, 870, 870, 870].map((v4, h) => ({
         v4_prefixes_ris: v4,
         asns_ris: 100,
-        timeline: [{ starttime: new Date(baseMs + h * 3_600_000).toISOString(), endtime: new Date(baseMs + h * 3_600_000).toISOString() }],
+        timeline: [
+          {
+            starttime: new Date(baseMs + h * 3_600_000).toISOString(),
+            endtime: new Date(baseMs + h * 3_600_000).toISOString(),
+          },
+        ],
       }));
       const overlapCmpHealth = analyzeCountryRoutingHealth('IR', overlapCmp, { resolution: '1h' })!;
       const overlapExpHealth = analyzeCountryRoutingHealth('IR', overlapExp, { resolution: '1h' })!;
@@ -5355,12 +6228,22 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         {
           v4_prefixes_ris: 1000,
           asns_ris: 100,
-          timeline: [{ starttime: new Date(baseMs).toISOString(), endtime: new Date(baseMs + 60 * 60_000).toISOString() }],
+          timeline: [
+            {
+              starttime: new Date(baseMs).toISOString(),
+              endtime: new Date(baseMs + 60 * 60_000).toISOString(),
+            },
+          ],
         },
         {
           v4_prefixes_ris: 100,
           asns_ris: 10,
-          timeline: [{ starttime: new Date(baseMs + 121 * 60_000).toISOString(), endtime: new Date(baseMs + 241 * 60_000).toISOString() }],
+          timeline: [
+            {
+              starttime: new Date(baseMs + 121 * 60_000).toISOString(),
+              endtime: new Date(baseMs + 241 * 60_000).toISOString(),
+            },
+          ],
         },
       ];
       const jitterSpanHealth = analyzeCountryRoutingHealth('IR', jitterSpanStats)!;
@@ -5374,19 +6257,31 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
           {
             v4_prefixes_ris: 100,
             asns_ris: 10,
-            timeline: [{ starttime: new Date(baseMs).toISOString(), endtime: new Date(baseMs + 3_600_000).toISOString() }],
+            timeline: [
+              {
+                starttime: new Date(baseMs).toISOString(),
+                endtime: new Date(baseMs + 3_600_000).toISOString(),
+              },
+            ],
           },
-          ...([
-            [2 * 3_600_000 + jitterMin * 60_000, 1000],
-            [3 * 3_600_000, 1000],
-            [4 * 3_600_000, 1000],
-            [5 * 3_600_000, 1000],
-            [6 * 3_600_000, 1000],
-            [7 * 3_600_000, 100],
-          ] as const).map(([offset, v4]) => ({
+          ...(
+            [
+              [2 * 3_600_000 + jitterMin * 60_000, 1000],
+              [3 * 3_600_000, 1000],
+              [4 * 3_600_000, 1000],
+              [5 * 3_600_000, 1000],
+              [6 * 3_600_000, 1000],
+              [7 * 3_600_000, 100],
+            ] as const
+          ).map(([offset, v4]) => ({
             v4_prefixes_ris: v4,
             asns_ris: Math.round(v4 / 10),
-            timeline: [{ starttime: new Date(baseMs + offset).toISOString(), endtime: new Date(baseMs + offset).toISOString() }],
+            timeline: [
+              {
+                starttime: new Date(baseMs + offset).toISOString(),
+                endtime: new Date(baseMs + offset).toISOString(),
+              },
+            ],
           })),
         ];
         const jHealth = analyzeCountryRoutingHealth('IR', jStats)!;
@@ -5399,29 +6294,59 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         {
           v4_prefixes_ris: 1000,
           asns_ris: 100,
-          timeline: [{ starttime: new Date(baseMs).toISOString(), endtime: new Date(baseMs + 3_600_000).toISOString() }],
+          timeline: [
+            {
+              starttime: new Date(baseMs).toISOString(),
+              endtime: new Date(baseMs + 3_600_000).toISOString(),
+            },
+          ],
         },
       ];
-      expect(analyzeCountryRoutingHealth('IR', singleHourSpan, { minObservedMs: baseMs + 3_600_000 })).toBeNull();
-      expect(analyzeCountryRoutingHealth('IR', singleHourSpan, { minObservedMs: baseMs + 3_600_000, resolution: '1h' })).toBeNull();
-      expect(extractNetOpsTargets('Internet outage cost 50 million U.S. dollars', []).countryCodes).toEqual([]);
+      expect(
+        analyzeCountryRoutingHealth('IR', singleHourSpan, { minObservedMs: baseMs + 3_600_000 }),
+      ).toBeNull();
+      expect(
+        analyzeCountryRoutingHealth('IR', singleHourSpan, {
+          minObservedMs: baseMs + 3_600_000,
+          resolution: '1h',
+        }),
+      ).toBeNull();
+      expect(
+        extractNetOpsTargets('Internet outage cost 50 million U.S. dollars', []).countryCodes,
+      ).toEqual([]);
 
       // Round 26: connectivity loss regex (Codex P2-5), sparse hourly cadence inference (Codex P1-2),
       // abutting multi-hour spans capped at 1h (Claude P2-4), and uniform single/duplicate clipped span snapping (Codex P2-4).
-      expect(ripeStatEvidenceAdapter.canVerify('Iran experienced connectivity loss', [])).toBe(true);
-      expect(ripeStatEvidenceAdapter.canVerify('Iran experienced connectivity losses', [])).toBe(true);
-      expect(ripeStatEvidenceAdapter.canVerify('Iran experienced connectivity losse', [])).toBe(false);
+      expect(ripeStatEvidenceAdapter.canVerify('Iran experienced connectivity loss', [])).toBe(
+        true,
+      );
+      expect(ripeStatEvidenceAdapter.canVerify('Iran experienced connectivity losses', [])).toBe(
+        true,
+      );
+      expect(ripeStatEvidenceAdapter.canVerify('Iran experienced connectivity losse', [])).toBe(
+        false,
+      );
 
       const sparseHourlyStats4 = [
         {
           v4_prefixes_ris: 1000,
           asns_ris: 100,
-          timeline: [{ starttime: new Date(baseMs).toISOString(), endtime: new Date(baseMs + 3 * 3_600_000).toISOString() }],
+          timeline: [
+            {
+              starttime: new Date(baseMs).toISOString(),
+              endtime: new Date(baseMs + 3 * 3_600_000).toISOString(),
+            },
+          ],
         },
         ...([7, 11, 15, 16] as const).map((h) => ({
           v4_prefixes_ris: 100,
           asns_ris: 10,
-          timeline: [{ starttime: new Date(baseMs + h * 3_600_000).toISOString(), endtime: new Date(baseMs + h * 3_600_000).toISOString() }],
+          timeline: [
+            {
+              starttime: new Date(baseMs + h * 3_600_000).toISOString(),
+              endtime: new Date(baseMs + h * 3_600_000).toISOString(),
+            },
+          ],
         })),
       ];
       const sparseHealth4 = analyzeCountryRoutingHealth('IR', sparseHourlyStats4)!;
@@ -5438,12 +6363,22 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         {
           v4_prefixes_ris: 1000,
           asns_ris: 100,
-          timeline: [{ starttime: new Date(baseMs).toISOString(), endtime: new Date(baseMs + 12 * 3_600_000).toISOString() }],
+          timeline: [
+            {
+              starttime: new Date(baseMs).toISOString(),
+              endtime: new Date(baseMs + 12 * 3_600_000).toISOString(),
+            },
+          ],
         },
         {
           v4_prefixes_ris: 100,
           asns_ris: 10,
-          timeline: [{ starttime: new Date(baseMs + 12 * 3_600_000).toISOString(), endtime: new Date(baseMs + 24 * 3_600_000).toISOString() }],
+          timeline: [
+            {
+              starttime: new Date(baseMs + 12 * 3_600_000).toISOString(),
+              endtime: new Date(baseMs + 24 * 3_600_000).toISOString(),
+            },
+          ],
         },
       ];
       const abuttingNoRes = analyzeCountryRoutingHealth('IR', abutting12h)!;
@@ -5468,12 +6403,22 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         ...([0, 60, 120, 121, 180] as const).map((m) => ({
           v4_prefixes_ris: 1000,
           asns_ris: 100,
-          timeline: [{ starttime: new Date(baseMs + m * 60_000).toISOString(), endtime: new Date(baseMs + m * 60_000).toISOString() }],
+          timeline: [
+            {
+              starttime: new Date(baseMs + m * 60_000).toISOString(),
+              endtime: new Date(baseMs + m * 60_000).toISOString(),
+            },
+          ],
         })),
         {
           v4_prefixes_ris: 100,
           asns_ris: 10,
-          timeline: [{ starttime: new Date(baseMs + 240 * 60_000).toISOString(), endtime: new Date(baseMs + 360 * 60_000).toISOString() }],
+          timeline: [
+            {
+              starttime: new Date(baseMs + 240 * 60_000).toISOString(),
+              endtime: new Date(baseMs + 360 * 60_000).toISOString(),
+            },
+          ],
         },
       ];
       const codexShortGapHealth = analyzeCountryRoutingHealth('IR', codexShortGapStats)!;
@@ -5486,13 +6431,25 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
           {
             v4_prefixes_ris: 1000,
             asns_ris: 100,
-            timeline: [{ starttime: new Date(baseMs).toISOString(), endtime: new Date(baseMs + 3_600_000).toISOString() }],
+            timeline: [
+              {
+                starttime: new Date(baseMs).toISOString(),
+                endtime: new Date(baseMs + 3_600_000).toISOString(),
+              },
+            ],
           },
-          ...([2 * 60, 3 * 60, 4 * 60, 5 * 60, 6 * 60, 6 * 60 + gapMin, 7 * 60] as const).map((m) => ({
-            v4_prefixes_ris: 100,
-            asns_ris: 10,
-            timeline: [{ starttime: new Date(baseMs + m * 60_000).toISOString(), endtime: new Date(baseMs + m * 60_000).toISOString() }],
-          })),
+          ...([2 * 60, 3 * 60, 4 * 60, 5 * 60, 6 * 60, 6 * 60 + gapMin, 7 * 60] as const).map(
+            (m) => ({
+              v4_prefixes_ris: 100,
+              asns_ris: 10,
+              timeline: [
+                {
+                  starttime: new Date(baseMs + m * 60_000).toISOString(),
+                  endtime: new Date(baseMs + m * 60_000).toISOString(),
+                },
+              ],
+            }),
+          ),
         ];
         const h = analyzeCountryRoutingHealth('IR', claudeFalseAnomalyStats)!;
         expect(h.baselineV4Prefixes).toBe(100);
@@ -5503,17 +6460,32 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         {
           v4_prefixes_ris: 100,
           asns_ris: 10,
-          timeline: [{ starttime: new Date(baseMs).toISOString(), endtime: new Date(baseMs + 3_600_000).toISOString() }],
+          timeline: [
+            {
+              starttime: new Date(baseMs).toISOString(),
+              endtime: new Date(baseMs + 3_600_000).toISOString(),
+            },
+          ],
         },
         ...([2 * 60, 3 * 60, 4 * 60, 5 * 60, 6 * 60, 6 * 60 + 1] as const).map((m) => ({
           v4_prefixes_ris: 1000,
           asns_ris: 100,
-          timeline: [{ starttime: new Date(baseMs + m * 60_000).toISOString(), endtime: new Date(baseMs + m * 60_000).toISOString() }],
+          timeline: [
+            {
+              starttime: new Date(baseMs + m * 60_000).toISOString(),
+              endtime: new Date(baseMs + m * 60_000).toISOString(),
+            },
+          ],
         })),
         {
           v4_prefixes_ris: 100,
           asns_ris: 10,
-          timeline: [{ starttime: new Date(baseMs + 7 * 3_600_000).toISOString(), endtime: new Date(baseMs + 7 * 3_600_000).toISOString() }],
+          timeline: [
+            {
+              starttime: new Date(baseMs + 7 * 3_600_000).toISOString(),
+              endtime: new Date(baseMs + 7 * 3_600_000).toISOString(),
+            },
+          ],
         },
       ];
       const claudeMissedOutageHealth = analyzeCountryRoutingHealth('IR', claudeMissedOutageStats)!;
@@ -5524,12 +6496,22 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         {
           v4_prefixes_ris: 1000,
           asns_ris: 100,
-          timeline: [{ starttime: new Date(baseMs).toISOString(), endtime: new Date(baseMs + 3 * 3_600_000).toISOString() }],
+          timeline: [
+            {
+              starttime: new Date(baseMs).toISOString(),
+              endtime: new Date(baseMs + 3 * 3_600_000).toISOString(),
+            },
+          ],
         },
         ...([11, 19, 27, 35] as const).map((h) => ({
           v4_prefixes_ris: 100,
           asns_ris: 10,
-          timeline: [{ starttime: new Date(baseMs + h * 3_600_000).toISOString(), endtime: new Date(baseMs + h * 3_600_000).toISOString() }],
+          timeline: [
+            {
+              starttime: new Date(baseMs + h * 3_600_000).toISOString(),
+              endtime: new Date(baseMs + h * 3_600_000).toISOString(),
+            },
+          ],
         })),
       ];
       const sparse8hHealth = analyzeCountryRoutingHealth('IR', sparse8hStats)!;
@@ -5541,12 +6523,22 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         {
           v4_prefixes_ris: 1000,
           asns_ris: 100,
-          timeline: [{ starttime: new Date(baseMs).toISOString(), endtime: new Date(baseMs + 24 * 3_600_000).toISOString() }],
+          timeline: [
+            {
+              starttime: new Date(baseMs).toISOString(),
+              endtime: new Date(baseMs + 24 * 3_600_000).toISOString(),
+            },
+          ],
         },
         ...([47, 71, 96, 120] as const).map((h) => ({
           v4_prefixes_ris: 100,
           asns_ris: 10,
-          timeline: [{ starttime: new Date(baseMs + h * 3_600_000).toISOString(), endtime: new Date(baseMs + h * 3_600_000).toISOString() }],
+          timeline: [
+            {
+              starttime: new Date(baseMs + h * 3_600_000).toISOString(),
+              endtime: new Date(baseMs + h * 3_600_000).toISOString(),
+            },
+          ],
         })),
       ];
       const dailyDstHealth = analyzeCountryRoutingHealth('IR', dailyDstStats)!;
@@ -5557,20 +6549,34 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         {
           v4_prefixes_ris: 1000,
           asns_ris: 100,
-          timeline: [{ starttime: new Date(baseMs).toISOString(), endtime: new Date(baseMs).toISOString() }],
+          timeline: [
+            { starttime: new Date(baseMs).toISOString(), endtime: new Date(baseMs).toISOString() },
+          ],
         },
         {
           v4_prefixes_ris: 100,
           asns_ris: 10,
-          timeline: [{ starttime: new Date(baseMs + 60 * 60_000).toISOString(), endtime: new Date(baseMs + 89 * 60_000).toISOString() }],
+          timeline: [
+            {
+              starttime: new Date(baseMs + 60 * 60_000).toISOString(),
+              endtime: new Date(baseMs + 89 * 60_000).toISOString(),
+            },
+          ],
         },
         {
           v4_prefixes_ris: 100,
           asns_ris: 10,
-          timeline: [{ starttime: new Date(baseMs + 75 * 60_000).toISOString(), endtime: new Date(baseMs + 75 * 60_000).toISOString() }],
+          timeline: [
+            {
+              starttime: new Date(baseMs + 75 * 60_000).toISOString(),
+              endtime: new Date(baseMs + 75 * 60_000).toISOString(),
+            },
+          ],
         },
       ];
-      const offGridOverlapHealth = analyzeCountryRoutingHealth('IR', offGridOverlapStats, { resolution: '1h' })!;
+      const offGridOverlapHealth = analyzeCountryRoutingHealth('IR', offGridOverlapStats, {
+        resolution: '1h',
+      })!;
       expect(offGridOverlapHealth.baselineV4Prefixes).toBe(100);
       expect(offGridOverlapHealth.prefixDropPct).toBe(0);
       expect(offGridOverlapHealth.isAnomaly).toBe(false);
@@ -5583,17 +6589,32 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
           {
             v4_prefixes_ris: 1000,
             asns_ris: 100,
-            timeline: [{ starttime: new Date(baseMs).toISOString(), endtime: new Date(baseMs + 60 * 60_000).toISOString() }],
+            timeline: [
+              {
+                starttime: new Date(baseMs).toISOString(),
+                endtime: new Date(baseMs + 60 * 60_000).toISOString(),
+              },
+            ],
           },
           {
             v4_prefixes_ris: 100,
             asns_ris: 10,
-            timeline: [{ starttime: new Date(baseMs + 120 * 60_000).toISOString(), endtime: new Date(baseMs + (120 + durMin) * 60_000).toISOString() }],
+            timeline: [
+              {
+                starttime: new Date(baseMs + 120 * 60_000).toISOString(),
+                endtime: new Date(baseMs + (120 + durMin) * 60_000).toISOString(),
+              },
+            ],
           },
           ...([180, 240, 300, 360] as const).map((m) => ({
             v4_prefixes_ris: 100,
             asns_ris: 10,
-            timeline: [{ starttime: new Date(baseMs + m * 60_000).toISOString(), endtime: new Date(baseMs + m * 60_000).toISOString() }],
+            timeline: [
+              {
+                starttime: new Date(baseMs + m * 60_000).toISOString(),
+                endtime: new Date(baseMs + m * 60_000).toISOString(),
+              },
+            ],
           })),
         ];
         const shortFalseHealth = analyzeCountryRoutingHealth('IR', shortFalseStats)!;
@@ -5605,22 +6626,42 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
           {
             v4_prefixes_ris: 100,
             asns_ris: 10,
-            timeline: [{ starttime: new Date(baseMs).toISOString(), endtime: new Date(baseMs + 60 * 60_000).toISOString() }],
+            timeline: [
+              {
+                starttime: new Date(baseMs).toISOString(),
+                endtime: new Date(baseMs + 60 * 60_000).toISOString(),
+              },
+            ],
           },
           {
             v4_prefixes_ris: 1000,
             asns_ris: 100,
-            timeline: [{ starttime: new Date(baseMs + 120 * 60_000).toISOString(), endtime: new Date(baseMs + (120 + durMin) * 60_000).toISOString() }],
+            timeline: [
+              {
+                starttime: new Date(baseMs + 120 * 60_000).toISOString(),
+                endtime: new Date(baseMs + (120 + durMin) * 60_000).toISOString(),
+              },
+            ],
           },
           ...([180, 240, 300] as const).map((m) => ({
             v4_prefixes_ris: 1000,
             asns_ris: 100,
-            timeline: [{ starttime: new Date(baseMs + m * 60_000).toISOString(), endtime: new Date(baseMs + m * 60_000).toISOString() }],
+            timeline: [
+              {
+                starttime: new Date(baseMs + m * 60_000).toISOString(),
+                endtime: new Date(baseMs + m * 60_000).toISOString(),
+              },
+            ],
           })),
           {
             v4_prefixes_ris: 100,
             asns_ris: 10,
-            timeline: [{ starttime: new Date(baseMs + 360 * 60_000).toISOString(), endtime: new Date(baseMs + 360 * 60_000).toISOString() }],
+            timeline: [
+              {
+                starttime: new Date(baseMs + 360 * 60_000).toISOString(),
+                endtime: new Date(baseMs + 360 * 60_000).toISOString(),
+              },
+            ],
           },
         ];
         const shortMissedHealth = analyzeCountryRoutingHealth('IR', shortMissedStats)!;
@@ -5633,12 +6674,22 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         {
           v4_prefixes_ris: 1000,
           asns_ris: 100,
-          timeline: [{ starttime: new Date(baseMs).toISOString(), endtime: new Date(baseMs + 180 * 60_000).toISOString() }],
+          timeline: [
+            {
+              starttime: new Date(baseMs).toISOString(),
+              endtime: new Date(baseMs + 180 * 60_000).toISOString(),
+            },
+          ],
         },
         ...([600, 1080, 1501, 1980] as const).map((m) => ({
           v4_prefixes_ris: 100,
           asns_ris: 10,
-          timeline: [{ starttime: new Date(baseMs + m * 60_000).toISOString(), endtime: new Date(baseMs + m * 60_000).toISOString() }],
+          timeline: [
+            {
+              starttime: new Date(baseMs + m * 60_000).toISOString(),
+              endtime: new Date(baseMs + m * 60_000).toISOString(),
+            },
+          ],
         })),
       ];
       const jitteredSparseHealth = analyzeCountryRoutingHealth('IR', jitteredSparseStats)!;
@@ -5650,12 +6701,22 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         {
           v4_prefixes_ris: 1000,
           asns_ris: 100,
-          timeline: [{ starttime: new Date(baseMs).toISOString(), endtime: new Date(baseMs + 16 * 3_600_000).toISOString() }],
+          timeline: [
+            {
+              starttime: new Date(baseMs).toISOString(),
+              endtime: new Date(baseMs + 16 * 3_600_000).toISOString(),
+            },
+          ],
         },
         ...([24, 32, 39, 48, 56, 64] as const).map((h) => ({
           v4_prefixes_ris: 500,
           asns_ris: 50,
-          timeline: [{ starttime: new Date(baseMs + h * 3_600_000).toISOString(), endtime: new Date(baseMs + h * 3_600_000).toISOString() }],
+          timeline: [
+            {
+              starttime: new Date(baseMs + h * 3_600_000).toISOString(),
+              endtime: new Date(baseMs + h * 3_600_000).toISOString(),
+            },
+          ],
         })),
       ];
       const eightHourJitterHealth = analyzeCountryRoutingHealth('IR', eightHourJitterStats)!;
@@ -5666,12 +6727,22 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         {
           v4_prefixes_ris: 1000,
           asns_ris: 100,
-          timeline: [{ starttime: new Date(baseMs).toISOString(), endtime: new Date(baseMs + 24 * 3_600_000).toISOString() }],
+          timeline: [
+            {
+              starttime: new Date(baseMs).toISOString(),
+              endtime: new Date(baseMs + 24 * 3_600_000).toISOString(),
+            },
+          ],
         },
         ...([48, 59, 72, 96] as const).map((h) => ({
           v4_prefixes_ris: 100,
           asns_ris: 10,
-          timeline: [{ starttime: new Date(baseMs + h * 3_600_000).toISOString(), endtime: new Date(baseMs + h * 3_600_000).toISOString() }],
+          timeline: [
+            {
+              starttime: new Date(baseMs + h * 3_600_000).toISOString(),
+              endtime: new Date(baseMs + h * 3_600_000).toISOString(),
+            },
+          ],
         })),
       ];
       const dailyPlus11hHealth = analyzeCountryRoutingHealth('IR', dailyPlus11hStats)!;
@@ -5679,10 +6750,43 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
       expect(dailyPlus11hHealth.isAnomaly).toBe(false);
 
       const interiorPtA = [
-        { v4_prefixes_ris: 1000, asns_ris: 100, timeline: [{ starttime: new Date(baseMs).toISOString(), endtime: new Date(baseMs).toISOString() }] },
-        { v4_prefixes_ris: 1000, asns_ris: 100, timeline: [{ starttime: new Date(baseMs + 75 * 60_000).toISOString(), endtime: new Date(baseMs + 75 * 60_000).toISOString() }] },
-        { v4_prefixes_ris: 100, asns_ris: 10, timeline: [{ starttime: new Date(baseMs + 60 * 60_000).toISOString(), endtime: new Date(baseMs + 120 * 60_000).toISOString() }] },
-        { v4_prefixes_ris: 100, asns_ris: 10, timeline: [{ starttime: new Date(baseMs + 180 * 60_000).toISOString(), endtime: new Date(baseMs + 180 * 60_000).toISOString() }] },
+        {
+          v4_prefixes_ris: 1000,
+          asns_ris: 100,
+          timeline: [
+            { starttime: new Date(baseMs).toISOString(), endtime: new Date(baseMs).toISOString() },
+          ],
+        },
+        {
+          v4_prefixes_ris: 1000,
+          asns_ris: 100,
+          timeline: [
+            {
+              starttime: new Date(baseMs + 75 * 60_000).toISOString(),
+              endtime: new Date(baseMs + 75 * 60_000).toISOString(),
+            },
+          ],
+        },
+        {
+          v4_prefixes_ris: 100,
+          asns_ris: 10,
+          timeline: [
+            {
+              starttime: new Date(baseMs + 60 * 60_000).toISOString(),
+              endtime: new Date(baseMs + 120 * 60_000).toISOString(),
+            },
+          ],
+        },
+        {
+          v4_prefixes_ris: 100,
+          asns_ris: 10,
+          timeline: [
+            {
+              starttime: new Date(baseMs + 180 * 60_000).toISOString(),
+              endtime: new Date(baseMs + 180 * 60_000).toISOString(),
+            },
+          ],
+        },
       ];
       const interiorPtB = [interiorPtA[0]!, interiorPtA[2]!, interiorPtA[1]!, interiorPtA[3]!];
       for (const arr of [interiorPtA, interiorPtB]) {
@@ -5693,12 +6797,40 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
       }
 
       const offGridLatestStats = [
-        { v4_prefixes_ris: 1000, asns_ris: 100, timeline: [{ starttime: new Date(baseMs).toISOString(), endtime: new Date(baseMs).toISOString() }] },
-        { v4_prefixes_ris: 1000, asns_ris: 100, timeline: [{ starttime: new Date(baseMs + 75 * 60_000).toISOString(), endtime: new Date(baseMs + 75 * 60_000).toISOString() }] },
-        { v4_prefixes_ris: 100, asns_ris: 10, timeline: [{ starttime: new Date(baseMs + 60 * 60_000).toISOString(), endtime: new Date(baseMs + 89 * 60_000).toISOString() }] },
+        {
+          v4_prefixes_ris: 1000,
+          asns_ris: 100,
+          timeline: [
+            { starttime: new Date(baseMs).toISOString(), endtime: new Date(baseMs).toISOString() },
+          ],
+        },
+        {
+          v4_prefixes_ris: 1000,
+          asns_ris: 100,
+          timeline: [
+            {
+              starttime: new Date(baseMs + 75 * 60_000).toISOString(),
+              endtime: new Date(baseMs + 75 * 60_000).toISOString(),
+            },
+          ],
+        },
+        {
+          v4_prefixes_ris: 100,
+          asns_ris: 10,
+          timeline: [
+            {
+              starttime: new Date(baseMs + 60 * 60_000).toISOString(),
+              endtime: new Date(baseMs + 89 * 60_000).toISOString(),
+            },
+          ],
+        },
       ];
-      const offGridLatestHealth = analyzeCountryRoutingHealth('IR', offGridLatestStats, { resolution: '1h' })!;
-      expect(offGridLatestHealth.latestObservedAt).toBe(new Date(baseMs + 89 * 60_000).toISOString());
+      const offGridLatestHealth = analyzeCountryRoutingHealth('IR', offGridLatestStats, {
+        resolution: '1h',
+      })!;
+      expect(offGridLatestHealth.latestObservedAt).toBe(
+        new Date(baseMs + 89 * 60_000).toISOString(),
+      );
       expect(offGridLatestHealth.latestV4Prefixes).toBe(100);
       expect(offGridLatestHealth.baselineV4Prefixes).toBe(1000);
       expect(offGridLatestHealth.isAnomaly).toBe(true);
@@ -5708,12 +6840,35 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
       // and slightly shifted republished span overlap subtraction (Claude P2-2).
       for (const durMin of [1, 5, 10] as const) {
         const mixedSparseStats = [
-          { v4_prefixes_ris: 1000, asns_ris: 100, timeline: [{ starttime: new Date(baseMs).toISOString(), endtime: new Date(baseMs + 180 * 60_000).toISOString() }] },
-          { v4_prefixes_ris: 100, asns_ris: 10, timeline: [{ starttime: new Date(baseMs + 600 * 60_000).toISOString(), endtime: new Date(baseMs + (600 + durMin) * 60_000).toISOString() }] },
+          {
+            v4_prefixes_ris: 1000,
+            asns_ris: 100,
+            timeline: [
+              {
+                starttime: new Date(baseMs).toISOString(),
+                endtime: new Date(baseMs + 180 * 60_000).toISOString(),
+              },
+            ],
+          },
+          {
+            v4_prefixes_ris: 100,
+            asns_ris: 10,
+            timeline: [
+              {
+                starttime: new Date(baseMs + 600 * 60_000).toISOString(),
+                endtime: new Date(baseMs + (600 + durMin) * 60_000).toISOString(),
+              },
+            ],
+          },
           ...([1080, 1501, 1980] as const).map((m) => ({
             v4_prefixes_ris: 100,
             asns_ris: 10,
-            timeline: [{ starttime: new Date(baseMs + m * 60_000).toISOString(), endtime: new Date(baseMs + m * 60_000).toISOString() }],
+            timeline: [
+              {
+                starttime: new Date(baseMs + m * 60_000).toISOString(),
+                endtime: new Date(baseMs + m * 60_000).toISOString(),
+              },
+            ],
           })),
         ];
         const mh = analyzeCountryRoutingHealth('IR', mixedSparseStats)!;
@@ -5724,11 +6879,25 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
 
       for (const hStep of [8, 12] as const) {
         const compJitterStats = [
-          { v4_prefixes_ris: 1000, asns_ris: 100, timeline: [{ starttime: new Date(baseMs).toISOString(), endtime: new Date(baseMs + (hStep - 1) * 3_600_000).toISOString() }] },
+          {
+            v4_prefixes_ris: 1000,
+            asns_ris: 100,
+            timeline: [
+              {
+                starttime: new Date(baseMs).toISOString(),
+                endtime: new Date(baseMs + (hStep - 1) * 3_600_000).toISOString(),
+              },
+            ],
+          },
           ...([2, 3, 4, 5] as const).map((k) => ({
             v4_prefixes_ris: 100,
             asns_ris: 10,
-            timeline: [{ starttime: new Date(baseMs + k * hStep * 3_600_000).toISOString(), endtime: new Date(baseMs + k * hStep * 3_600_000).toISOString() }],
+            timeline: [
+              {
+                starttime: new Date(baseMs + k * hStep * 3_600_000).toISOString(),
+                endtime: new Date(baseMs + k * hStep * 3_600_000).toISOString(),
+              },
+            ],
           })),
         ];
         const ch = analyzeCountryRoutingHealth('IR', compJitterStats)!;
@@ -5738,11 +6907,25 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
       }
 
       const shortHourlyStats = [
-        { v4_prefixes_ris: 1000, asns_ris: 100, timeline: [{ starttime: new Date(baseMs).toISOString(), endtime: new Date(baseMs + 179 * 60_000).toISOString() }] },
+        {
+          v4_prefixes_ris: 1000,
+          asns_ris: 100,
+          timeline: [
+            {
+              starttime: new Date(baseMs).toISOString(),
+              endtime: new Date(baseMs + 179 * 60_000).toISOString(),
+            },
+          ],
+        },
         ...([4, 5, 6, 7, 8] as const).map((h) => ({
           v4_prefixes_ris: 100,
           asns_ris: 10,
-          timeline: [{ starttime: new Date(baseMs + h * 3_600_000).toISOString(), endtime: new Date(baseMs + h * 3_600_000).toISOString() }],
+          timeline: [
+            {
+              starttime: new Date(baseMs + h * 3_600_000).toISOString(),
+              endtime: new Date(baseMs + h * 3_600_000).toISOString(),
+            },
+          ],
         })),
       ];
       for (const opts of [{}, { resolution: '1h' }]) {
@@ -5758,11 +6941,25 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         [24, 47, '1d'],
       ] as const) {
         const shortMultiStats = [
-          { v4_prefixes_ris: 1000, asns_ris: 100, timeline: [{ starttime: new Date(baseMs).toISOString(), endtime: new Date(baseMs + spanH * 3_600_000).toISOString() }] },
+          {
+            v4_prefixes_ris: 1000,
+            asns_ris: 100,
+            timeline: [
+              {
+                starttime: new Date(baseMs).toISOString(),
+                endtime: new Date(baseMs + spanH * 3_600_000).toISOString(),
+              },
+            ],
+          },
           ...([3, 4, 5, 6] as const).map((k) => ({
             v4_prefixes_ris: 100,
             asns_ris: 10,
-            timeline: [{ starttime: new Date(baseMs + k * hStep * 3_600_000).toISOString(), endtime: new Date(baseMs + k * hStep * 3_600_000).toISOString() }],
+            timeline: [
+              {
+                starttime: new Date(baseMs + k * hStep * 3_600_000).toISOString(),
+                endtime: new Date(baseMs + k * hStep * 3_600_000).toISOString(),
+              },
+            ],
           })),
         ];
         for (const opts of [{}, { resolution: res }]) {
@@ -5772,10 +6969,46 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
       }
 
       const sparse30mStats = [
-        { v4_prefixes_ris: 1000, asns_ris: 100, timeline: [{ starttime: new Date(baseMs).toISOString(), endtime: new Date(baseMs + 150 * 60_000).toISOString() }] },
-        { v4_prefixes_ris: 100, asns_ris: 10, timeline: [{ starttime: new Date(baseMs + 330 * 60_000).toISOString(), endtime: new Date(baseMs + 360 * 60_000).toISOString() }] },
-        { v4_prefixes_ris: 100, asns_ris: 10, timeline: [{ starttime: new Date(baseMs + 540 * 60_000).toISOString(), endtime: new Date(baseMs + 540 * 60_000).toISOString() }] },
-        { v4_prefixes_ris: 100, asns_ris: 10, timeline: [{ starttime: new Date(baseMs + 720 * 60_000).toISOString(), endtime: new Date(baseMs + 720 * 60_000).toISOString() }] },
+        {
+          v4_prefixes_ris: 1000,
+          asns_ris: 100,
+          timeline: [
+            {
+              starttime: new Date(baseMs).toISOString(),
+              endtime: new Date(baseMs + 150 * 60_000).toISOString(),
+            },
+          ],
+        },
+        {
+          v4_prefixes_ris: 100,
+          asns_ris: 10,
+          timeline: [
+            {
+              starttime: new Date(baseMs + 330 * 60_000).toISOString(),
+              endtime: new Date(baseMs + 360 * 60_000).toISOString(),
+            },
+          ],
+        },
+        {
+          v4_prefixes_ris: 100,
+          asns_ris: 10,
+          timeline: [
+            {
+              starttime: new Date(baseMs + 540 * 60_000).toISOString(),
+              endtime: new Date(baseMs + 540 * 60_000).toISOString(),
+            },
+          ],
+        },
+        {
+          v4_prefixes_ris: 100,
+          asns_ris: 10,
+          timeline: [
+            {
+              starttime: new Date(baseMs + 720 * 60_000).toISOString(),
+              endtime: new Date(baseMs + 720 * 60_000).toISOString(),
+            },
+          ],
+        },
       ];
       const s30 = analyzeCountryRoutingHealth('IR', sparse30mStats)!;
       expect(s30.baselineV4Prefixes).toBe(1000);
@@ -5783,12 +7016,35 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
       expect(s30.isAnomaly).toBe(true);
 
       const sparse2hStats = [
-        { v4_prefixes_ris: 1000, asns_ris: 100, timeline: [{ starttime: new Date(baseMs).toISOString(), endtime: new Date(baseMs + 12 * 3_600_000).toISOString() }] },
-        { v4_prefixes_ris: 100, asns_ris: 10, timeline: [{ starttime: new Date(baseMs + 18 * 3_600_000).toISOString(), endtime: new Date(baseMs + 20 * 3_600_000).toISOString() }] },
+        {
+          v4_prefixes_ris: 1000,
+          asns_ris: 100,
+          timeline: [
+            {
+              starttime: new Date(baseMs).toISOString(),
+              endtime: new Date(baseMs + 12 * 3_600_000).toISOString(),
+            },
+          ],
+        },
+        {
+          v4_prefixes_ris: 100,
+          asns_ris: 10,
+          timeline: [
+            {
+              starttime: new Date(baseMs + 18 * 3_600_000).toISOString(),
+              endtime: new Date(baseMs + 20 * 3_600_000).toISOString(),
+            },
+          ],
+        },
         ...([28, 36, 44] as const).map((h) => ({
           v4_prefixes_ris: 100,
           asns_ris: 10,
-          timeline: [{ starttime: new Date(baseMs + h * 3_600_000).toISOString(), endtime: new Date(baseMs + h * 3_600_000).toISOString() }],
+          timeline: [
+            {
+              starttime: new Date(baseMs + h * 3_600_000).toISOString(),
+              endtime: new Date(baseMs + h * 3_600_000).toISOString(),
+            },
+          ],
         })),
       ];
       const s2h = analyzeCountryRoutingHealth('IR', sparse2hStats)!;
@@ -5797,9 +7053,36 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
       expect(s2h.isAnomaly).toBe(true);
 
       const shiftedRepublishStats = [
-        { v4_prefixes_ris: 1000, asns_ris: 100, timeline: [{ starttime: new Date(baseMs).toISOString(), endtime: new Date(baseMs + 600 * 60_000).toISOString() }] },
-        { v4_prefixes_ris: 100, asns_ris: 10, timeline: [{ starttime: new Date(baseMs + 1 * 60_000).toISOString(), endtime: new Date(baseMs + 601 * 60_000).toISOString() }] },
-        { v4_prefixes_ris: 100, asns_ris: 10, timeline: [{ starttime: new Date(baseMs + 660 * 60_000).toISOString(), endtime: new Date(baseMs + 660 * 60_000).toISOString() }] },
+        {
+          v4_prefixes_ris: 1000,
+          asns_ris: 100,
+          timeline: [
+            {
+              starttime: new Date(baseMs).toISOString(),
+              endtime: new Date(baseMs + 600 * 60_000).toISOString(),
+            },
+          ],
+        },
+        {
+          v4_prefixes_ris: 100,
+          asns_ris: 10,
+          timeline: [
+            {
+              starttime: new Date(baseMs + 1 * 60_000).toISOString(),
+              endtime: new Date(baseMs + 601 * 60_000).toISOString(),
+            },
+          ],
+        },
+        {
+          v4_prefixes_ris: 100,
+          asns_ris: 10,
+          timeline: [
+            {
+              starttime: new Date(baseMs + 660 * 60_000).toISOString(),
+              endtime: new Date(baseMs + 660 * 60_000).toISOString(),
+            },
+          ],
+        },
       ];
       const sr = analyzeCountryRoutingHealth('IR', shiftedRepublishStats, { resolution: '1h' })!;
       expect(sr.baselineV4Prefixes).toBe(100);
@@ -5810,13 +7093,46 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
       // avoid tolerance-extended spans erasing real neighbors (Claude P2-1), jittered sparse 30m recovery (Codex P2-7),
       // and daily majority-backed cadence vs single off-grid point (Codex P2-8).
       const cutoffUnclipped = [
-        { v4_prefixes_ris: 1000, asns_ris: 100, timeline: [{ starttime: new Date(baseMs).toISOString(), endtime: new Date(baseMs).toISOString() }] },
-        { v4_prefixes_ris: 1000, asns_ris: 100, timeline: [{ starttime: new Date(baseMs + 60 * 60_000).toISOString(), endtime: new Date(baseMs + 60 * 60_000).toISOString() }] },
-        { v4_prefixes_ris: 100, asns_ris: 10, timeline: [{ starttime: new Date(baseMs + 120 * 60_000).toISOString(), endtime: new Date(baseMs + 299 * 60_000).toISOString() }] },
+        {
+          v4_prefixes_ris: 1000,
+          asns_ris: 100,
+          timeline: [
+            { starttime: new Date(baseMs).toISOString(), endtime: new Date(baseMs).toISOString() },
+          ],
+        },
+        {
+          v4_prefixes_ris: 1000,
+          asns_ris: 100,
+          timeline: [
+            {
+              starttime: new Date(baseMs + 60 * 60_000).toISOString(),
+              endtime: new Date(baseMs + 60 * 60_000).toISOString(),
+            },
+          ],
+        },
+        {
+          v4_prefixes_ris: 100,
+          asns_ris: 10,
+          timeline: [
+            {
+              starttime: new Date(baseMs + 120 * 60_000).toISOString(),
+              endtime: new Date(baseMs + 299 * 60_000).toISOString(),
+            },
+          ],
+        },
       ];
       const cutoffClipped = [
         ...cutoffUnclipped.slice(0, 2),
-        { v4_prefixes_ris: 100, asns_ris: 10, timeline: [{ starttime: new Date(baseMs + 120 * 60_000).toISOString(), endtime: new Date(baseMs + 300 * 60_000).toISOString() }] },
+        {
+          v4_prefixes_ris: 100,
+          asns_ris: 10,
+          timeline: [
+            {
+              starttime: new Date(baseMs + 120 * 60_000).toISOString(),
+              endtime: new Date(baseMs + 300 * 60_000).toISOString(),
+            },
+          ],
+        },
       ];
       for (const arr of [cutoffUnclipped, cutoffClipped]) {
         const ch = analyzeCountryRoutingHealth('IR', arr, {
@@ -5829,10 +7145,43 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
       }
 
       const ptOverlapA = [
-        { v4_prefixes_ris: 1000, asns_ris: 100, timeline: [{ starttime: new Date(baseMs).toISOString(), endtime: new Date(baseMs).toISOString() }] },
-        { v4_prefixes_ris: 1000, asns_ris: 100, timeline: [{ starttime: new Date(baseMs + 60 * 60_000).toISOString(), endtime: new Date(baseMs + 60 * 60_000).toISOString() }] },
-        { v4_prefixes_ris: 100, asns_ris: 10, timeline: [{ starttime: new Date(baseMs + 121 * 60_000).toISOString(), endtime: new Date(baseMs + 121 * 60_000).toISOString() }] },
-        { v4_prefixes_ris: 1000, asns_ris: 100, timeline: [{ starttime: new Date(baseMs + 120 * 60_000).toISOString(), endtime: new Date(baseMs + 120 * 60_000).toISOString() }] },
+        {
+          v4_prefixes_ris: 1000,
+          asns_ris: 100,
+          timeline: [
+            { starttime: new Date(baseMs).toISOString(), endtime: new Date(baseMs).toISOString() },
+          ],
+        },
+        {
+          v4_prefixes_ris: 1000,
+          asns_ris: 100,
+          timeline: [
+            {
+              starttime: new Date(baseMs + 60 * 60_000).toISOString(),
+              endtime: new Date(baseMs + 60 * 60_000).toISOString(),
+            },
+          ],
+        },
+        {
+          v4_prefixes_ris: 100,
+          asns_ris: 10,
+          timeline: [
+            {
+              starttime: new Date(baseMs + 121 * 60_000).toISOString(),
+              endtime: new Date(baseMs + 121 * 60_000).toISOString(),
+            },
+          ],
+        },
+        {
+          v4_prefixes_ris: 1000,
+          asns_ris: 100,
+          timeline: [
+            {
+              starttime: new Date(baseMs + 120 * 60_000).toISOString(),
+              endtime: new Date(baseMs + 120 * 60_000).toISOString(),
+            },
+          ],
+        },
       ];
       const ptOverlapB = [ptOverlapA[0]!, ptOverlapA[1]!, ptOverlapA[3]!, ptOverlapA[2]!];
       for (const arr of [ptOverlapA, ptOverlapB]) {
@@ -5847,14 +7196,25 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
           v4_prefixes_ris: 1000,
           asns_ris: 100,
           timeline: [
-            { starttime: new Date(baseMs).toISOString(), endtime: new Date(baseMs + 179 * 60_000).toISOString() },
-            { starttime: new Date(baseMs + 360 * 60_000).toISOString(), endtime: new Date(baseMs + 360 * 60_000).toISOString() },
+            {
+              starttime: new Date(baseMs).toISOString(),
+              endtime: new Date(baseMs + 179 * 60_000).toISOString(),
+            },
+            {
+              starttime: new Date(baseMs + 360 * 60_000).toISOString(),
+              endtime: new Date(baseMs + 360 * 60_000).toISOString(),
+            },
           ],
         },
         {
           v4_prefixes_ris: 100,
           asns_ris: 10,
-          timeline: [{ starttime: new Date(baseMs + 180 * 60_000).toISOString(), endtime: new Date(baseMs + 359 * 60_000).toISOString() }],
+          timeline: [
+            {
+              starttime: new Date(baseMs + 180 * 60_000).toISOString(),
+              endtime: new Date(baseMs + 359 * 60_000).toISOString(),
+            },
+          ],
         },
       ];
       const neighborFalseB = [neighborFalseA[1]!, neighborFalseA[0]!];
@@ -5869,14 +7229,25 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
           v4_prefixes_ris: 100,
           asns_ris: 10,
           timeline: [
-            { starttime: new Date(baseMs).toISOString(), endtime: new Date(baseMs + 59 * 60_000).toISOString() },
-            { starttime: new Date(baseMs + 300 * 60_000).toISOString(), endtime: new Date(baseMs + 300 * 60_000).toISOString() },
+            {
+              starttime: new Date(baseMs).toISOString(),
+              endtime: new Date(baseMs + 59 * 60_000).toISOString(),
+            },
+            {
+              starttime: new Date(baseMs + 300 * 60_000).toISOString(),
+              endtime: new Date(baseMs + 300 * 60_000).toISOString(),
+            },
           ],
         },
         {
           v4_prefixes_ris: 1000,
           asns_ris: 100,
-          timeline: [{ starttime: new Date(baseMs + 60 * 60_000).toISOString(), endtime: new Date(baseMs + 299 * 60_000).toISOString() }],
+          timeline: [
+            {
+              starttime: new Date(baseMs + 60 * 60_000).toISOString(),
+              endtime: new Date(baseMs + 299 * 60_000).toISOString(),
+            },
+          ],
         },
       ];
       const neighborMissedB = [neighborMissedA[1]!, neighborMissedA[0]!];
@@ -5888,12 +7259,35 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
       }
 
       const jitteredSparse30m = [
-        { v4_prefixes_ris: 1000, asns_ris: 100, timeline: [{ starttime: new Date(baseMs).toISOString(), endtime: new Date(baseMs + 120 * 60_000).toISOString() }] },
-        { v4_prefixes_ris: 100, asns_ris: 10, timeline: [{ starttime: new Date(baseMs + 300 * 60_000).toISOString(), endtime: new Date(baseMs + 330 * 60_000).toISOString() }] },
+        {
+          v4_prefixes_ris: 1000,
+          asns_ris: 100,
+          timeline: [
+            {
+              starttime: new Date(baseMs).toISOString(),
+              endtime: new Date(baseMs + 120 * 60_000).toISOString(),
+            },
+          ],
+        },
+        {
+          v4_prefixes_ris: 100,
+          asns_ris: 10,
+          timeline: [
+            {
+              starttime: new Date(baseMs + 300 * 60_000).toISOString(),
+              endtime: new Date(baseMs + 330 * 60_000).toISOString(),
+            },
+          ],
+        },
         ...([510, 691, 870, 1050] as const).map((m) => ({
           v4_prefixes_ris: 100,
           asns_ris: 10,
-          timeline: [{ starttime: new Date(baseMs + m * 60_000).toISOString(), endtime: new Date(baseMs + m * 60_000).toISOString() }],
+          timeline: [
+            {
+              starttime: new Date(baseMs + m * 60_000).toISOString(),
+              endtime: new Date(baseMs + m * 60_000).toISOString(),
+            },
+          ],
         })),
       ];
       for (const opts of [{}, { resolution: '30m' }]) {
@@ -5904,11 +7298,25 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
       }
 
       const dailyOffGrid5h = [
-        { v4_prefixes_ris: 1000, asns_ris: 100, timeline: [{ starttime: new Date(baseMs).toISOString(), endtime: new Date(baseMs + 24 * 3_600_000).toISOString() }] },
+        {
+          v4_prefixes_ris: 1000,
+          asns_ris: 100,
+          timeline: [
+            {
+              starttime: new Date(baseMs).toISOString(),
+              endtime: new Date(baseMs + 24 * 3_600_000).toISOString(),
+            },
+          ],
+        },
         ...([48, 53, 72, 96, 120, 144, 168] as const).map((h) => ({
           v4_prefixes_ris: 100,
           asns_ris: 10,
-          timeline: [{ starttime: new Date(baseMs + h * 3_600_000).toISOString(), endtime: new Date(baseMs + h * 3_600_000).toISOString() }],
+          timeline: [
+            {
+              starttime: new Date(baseMs + h * 3_600_000).toISOString(),
+              endtime: new Date(baseMs + h * 3_600_000).toISOString(),
+            },
+          ],
         })),
       ];
       for (const opts of [{}, { resolution: '1d' }]) {
@@ -5920,20 +7328,45 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
 
       // Round 31: disjoint compressed spans never subtract each other regardless of input order (Codex P1-1).
       const disjointA = [
-        { v4_prefixes_ris: 1000, asns_ris: 100, timeline: [{ starttime: new Date(baseMs).toISOString(), endtime: new Date(baseMs + 60 * 60_000).toISOString() }] },
-        { v4_prefixes_ris: 100, asns_ris: 10, timeline: [{ starttime: new Date(baseMs + 61 * 60_000).toISOString(), endtime: new Date(baseMs + 181 * 60_000).toISOString() }] },
+        {
+          v4_prefixes_ris: 1000,
+          asns_ris: 100,
+          timeline: [
+            {
+              starttime: new Date(baseMs).toISOString(),
+              endtime: new Date(baseMs + 60 * 60_000).toISOString(),
+            },
+          ],
+        },
+        {
+          v4_prefixes_ris: 100,
+          asns_ris: 10,
+          timeline: [
+            {
+              starttime: new Date(baseMs + 61 * 60_000).toISOString(),
+              endtime: new Date(baseMs + 181 * 60_000).toISOString(),
+            },
+          ],
+        },
       ];
       const disjointB = [disjointA[1]!, disjointA[0]!];
-      const disjointExpanded = ([
-        [0, 1000],
-        [60, 1000],
-        [61, 100],
-        [121, 100],
-        [181, 100],
-      ] as const).map(([m, v4]) => ({
+      const disjointExpanded = (
+        [
+          [0, 1000],
+          [60, 1000],
+          [61, 100],
+          [121, 100],
+          [181, 100],
+        ] as const
+      ).map(([m, v4]) => ({
         v4_prefixes_ris: v4,
         asns_ris: Math.round(v4 / 10),
-        timeline: [{ starttime: new Date(baseMs + m * 60_000).toISOString(), endtime: new Date(baseMs + m * 60_000).toISOString() }],
+        timeline: [
+          {
+            starttime: new Date(baseMs + m * 60_000).toISOString(),
+            endtime: new Date(baseMs + m * 60_000).toISOString(),
+          },
+        ],
       }));
       for (const arr of [disjointA, disjointB, disjointExpanded]) {
         const dh = analyzeCountryRoutingHealth('IR', arr, { resolution: '1h' })!;
@@ -5944,20 +7377,36 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
 
       // Round 32: inferred cadence ignores 1m inter-span boundary offsets between hourly spans (Codex P1-1).
       const inferredDisjoint3 = [
-        { v4_prefixes_ris: 1000, asns_ris: 100, timeline: [{ starttime: new Date(baseMs - 60 * 60_000).toISOString(), endtime: new Date(baseMs - 60 * 60_000).toISOString() }] },
+        {
+          v4_prefixes_ris: 1000,
+          asns_ris: 100,
+          timeline: [
+            {
+              starttime: new Date(baseMs - 60 * 60_000).toISOString(),
+              endtime: new Date(baseMs - 60 * 60_000).toISOString(),
+            },
+          ],
+        },
         ...disjointA,
       ];
-      const inferredDisjoint3Exp = ([
-        [-60, 1000],
-        [0, 1000],
-        [60, 1000],
-        [61, 100],
-        [121, 100],
-        [181, 100],
-      ] as const).map(([m, v4]) => ({
+      const inferredDisjoint3Exp = (
+        [
+          [-60, 1000],
+          [0, 1000],
+          [60, 1000],
+          [61, 100],
+          [121, 100],
+          [181, 100],
+        ] as const
+      ).map(([m, v4]) => ({
         v4_prefixes_ris: v4,
         asns_ris: Math.round(v4 / 10),
-        timeline: [{ starttime: new Date(baseMs + m * 60_000).toISOString(), endtime: new Date(baseMs + m * 60_000).toISOString() }],
+        timeline: [
+          {
+            starttime: new Date(baseMs + m * 60_000).toISOString(),
+            endtime: new Date(baseMs + m * 60_000).toISOString(),
+          },
+        ],
       }));
       for (const [arr, opts] of [
         [inferredDisjoint3, {}],
@@ -5976,11 +7425,25 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
 
       // Round 33: genuine 5m and 10m cadences are not discarded by tiny boundary-offset filtering (Codex P1-1, Claude P2-2).
       const cadence5m = [
-        { v4_prefixes_ris: 1000, asns_ris: 100, timeline: [{ starttime: new Date(baseMs).toISOString(), endtime: new Date(baseMs + 30 * 60_000).toISOString() }] },
+        {
+          v4_prefixes_ris: 1000,
+          asns_ris: 100,
+          timeline: [
+            {
+              starttime: new Date(baseMs).toISOString(),
+              endtime: new Date(baseMs + 30 * 60_000).toISOString(),
+            },
+          ],
+        },
         ...([35, 40, 45, 50] as const).map((m) => ({
           v4_prefixes_ris: 100,
           asns_ris: 10,
-          timeline: [{ starttime: new Date(baseMs + m * 60_000).toISOString(), endtime: new Date(baseMs + m * 60_000).toISOString() }],
+          timeline: [
+            {
+              starttime: new Date(baseMs + m * 60_000).toISOString(),
+              endtime: new Date(baseMs + m * 60_000).toISOString(),
+            },
+          ],
         })),
       ];
       for (const opts of [{}, { resolution: '5m' }]) {
@@ -5990,8 +7453,26 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         expect(h5.isAnomaly).toBe(true);
       }
       const cadence10m = [
-        { v4_prefixes_ris: 1000, asns_ris: 100, timeline: [{ starttime: new Date(baseMs).toISOString(), endtime: new Date(baseMs + 40 * 60_000).toISOString() }] },
-        { v4_prefixes_ris: 500, asns_ris: 50, timeline: [{ starttime: new Date(baseMs + 50 * 60_000).toISOString(), endtime: new Date(baseMs + 130 * 60_000).toISOString() }] },
+        {
+          v4_prefixes_ris: 1000,
+          asns_ris: 100,
+          timeline: [
+            {
+              starttime: new Date(baseMs).toISOString(),
+              endtime: new Date(baseMs + 40 * 60_000).toISOString(),
+            },
+          ],
+        },
+        {
+          v4_prefixes_ris: 500,
+          asns_ris: 50,
+          timeline: [
+            {
+              starttime: new Date(baseMs + 50 * 60_000).toISOString(),
+              endtime: new Date(baseMs + 130 * 60_000).toISOString(),
+            },
+          ],
+        },
       ];
       for (const opts of [{}, { resolution: '10m' }]) {
         const h10 = analyzeCountryRoutingHealth('IR', cadence10m, opts)!;
@@ -6003,23 +7484,57 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
       // Round 34: consecutive 1m boundary offsets (Codex P1-1) and 3-10m boundary offsets (Claude P2-2).
       const consec1mBase = Date.parse('2026-01-01T00:00:00Z');
       const consec1mStats = [
-        { v4_prefixes_ris: 1000, asns_ris: 100, timeline: [{ starttime: new Date(consec1mBase).toISOString(), endtime: new Date(consec1mBase + 60 * 60_000).toISOString() }] },
-        { v4_prefixes_ris: 900, asns_ris: 90, timeline: [{ starttime: new Date(consec1mBase + 61 * 60_000).toISOString(), endtime: new Date(consec1mBase + 121 * 60_000).toISOString() }] },
-        { v4_prefixes_ris: 100, asns_ris: 10, timeline: [{ starttime: new Date(consec1mBase + 122 * 60_000).toISOString(), endtime: new Date(consec1mBase + 302 * 60_000).toISOString() }] },
+        {
+          v4_prefixes_ris: 1000,
+          asns_ris: 100,
+          timeline: [
+            {
+              starttime: new Date(consec1mBase).toISOString(),
+              endtime: new Date(consec1mBase + 60 * 60_000).toISOString(),
+            },
+          ],
+        },
+        {
+          v4_prefixes_ris: 900,
+          asns_ris: 90,
+          timeline: [
+            {
+              starttime: new Date(consec1mBase + 61 * 60_000).toISOString(),
+              endtime: new Date(consec1mBase + 121 * 60_000).toISOString(),
+            },
+          ],
+        },
+        {
+          v4_prefixes_ris: 100,
+          asns_ris: 10,
+          timeline: [
+            {
+              starttime: new Date(consec1mBase + 122 * 60_000).toISOString(),
+              endtime: new Date(consec1mBase + 302 * 60_000).toISOString(),
+            },
+          ],
+        },
       ];
-      const consec1mExp = ([
-        [0, 1000],
-        [60, 1000],
-        [61, 900],
-        [121, 900],
-        [122, 100],
-        [182, 100],
-        [242, 100],
-        [302, 100],
-      ] as const).map(([m, v4]) => ({
+      const consec1mExp = (
+        [
+          [0, 1000],
+          [60, 1000],
+          [61, 900],
+          [121, 900],
+          [122, 100],
+          [182, 100],
+          [242, 100],
+          [302, 100],
+        ] as const
+      ).map(([m, v4]) => ({
         v4_prefixes_ris: v4,
         asns_ris: Math.round(v4 / 10),
-        timeline: [{ starttime: new Date(consec1mBase + m * 60_000).toISOString(), endtime: new Date(consec1mBase + m * 60_000).toISOString() }],
+        timeline: [
+          {
+            starttime: new Date(consec1mBase + m * 60_000).toISOString(),
+            endtime: new Date(consec1mBase + m * 60_000).toISOString(),
+          },
+        ],
       }));
       for (const [arr, opts] of [
         [consec1mStats, {}],
@@ -6034,9 +7549,36 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
 
       for (const endMin of [117, 115, 110] as const) {
         const offsetStats = [
-          { v4_prefixes_ris: 500, asns_ris: 50, timeline: [{ starttime: new Date(consec1mBase).toISOString(), endtime: new Date(consec1mBase + endMin * 60_000).toISOString() }] },
-          { v4_prefixes_ris: 1000, asns_ris: 100, timeline: [{ starttime: new Date(consec1mBase + 120 * 60_000).toISOString(), endtime: new Date(consec1mBase + 180 * 60_000).toISOString() }] },
-          { v4_prefixes_ris: 500, asns_ris: 50, timeline: [{ starttime: new Date(consec1mBase + 240 * 60_000).toISOString(), endtime: new Date(consec1mBase + 240 * 60_000).toISOString() }] },
+          {
+            v4_prefixes_ris: 500,
+            asns_ris: 50,
+            timeline: [
+              {
+                starttime: new Date(consec1mBase).toISOString(),
+                endtime: new Date(consec1mBase + endMin * 60_000).toISOString(),
+              },
+            ],
+          },
+          {
+            v4_prefixes_ris: 1000,
+            asns_ris: 100,
+            timeline: [
+              {
+                starttime: new Date(consec1mBase + 120 * 60_000).toISOString(),
+                endtime: new Date(consec1mBase + 180 * 60_000).toISOString(),
+              },
+            ],
+          },
+          {
+            v4_prefixes_ris: 500,
+            asns_ris: 50,
+            timeline: [
+              {
+                starttime: new Date(consec1mBase + 240 * 60_000).toISOString(),
+                endtime: new Date(consec1mBase + 240 * 60_000).toISOString(),
+              },
+            ],
+          },
         ];
         const inferred = analyzeCountryRoutingHealth('IR', offsetStats, {})!;
         const explicit = analyzeCountryRoutingHealth('IR', offsetStats, { resolution: '60m' })!;
@@ -6048,9 +7590,36 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
       }
 
       const offset8hStats = [
-        { v4_prefixes_ris: 1000, asns_ris: 100, timeline: [{ starttime: new Date(consec1mBase).toISOString(), endtime: new Date(consec1mBase + 470 * 60_000).toISOString() }] },
-        { v4_prefixes_ris: 500, asns_ris: 50, timeline: [{ starttime: new Date(consec1mBase + 480 * 60_000).toISOString(), endtime: new Date(consec1mBase + 960 * 60_000).toISOString() }] },
-        { v4_prefixes_ris: 100, asns_ris: 10, timeline: [{ starttime: new Date(consec1mBase + 1440 * 60_000).toISOString(), endtime: new Date(consec1mBase + 1440 * 60_000).toISOString() }] },
+        {
+          v4_prefixes_ris: 1000,
+          asns_ris: 100,
+          timeline: [
+            {
+              starttime: new Date(consec1mBase).toISOString(),
+              endtime: new Date(consec1mBase + 470 * 60_000).toISOString(),
+            },
+          ],
+        },
+        {
+          v4_prefixes_ris: 500,
+          asns_ris: 50,
+          timeline: [
+            {
+              starttime: new Date(consec1mBase + 480 * 60_000).toISOString(),
+              endtime: new Date(consec1mBase + 960 * 60_000).toISOString(),
+            },
+          ],
+        },
+        {
+          v4_prefixes_ris: 100,
+          asns_ris: 10,
+          timeline: [
+            {
+              starttime: new Date(consec1mBase + 1440 * 60_000).toISOString(),
+              endtime: new Date(consec1mBase + 1440 * 60_000).toISOString(),
+            },
+          ],
+        },
       ];
       const inf8h = analyzeCountryRoutingHealth('IR', offset8hStats, {})!;
       const exp8h = analyzeCountryRoutingHealth('IR', offset8hStats, { resolution: '8h' })!;
@@ -6059,9 +7628,36 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
       expect(inf8h.isAnomaly).toBe(exp8h.isAnomaly);
 
       const shifted5mStats = [
-        { v4_prefixes_ris: 1000, asns_ris: 100, timeline: [{ starttime: new Date(consec1mBase).toISOString(), endtime: new Date(consec1mBase + 60 * 60_000).toISOString() }] },
-        { v4_prefixes_ris: 900, asns_ris: 90, timeline: [{ starttime: new Date(consec1mBase + 65 * 60_000).toISOString(), endtime: new Date(consec1mBase + 125 * 60_000).toISOString() }] },
-        { v4_prefixes_ris: 100, asns_ris: 10, timeline: [{ starttime: new Date(consec1mBase + 185 * 60_000).toISOString(), endtime: new Date(consec1mBase + 185 * 60_000).toISOString() }] },
+        {
+          v4_prefixes_ris: 1000,
+          asns_ris: 100,
+          timeline: [
+            {
+              starttime: new Date(consec1mBase).toISOString(),
+              endtime: new Date(consec1mBase + 60 * 60_000).toISOString(),
+            },
+          ],
+        },
+        {
+          v4_prefixes_ris: 900,
+          asns_ris: 90,
+          timeline: [
+            {
+              starttime: new Date(consec1mBase + 65 * 60_000).toISOString(),
+              endtime: new Date(consec1mBase + 125 * 60_000).toISOString(),
+            },
+          ],
+        },
+        {
+          v4_prefixes_ris: 100,
+          asns_ris: 10,
+          timeline: [
+            {
+              starttime: new Date(consec1mBase + 185 * 60_000).toISOString(),
+              endtime: new Date(consec1mBase + 185 * 60_000).toISOString(),
+            },
+          ],
+        },
       ];
       const infShifted = analyzeCountryRoutingHealth('IR', shifted5mStats, {})!;
       const expShifted = analyzeCountryRoutingHealth('IR', shifted5mStats, { resolution: '1h' })!;
@@ -6077,15 +7673,28 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         pairs.map(([m, v4]) => ({
           v4_prefixes_ris: v4,
           asns_ris: Math.round(v4 / 10),
-          timeline: [{ starttime: new Date(consec1mBase + m * 60_000).toISOString(), endtime: new Date(consec1mBase + m * 60_000).toISOString() }],
+          timeline: [
+            {
+              starttime: new Date(consec1mBase + m * 60_000).toISOString(),
+              endtime: new Date(consec1mBase + m * 60_000).toISOString(),
+            },
+          ],
         }));
       const spanSeries = (rows: ReadonlyArray<readonly [number, number, number]>) =>
         rows.map(([startM, endM, v4]) => ({
           v4_prefixes_ris: v4,
           asns_ris: Math.round(v4 / 10),
-          timeline: [{ starttime: new Date(consec1mBase + startM * 60_000).toISOString(), endtime: new Date(consec1mBase + endM * 60_000).toISOString() }],
+          timeline: [
+            {
+              starttime: new Date(consec1mBase + startM * 60_000).toISOString(),
+              endtime: new Date(consec1mBase + endM * 60_000).toISOString(),
+            },
+          ],
         }));
-      const expandRange = (rows: ReadonlyArray<readonly [number, number, number]>, stepM: number) => {
+      const expandRange = (
+        rows: ReadonlyArray<readonly [number, number, number]>,
+        stepM: number,
+      ) => {
         const pts: Array<readonly [number, number]> = [];
         for (const [s, e, v4] of rows) {
           for (let m = s; m <= e; m += stepM) pts.push([m, v4]);
@@ -6093,8 +7702,26 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         return expandPoints(pts);
       };
       for (const [rows, stepM, res] of [
-        [[[0, 60, 1000], [65, 125, 900], [130, 310, 100], [370, 370, 100]], 5, '5m'],
-        [[[0, 60, 1000], [70, 130, 900], [140, 320, 100], [380, 380, 100]], 10, '10m'],
+        [
+          [
+            [0, 60, 1000],
+            [65, 125, 900],
+            [130, 310, 100],
+            [370, 370, 100],
+          ],
+          5,
+          '5m',
+        ],
+        [
+          [
+            [0, 60, 1000],
+            [70, 130, 900],
+            [140, 320, 100],
+            [380, 380, 100],
+          ],
+          10,
+          '10m',
+        ],
       ] as const) {
         const inf = analyzeCountryRoutingHealth('IR', spanSeries(rows), {})!;
         const exp = analyzeCountryRoutingHealth('IR', spanSeries(rows), { resolution: res })!;
@@ -6111,10 +7738,38 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         expect(inf.latestObservedAt).toBe(pts.latestObservedAt);
       }
       for (const [rows, stepM, res] of [
-        [[[0, 55, 1000], [60, 120, 500]], 5, '5m'],
-        [[[0, 50, 1000], [60, 120, 500]], 10, '10m'],
-        [[[0, 60, 1000], [65, 180, 500]], 5, '5m'],
-        [[[0, 120, 1000], [130, 360, 500]], 10, '10m'],
+        [
+          [
+            [0, 55, 1000],
+            [60, 120, 500],
+          ],
+          5,
+          '5m',
+        ],
+        [
+          [
+            [0, 50, 1000],
+            [60, 120, 500],
+          ],
+          10,
+          '10m',
+        ],
+        [
+          [
+            [0, 60, 1000],
+            [65, 180, 500],
+          ],
+          5,
+          '5m',
+        ],
+        [
+          [
+            [0, 120, 1000],
+            [130, 360, 500],
+          ],
+          10,
+          '10m',
+        ],
       ] as const) {
         const inf = analyzeCountryRoutingHealth('IR', spanSeries(rows), {})!;
         const exp = analyzeCountryRoutingHealth('IR', spanSeries(rows), { resolution: res })!;
@@ -6129,8 +7784,26 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
 
       // Round 36: repeated consistent 5m/10m sampling gaps landing on a coarse grid still preserve cadence (Codex P1-1).
       for (const [rows, stepM, res] of [
-        [[[0, 55, 1000], [60, 115, 900], [120, 235, 100], [295, 295, 100]], 5, '5m'],
-        [[[0, 50, 1000], [60, 110, 900], [120, 230, 100], [290, 290, 100]], 10, '10m'],
+        [
+          [
+            [0, 55, 1000],
+            [60, 115, 900],
+            [120, 235, 100],
+            [295, 295, 100],
+          ],
+          5,
+          '5m',
+        ],
+        [
+          [
+            [0, 50, 1000],
+            [60, 110, 900],
+            [120, 230, 100],
+            [290, 290, 100],
+          ],
+          10,
+          '10m',
+        ],
       ] as const) {
         const inf = analyzeCountryRoutingHealth('IR', spanSeries(rows), {})!;
         const exp = analyzeCountryRoutingHealth('IR', spanSeries(rows), { resolution: res })!;
@@ -6146,8 +7819,30 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
 
       // Round 37: corroborated repeated 5m/10m sampling gaps survive even when missing-data intervals outnumber them (Codex P1).
       for (const [rows, stepM, res] of [
-        [[[0, 55, 1000], [60, 115, 900], [120, 235, 100], [295, 295, 100], [355, 355, 1000], [415, 415, 100]], 5, '5m'],
-        [[[0, 50, 1000], [60, 110, 900], [120, 230, 100], [290, 290, 100], [350, 350, 1000], [410, 410, 100]], 10, '10m'],
+        [
+          [
+            [0, 55, 1000],
+            [60, 115, 900],
+            [120, 235, 100],
+            [295, 295, 100],
+            [355, 355, 1000],
+            [415, 415, 100],
+          ],
+          5,
+          '5m',
+        ],
+        [
+          [
+            [0, 50, 1000],
+            [60, 110, 900],
+            [120, 230, 100],
+            [290, 290, 100],
+            [350, 350, 1000],
+            [410, 410, 100],
+          ],
+          10,
+          '10m',
+        ],
       ] as const) {
         const inf = analyzeCountryRoutingHealth('IR', spanSeries(rows), {})!;
         const exp = analyzeCountryRoutingHealth('IR', spanSeries(rows), { resolution: res })!;
@@ -6189,9 +7884,42 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         expect(inf.isAnomaly).toBe(pts.isAnomaly);
       }
       for (const [rows, stepM, res] of [
-        [[[0, 240, 800], [255, 615, 100], [735, 855, 900], [975, 975, 800], [1095, 1215, 800], [1230, 1590, 100]], 15, '15m'],
-        [[[0, 240, 800], [360, 720, 100], [840, 1080, 900], [1200, 1200, 1000], [1230, 1230, 900], [1260, 1620, 100]], 30, '30m'],
-        [[[0, 0, 900], [480, 1440, 100], [1920, 1920, 800], [1980, 1980, 900], [2040, 2040, 800], [2520, 2520, 100]], 60, '1h'],
+        [
+          [
+            [0, 240, 800],
+            [255, 615, 100],
+            [735, 855, 900],
+            [975, 975, 800],
+            [1095, 1215, 800],
+            [1230, 1590, 100],
+          ],
+          15,
+          '15m',
+        ],
+        [
+          [
+            [0, 240, 800],
+            [360, 720, 100],
+            [840, 1080, 900],
+            [1200, 1200, 1000],
+            [1230, 1230, 900],
+            [1260, 1620, 100],
+          ],
+          30,
+          '30m',
+        ],
+        [
+          [
+            [0, 0, 900],
+            [480, 1440, 100],
+            [1920, 1920, 800],
+            [1980, 1980, 900],
+            [2040, 2040, 800],
+            [2520, 2520, 100],
+          ],
+          60,
+          '1h',
+        ],
       ] as const) {
         const inf = analyzeCountryRoutingHealth('IR', spanSeries(rows), {})!;
         const exp = analyzeCountryRoutingHealth('IR', spanSeries(rows), { resolution: res })!;
@@ -6205,9 +7933,39 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         expect(inf.isAnomaly).toBe(pts.isAnomaly);
       }
       for (const [rows, res] of [
-        [[[0, 55, 1000], [60, 115, 900], [120, 235, 100], [295 + 1 / 60, 295 + 1 / 60, 100], [355, 355, 1000], [415, 415, 100]], '5m'],
-        [[[0, 55.05, 1000], [60, 115, 900], [120, 235, 100], [295, 295, 100], [355, 355, 1000], [415, 415, 100]], '5m'],
-        [[[0, 50, 1000], [60, 110, 900], [120, 230, 100], [290 + 1 / 60, 290 + 1 / 60, 100], [350, 350, 1000], [410, 410, 100]], '10m'],
+        [
+          [
+            [0, 55, 1000],
+            [60, 115, 900],
+            [120, 235, 100],
+            [295 + 1 / 60, 295 + 1 / 60, 100],
+            [355, 355, 1000],
+            [415, 415, 100],
+          ],
+          '5m',
+        ],
+        [
+          [
+            [0, 55.05, 1000],
+            [60, 115, 900],
+            [120, 235, 100],
+            [295, 295, 100],
+            [355, 355, 1000],
+            [415, 415, 100],
+          ],
+          '5m',
+        ],
+        [
+          [
+            [0, 50, 1000],
+            [60, 110, 900],
+            [120, 230, 100],
+            [290 + 1 / 60, 290 + 1 / 60, 100],
+            [350, 350, 1000],
+            [410, 410, 100],
+          ],
+          '10m',
+        ],
       ] as const) {
         const inf = analyzeCountryRoutingHealth('IR', spanSeries(rows), {})!;
         const exp = analyzeCountryRoutingHealth('IR', spanSeries(rows), { resolution: res })!;
@@ -6233,15 +7991,27 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
           [10080, 10080, 100],
         ];
         const inf = analyzeCountryRoutingHealth('IR', spanSeries(dailyOffRows), {})!;
-        const exp = analyzeCountryRoutingHealth('IR', spanSeries(dailyOffRows), { resolution: '1d' })!;
+        const exp = analyzeCountryRoutingHealth('IR', spanSeries(dailyOffRows), {
+          resolution: '1d',
+        })!;
         expect(inf.baselineV4Prefixes).toBe(100);
         expect(inf.prefixDropPct).toBe(0);
         expect(inf.isAnomaly).toBe(false);
         expect(inf).toEqual(exp);
       }
       for (const rows of [
-        [[0, 0, 100], [480, 480, 800], [960, 1860, 900], [1920, 1920, 800]],
-        [[0, 5220, 1000], [6720, 6720, 900], [7200, 12900, 100], [12960, 12960, 800]],
+        [
+          [0, 0, 100],
+          [480, 480, 800],
+          [960, 1860, 900],
+          [1920, 1920, 800],
+        ],
+        [
+          [0, 5220, 1000],
+          [6720, 6720, 900],
+          [7200, 12900, 100],
+          [12960, 12960, 800],
+        ],
       ] as const) {
         const inf = analyzeCountryRoutingHealth('IR', spanSeries(rows), {})!;
         const exp = analyzeCountryRoutingHealth('IR', spanSeries(rows), { resolution: '8h' })!;
@@ -6286,7 +8056,9 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
       ];
       {
         const inf = analyzeCountryRoutingHealth('IR', spanSeries(daily8hSplit), {})!;
-        const exp = analyzeCountryRoutingHealth('IR', spanSeries(daily8hSplit), { resolution: '1d' })!;
+        const exp = analyzeCountryRoutingHealth('IR', spanSeries(daily8hSplit), {
+          resolution: '1d',
+        })!;
         expect(inf.baselineV4Prefixes).toBe(100);
         expect(inf.prefixDropPct).toBe(0);
         expect(inf.isAnomaly).toBe(false);
@@ -6302,17 +8074,57 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
       ];
       {
         const inf = analyzeCountryRoutingHealth('IR', spanSeries(hourly20mSplit), {})!;
-        const exp = analyzeCountryRoutingHealth('IR', spanSeries(hourly20mSplit), { resolution: '1h' })!;
+        const exp = analyzeCountryRoutingHealth('IR', spanSeries(hourly20mSplit), {
+          resolution: '1h',
+        })!;
         expect(inf.isAnomaly).toBe(false);
         expect(inf.baselineV4Prefixes).toBe(exp.baselineV4Prefixes);
         expect(inf.prefixDropPct).toBe(exp.prefixDropPct);
         expect(inf.isAnomaly).toBe(exp.isAnomaly);
       }
       for (const [rows, stepM, res] of [
-        [[[0, 480, 100], [960, 1440, 900], [1500, 1980, 800], [2460, 3420, 100]], 60, '1h'],
-        [[[0, 1440, 800], [1500, 4380, 900], [5820, 8700, 100], [10140, 13020, 100]], 60, '1h'],
-        [[[0, 210, 100], [315, 525, 900], [540, 750, 800], [960, 1275, 100]], 15, '15m'],
-        [[[0, 0, 1000], [2400, 7200, 800], [7680, 7680, 1000], [12480, 19680, 900], [22080, 29280, 100], [31680, 38880, 100]], 480, '8h'],
+        [
+          [
+            [0, 480, 100],
+            [960, 1440, 900],
+            [1500, 1980, 800],
+            [2460, 3420, 100],
+          ],
+          60,
+          '1h',
+        ],
+        [
+          [
+            [0, 1440, 800],
+            [1500, 4380, 900],
+            [5820, 8700, 100],
+            [10140, 13020, 100],
+          ],
+          60,
+          '1h',
+        ],
+        [
+          [
+            [0, 210, 100],
+            [315, 525, 900],
+            [540, 750, 800],
+            [960, 1275, 100],
+          ],
+          15,
+          '15m',
+        ],
+        [
+          [
+            [0, 0, 1000],
+            [2400, 7200, 800],
+            [7680, 7680, 1000],
+            [12480, 19680, 900],
+            [22080, 29280, 100],
+            [31680, 38880, 100],
+          ],
+          480,
+          '8h',
+        ],
       ] as const) {
         const inf = analyzeCountryRoutingHealth('IR', spanSeries(rows), {})!;
         const exp = analyzeCountryRoutingHealth('IR', spanSeries(rows), { resolution: res })!;
@@ -6399,15 +8211,33 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
           [615 + shiftM, 855 + shiftM, 100],
         ];
         const inf = analyzeCountryRoutingHealth('IR', spanSeries(jitter15mRows), {})!;
-        const exp = analyzeCountryRoutingHealth('IR', spanSeries(jitter15mRows), { resolution: '15m' })!;
+        const exp = analyzeCountryRoutingHealth('IR', spanSeries(jitter15mRows), {
+          resolution: '15m',
+        })!;
         expect(inf.baselineV4Prefixes).toBe(100);
         expect(inf.prefixDropPct).toBe(0);
         expect(inf.isAnomaly).toBe(false);
         expect(inf).toEqual(exp);
       }
       for (const [rows, res] of [
-        [[[0, 2880, 100], [4320, 8640, 800], [10050, 10050, 800], [10080, 12960, 100]], '1d'],
-        [[[0, 480, 800], [540, 540, 800], [960, 1920, 100], [2400, 2400, 100]], '8h'],
+        [
+          [
+            [0, 2880, 100],
+            [4320, 8640, 800],
+            [10050, 10050, 800],
+            [10080, 12960, 100],
+          ],
+          '1d',
+        ],
+        [
+          [
+            [0, 480, 800],
+            [540, 540, 800],
+            [960, 1920, 100],
+            [2400, 2400, 100],
+          ],
+          '8h',
+        ],
       ] as const) {
         const inf = analyzeCountryRoutingHealth('IR', spanSeries(rows), {})!;
         const exp = analyzeCountryRoutingHealth('IR', spanSeries(rows), { resolution: res })!;
@@ -6436,7 +8266,9 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
           [420 * scale, 420 * scale, 100],
         ];
         const inf = analyzeCountryRoutingHealth('IR', spanSeries(midpointRows), {})!;
-        const exp = analyzeCountryRoutingHealth('IR', spanSeries(midpointRows), { resolution: res })!;
+        const exp = analyzeCountryRoutingHealth('IR', spanSeries(midpointRows), {
+          resolution: res,
+        })!;
         const pts = analyzeCountryRoutingHealth('IR', expandRange(midpointRows, stepM), {})!;
         expect(inf.baselineV4Prefixes).toBe(100);
         expect(inf.prefixDropPct).toBe(0);
@@ -6447,9 +8279,47 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         expect(inf.isAnomaly).toBe(pts.isAnomaly);
       }
       for (const [rows, stepM, res, baseline, dropPct, isAnomaly] of [
-        [[[0, 120, 1000], [240, 240, 100], [300, 300, 100], [480, 480, 100], [600, 600, 100]], 60, '1h', 550, 81.8, true],
-        [[[0, 60, 1000], [150, 150, 100], [180, 180, 100], [240, 240, 100], [300, 300, 100]], 30, '30m', 550, 81.8, true],
-        [[[0, 0, 1000], [30, 30, 1000], [90, 90, 500], [180, 270, 500]], 30, '30m', 500, 0, false],
+        [
+          [
+            [0, 120, 1000],
+            [240, 240, 100],
+            [300, 300, 100],
+            [480, 480, 100],
+            [600, 600, 100],
+          ],
+          60,
+          '1h',
+          550,
+          81.8,
+          true,
+        ],
+        [
+          [
+            [0, 60, 1000],
+            [150, 150, 100],
+            [180, 180, 100],
+            [240, 240, 100],
+            [300, 300, 100],
+          ],
+          30,
+          '30m',
+          550,
+          81.8,
+          true,
+        ],
+        [
+          [
+            [0, 0, 1000],
+            [30, 30, 1000],
+            [90, 90, 500],
+            [180, 270, 500],
+          ],
+          30,
+          '30m',
+          500,
+          0,
+          false,
+        ],
       ] as const) {
         const inf = analyzeCountryRoutingHealth('IR', spanSeries(rows), {})!;
         const exp = analyzeCountryRoutingHealth('IR', spanSeries(rows), { resolution: res })!;
@@ -6720,34 +8590,62 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
       {
         const fixedNow = () => Date.parse('2026-12-28T10:00:00Z');
         const badStatsFetch = jest.fn(async () =>
-          jsonResponse({ status: 'ok', status_code: 200, data: { resource: 'IR', stats: 'unavailable' } }),
+          jsonResponse({
+            status: 'ok',
+            status_code: 200,
+            data: { resource: 'IR', stats: 'unavailable' },
+          }),
         ) as unknown as typeof fetch;
         const badSig = new RipeStatSignalAdapter({
           nowFn: fixedNow,
-          http: new NetOpsHttpClient({ nowFn: fixedNow, fetchFn: badStatsFetch, rateLimiter: fastLimiter() }),
+          http: new NetOpsHttpClient({
+            nowFn: fixedNow,
+            fetchFn: badStatsFetch,
+            rateLimiter: fastLimiter(),
+          }),
           watchlist: () => ['IR'],
         });
         await expect(
-          badSig.fetchSignals({ keywords: [], startDate: '2026-12-21T00:00:00Z', endDate: '2026-12-28T00:00:00Z' }),
+          badSig.fetchSignals({
+            keywords: [],
+            startDate: '2026-12-21T00:00:00Z',
+            endDate: '2026-12-28T00:00:00Z',
+          }),
         ).rejects.toThrow(/malformed country stats/);
         expect(badSig.getHealth().degraded).toBe(true);
         expect(badSig.getHealth().lastSuccessAt).toBeNull();
         await expect(
-          badSig.fetchSignals({ keywords: [], startDate: '2026-12-21T00:00:00Z', endDate: '2026-12-28T00:00:00Z' }),
+          badSig.fetchSignals({
+            keywords: [],
+            startDate: '2026-12-21T00:00:00Z',
+            endDate: '2026-12-28T00:00:00Z',
+          }),
         ).rejects.toThrow(/malformed country stats/);
         expect(badStatsFetch).toHaveBeenCalledTimes(2);
 
         const badEvFetch = jest.fn(async () =>
-          jsonResponse({ status: 'ok', status_code: 200, data: { resource: 'IR', stats: 'unavailable' } }),
+          jsonResponse({
+            status: 'ok',
+            status_code: 200,
+            data: { resource: 'IR', stats: 'unavailable' },
+          }),
         ) as unknown as typeof fetch;
         const badEv = new RipeStatEvidenceAdapter({
           nowFn: fixedNow,
-          http: new NetOpsHttpClient({ nowFn: fixedNow, fetchFn: badEvFetch, rateLimiter: fastLimiter() }),
+          http: new NetOpsHttpClient({
+            nowFn: fixedNow,
+            fetchFn: badEvFetch,
+            rateLimiter: fastLimiter(),
+          }),
         });
-        expect(await badEv.fetchEvidence({ claim: 'Internet outage in Iran', entities: [] })).toEqual([]);
+        expect(
+          await badEv.fetchEvidence({ claim: 'Internet outage in Iran', entities: [] }),
+        ).toEqual([]);
         expect(badEv.getHealth().degraded).toBe(true);
         expect(badEv.getHealth().lastSuccessAt).toBeNull();
-        expect(await badEv.fetchEvidence({ claim: 'Internet outage in Iran', entities: [] })).toEqual([]);
+        expect(
+          await badEv.fetchEvidence({ claim: 'Internet outage in Iran', entities: [] }),
+        ).toEqual([]);
         expect(badEvFetch).toHaveBeenCalledTimes(2);
 
         const emptyStatsFetch = jest.fn(async () =>
@@ -6755,16 +8653,28 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         ) as unknown as typeof fetch;
         const emptySig = new RipeStatSignalAdapter({
           nowFn: fixedNow,
-          http: new NetOpsHttpClient({ nowFn: fixedNow, fetchFn: emptyStatsFetch, rateLimiter: fastLimiter() }),
+          http: new NetOpsHttpClient({
+            nowFn: fixedNow,
+            fetchFn: emptyStatsFetch,
+            rateLimiter: fastLimiter(),
+          }),
           watchlist: () => ['IR'],
         });
         expect(
-          await emptySig.fetchSignals({ keywords: [], startDate: '2026-12-21T00:00:00Z', endDate: '2026-12-28T00:00:00Z' }),
+          await emptySig.fetchSignals({
+            keywords: [],
+            startDate: '2026-12-21T00:00:00Z',
+            endDate: '2026-12-28T00:00:00Z',
+          }),
         ).toEqual([]);
         expect(emptySig.getHealth().degraded).toBe(false);
         expect(emptySig.getHealth().lastSuccessAt).not.toBeNull();
         expect(
-          await emptySig.fetchSignals({ keywords: [], startDate: '2026-12-21T00:00:00Z', endDate: '2026-12-28T00:00:00Z' }),
+          await emptySig.fetchSignals({
+            keywords: [],
+            startDate: '2026-12-21T00:00:00Z',
+            endDate: '2026-12-28T00:00:00Z',
+          }),
         ).toEqual([]);
         expect(emptyStatsFetch).toHaveBeenCalledTimes(1);
 
@@ -6773,12 +8683,20 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         ) as unknown as typeof fetch;
         const emptyEv = new RipeStatEvidenceAdapter({
           nowFn: fixedNow,
-          http: new NetOpsHttpClient({ nowFn: fixedNow, fetchFn: emptyEvFetch, rateLimiter: fastLimiter() }),
+          http: new NetOpsHttpClient({
+            nowFn: fixedNow,
+            fetchFn: emptyEvFetch,
+            rateLimiter: fastLimiter(),
+          }),
         });
-        expect(await emptyEv.fetchEvidence({ claim: 'Internet outage in Iran', entities: [] })).toEqual([]);
+        expect(
+          await emptyEv.fetchEvidence({ claim: 'Internet outage in Iran', entities: [] }),
+        ).toEqual([]);
         expect(emptyEv.getHealth().degraded).toBe(false);
         expect(emptyEv.getHealth().lastSuccessAt).not.toBeNull();
-        expect(await emptyEv.fetchEvidence({ claim: 'Internet outage in Iran', entities: [] })).toEqual([]);
+        expect(
+          await emptyEv.fetchEvidence({ claim: 'Internet outage in Iran', entities: [] }),
+        ).toEqual([]);
         expect(emptyEvFetch).toHaveBeenCalledTimes(1);
       }
 
@@ -6794,8 +8712,18 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
               success: true,
               result: {
                 annotations: [
-                  { id: 'out-in', startDate: '2026-12-27T12:00:00Z', locations: ['IR'], outage: { outageType: 'REGIONAL' } },
-                  { id: 'out-after', startDate: '2026-12-28T03:00:00Z', locations: ['SD'], outage: { outageType: 'REGIONAL' } },
+                  {
+                    id: 'out-in',
+                    startDate: '2026-12-27T12:00:00Z',
+                    locations: ['IR'],
+                    outage: { outageType: 'REGIONAL' },
+                  },
+                  {
+                    id: 'out-after',
+                    startDate: '2026-12-28T03:00:00Z',
+                    locations: ['SD'],
+                    outage: { outageType: 'REGIONAL' },
+                  },
                 ],
               },
             });
@@ -6825,7 +8753,11 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         const cfWindowAdapter = new CloudflareRadarSignalAdapter({
           nowFn: cfNow,
           getToken: () => 'cf-window-token-123456',
-          http: new NetOpsHttpClient({ nowFn: cfNow, fetchFn: cfWindowFetch, rateLimiter: fastLimiter() }),
+          http: new NetOpsHttpClient({
+            nowFn: cfNow,
+            fetchFn: cfWindowFetch,
+            rateLimiter: fastLimiter(),
+          }),
         });
         const win1 = await cfWindowAdapter.fetchSignals({
           keywords: [],
@@ -6916,11 +8848,17 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
       {
         // Cloudflare Radar (Codex P2-4, Claude P2-4).
         const cfNow = () => Date.parse('2026-12-28T05:40:00.000Z');
-        const cfEmptyFetch = jest.fn(async () => jsonResponse({ success: true, result: {} })) as unknown as typeof fetch;
+        const cfEmptyFetch = jest.fn(async () =>
+          jsonResponse({ success: true, result: {} }),
+        ) as unknown as typeof fetch;
         const cfEmptyAdapter = new CloudflareRadarSignalAdapter({
           nowFn: cfNow,
           getToken: () => 'cf-r46-token-123456',
-          http: new NetOpsHttpClient({ nowFn: cfNow, fetchFn: cfEmptyFetch, rateLimiter: fastLimiter() }),
+          http: new NetOpsHttpClient({
+            nowFn: cfNow,
+            fetchFn: cfEmptyFetch,
+            rateLimiter: fastLimiter(),
+          }),
         });
         expect(
           await cfEmptyAdapter.fetchSignals({
@@ -7011,7 +8949,11 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         const cfClampAdapter = new CloudflareRadarSignalAdapter({
           nowFn: cfNow,
           getToken: () => 'cf-r46-token-123456',
-          http: new NetOpsHttpClient({ nowFn: cfNow, fetchFn: cfClampFetch, rateLimiter: fastLimiter() }),
+          http: new NetOpsHttpClient({
+            nowFn: cfNow,
+            fetchFn: cfClampFetch,
+            rateLimiter: fastLimiter(),
+          }),
         });
         const clampSignals = await cfClampAdapter.fetchSignals({
           keywords: [],
@@ -7264,7 +9206,11 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         }) as unknown as typeof fetch;
         const rdapPivot = new InfraPivotEvidenceAdapter({
           nowFn: r47Now,
-          http: new NetOpsHttpClient({ nowFn: r47Now, fetchFn: rdapFetch, rateLimiter: fastLimiter() }),
+          http: new NetOpsHttpClient({
+            nowFn: r47Now,
+            fetchFn: rdapFetch,
+            rateLimiter: fastLimiter(),
+          }),
         });
         await rdapPivot.fetchEvidence({ claim: 'example.com outage', entities: [] });
         await rdapPivot.fetchEvidence({ claim: '200.160.2.3 outage', entities: [] });
@@ -7279,12 +9225,20 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         const cacheReadSpy = jest.fn(async () => null);
         const ripeInvAdapter = new RipeStatSignalAdapter({
           nowFn: r47Now,
-          http: new NetOpsHttpClient({ nowFn: r47Now, fetchFn: noCallFetch, rateLimiter: fastLimiter() }),
+          http: new NetOpsHttpClient({
+            nowFn: r47Now,
+            fetchFn: noCallFetch,
+            rateLimiter: fastLimiter(),
+          }),
           watchlist: () => ['IR'],
         });
         const iodaInvAdapter = new IodaSignalAdapter({
           nowFn: r47Now,
-          http: new NetOpsHttpClient({ nowFn: r47Now, fetchFn: noCallFetch, rateLimiter: fastLimiter() }),
+          http: new NetOpsHttpClient({
+            nowFn: r47Now,
+            fetchFn: noCallFetch,
+            rateLimiter: fastLimiter(),
+          }),
           cacheStore: {
             findGlobalCache: cacheReadSpy,
             findQueryCache: jest.fn(async () => null),
@@ -7295,8 +9249,12 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
           ['2026-12-28T00:00:00Z', '2026-12-27T02:00:00Z'],
           ['2026-12-29T00:00:00Z', '2026-12-30T00:00:00Z'],
         ] as const) {
-          expect(await ripeInvAdapter.fetchSignals({ keywords: [], startDate, endDate })).toEqual([]);
-          expect(await iodaInvAdapter.fetchSignals({ keywords: [], startDate, endDate })).toEqual([]);
+          expect(await ripeInvAdapter.fetchSignals({ keywords: [], startDate, endDate })).toEqual(
+            [],
+          );
+          expect(await iodaInvAdapter.fetchSignals({ keywords: [], startDate, endDate })).toEqual(
+            [],
+          );
         }
         expect(noCallFetch).toHaveBeenCalledTimes(0);
         expect(cacheReadSpy).toHaveBeenCalledTimes(0);
@@ -7307,22 +9265,66 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         expect(
           mapIodaAlerts(
             [
-              { entity: { type: 'country', code: 'IR', name: 'Iran' }, datasource: 'bgp', time: iodaTs47, level: 'critical', value: 10, historyValue: 100 },
-              { entity: { type: 'country', code: 'IRN', name: 'Iran' }, datasource: 'bgp', time: iodaTs47 + 60, level: 'normal', value: 100, historyValue: 100 },
-              { entity: { type: 'country', code: 'GB', name: 'United Kingdom' }, datasource: 'bgp', time: iodaTs47, level: 'critical', value: 10, historyValue: 100 },
-              { entity: { type: 'country', code: 'UK', name: 'United Kingdom' }, datasource: 'bgp', time: iodaTs47 + 60, level: 'normal', value: 100, historyValue: 100 },
+              {
+                entity: { type: 'country', code: 'IR', name: 'Iran' },
+                datasource: 'bgp',
+                time: iodaTs47,
+                level: 'critical',
+                value: 10,
+                historyValue: 100,
+              },
+              {
+                entity: { type: 'country', code: 'IRN', name: 'Iran' },
+                datasource: 'bgp',
+                time: iodaTs47 + 60,
+                level: 'normal',
+                value: 100,
+                historyValue: 100,
+              },
+              {
+                entity: { type: 'country', code: 'GB', name: 'United Kingdom' },
+                datasource: 'bgp',
+                time: iodaTs47,
+                level: 'critical',
+                value: 10,
+                historyValue: 100,
+              },
+              {
+                entity: { type: 'country', code: 'UK', name: 'United Kingdom' },
+                datasource: 'bgp',
+                time: iodaTs47 + 60,
+                level: 'normal',
+                value: 100,
+                historyValue: 100,
+              },
             ],
             iodaNow47,
           ),
         ).toEqual([]);
         const dedupedAliases = mapIodaAlerts(
           [
-            { entity: { type: 'country', code: 'IR', name: 'Iran' }, datasource: 'BGP', time: iodaTs47, level: 'critical', value: 10, historyValue: 100 },
-            { entity: { type: 'country', code: 'IRN', name: 'Iran' }, datasource: 'bgp', time: iodaTs47, level: 'critical', value: 10, historyValue: 100 },
+            {
+              entity: { type: 'country', code: 'IR', name: 'Iran' },
+              datasource: 'BGP',
+              time: iodaTs47,
+              level: 'critical',
+              value: 10,
+              historyValue: 100,
+            },
+            {
+              entity: { type: 'country', code: 'IRN', name: 'Iran' },
+              datasource: 'bgp',
+              time: iodaTs47,
+              level: 'critical',
+              value: 10,
+              historyValue: 100,
+            },
           ],
           iodaNow47,
         );
-        expect(dedupedAliases.map((s) => s.id)).toEqual([`ioda-country-ir-bgp-${iodaTs47}-critical`]);
+        expect(dedupedAliases.map((s) => s.id)).toEqual([
+          `ioda-country-ir-bgp-${iodaTs47}-critical`,
+        ]);
 
         // 4. Cloudflare rejects reversed and malformed non-null endDate inside window (Codex P2-9).
         const cfWin = {
@@ -7381,7 +9383,9 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         ];
         analyzeCountryRoutingHealth('IR', makeDisjointSpans(3_000), { resolution: '15s' });
         const t12k = Date.now();
-        const res12k = analyzeCountryRoutingHealth('IR', makeDisjointSpans(12_000), { resolution: '15s' })!;
+        const res12k = analyzeCountryRoutingHealth('IR', makeDisjointSpans(12_000), {
+          resolution: '15s',
+        })!;
         const d12k = Date.now() - t12k;
         expect(d12k).toBeLessThan(2000);
         expect(res12k.baselineV4Prefixes).toBe(1000);
@@ -7425,7 +9429,11 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         const cfOngoingAdapter = new CloudflareRadarSignalAdapter({
           nowFn: r47Now,
           getToken: () => 'cf-r47-token-123456',
-          http: new NetOpsHttpClient({ nowFn: r47Now, fetchFn: cfOngoingFetch, rateLimiter: fastLimiter() }),
+          http: new NetOpsHttpClient({
+            nowFn: r47Now,
+            fetchFn: cfOngoingFetch,
+            rateLimiter: fastLimiter(),
+          }),
         });
         const ongoingSignals = await cfOngoingAdapter.fetchSignals({
           keywords: [],
@@ -7456,12 +9464,15 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
             const val = doc[k];
             if (cond && typeof cond === 'object') {
               const ops = cond as Record<string, unknown>;
-              if ('$in' in ops && Array.isArray(ops['$in']) && !ops['$in'].includes(val)) return false;
+              if ('$in' in ops && Array.isArray(ops['$in']) && !ops['$in'].includes(val))
+                return false;
               if ('$gte' in ops) {
-                if (!(val instanceof Date) || val.getTime() < (ops['$gte'] as Date).getTime()) return false;
+                if (!(val instanceof Date) || val.getTime() < (ops['$gte'] as Date).getTime())
+                  return false;
               }
               if ('$gt' in ops) {
-                if (!(val instanceof Date) || val.getTime() <= (ops['$gt'] as Date).getTime()) return false;
+                if (!(val instanceof Date) || val.getTime() <= (ops['$gt'] as Date).getTime())
+                  return false;
               }
             } else if (val !== cond) {
               return false;
@@ -7476,19 +9487,24 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
             return doc;
           }),
           updateById: jest.fn(async () => null),
-          find: jest.fn(async (filter: Record<string, unknown>, opts?: { limit?: number; sort?: Record<string, number> }) => {
-            seenQueryFilters.push(filter);
-            let res = storedDocs.filter((doc) => matchesClause(doc, filter));
-            if (opts?.sort?.['timestamp'] === -1) {
-              res = [...res].sort(
-                (a, b) => (b['timestamp'] as Date).getTime() - (a['timestamp'] as Date).getTime(),
-              );
-            }
-            if (typeof opts?.limit === 'number') {
-              res = res.slice(0, opts.limit);
-            }
-            return res;
-          }),
+          find: jest.fn(
+            async (
+              filter: Record<string, unknown>,
+              opts?: { limit?: number; sort?: Record<string, number> },
+            ) => {
+              seenQueryFilters.push(filter);
+              let res = storedDocs.filter((doc) => matchesClause(doc, filter));
+              if (opts?.sort?.['timestamp'] === -1) {
+                res = [...res].sort(
+                  (a, b) => (b['timestamp'] as Date).getTime() - (a['timestamp'] as Date).getTime(),
+                );
+              }
+              if (typeof opts?.limit === 'number') {
+                res = res.slice(0, opts.limit);
+              }
+              return res;
+            },
+          ),
         };
         const noopRepo = {
           findOne: jest.fn(async () => null),
@@ -7499,7 +9515,9 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         };
         const fakeDbService = {
           registerModel: jest.fn(),
-          getRepository: jest.fn((name: string) => (name === 'GlobalEvent' ? fakeDbRepo : noopRepo)),
+          getRepository: jest.fn((name: string) =>
+            name === 'GlobalEvent' ? fakeDbRepo : noopRepo,
+          ),
         };
         const repo = new GlobalEventRepository(fakeDbService as never);
         await repo.onModuleInit();
@@ -7547,7 +9565,11 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         });
         const sinceIso = '2026-12-27T05:40:00.000Z';
         const nowIso = '2026-12-28T05:40:00.000Z';
-        const recent = await repo.getRecentEvents({ category: 'network', since: sinceIso, now: nowIso });
+        const recent = await repo.getRecentEvents({
+          category: 'network',
+          since: sinceIso,
+          now: nowIso,
+        });
         expect(recent.map((e) => e.id).sort()).toEqual([
           'cf-anomaly-ongoing-anom',
           'cf-outage-ongoing-out-IR',
@@ -7574,7 +9596,10 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
       const makeMemoryRepo = () => {
         const docs: Array<Record<string, unknown>> = [];
         let nextId = 1;
-        const matches = (doc: Record<string, unknown>, filter: Record<string, unknown>): boolean => {
+        const matches = (
+          doc: Record<string, unknown>,
+          filter: Record<string, unknown>,
+        ): boolean => {
           for (const [k, cond] of Object.entries(filter)) {
             if (k === '$or') {
               const orClauses = cond as Array<Record<string, unknown>>;
@@ -7584,12 +9609,15 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
             const val = doc[k];
             if (cond && typeof cond === 'object') {
               const ops = cond as Record<string, unknown>;
-              if ('$in' in ops && Array.isArray(ops['$in']) && !ops['$in'].includes(val)) return false;
+              if ('$in' in ops && Array.isArray(ops['$in']) && !ops['$in'].includes(val))
+                return false;
               if ('$gte' in ops) {
-                if (!(val instanceof Date) || val.getTime() < (ops['$gte'] as Date).getTime()) return false;
+                if (!(val instanceof Date) || val.getTime() < (ops['$gte'] as Date).getTime())
+                  return false;
               }
               if ('$gt' in ops) {
-                if (!(val instanceof Date) || val.getTime() <= (ops['$gt'] as Date).getTime()) return false;
+                if (!(val instanceof Date) || val.getTime() <= (ops['$gt'] as Date).getTime())
+                  return false;
               }
             } else if (val !== cond) {
               return false;
@@ -7598,8 +9626,8 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
           return true;
         };
         const dbRepo = {
-          findOne: jest.fn(async (q: Record<string, unknown>) =>
-            docs.find((d) => matches(d, q)) ?? null,
+          findOne: jest.fn(
+            async (q: Record<string, unknown>) => docs.find((d) => matches(d, q)) ?? null,
           ),
           create: jest.fn(async (doc: Record<string, unknown>) => {
             const row = { _id: String(nextId++), ...doc };
@@ -7612,18 +9640,23 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
             docs[idx] = { ...docs[idx], ...update };
             return docs[idx]!;
           }),
-          find: jest.fn(async (filter: Record<string, unknown>, opts?: { limit?: number; sort?: Record<string, number> }) => {
-            let res = docs.filter((d) => matches(d, filter));
-            if (opts?.sort?.['timestamp'] === -1) {
-              res = [...res].sort(
-                (a, b) => (b['timestamp'] as Date).getTime() - (a['timestamp'] as Date).getTime(),
-              );
-            }
-            if (typeof opts?.limit === 'number') {
-              res = res.slice(0, opts.limit);
-            }
-            return res;
-          }),
+          find: jest.fn(
+            async (
+              filter: Record<string, unknown>,
+              opts?: { limit?: number; sort?: Record<string, number> },
+            ) => {
+              let res = docs.filter((d) => matches(d, filter));
+              if (opts?.sort?.['timestamp'] === -1) {
+                res = [...res].sort(
+                  (a, b) => (b['timestamp'] as Date).getTime() - (a['timestamp'] as Date).getTime(),
+                );
+              }
+              if (typeof opts?.limit === 'number') {
+                res = res.slice(0, opts.limit);
+              }
+              return res;
+            },
+          ),
         };
         const noopRepo = {
           findOne: jest.fn(async () => null),
@@ -7652,7 +9685,9 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
           [],
         );
         const emitted: Array<{ id: string; metadata: Record<string, unknown> }> = [];
-        const sub = agg.events$.subscribe((ev) => emitted.push({ id: ev.id, metadata: ev.metadata }));
+        const sub = agg.events$.subscribe((ev) =>
+          emitted.push({ id: ev.id, metadata: ev.metadata }),
+        );
         const baseEvent = {
           id: 'cf-outage-r48-IR',
           source: 'Cloudflare Radar',
@@ -7721,8 +9756,12 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
           ],
           '2026-12-28T01:05:00.000Z',
         );
-        expect(cfDistinct.find((s) => s.id === 'cf-outage-A-US')!.metadata['place']).toBe('AS13335 (United States)');
-        expect(cfDistinct.find((s) => s.id === 'cf-outage-B-US')!.metadata['place']).toBe('AS15169 (United States)');
+        expect(cfDistinct.find((s) => s.id === 'cf-outage-A-US')!.metadata['place']).toBe(
+          'AS13335 (United States)',
+        );
+        expect(cfDistinct.find((s) => s.id === 'cf-outage-B-US')!.metadata['place']).toBe(
+          'AS15169 (United States)',
+        );
 
         const { repo } = makeMemoryRepo();
         await repo.onModuleInit();
@@ -7745,11 +9784,25 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         expect(kept.map((e) => e.id).sort()).toEqual(['cf-outage-A-US', 'cf-outage-B-US']);
 
         const single = mapCloudflareOutages(
-          [{ id: '42', startDate: '2026-12-28T01:00:00Z', locations: ['IR'], outage: { outageType: 'REGIONAL' } }],
+          [
+            {
+              id: '42',
+              startDate: '2026-12-28T01:00:00Z',
+              locations: ['IR'],
+              outage: { outageType: 'REGIONAL' },
+            },
+          ],
           '2026-12-28T01:05:00.000Z',
         );
         const expanded = mapCloudflareOutages(
-          [{ id: '42', startDate: '2026-12-28T01:00:00Z', locations: ['IR', 'IQ'], outage: { outageType: 'REGIONAL' } }],
+          [
+            {
+              id: '42',
+              startDate: '2026-12-28T01:00:00Z',
+              locations: ['IR', 'IQ'],
+              outage: { outageType: 'REGIONAL' },
+            },
+          ],
           '2026-12-28T01:10:00.000Z',
         );
         expect(single.map((s) => s.id)).toEqual(['cf-outage-42-IR']);
@@ -7963,10 +10016,16 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
       // 5. RipeStatEvidenceAdapter short-circuits inverted and future-only windows with 0 HTTP calls (Codex P2-10).
       {
         const rsNow = () => Date.parse('2026-12-28T05:40:00.000Z');
-        const rsFetch = jest.fn(async () => jsonResponse({ status: 'ok', status_code: 200, data: {} })) as unknown as typeof fetch;
+        const rsFetch = jest.fn(async () =>
+          jsonResponse({ status: 'ok', status_code: 200, data: {} }),
+        ) as unknown as typeof fetch;
         const rsEvAdapter = new RipeStatEvidenceAdapter({
           nowFn: rsNow,
-          http: new NetOpsHttpClient({ nowFn: rsNow, fetchFn: rsFetch, rateLimiter: fastLimiter() }),
+          http: new NetOpsHttpClient({
+            nowFn: rsNow,
+            fetchFn: rsFetch,
+            rateLimiter: fastLimiter(),
+          }),
         });
         expect(
           await rsEvAdapter.fetchEvidence({
@@ -8020,7 +10079,11 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         const iodaAdapter = new IodaSignalAdapter({
           nowFn: iodaNow,
           cacheStore: cacheStore as never,
-          http: new NetOpsHttpClient({ nowFn: iodaNow, fetchFn: iodaFetch, rateLimiter: fastLimiter() }),
+          http: new NetOpsHttpClient({
+            nowFn: iodaNow,
+            fetchFn: iodaFetch,
+            rateLimiter: fastLimiter(),
+          }),
         });
         const fracSigs = await iodaAdapter.fetchSignals({
           keywords: [],
@@ -8047,7 +10110,10 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
       const makeMemoryRepo = () => {
         const docs: Array<Record<string, unknown>> = [];
         let nextId = 1;
-        const matches = (doc: Record<string, unknown>, filter: Record<string, unknown>): boolean => {
+        const matches = (
+          doc: Record<string, unknown>,
+          filter: Record<string, unknown>,
+        ): boolean => {
           for (const [k, cond] of Object.entries(filter)) {
             if (k === '$or') {
               const orClauses = cond as Array<Record<string, unknown>>;
@@ -8057,12 +10123,15 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
             const val = doc[k];
             if (cond && typeof cond === 'object') {
               const ops = cond as Record<string, unknown>;
-              if ('$in' in ops && Array.isArray(ops['$in']) && !ops['$in'].includes(val)) return false;
+              if ('$in' in ops && Array.isArray(ops['$in']) && !ops['$in'].includes(val))
+                return false;
               if ('$gte' in ops) {
-                if (!(val instanceof Date) || val.getTime() < (ops['$gte'] as Date).getTime()) return false;
+                if (!(val instanceof Date) || val.getTime() < (ops['$gte'] as Date).getTime())
+                  return false;
               }
               if ('$gt' in ops) {
-                if (!(val instanceof Date) || val.getTime() <= (ops['$gt'] as Date).getTime()) return false;
+                if (!(val instanceof Date) || val.getTime() <= (ops['$gt'] as Date).getTime())
+                  return false;
               }
             } else if (val !== cond) {
               return false;
@@ -8071,8 +10140,8 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
           return true;
         };
         const dbRepo = {
-          findOne: jest.fn(async (q: Record<string, unknown>) =>
-            docs.find((d) => matches(d, q)) ?? null,
+          findOne: jest.fn(
+            async (q: Record<string, unknown>) => docs.find((d) => matches(d, q)) ?? null,
           ),
           create: jest.fn(async (doc: Record<string, unknown>) => {
             const row = { _id: String(nextId++), ...doc };
@@ -8085,18 +10154,23 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
             docs[idx] = { ...docs[idx], ...update };
             return docs[idx]!;
           }),
-          find: jest.fn(async (filter: Record<string, unknown>, opts?: { limit?: number; sort?: Record<string, number> }) => {
-            let res = docs.filter((d) => matches(d, filter));
-            if (opts?.sort?.['timestamp'] === -1) {
-              res = [...res].sort(
-                (a, b) => (b['timestamp'] as Date).getTime() - (a['timestamp'] as Date).getTime(),
-              );
-            }
-            if (typeof opts?.limit === 'number') {
-              res = res.slice(0, opts.limit);
-            }
-            return res;
-          }),
+          find: jest.fn(
+            async (
+              filter: Record<string, unknown>,
+              opts?: { limit?: number; sort?: Record<string, number> },
+            ) => {
+              let res = docs.filter((d) => matches(d, filter));
+              if (opts?.sort?.['timestamp'] === -1) {
+                res = [...res].sort(
+                  (a, b) => (b['timestamp'] as Date).getTime() - (a['timestamp'] as Date).getTime(),
+                );
+              }
+              if (typeof opts?.limit === 'number') {
+                res = res.slice(0, opts.limit);
+              }
+              return res;
+            },
+          ),
         };
         const noopRepo = {
           findOne: jest.fn(async () => null),
@@ -8171,7 +10245,10 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         expect(rolling.map((e) => e.id)).toEqual(['active-long-130h']);
 
         // Base feed without `since` marks stale outage as ongoing:false / ongoingStale:true.
-        const baseFeed = await repo.getRecentEvents({ limit: 500, now: new Date(nowMs).toISOString() });
+        const baseFeed = await repo.getRecentEvents({
+          limit: 500,
+          now: new Date(nowMs).toISOString(),
+        });
         const staleRead = baseFeed.find((e) => e.id === 'stale-outage-48h')!;
         expect(staleRead.metadata['ongoing']).toBe(false);
         expect(staleRead.metadata['ongoingStale']).toBe(true);
@@ -8193,7 +10270,10 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
             expiresAt: ttl,
           });
         }
-        const underLoad = await repo.getRecentEvents({ limit: 500, now: new Date(nowMs).toISOString() });
+        const underLoad = await repo.getRecentEvents({
+          limit: 500,
+          now: new Date(nowMs).toISOString(),
+        });
         expect(underLoad).toHaveLength(500);
         expect(underLoad.some((e) => e.id === 'active-long-130h')).toBe(true);
       }
@@ -8227,7 +10307,10 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
             },
           });
         }
-        const repoRes = await repo.getRecentEvents({ limit: 200, now: new Date(nowMs).toISOString() });
+        const repoRes = await repo.getRecentEvents({
+          limit: 200,
+          now: new Date(nowMs).toISOString(),
+        });
         expect(repoRes).toHaveLength(200);
         const controller = new EventsController({} as GlobalEventAggregationService, repo);
         const ctrlRes = await controller.getRecent('200');
@@ -8274,7 +10357,10 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
           metadata: { ...base.metadata, asn: '15169' },
           provenance: { ...base.provenance, ingestedAt: '2026-12-28T00:15:00.000Z' },
         };
-        expect(await agg.ingestExternalEvents([asnFixed])).toEqual({ accepted: 1, deduplicated: 0 });
+        expect(await agg.ingestExternalEvents([asnFixed])).toEqual({
+          accepted: 1,
+          deduplicated: 0,
+        });
         expect((docs[0]!['metadata'] as Record<string, unknown>)['asn']).toBe('15169');
 
         // Closure upsert fails once -> deferred (accepted: 0, no SSE leak); retrying succeeds.
@@ -8304,7 +10390,10 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
           ...asnFixed,
           provenance: { ...base.provenance, ingestedAt: '2026-12-28T00:20:00.000Z' },
         };
-        expect(await agg.ingestExternalEvents([replayedOpen])).toEqual({ accepted: 0, deduplicated: 1 });
+        expect(await agg.ingestExternalEvents([replayedOpen])).toEqual({
+          accepted: 0,
+          deduplicated: 1,
+        });
         expect(docs[0]!['ongoing']).toBe(false);
         await repo.upsertEvent(replayedOpen);
         expect(docs[0]!['ongoing']).toBe(false);
@@ -8365,7 +10454,11 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
           nowFn: iodaNow,
           backgroundBackfill: true,
           maxAsnLookups: 0,
-          http: new NetOpsHttpClient({ nowFn: iodaNow, fetchFn: iodaFetch, rateLimiter: fastLimiter() }),
+          http: new NetOpsHttpClient({
+            nowFn: iodaNow,
+            fetchFn: iodaFetch,
+            rateLimiter: fastLimiter(),
+          }),
         });
         const agg = new GlobalEventAggregationService(
           { get: jest.fn() } as unknown as ModuleRef,
@@ -8456,7 +10549,10 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
           }
           return cur;
         };
-        const matches = (doc: Record<string, unknown>, filter: Record<string, unknown>): boolean => {
+        const matches = (
+          doc: Record<string, unknown>,
+          filter: Record<string, unknown>,
+        ): boolean => {
           for (const [k, cond] of Object.entries(filter)) {
             const val = k.includes('.') ? readDot(doc, k) : doc[k];
             if (cond === null) {
@@ -8469,10 +10565,12 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
                 if (val === ops['$ne']) return false;
               }
               if ('$gte' in ops) {
-                if (!(val instanceof Date) || val.getTime() < (ops['$gte'] as Date).getTime()) return false;
+                if (!(val instanceof Date) || val.getTime() < (ops['$gte'] as Date).getTime())
+                  return false;
               }
               if ('$gt' in ops) {
-                if (!(val instanceof Date) || val.getTime() <= (ops['$gt'] as Date).getTime()) return false;
+                if (!(val instanceof Date) || val.getTime() <= (ops['$gt'] as Date).getTime())
+                  return false;
               }
               continue;
             }
@@ -8505,33 +10603,45 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
             docs[idx] = { ...docs[idx], ...update };
             return { ...docs[idx]! };
           }),
-          find: jest.fn(async (filter: Record<string, unknown>, opts?: { limit?: number; sort?: Record<string, number> }) => {
-            let res = docs.filter((d) => matches(d, filter));
-            if (opts?.sort?.['timestamp'] === -1) {
-              res = [...res].sort(
-                (a, b) => (b['timestamp'] as Date).getTime() - (a['timestamp'] as Date).getTime(),
-              );
-            }
-            if (typeof opts?.limit === 'number') res = res.slice(0, opts.limit);
-            return res.map((d) => ({ ...d }));
-          }),
+          find: jest.fn(
+            async (
+              filter: Record<string, unknown>,
+              opts?: { limit?: number; sort?: Record<string, number> },
+            ) => {
+              let res = docs.filter((d) => matches(d, filter));
+              if (opts?.sort?.['timestamp'] === -1) {
+                res = [...res].sort(
+                  (a, b) => (b['timestamp'] as Date).getTime() - (a['timestamp'] as Date).getTime(),
+                );
+              }
+              if (typeof opts?.limit === 'number') res = res.slice(0, opts.limit);
+              return res.map((d) => ({ ...d }));
+            },
+          ),
         };
         if (withUpdateMany) {
-          dbRepo['updateMany'] = jest.fn(async (filter: Record<string, unknown>, update: Record<string, unknown>) => {
-            let modified = 0;
-            for (let i = 0; i < docs.length; i++) {
-              if (!matches(docs[i]!, filter)) continue;
-              docs[i] = { ...docs[i], ...update };
-              modified += 1;
-            }
-            return modified;
-          });
+          dbRepo['updateMany'] = jest.fn(
+            async (filter: Record<string, unknown>, update: Record<string, unknown>) => {
+              let modified = 0;
+              for (let i = 0; i < docs.length; i++) {
+                if (!matches(docs[i]!, filter)) continue;
+                docs[i] = { ...docs[i], ...update };
+                modified += 1;
+              }
+              return modified;
+            },
+          );
         }
         const closureDocs: Array<Record<string, unknown>> = [];
         const outboxDocs: Array<Record<string, unknown>> = [];
         let nextClosureId = 1;
         let nextOutboxId = 1;
-        const makeMemStore = (arr: Array<Record<string, unknown>>, uniqueKey: string, prefix: string, nextId: () => number) => ({
+        const makeMemStore = (
+          arr: Array<Record<string, unknown>>,
+          uniqueKey: string,
+          prefix: string,
+          nextId: () => number,
+        ) => ({
           findOne: jest.fn(async (q: Record<string, unknown>) => {
             const hit = arr.find((d) => matches(d, q));
             return hit ? { ...hit } : null;
@@ -8553,20 +10663,24 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
             arr[idx] = { ...arr[idx], ...update };
             return { ...arr[idx]! };
           }),
-          find: jest.fn(async (q: Record<string, unknown>) => arr.filter((d) => matches(d, q)).map((d) => ({ ...d }))),
+          find: jest.fn(async (q: Record<string, unknown>) =>
+            arr.filter((d) => matches(d, q)).map((d) => ({ ...d })),
+          ),
         });
         const closureMemRepo = makeMemStore(closureDocs, 'eventId', 'c', () => nextClosureId++);
         const outboxMemRepo = {
           ...makeMemStore(outboxDocs, 'outboxKey', 'o', () => nextOutboxId++),
-          updateMany: jest.fn(async (q: Record<string, unknown>, update: Record<string, unknown>) => {
-            let modified = 0;
-            for (let i = 0; i < outboxDocs.length; i += 1) {
-              if (!matches(outboxDocs[i]!, q)) continue;
-              outboxDocs[i] = { ...outboxDocs[i], ...update };
-              modified += 1;
-            }
-            return modified;
-          }),
+          updateMany: jest.fn(
+            async (q: Record<string, unknown>, update: Record<string, unknown>) => {
+              let modified = 0;
+              for (let i = 0; i < outboxDocs.length; i += 1) {
+                if (!matches(outboxDocs[i]!, q)) continue;
+                outboxDocs[i] = { ...outboxDocs[i], ...update };
+                modified += 1;
+              }
+              return modified;
+            },
+          ),
         };
         const noopRepo = {
           findOne: jest.fn(async () => null),
@@ -8634,7 +10748,10 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
             degradedMode: false,
           },
         };
-        expect(await agg.ingestExternalEvents([closedEv])).toEqual({ accepted: 1, deduplicated: 0 });
+        expect(await agg.ingestExternalEvents([closedEv])).toEqual({
+          accepted: 1,
+          deduplicated: 0,
+        });
         expect(emitted).toHaveLength(1);
         expect(foldAppend).toHaveBeenCalledTimes(1);
 
@@ -8788,17 +10905,19 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
           // Simulate external writer closing between findOne and updateMany on the first attempt.
           const origUpdateManyImpl = dbRepo['updateMany']!.getMockImplementation()!;
           let injected = false;
-          dbRepo['updateMany']!.mockImplementation(async (filter: Record<string, unknown>, update: Record<string, unknown>) => {
-            if (!injected && update['ongoing'] === true) {
-              injected = true;
-              const target = docs.find((d) => d['eventId'] === base.id)!;
-              target['ongoing'] = false;
-              target['endTimestamp'] = new Date(tClosedEnd);
-              target['description'] = 'Closed externally';
-              return 0;
-            }
-            return origUpdateManyImpl(filter, update);
-          });
+          dbRepo['updateMany']!.mockImplementation(
+            async (filter: Record<string, unknown>, update: Record<string, unknown>) => {
+              if (!injected && update['ongoing'] === true) {
+                injected = true;
+                const target = docs.find((d) => d['eventId'] === base.id)!;
+                target['ongoing'] = false;
+                target['endTimestamp'] = new Date(tClosedEnd);
+                target['description'] = 'Closed externally';
+                return 0;
+              }
+              return origUpdateManyImpl(filter, update);
+            },
+          );
           // Simulate duplicate-key race on create path.
           const dupErr = new Error('E11000 duplicate key') as Error & { code: number };
           dupErr.code = 11000;
@@ -8911,11 +11030,19 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
             },
           ],
         );
-        const emitted: Array<{ id: string; location: { countryCode?: string; region?: string }; metadata: Record<string, unknown> }> = [];
+        const emitted: Array<{
+          id: string;
+          location: { countryCode?: string; region?: string };
+          metadata: Record<string, unknown>;
+        }> = [];
         const sub = agg.events$.subscribe((ev) => emitted.push(ev));
         const reg = (agg as unknown as { pluginSignalAdapters: unknown[] }).pluginSignalAdapters[0];
-        const parsed = (agg as unknown as { parsePluginRegistration: (r: unknown, i: number) => unknown }).parsePluginRegistration(reg, 0);
-        await (agg as unknown as { pollPluginAdapter: (p: unknown, i: number) => Promise<void> }).pollPluginAdapter(parsed, 0);
+        const parsed = (
+          agg as unknown as { parsePluginRegistration: (r: unknown, i: number) => unknown }
+        ).parsePluginRegistration(reg, 0);
+        await (
+          agg as unknown as { pollPluginAdapter: (p: unknown, i: number) => Promise<void> }
+        ).pollPluginAdapter(parsed, 0);
         expect(emitted).toHaveLength(1);
         expect(emitted[0]!.metadata['ongoing']).toBe(false);
         expect(emitted[0]!.location.countryCode).toBe('IR');
@@ -8962,7 +11089,10 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
             degradedMode: false,
           },
         };
-        expect(await agg.ingestExternalEvents([baseOngoing])).toEqual({ accepted: 1, deduplicated: 0 });
+        expect(await agg.ingestExternalEvents([baseOngoing])).toEqual({
+          accepted: 1,
+          deduplicated: 0,
+        });
         const initialUntil = (docs[0]!['ongoingUntil'] as Date).getTime();
         // Confirm same content at 10:30 -> no duplicate SSE emit, DB ongoingUntil refreshed.
         expect(
@@ -8997,7 +11127,16 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
           { get: jest.fn() } as unknown as ModuleRef,
           repo as never,
           undefined,
-          [{ name: 'TestFeed', url: 'https://example.com/rss', category: 'world', tier: 1, language: 'en', region: 'global' }],
+          [
+            {
+              name: 'TestFeed',
+              url: 'https://example.com/rss',
+              category: 'world',
+              tier: 1,
+              language: 'en',
+              region: 'global',
+            },
+          ],
           undefined,
           [],
         );
@@ -9053,7 +11192,9 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
           }
         }
         globalThis.Date = FakeRssDate as unknown as DateConstructor;
-        globalThis.fetch = jest.fn(async () => new Response(null, { status: 304 })) as unknown as typeof fetch;
+        globalThis.fetch = jest.fn(
+          async () => new Response(null, { status: 304 }),
+        ) as unknown as typeof fetch;
         try {
           await (agg as unknown as { pollRss: () => Promise<void> }).pollRss();
           expect(rssEmitted).toHaveLength(1);
@@ -9067,7 +11208,8 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
           await (agg as unknown as { pollRss: () => Promise<void> }).pollRss();
           expect(rssEmitted).toHaveLength(2);
           expect(rssEmitted[1]!.timestamp).toBe(firstTs);
-          const rssMap = (agg as unknown as { rssUndatedFirstSeen: Map<string, number> }).rssUndatedFirstSeen;
+          const rssMap = (agg as unknown as { rssUndatedFirstSeen: Map<string, number> })
+            .rssUndatedFirstSeen;
           expect(rssMap.get('TestFeed:https://example.com/undated')).toBe(nowMs);
         } finally {
           globalThis.Date = RealDate;
@@ -9136,7 +11278,11 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
           nowFn: cfNow,
           getToken: () => 'cf-r50-token-123456',
           maxPages: 3,
-          http: new NetOpsHttpClient({ nowFn: cfNow, fetchFn: cfFetch, rateLimiter: fastLimiter() }),
+          http: new NetOpsHttpClient({
+            nowFn: cfNow,
+            fetchFn: cfFetch,
+            rateLimiter: fastLimiter(),
+          }),
         });
         const sigs = await cfAdapter.fetchSignals({
           keywords: [],
@@ -9150,7 +11296,12 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         const truncFetch = jest.fn(async (url: string | URL | Request) => {
           const u = new URL(String(url));
           if (u.pathname.includes('/annotations/outages')) {
-            return jsonResponse({ success: true, result: { annotations: makeOutageRows(50, Number(u.searchParams.get('offset') ?? '0')) } });
+            return jsonResponse({
+              success: true,
+              result: {
+                annotations: makeOutageRows(50, Number(u.searchParams.get('offset') ?? '0')),
+              },
+            });
           }
           return jsonResponse({ success: true, result: { trafficAnomalies: [] } });
         }) as unknown as typeof fetch;
@@ -9158,7 +11309,11 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
           nowFn: cfNow,
           getToken: () => 'cf-r50-token-123456',
           maxPages: 2,
-          http: new NetOpsHttpClient({ nowFn: cfNow, fetchFn: truncFetch, rateLimiter: fastLimiter() }),
+          http: new NetOpsHttpClient({
+            nowFn: cfNow,
+            fetchFn: truncFetch,
+            rateLimiter: fastLimiter(),
+          }),
         });
         await truncAdapter.fetchSignals({
           keywords: [],
@@ -9405,7 +11560,9 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
             if (cond && typeof cond === 'object' && !(cond instanceof Date)) {
               const c = cond as Record<string, unknown>;
               if ('$in' in c && Array.isArray(c['$in'])) {
-                return c['$in'].some((item) => (item === null ? v === null || v === undefined : v === item));
+                return c['$in'].some((item) =>
+                  item === null ? v === null || v === undefined : v === item,
+                );
               }
               if ('$ne' in c) return v !== c['$ne'];
               return false;
@@ -9417,28 +11574,35 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
             const hit = rows.find((r) => matchSimple(r, filter));
             return hit ? { ...hit } : null;
           }),
-          find: jest.fn(async (filter: Record<string, unknown>, opts?: { limit?: number; sort?: Record<string, number> }) => {
-            let res = rows.filter((r) => matchSimple(r, filter));
-            if (opts?.sort?.['t'] !== undefined) {
-              res = [...res].sort((a, b) => (Number(a['t']) - Number(b['t'])) * (opts.sort!['t']!));
-            }
-            if (typeof opts?.limit === 'number') res = res.slice(0, opts.limit);
-            return res.map((r) => ({ ...r }));
-          }),
+          find: jest.fn(
+            async (
+              filter: Record<string, unknown>,
+              opts?: { limit?: number; sort?: Record<string, number> },
+            ) => {
+              let res = rows.filter((r) => matchSimple(r, filter));
+              if (opts?.sort?.['t'] !== undefined) {
+                res = [...res].sort((a, b) => (Number(a['t']) - Number(b['t'])) * opts.sort!['t']!);
+              }
+              if (typeof opts?.limit === 'number') res = res.slice(0, opts.limit);
+              return res.map((r) => ({ ...r }));
+            },
+          ),
           create: jest.fn(async (doc: Record<string, unknown>) => {
             const row = { ...doc };
             rows.push(row);
             return { ...row };
           }),
-          updateMany: jest.fn(async (filter: Record<string, unknown>, doc: Record<string, unknown>) => {
-            let modified = 0;
-            for (let i = 0; i < rows.length; i += 1) {
-              if (!matchSimple(rows[i]!, filter)) continue;
-              rows[i] = { ...rows[i], ...doc };
-              modified += 1;
-            }
-            return modified;
-          }),
+          updateMany: jest.fn(
+            async (filter: Record<string, unknown>, doc: Record<string, unknown>) => {
+              let modified = 0;
+              for (let i = 0; i < rows.length; i += 1) {
+                if (!matchSimple(rows[i]!, filter)) continue;
+                rows[i] = { ...rows[i], ...doc };
+                modified += 1;
+              }
+              return modified;
+            },
+          ),
           deleteMany: jest.fn(async (filter: Record<string, unknown>) => {
             let deleted = 0;
             for (let i = rows.length - 1; i >= 0; i -= 1) {
@@ -9553,14 +11717,15 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         expect(baseEntry).toBeDefined();
         expect(revEntry).toBeDefined();
         expect(revEntry!.t).toBeGreaterThanOrEqual(baseEntry!.t);
-        const revChanges = (revEntry!.event as { changes?: Array<{ component: string; value: unknown }> })
-          .changes ?? [];
-        expect(revChanges.some((c) => c.component === 'x.veritas.ongoing' && c.value === false)).toBe(
-          true,
-        );
-        expect(revChanges.some((c) => c.component === 'x.veritas.end-date' && c.value === tEnd)).toBe(
-          true,
-        );
+        const revChanges =
+          (revEntry!.event as { changes?: Array<{ component: string; value: unknown }> }).changes ??
+          [];
+        expect(
+          revChanges.some((c) => c.component === 'x.veritas.ongoing' && c.value === false),
+        ).toBe(true);
+        expect(
+          revChanges.some((c) => c.component === 'x.veritas.end-date' && c.value === tEnd),
+        ).toBe(true);
         await agg3.onModuleDestroy();
       }
 
@@ -9715,11 +11880,12 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         ).rejects.toThrow();
         expect(fetchInitial).not.toHaveBeenCalled();
 
-        const fetchRedirect = jest.fn(async () =>
-          new Response(null, {
-            status: 302,
-            headers: { location: 'https://api.ioda.inetintel.cc.gatech.edu/v2/internal' },
-          }),
+        const fetchRedirect = jest.fn(
+          async () =>
+            new Response(null, {
+              status: 302,
+              headers: { location: 'https://api.ioda.inetintel.cc.gatech.edu/v2/internal' },
+            }),
         );
         let lookupCount = 0;
         const clientRedirect = new NetOpsHttpClient({
@@ -9749,14 +11915,26 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         const foldRows: Array<Record<string, unknown>> = [];
         const foldCursors: Array<Record<string, unknown>> = [];
         let nextId = 1;
-        const matchFilter = (row: Record<string, unknown>, filter: Record<string, unknown>): boolean => {
+        const matchFilter = (
+          row: Record<string, unknown>,
+          filter: Record<string, unknown>,
+        ): boolean => {
           for (const [k, cond] of Object.entries(filter)) {
             if (k === '$or' && Array.isArray(cond)) {
-              if (!cond.some((sub) => matchFilter(row, sub as Record<string, unknown>))) return false;
+              if (!cond.some((sub) => matchFilter(row, sub as Record<string, unknown>)))
+                return false;
               continue;
             }
             const val = k.includes('.')
-              ? k.split('.').reduce<unknown>((acc, p) => (acc && typeof acc === 'object' ? (acc as Record<string, unknown>)[p] : undefined), row)
+              ? k
+                  .split('.')
+                  .reduce<unknown>(
+                    (acc, p) =>
+                      acc && typeof acc === 'object'
+                        ? (acc as Record<string, unknown>)[p]
+                        : undefined,
+                    row,
+                  )
               : row[k];
             if (cond && typeof cond === 'object' && !(cond instanceof Date)) {
               const c = cond as Record<string, unknown>;
@@ -9777,25 +11955,45 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
                 const cmp = c['$gt'];
                 const a = val instanceof Date ? val.getTime() : val;
                 const b = cmp instanceof Date ? cmp.getTime() : cmp;
-                if (!(typeof a === 'number' && typeof b === 'number' ? a > b : String(a ?? '') > String(b ?? ''))) return false;
+                if (
+                  !(typeof a === 'number' && typeof b === 'number'
+                    ? a > b
+                    : String(a ?? '') > String(b ?? ''))
+                )
+                  return false;
               }
               if ('$gte' in c) {
                 const cmp = c['$gte'];
                 const a = val instanceof Date ? val.getTime() : val;
                 const b = cmp instanceof Date ? cmp.getTime() : cmp;
-                if (!(typeof a === 'number' && typeof b === 'number' ? a >= b : String(a ?? '') >= String(b ?? ''))) return false;
+                if (
+                  !(typeof a === 'number' && typeof b === 'number'
+                    ? a >= b
+                    : String(a ?? '') >= String(b ?? ''))
+                )
+                  return false;
               }
               if ('$lt' in c) {
                 const cmp = c['$lt'];
                 const a = val instanceof Date ? val.getTime() : val;
                 const b = cmp instanceof Date ? cmp.getTime() : cmp;
-                if (!(typeof a === 'number' && typeof b === 'number' ? a < b : String(a ?? '') < String(b ?? ''))) return false;
+                if (
+                  !(typeof a === 'number' && typeof b === 'number'
+                    ? a < b
+                    : String(a ?? '') < String(b ?? ''))
+                )
+                  return false;
               }
               if ('$lte' in c) {
                 const cmp = c['$lte'];
                 const a = val instanceof Date ? val.getTime() : val;
                 const b = cmp instanceof Date ? cmp.getTime() : cmp;
-                if (!(typeof a === 'number' && typeof b === 'number' ? a <= b : String(a ?? '') <= String(b ?? ''))) return false;
+                if (
+                  !(typeof a === 'number' && typeof b === 'number'
+                    ? a <= b
+                    : String(a ?? '') <= String(b ?? ''))
+                )
+                  return false;
               }
               continue;
             }
@@ -9815,8 +12013,14 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
             return hit ? { ...hit } : null;
           }),
           create: jest.fn(async (doc: Record<string, unknown>) => {
-            if (uniqueField && doc[uniqueField] !== undefined && rows.some((r) => r[uniqueField] === doc[uniqueField])) {
-              throw Object.assign(new Error(`E11000 duplicate key on ${uniqueField}`), { code: 11000 });
+            if (
+              uniqueField &&
+              doc[uniqueField] !== undefined &&
+              rows.some((r) => r[uniqueField] === doc[uniqueField])
+            ) {
+              throw Object.assign(new Error(`E11000 duplicate key on ${uniqueField}`), {
+                code: 11000,
+              });
             }
             const created = { _id: `r52-${nextId++}`, ...doc };
             rows.push(created);
@@ -9829,15 +12033,17 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
             rows[idx] = { ...rows[idx], ...doc };
             return { ...rows[idx]! };
           }),
-          updateMany: jest.fn(async (filter: Record<string, unknown>, doc: Record<string, unknown>) => {
-            let modified = 0;
-            for (let i = 0; i < rows.length; i += 1) {
-              if (!matchFilter(rows[i]!, filter)) continue;
-              rows[i] = { ...rows[i], ...doc };
-              modified += 1;
-            }
-            return modified;
-          }),
+          updateMany: jest.fn(
+            async (filter: Record<string, unknown>, doc: Record<string, unknown>) => {
+              let modified = 0;
+              for (let i = 0; i < rows.length; i += 1) {
+                if (!matchFilter(rows[i]!, filter)) continue;
+                rows[i] = { ...rows[i], ...doc };
+                modified += 1;
+              }
+              return modified;
+            },
+          ),
           deleteMany: jest.fn(async (filter: Record<string, unknown>) => {
             let deleted = 0;
             for (let i = rows.length - 1; i >= 0; i -= 1) {
@@ -9847,24 +12053,32 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
             }
             return deleted;
           }),
-          find: jest.fn(async (filter: Record<string, unknown>, opts?: { limit?: number; sort?: Record<string, number> }) => {
-            let res = rows.filter((r) => matchFilter(r, filter));
-            if (opts?.sort) {
-              const keys = Object.entries(opts.sort);
-              res = [...res].sort((a, b) => {
-                for (const [k, dir] of keys) {
-                  const av = a[k] instanceof Date ? (a[k] as Date).getTime() : a[k];
-                  const bv = b[k] instanceof Date ? (b[k] as Date).getTime() : b[k];
-                  if (av === bv) continue;
-                  const lt = typeof av === 'number' && typeof bv === 'number' ? av < bv : String(av ?? '') < String(bv ?? '');
-                  return (lt ? -1 : 1) * dir;
-                }
-                return 0;
-              });
-            }
-            if (typeof opts?.limit === 'number') res = res.slice(0, opts.limit);
-            return res.map((r) => ({ ...r }));
-          }),
+          find: jest.fn(
+            async (
+              filter: Record<string, unknown>,
+              opts?: { limit?: number; sort?: Record<string, number> },
+            ) => {
+              let res = rows.filter((r) => matchFilter(r, filter));
+              if (opts?.sort) {
+                const keys = Object.entries(opts.sort);
+                res = [...res].sort((a, b) => {
+                  for (const [k, dir] of keys) {
+                    const av = a[k] instanceof Date ? (a[k] as Date).getTime() : a[k];
+                    const bv = b[k] instanceof Date ? (b[k] as Date).getTime() : b[k];
+                    if (av === bv) continue;
+                    const lt =
+                      typeof av === 'number' && typeof bv === 'number'
+                        ? av < bv
+                        : String(av ?? '') < String(bv ?? '');
+                    return (lt ? -1 : 1) * dir;
+                  }
+                  return 0;
+                });
+              }
+              if (typeof opts?.limit === 'number') res = res.slice(0, opts.limit);
+              return res.map((r) => ({ ...r }));
+            },
+          ),
         });
         const outboxRows: Array<Record<string, unknown>> = [];
         const eventCol = makeCol(docs);
@@ -9884,7 +12098,19 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
             return noopCol;
           }),
         };
-        return { docs, closures, outboxRows, foldRows, foldCursors, eventCol, closureCol, outboxCol, foldCol, foldCursorCol, dbService };
+        return {
+          docs,
+          closures,
+          outboxRows,
+          foldRows,
+          foldCursors,
+          eventCol,
+          closureCol,
+          outboxCol,
+          foldCol,
+          foldCursorCol,
+          dbService,
+        };
       };
 
       const baseMs = Date.now();
@@ -9918,15 +12144,31 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         const { docs, closures, dbService } = makeFullMemoryDb();
         const repo = new GlobalEventRepository(dbService as never);
         await repo.onModuleInit();
-        const agg1 = new GlobalEventAggregationService({ get: jest.fn() } as unknown as ModuleRef, repo as never, undefined, [], undefined, []);
-        const closed = mkEvent('cf-r52-tomb', baseMs, { metadata: { ongoing: false, endDate: tEndIso } });
+        const agg1 = new GlobalEventAggregationService(
+          { get: jest.fn() } as unknown as ModuleRef,
+          repo as never,
+          undefined,
+          [],
+          undefined,
+          [],
+        );
+        const closed = mkEvent('cf-r52-tomb', baseMs, {
+          metadata: { ongoing: false, endDate: tEndIso },
+        });
         expect((await agg1.ingestExternalEvents([closed])).accepted).toBe(1);
         expect(closures).toHaveLength(1);
         await agg1.onModuleDestroy();
 
         // Simulate MongoDB TTL deleting live document 7 days later.
         docs.length = 0;
-        const agg2 = new GlobalEventAggregationService({ get: jest.fn() } as unknown as ModuleRef, repo as never, undefined, [], undefined, []);
+        const agg2 = new GlobalEventAggregationService(
+          { get: jest.fn() } as unknown as ModuleRef,
+          repo as never,
+          undefined,
+          [],
+          undefined,
+          [],
+        );
         const emitted: unknown[] = [];
         const sub = agg2.events$.subscribe((e) => emitted.push(e));
         const reopen = mkEvent('cf-r52-tomb', baseMs + 8 * 24 * 60 * 60 * 1000, {
@@ -9945,7 +12187,9 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         const { dbService } = makeFullMemoryDb();
         const repo = new GlobalEventRepository(dbService as never);
         await repo.onModuleInit();
-        const closed = mkEvent('cf-r52-failgate', baseMs, { metadata: { ongoing: false, endDate: tEndIso } });
+        const closed = mkEvent('cf-r52-failgate', baseMs, {
+          metadata: { ongoing: false, endDate: tEndIso },
+        });
         await repo.upsertEvent(closed);
 
         const origGet = repo.getEventById.bind(repo);
@@ -9953,7 +12197,14 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         jest.spyOn(repo, 'getEventById').mockRejectedValueOnce(new Error('db down read'));
         jest.spyOn(repo, 'upsertEvent').mockRejectedValueOnce(new Error('db down write'));
 
-        const agg = new GlobalEventAggregationService({ get: jest.fn() } as unknown as ModuleRef, repo as never, undefined, [], undefined, []);
+        const agg = new GlobalEventAggregationService(
+          { get: jest.fn() } as unknown as ModuleRef,
+          repo as never,
+          undefined,
+          [],
+          undefined,
+          [],
+        );
         const emitted: Array<{ metadata: Record<string, unknown> }> = [];
         const sub = agg.events$.subscribe((e) => emitted.push(e));
         const reopen = mkEvent('cf-r52-failgate', baseMs + 60_000, { metadata: { ongoing: true } });
@@ -9980,23 +12231,41 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         await repo.onModuleInit();
         const foldRepo = new FoldJournalRepository(dbService as never);
         await foldRepo.onModuleInit();
-        const agg = new GlobalEventAggregationService({ get: jest.fn() } as unknown as ModuleRef, repo as never, foldRepo, [], undefined, []);
+        const agg = new GlobalEventAggregationService(
+          { get: jest.fn() } as unknown as ModuleRef,
+          repo as never,
+          foldRepo,
+          [],
+          undefined,
+          [],
+        );
         const emitted: string[] = [];
         const sub = agg.events$.subscribe((e) => emitted.push(e.title));
         const titles = ['Red', 'Yellow', 'Blue', 'Yellow'];
         for (let i = 0; i < titles.length; i += 1) {
           expect(
-            (await agg.ingestExternalEvents([mkEvent('cf-r52-seq', baseMs + i * 60_000, { title: titles[i] })])).accepted,
+            (
+              await agg.ingestExternalEvents([
+                mkEvent('cf-r52-seq', baseMs + i * 60_000, { title: titles[i] }),
+              ])
+            ).accepted,
           ).toBe(1);
         }
         // Retry the final Yellow revision -> idempotent (still 4 rows).
         expect(
-          await agg.ingestExternalEvents([mkEvent('cf-r52-seq', baseMs + 3 * 60_000, { title: 'Yellow' })]),
+          await agg.ingestExternalEvents([
+            mkEvent('cf-r52-seq', baseMs + 3 * 60_000, { title: 'Yellow' }),
+          ]),
         ).toEqual({ accepted: 0, deduplicated: 1 });
         sub.unsubscribe();
         expect(emitted).toEqual(['Red', 'Yellow', 'Blue', 'Yellow']);
         const rows = await foldRepo.read({ limit: 20 });
-        expect(rows.map((r) => (r.event as { title: string }).title)).toEqual(['Red', 'Yellow', 'Blue', 'Yellow']);
+        expect(rows.map((r) => (r.event as { title: string }).title)).toEqual([
+          'Red',
+          'Yellow',
+          'Blue',
+          'Yellow',
+        ]);
         await agg.onModuleDestroy();
       }
 
@@ -10007,11 +12276,25 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         await repo.onModuleInit();
         const foldRepo = new FoldJournalRepository(dbService as never);
         await foldRepo.onModuleInit();
-        const agg = new GlobalEventAggregationService({ get: jest.fn() } as unknown as ModuleRef, repo as never, foldRepo, [], undefined, []);
+        const agg = new GlobalEventAggregationService(
+          { get: jest.fn() } as unknown as ModuleRef,
+          repo as never,
+          foldRepo,
+          [],
+          undefined,
+          [],
+        );
         const nowSpyCursor = jest.spyOn(Date, 'now').mockReturnValue(baseMs + 20 * 60_000);
         try {
-          await agg.ingestExternalEvents([mkEvent('cf-r52-cursor', baseMs, { title: 'First', metadata: { ongoing: true } })]);
-          await agg.ingestExternalEvents([mkEvent('cf-r52-cursor', baseMs + 15 * 60_000, { title: 'Update', metadata: { ongoing: true } })]);
+          await agg.ingestExternalEvents([
+            mkEvent('cf-r52-cursor', baseMs, { title: 'First', metadata: { ongoing: true } }),
+          ]);
+          await agg.ingestExternalEvents([
+            mkEvent('cf-r52-cursor', baseMs + 15 * 60_000, {
+              title: 'Update',
+              metadata: { ongoing: true },
+            }),
+          ]);
           const cursorAtMin15 = await foldRepo.latestCursor();
           expect(cursorAtMin15).not.toBeNull();
           // Delayed closure with ingestedAt = min 10 (earlier than min 15).
@@ -10024,7 +12307,9 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
           const afterCursor = await foldRepo.read({ after: cursorAtMin15!, limit: 10 });
           expect(afterCursor).toHaveLength(1);
           expect((afterCursor[0]!.event as { title: string }).title).toBe('Ended');
-          expect((afterCursor[0]!.event as { at: { worldDate: string } }).at.worldDate).toBe(tStartIso.slice(0, 16));
+          expect((afterCursor[0]!.event as { at: { worldDate: string } }).at.worldDate).toBe(
+            tStartIso.slice(0, 16),
+          );
           await agg.onModuleDestroy();
         } finally {
           nowSpyCursor.mockRestore();
@@ -10038,15 +12323,39 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         await repo.onModuleInit();
         const foldRepo = new FoldJournalRepository(dbService as never);
         await foldRepo.onModuleInit();
-        const agg1 = new GlobalEventAggregationService({ get: jest.fn() } as unknown as ModuleRef, repo as never, foldRepo, [], undefined, []);
-        expect((await agg1.ingestExternalEvents([mkEvent('cf-r52-ongoing', baseMs, { metadata: { ongoing: true } })])).accepted).toBe(1);
+        const agg1 = new GlobalEventAggregationService(
+          { get: jest.fn() } as unknown as ModuleRef,
+          repo as never,
+          foldRepo,
+          [],
+          undefined,
+          [],
+        );
+        expect(
+          (
+            await agg1.ingestExternalEvents([
+              mkEvent('cf-r52-ongoing', baseMs, { metadata: { ongoing: true } }),
+            ])
+          ).accepted,
+        ).toBe(1);
         await agg1.onModuleDestroy();
 
         const foldBefore = (await foldRepo.read({ limit: 20 })).length;
-        const agg2 = new GlobalEventAggregationService({ get: jest.fn() } as unknown as ModuleRef, repo as never, foldRepo, [], undefined, []);
+        const agg2 = new GlobalEventAggregationService(
+          { get: jest.fn() } as unknown as ModuleRef,
+          repo as never,
+          foldRepo,
+          [],
+          undefined,
+          [],
+        );
         const emitted: unknown[] = [];
         const sub = agg2.events$.subscribe((e) => emitted.push(e));
-        expect(await agg2.ingestExternalEvents([mkEvent('cf-r52-ongoing', baseMs + 2 * 60 * 60 * 1000, { metadata: { ongoing: true } })])).toEqual({
+        expect(
+          await agg2.ingestExternalEvents([
+            mkEvent('cf-r52-ongoing', baseMs + 2 * 60 * 60 * 1000, { metadata: { ongoing: true } }),
+          ]),
+        ).toEqual({
           accepted: 0,
           deduplicated: 1,
         });
@@ -10063,16 +12372,45 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
           const { dbService } = makeFullMemoryDb();
           const repo = new GlobalEventRepository(dbService as never);
           await repo.onModuleInit();
-          const agg1 = new GlobalEventAggregationService({ get: jest.fn() } as unknown as ModuleRef, repo as never, undefined, [], undefined, []);
-          const closedA0 = mkEvent('cf-r52-wm', baseMs, { title: 'Closed A', metadata: { ongoing: false, endDate: tEndIso } });
-          const closedA20 = mkEvent('cf-r52-wm', baseMs + 20 * 60_000, { title: 'Closed A', metadata: { ongoing: false, endDate: tEndIso } });
+          const agg1 = new GlobalEventAggregationService(
+            { get: jest.fn() } as unknown as ModuleRef,
+            repo as never,
+            undefined,
+            [],
+            undefined,
+            [],
+          );
+          const closedA0 = mkEvent('cf-r52-wm', baseMs, {
+            title: 'Closed A',
+            metadata: { ongoing: false, endDate: tEndIso },
+          });
+          const closedA20 = mkEvent('cf-r52-wm', baseMs + 20 * 60_000, {
+            title: 'Closed A',
+            metadata: { ongoing: false, endDate: tEndIso },
+          });
           expect((await agg1.ingestExternalEvents([closedA0])).accepted).toBe(1);
-          expect(await agg1.ingestExternalEvents([closedA20])).toEqual({ accepted: 0, deduplicated: 1 });
+          expect(await agg1.ingestExternalEvents([closedA20])).toEqual({
+            accepted: 0,
+            deduplicated: 1,
+          });
           await agg1.onModuleDestroy();
 
-          const agg2 = new GlobalEventAggregationService({ get: jest.fn() } as unknown as ModuleRef, repo as never, undefined, [], undefined, []);
-          const closedB10 = mkEvent('cf-r52-wm', baseMs + 10 * 60_000, { title: 'Closed B', metadata: { ongoing: false, endDate: tEndIso } });
-          expect(await agg2.ingestExternalEvents([closedB10])).toEqual({ accepted: 0, deduplicated: 1 });
+          const agg2 = new GlobalEventAggregationService(
+            { get: jest.fn() } as unknown as ModuleRef,
+            repo as never,
+            undefined,
+            [],
+            undefined,
+            [],
+          );
+          const closedB10 = mkEvent('cf-r52-wm', baseMs + 10 * 60_000, {
+            title: 'Closed B',
+            metadata: { ongoing: false, endDate: tEndIso },
+          });
+          expect(await agg2.ingestExternalEvents([closedB10])).toEqual({
+            accepted: 0,
+            deduplicated: 1,
+          });
           expect((await repo.getEventById('cf-r52-wm'))?.title).toBe('Closed A');
           await agg2.onModuleDestroy();
         } finally {
@@ -10188,14 +12526,26 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         const foldRows: Array<Record<string, unknown>> = [];
         const foldCursors: Array<Record<string, unknown>> = [];
         let nextId = 1;
-        const matchFilter = (row: Record<string, unknown>, filter: Record<string, unknown>): boolean => {
+        const matchFilter = (
+          row: Record<string, unknown>,
+          filter: Record<string, unknown>,
+        ): boolean => {
           for (const [k, cond] of Object.entries(filter)) {
             if (k === '$or' && Array.isArray(cond)) {
-              if (!cond.some((sub) => matchFilter(row, sub as Record<string, unknown>))) return false;
+              if (!cond.some((sub) => matchFilter(row, sub as Record<string, unknown>)))
+                return false;
               continue;
             }
             const val = k.includes('.')
-              ? k.split('.').reduce<unknown>((acc, p) => (acc && typeof acc === 'object' ? (acc as Record<string, unknown>)[p] : undefined), row)
+              ? k
+                  .split('.')
+                  .reduce<unknown>(
+                    (acc, p) =>
+                      acc && typeof acc === 'object'
+                        ? (acc as Record<string, unknown>)[p]
+                        : undefined,
+                    row,
+                  )
               : row[k];
             if (cond && typeof cond === 'object' && !(cond instanceof Date)) {
               const c = cond as Record<string, unknown>;
@@ -10216,25 +12566,45 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
                 const cmp = c['$gt'];
                 const a = val instanceof Date ? val.getTime() : val;
                 const b = cmp instanceof Date ? cmp.getTime() : cmp;
-                if (!(typeof a === 'number' && typeof b === 'number' ? a > b : String(a ?? '') > String(b ?? ''))) return false;
+                if (
+                  !(typeof a === 'number' && typeof b === 'number'
+                    ? a > b
+                    : String(a ?? '') > String(b ?? ''))
+                )
+                  return false;
               }
               if ('$gte' in c) {
                 const cmp = c['$gte'];
                 const a = val instanceof Date ? val.getTime() : val;
                 const b = cmp instanceof Date ? cmp.getTime() : cmp;
-                if (!(typeof a === 'number' && typeof b === 'number' ? a >= b : String(a ?? '') >= String(b ?? ''))) return false;
+                if (
+                  !(typeof a === 'number' && typeof b === 'number'
+                    ? a >= b
+                    : String(a ?? '') >= String(b ?? ''))
+                )
+                  return false;
               }
               if ('$lt' in c) {
                 const cmp = c['$lt'];
                 const a = val instanceof Date ? val.getTime() : val;
                 const b = cmp instanceof Date ? cmp.getTime() : cmp;
-                if (!(typeof a === 'number' && typeof b === 'number' ? a < b : String(a ?? '') < String(b ?? ''))) return false;
+                if (
+                  !(typeof a === 'number' && typeof b === 'number'
+                    ? a < b
+                    : String(a ?? '') < String(b ?? ''))
+                )
+                  return false;
               }
               if ('$lte' in c) {
                 const cmp = c['$lte'];
                 const a = val instanceof Date ? val.getTime() : val;
                 const b = cmp instanceof Date ? cmp.getTime() : cmp;
-                if (!(typeof a === 'number' && typeof b === 'number' ? a <= b : String(a ?? '') <= String(b ?? ''))) return false;
+                if (
+                  !(typeof a === 'number' && typeof b === 'number'
+                    ? a <= b
+                    : String(a ?? '') <= String(b ?? ''))
+                )
+                  return false;
               }
               continue;
             }
@@ -10254,8 +12624,14 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
             return hit ? { ...hit } : null;
           }),
           create: jest.fn(async (doc: Record<string, unknown>) => {
-            if (uniqueField && doc[uniqueField] !== undefined && rows.some((r) => r[uniqueField] === doc[uniqueField])) {
-              throw Object.assign(new Error(`E11000 duplicate key on ${uniqueField}`), { code: 11000 });
+            if (
+              uniqueField &&
+              doc[uniqueField] !== undefined &&
+              rows.some((r) => r[uniqueField] === doc[uniqueField])
+            ) {
+              throw Object.assign(new Error(`E11000 duplicate key on ${uniqueField}`), {
+                code: 11000,
+              });
             }
             const created = { _id: `r53-${nextId++}`, ...doc };
             rows.push(created);
@@ -10268,15 +12644,17 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
             rows[idx] = { ...rows[idx], ...doc };
             return { ...rows[idx]! };
           }),
-          updateMany: jest.fn(async (filter: Record<string, unknown>, doc: Record<string, unknown>) => {
-            let modified = 0;
-            for (let i = 0; i < rows.length; i += 1) {
-              if (!matchFilter(rows[i]!, filter)) continue;
-              rows[i] = { ...rows[i], ...doc };
-              modified += 1;
-            }
-            return modified;
-          }),
+          updateMany: jest.fn(
+            async (filter: Record<string, unknown>, doc: Record<string, unknown>) => {
+              let modified = 0;
+              for (let i = 0; i < rows.length; i += 1) {
+                if (!matchFilter(rows[i]!, filter)) continue;
+                rows[i] = { ...rows[i], ...doc };
+                modified += 1;
+              }
+              return modified;
+            },
+          ),
           deleteMany: jest.fn(async (filter: Record<string, unknown>) => {
             let deleted = 0;
             for (let i = rows.length - 1; i >= 0; i -= 1) {
@@ -10286,24 +12664,32 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
             }
             return deleted;
           }),
-          find: jest.fn(async (filter: Record<string, unknown>, opts?: { limit?: number; sort?: Record<string, number> }) => {
-            let res = rows.filter((r) => matchFilter(r, filter));
-            if (opts?.sort) {
-              const keys = Object.entries(opts.sort);
-              res = [...res].sort((a, b) => {
-                for (const [k, dir] of keys) {
-                  const av = a[k] instanceof Date ? (a[k] as Date).getTime() : a[k];
-                  const bv = b[k] instanceof Date ? (b[k] as Date).getTime() : b[k];
-                  if (av === bv) continue;
-                  const lt = typeof av === 'number' && typeof bv === 'number' ? av < bv : String(av ?? '') < String(bv ?? '');
-                  return (lt ? -1 : 1) * dir;
-                }
-                return 0;
-              });
-            }
-            if (typeof opts?.limit === 'number') res = res.slice(0, opts.limit);
-            return res.map((r) => ({ ...r }));
-          }),
+          find: jest.fn(
+            async (
+              filter: Record<string, unknown>,
+              opts?: { limit?: number; sort?: Record<string, number> },
+            ) => {
+              let res = rows.filter((r) => matchFilter(r, filter));
+              if (opts?.sort) {
+                const keys = Object.entries(opts.sort);
+                res = [...res].sort((a, b) => {
+                  for (const [k, dir] of keys) {
+                    const av = a[k] instanceof Date ? (a[k] as Date).getTime() : a[k];
+                    const bv = b[k] instanceof Date ? (b[k] as Date).getTime() : b[k];
+                    if (av === bv) continue;
+                    const lt =
+                      typeof av === 'number' && typeof bv === 'number'
+                        ? av < bv
+                        : String(av ?? '') < String(bv ?? '');
+                    return (lt ? -1 : 1) * dir;
+                  }
+                  return 0;
+                });
+              }
+              if (typeof opts?.limit === 'number') res = res.slice(0, opts.limit);
+              return res.map((r) => ({ ...r }));
+            },
+          ),
         });
         const outboxRows: Array<Record<string, unknown>> = [];
         const eventCol = makeCol(docs);
@@ -10323,7 +12709,19 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
             return noopCol;
           }),
         };
-        return { docs, closures, outboxRows, foldRows, foldCursors, eventCol, closureCol, outboxCol, foldCol, foldCursorCol, dbService };
+        return {
+          docs,
+          closures,
+          outboxRows,
+          foldRows,
+          foldCursors,
+          eventCol,
+          closureCol,
+          outboxCol,
+          foldCol,
+          foldCursorCol,
+          dbService,
+        };
       };
 
       const baseMs = Date.now();
@@ -10398,7 +12796,13 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         expect(res.accepted).toBe(true);
         expect(res.revisionSeq).toBe(2);
         expect(eventCol.updateMany).toHaveBeenCalledTimes(2);
-        expect((eventCol.updateMany.mock.calls[1]?.[1] as { $unset?: Record<string, unknown> } | undefined)?.$unset?.['lastCommittedSnapshot']).toBe(1);
+        expect(
+          (
+            eventCol.updateMany.mock.calls[1]?.[1] as
+              | { $unset?: Record<string, unknown> }
+              | undefined
+          )?.$unset?.['lastCommittedSnapshot'],
+        ).toBe(1);
         expect(docs[0]!['title']).toBe('Closed headline');
         expect(closures).toHaveLength(1);
         expect(closures[0]!['closed']).toBe(true);
@@ -10409,10 +12813,19 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         const { docs, closures, closureCol, dbService } = makeFullDb();
         const repo = new GlobalEventRepository(dbService as never);
         await repo.onModuleInit();
-        const agg = new GlobalEventAggregationService({ get: jest.fn() } as unknown as ModuleRef, repo as never, undefined, [], undefined, []);
+        const agg = new GlobalEventAggregationService(
+          { get: jest.fn() } as unknown as ModuleRef,
+          repo as never,
+          undefined,
+          [],
+          undefined,
+          [],
+        );
         const emitted: Array<{ metadata: Record<string, unknown> }> = [];
         const sub = agg.events$.subscribe((e) => emitted.push(e));
-        const closed = mkEvent('cf-r53-tomb-fail', baseMs, { metadata: { ongoing: false, endDate: tEndIso } });
+        const closed = mkEvent('cf-r53-tomb-fail', baseMs, {
+          metadata: { ongoing: false, endDate: tEndIso },
+        });
         closureCol.create.mockRejectedValueOnce(new Error('tombstone write failed'));
         expect(await agg.ingestExternalEventsDetailed([closed])).toEqual({
           accepted: 0,
@@ -10434,7 +12847,13 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
 
         // Simulate 7-day TTL deletion of live row -> ongoing replay rejected.
         docs.length = 0;
-        expect(await repo.upsertEvent(mkEvent('cf-r53-tomb-fail', baseMs + 9 * 24 * 60 * 60 * 1000, { metadata: { ongoing: true } }))).toEqual({
+        expect(
+          await repo.upsertEvent(
+            mkEvent('cf-r53-tomb-fail', baseMs + 9 * 24 * 60 * 60 * 1000, {
+              metadata: { ongoing: true },
+            }),
+          ),
+        ).toEqual({
           accepted: false,
           contentChanged: false,
         });
@@ -10449,32 +12868,105 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         await repo.onModuleInit();
         const foldRepo = new FoldJournalRepository(dbService as never);
         await foldRepo.onModuleInit();
-        const agg1 = new GlobalEventAggregationService({ get: jest.fn() } as unknown as ModuleRef, repo as never, foldRepo, [], undefined, []);
-        expect((await agg1.ingestExternalEvents([mkEvent('cf-r53-ttl-a', baseMs, { title: 'Open A', metadata: { ongoing: true } })])).accepted).toBe(1);
-        expect((await agg1.ingestExternalEvents([mkEvent('cf-r53-ttl-a', baseMs + 60_000, { title: 'Closed A', metadata: { ongoing: false, endDate: tEndIso } })])).accepted).toBe(1);
+        const agg1 = new GlobalEventAggregationService(
+          { get: jest.fn() } as unknown as ModuleRef,
+          repo as never,
+          foldRepo,
+          [],
+          undefined,
+          [],
+        );
+        expect(
+          (
+            await agg1.ingestExternalEvents([
+              mkEvent('cf-r53-ttl-a', baseMs, { title: 'Open A', metadata: { ongoing: true } }),
+            ])
+          ).accepted,
+        ).toBe(1);
+        expect(
+          (
+            await agg1.ingestExternalEvents([
+              mkEvent('cf-r53-ttl-a', baseMs + 60_000, {
+                title: 'Closed A',
+                metadata: { ongoing: false, endDate: tEndIso },
+              }),
+            ])
+          ).accepted,
+        ).toBe(1);
         await agg1.onModuleDestroy();
 
         // Expire live row and restart; submit newer closed correction -> revisionSeq 3, Fold gets 3 rows.
         docs.length = 0;
         const nowSpyA = jest.spyOn(Date, 'now').mockReturnValue(baseMs + 8 * 24 * 60 * 60 * 1000);
         try {
-          const agg2 = new GlobalEventAggregationService({ get: jest.fn() } as unknown as ModuleRef, repo as never, foldRepo, [], undefined, []);
-          expect((await agg2.ingestExternalEvents([mkEvent('cf-r53-ttl-a', baseMs + 8 * 24 * 60 * 60 * 1000, { title: 'Corrected Closed A', metadata: { ongoing: false, endDate: tEndIso } })])).accepted).toBe(1);
+          const agg2 = new GlobalEventAggregationService(
+            { get: jest.fn() } as unknown as ModuleRef,
+            repo as never,
+            foldRepo,
+            [],
+            undefined,
+            [],
+          );
+          expect(
+            (
+              await agg2.ingestExternalEvents([
+                mkEvent('cf-r53-ttl-a', baseMs + 8 * 24 * 60 * 60 * 1000, {
+                  title: 'Corrected Closed A',
+                  metadata: { ongoing: false, endDate: tEndIso },
+                }),
+              ])
+            ).accepted,
+          ).toBe(1);
           const rowsA = await foldRepo.read({ limit: 20 });
-          expect(rowsA.map((r) => (r.event as { title: string }).title)).toEqual(['Open A', 'Closed A', 'Corrected Closed A']);
+          expect(rowsA.map((r) => (r.event as { title: string }).title)).toEqual([
+            'Open A',
+            'Closed A',
+            'Corrected Closed A',
+          ]);
           expect(rowsA[2]!.eventId).toContain(':rev:3:');
           await agg2.onModuleDestroy();
 
           // Case (b): ongoing -> TTL expiry -> restart -> closure writes rev:2 Fold record.
           nowSpyA.mockReturnValue(baseMs);
-          const agg3 = new GlobalEventAggregationService({ get: jest.fn() } as unknown as ModuleRef, repo as never, foldRepo, [], undefined, []);
-          expect((await agg3.ingestExternalEvents([mkEvent('cf-r53-ttl-b', baseMs, { title: 'Open B', metadata: { ongoing: true } })])).accepted).toBe(1);
+          const agg3 = new GlobalEventAggregationService(
+            { get: jest.fn() } as unknown as ModuleRef,
+            repo as never,
+            foldRepo,
+            [],
+            undefined,
+            [],
+          );
+          expect(
+            (
+              await agg3.ingestExternalEvents([
+                mkEvent('cf-r53-ttl-b', baseMs, { title: 'Open B', metadata: { ongoing: true } }),
+              ])
+            ).accepted,
+          ).toBe(1);
           await agg3.onModuleDestroy();
           docs.length = 0;
           nowSpyA.mockReturnValue(baseMs + 8 * 24 * 60 * 60 * 1000);
-          const agg4 = new GlobalEventAggregationService({ get: jest.fn() } as unknown as ModuleRef, repo as never, foldRepo, [], undefined, []);
-          expect((await agg4.ingestExternalEvents([mkEvent('cf-r53-ttl-b', baseMs + 8 * 24 * 60 * 60 * 1000, { title: 'Open B', metadata: { ongoing: false, endDate: tEndIso } })])).accepted).toBe(1);
-          const rowsB = (await foldRepo.read({ limit: 20 })).filter((r) => r.eventId.includes('cf-r53-ttl-b'));
+          const agg4 = new GlobalEventAggregationService(
+            { get: jest.fn() } as unknown as ModuleRef,
+            repo as never,
+            foldRepo,
+            [],
+            undefined,
+            [],
+          );
+          expect(
+            (
+              await agg4.ingestExternalEvents([
+                mkEvent('cf-r53-ttl-b', baseMs + 8 * 24 * 60 * 60 * 1000, {
+                  title: 'Open B',
+                  metadata: { ongoing: false, endDate: tEndIso },
+                }),
+              ])
+            ).accepted,
+          ).toBe(1);
+          const rowsB = (await foldRepo.read({ limit: 20 })).filter((r) =>
+            r.eventId.includes('cf-r53-ttl-b'),
+          );
           expect(rowsB).toHaveLength(2);
           expect(rowsB[1]!.eventId).toContain(':rev:2:');
           await agg4.onModuleDestroy();
@@ -10488,16 +12980,29 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         const { dbService } = makeFullDb();
         const repo = new GlobalEventRepository(dbService as never);
         await repo.onModuleInit();
-        const agg = new GlobalEventAggregationService({ get: jest.fn() } as unknown as ModuleRef, repo as never, undefined, [], undefined, []);
+        const agg = new GlobalEventAggregationService(
+          { get: jest.fn() } as unknown as ModuleRef,
+          repo as never,
+          undefined,
+          [],
+          undefined,
+          [],
+        );
         const emitted: number[] = [];
-        const sub = agg.events$.subscribe((e) => emitted.push(Date.parse(e.provenance?.ingestedAt ?? '')));
-        await agg.ingestExternalEvents([mkEvent('cf-r53-wmfail', baseMs, { metadata: { ongoing: true } })]);
+        const sub = agg.events$.subscribe((e) =>
+          emitted.push(Date.parse(e.provenance?.ingestedAt ?? '')),
+        );
+        await agg.ingestExternalEvents([
+          mkEvent('cf-r53-wmfail', baseMs, { metadata: { ongoing: true } }),
+        ]);
         expect(emitted).toHaveLength(1);
 
         const nowSpyWm = jest.spyOn(Date, 'now').mockReturnValue(baseMs + 7 * 60 * 60 * 1000);
         try {
           jest.spyOn(repo, 'upsertEvent').mockRejectedValueOnce(new Error('mongo write down'));
-          const confirm7h = mkEvent('cf-r53-wmfail', baseMs + 7 * 60 * 60 * 1000, { metadata: { ongoing: true } });
+          const confirm7h = mkEvent('cf-r53-wmfail', baseMs + 7 * 60 * 60 * 1000, {
+            metadata: { ongoing: true },
+          });
           expect(await agg.ingestExternalEventsDetailed([confirm7h])).toEqual({
             accepted: 0,
             deduplicated: 0,
@@ -10506,7 +13011,10 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
           expect(emitted).toHaveLength(1);
 
           // Retry after DB recovers -> persists watermark and emits 6h SSE heartbeat.
-          expect(await agg.ingestExternalEvents([confirm7h])).toEqual({ accepted: 0, deduplicated: 1 });
+          expect(await agg.ingestExternalEvents([confirm7h])).toEqual({
+            accepted: 0,
+            deduplicated: 1,
+          });
           expect(emitted).toHaveLength(2);
         } finally {
           nowSpyWm.mockRestore();
@@ -10529,7 +13037,10 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
           title: id,
           at: { t, worldDate: '2026-12-28T00:00' },
           author: { kind: 'ingest' as const, id: 'urn:veritas:connector:test' },
-          capture: { scope: { workspace: 'veritas', space: 'global-events' }, mode: 'live' as const },
+          capture: {
+            scope: { workspace: 'veritas', space: 'global-events' },
+            mode: 'live' as const,
+          },
           changes: [],
         });
         expect(await writerA.append([mkFold('urn:e:100', 100)])).toBe(1);
@@ -10562,24 +13073,53 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         await foldRepo.onModuleInit();
         const staleStart = new Date(baseMs - 30 * 60 * 60 * 1000).toISOString();
         const staleIng = baseMs - 28 * 60 * 60 * 1000;
-        const agg1 = new GlobalEventAggregationService({ get: jest.fn() } as unknown as ModuleRef, repo as never, foldRepo, [], undefined, []);
+        const agg1 = new GlobalEventAggregationService(
+          { get: jest.fn() } as unknown as ModuleRef,
+          repo as never,
+          foldRepo,
+          [],
+          undefined,
+          [],
+        );
         expect(
-          (await agg1.ingestExternalEvents([mkEvent('cf-r53-stale', staleIng, { timestamp: staleStart, metadata: { ongoing: true } })])).accepted,
+          (
+            await agg1.ingestExternalEvents([
+              mkEvent('cf-r53-stale', staleIng, {
+                timestamp: staleStart,
+                metadata: { ongoing: true },
+              }),
+            ])
+          ).accepted,
         ).toBe(1);
         await agg1.onModuleDestroy();
 
         // Confirm identical ongoing content after restart: rawLifecycle keeps ongoing=true so NO spurious Fold revision is added.
         const foldBefore = (await foldRepo.read({ limit: 20 })).length;
-        const agg2 = new GlobalEventAggregationService({ get: jest.fn() } as unknown as ModuleRef, repo as never, foldRepo, [], undefined, []);
+        const agg2 = new GlobalEventAggregationService(
+          { get: jest.fn() } as unknown as ModuleRef,
+          repo as never,
+          foldRepo,
+          [],
+          undefined,
+          [],
+        );
         expect(
-          await agg2.ingestExternalEvents([mkEvent('cf-r53-stale', staleIng + 60_000, { timestamp: staleStart, metadata: { ongoing: true } })]),
+          await agg2.ingestExternalEvents([
+            mkEvent('cf-r53-stale', staleIng + 60_000, {
+              timestamp: staleStart,
+              metadata: { ongoing: true },
+            }),
+          ]),
         ).toEqual({ accepted: 0, deduplicated: 1 });
         expect((await foldRepo.read({ limit: 20 })).length).toBe(foldBefore);
 
         // Delayed closure ingested 29h ago (older than fresh confirmation) is still accepted via canonical ongoing state!
         const delayedClose = mkEvent('cf-r53-stale', baseMs - 29 * 60 * 60 * 1000, {
           timestamp: staleStart,
-          metadata: { ongoing: false, endDate: new Date(baseMs - 29 * 60 * 60 * 1000).toISOString() },
+          metadata: {
+            ongoing: false,
+            endDate: new Date(baseMs - 29 * 60 * 60 * 1000).toISOString(),
+          },
         });
         expect((await agg2.ingestExternalEvents([delayedClose])).accepted).toBe(1);
         await agg2.onModuleDestroy();
@@ -10593,7 +13133,14 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         const foldRepo = new FoldJournalRepository(dbService as never);
         await foldRepo.onModuleInit();
         for (let i = 0; i < 4; i += 1) {
-          const agg = new GlobalEventAggregationService({ get: jest.fn() } as unknown as ModuleRef, repo as never, foldRepo, [], undefined, []);
+          const agg = new GlobalEventAggregationService(
+            { get: jest.fn() } as unknown as ModuleRef,
+            repo as never,
+            foldRepo,
+            [],
+            undefined,
+            [],
+          );
           await agg.ingestExternalEvents([
             mkEvent('gfw-r53-meta', baseMs + i * 60_000, {
               metadata: { ongoing: false, endDate: tEndIso, vesselFlag: undefined, extra: {} },
@@ -10602,7 +13149,9 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
           await agg.onModuleDestroy();
         }
         expect(docs[0]!['revisionSeq']).toBe(1);
-        expect((await foldRepo.read({ limit: 20 })).filter((r) => r.eventId.includes('gfw-r53-meta'))).toHaveLength(1);
+        expect(
+          (await foldRepo.read({ limit: 20 })).filter((r) => r.eventId.includes('gfw-r53-meta')),
+        ).toHaveLength(1);
       }
     });
 
@@ -10613,14 +13162,26 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         const foldRows: Array<Record<string, unknown>> = [];
         const foldCursors: Array<Record<string, unknown>> = [];
         let nextId = 1;
-        const matchFilter = (row: Record<string, unknown>, filter: Record<string, unknown>): boolean => {
+        const matchFilter = (
+          row: Record<string, unknown>,
+          filter: Record<string, unknown>,
+        ): boolean => {
           for (const [k, cond] of Object.entries(filter)) {
             if (k === '$or' && Array.isArray(cond)) {
-              if (!cond.some((sub) => matchFilter(row, sub as Record<string, unknown>))) return false;
+              if (!cond.some((sub) => matchFilter(row, sub as Record<string, unknown>)))
+                return false;
               continue;
             }
             const val = k.includes('.')
-              ? k.split('.').reduce<unknown>((acc, p) => (acc && typeof acc === 'object' ? (acc as Record<string, unknown>)[p] : undefined), row)
+              ? k
+                  .split('.')
+                  .reduce<unknown>(
+                    (acc, p) =>
+                      acc && typeof acc === 'object'
+                        ? (acc as Record<string, unknown>)[p]
+                        : undefined,
+                    row,
+                  )
               : row[k];
             if (cond && typeof cond === 'object' && !(cond instanceof Date)) {
               const c = cond as Record<string, unknown>;
@@ -10641,25 +13202,45 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
                 const cmp = c['$gt'];
                 const a = val instanceof Date ? val.getTime() : val;
                 const b = cmp instanceof Date ? cmp.getTime() : cmp;
-                if (!(typeof a === 'number' && typeof b === 'number' ? a > b : String(a ?? '') > String(b ?? ''))) return false;
+                if (
+                  !(typeof a === 'number' && typeof b === 'number'
+                    ? a > b
+                    : String(a ?? '') > String(b ?? ''))
+                )
+                  return false;
               }
               if ('$gte' in c) {
                 const cmp = c['$gte'];
                 const a = val instanceof Date ? val.getTime() : val;
                 const b = cmp instanceof Date ? cmp.getTime() : cmp;
-                if (!(typeof a === 'number' && typeof b === 'number' ? a >= b : String(a ?? '') >= String(b ?? ''))) return false;
+                if (
+                  !(typeof a === 'number' && typeof b === 'number'
+                    ? a >= b
+                    : String(a ?? '') >= String(b ?? ''))
+                )
+                  return false;
               }
               if ('$lt' in c) {
                 const cmp = c['$lt'];
                 const a = val instanceof Date ? val.getTime() : val;
                 const b = cmp instanceof Date ? cmp.getTime() : cmp;
-                if (!(typeof a === 'number' && typeof b === 'number' ? a < b : String(a ?? '') < String(b ?? ''))) return false;
+                if (
+                  !(typeof a === 'number' && typeof b === 'number'
+                    ? a < b
+                    : String(a ?? '') < String(b ?? ''))
+                )
+                  return false;
               }
               if ('$lte' in c) {
                 const cmp = c['$lte'];
                 const a = val instanceof Date ? val.getTime() : val;
                 const b = cmp instanceof Date ? cmp.getTime() : cmp;
-                if (!(typeof a === 'number' && typeof b === 'number' ? a <= b : String(a ?? '') <= String(b ?? ''))) return false;
+                if (
+                  !(typeof a === 'number' && typeof b === 'number'
+                    ? a <= b
+                    : String(a ?? '') <= String(b ?? ''))
+                )
+                  return false;
               }
               continue;
             }
@@ -10680,7 +13261,9 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
           }),
           create: jest.fn(async (doc: Record<string, unknown>) => {
             if (uniqueField && rows.some((r) => r[uniqueField] === doc[uniqueField])) {
-              const err = new Error(`E11000 duplicate key on ${uniqueField}`) as Error & { code: number };
+              const err = new Error(`E11000 duplicate key on ${uniqueField}`) as Error & {
+                code: number;
+              };
               err.code = 11000;
               throw err;
             }
@@ -10695,15 +13278,17 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
             rows[idx] = { ...rows[idx], ...doc };
             return { ...rows[idx]! };
           }),
-          updateMany: jest.fn(async (filter: Record<string, unknown>, doc: Record<string, unknown>) => {
-            let modified = 0;
-            for (let i = 0; i < rows.length; i += 1) {
-              if (!matchFilter(rows[i]!, filter)) continue;
-              rows[i] = { ...rows[i], ...doc };
-              modified += 1;
-            }
-            return modified;
-          }),
+          updateMany: jest.fn(
+            async (filter: Record<string, unknown>, doc: Record<string, unknown>) => {
+              let modified = 0;
+              for (let i = 0; i < rows.length; i += 1) {
+                if (!matchFilter(rows[i]!, filter)) continue;
+                rows[i] = { ...rows[i], ...doc };
+                modified += 1;
+              }
+              return modified;
+            },
+          ),
           deleteMany: jest.fn(async (filter: Record<string, unknown>) => {
             let deleted = 0;
             for (let i = rows.length - 1; i >= 0; i -= 1) {
@@ -10713,24 +13298,32 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
             }
             return deleted;
           }),
-          find: jest.fn(async (filter: Record<string, unknown>, opts?: { limit?: number; sort?: Record<string, number> }) => {
-            let res = rows.filter((r) => matchFilter(r, filter));
-            if (opts?.sort) {
-              const keys = Object.entries(opts.sort);
-              res = [...res].sort((a, b) => {
-                for (const [k, dir] of keys) {
-                  const av = a[k] instanceof Date ? (a[k] as Date).getTime() : a[k];
-                  const bv = b[k] instanceof Date ? (b[k] as Date).getTime() : b[k];
-                  if (av === bv) continue;
-                  const lt = typeof av === 'number' && typeof bv === 'number' ? av < bv : String(av ?? '') < String(bv ?? '');
-                  return (lt ? -1 : 1) * dir;
-                }
-                return 0;
-              });
-            }
-            if (typeof opts?.limit === 'number') res = res.slice(0, opts.limit);
-            return res.map((r) => ({ ...r }));
-          }),
+          find: jest.fn(
+            async (
+              filter: Record<string, unknown>,
+              opts?: { limit?: number; sort?: Record<string, number> },
+            ) => {
+              let res = rows.filter((r) => matchFilter(r, filter));
+              if (opts?.sort) {
+                const keys = Object.entries(opts.sort);
+                res = [...res].sort((a, b) => {
+                  for (const [k, dir] of keys) {
+                    const av = a[k] instanceof Date ? (a[k] as Date).getTime() : a[k];
+                    const bv = b[k] instanceof Date ? (b[k] as Date).getTime() : b[k];
+                    if (av === bv) continue;
+                    const lt =
+                      typeof av === 'number' && typeof bv === 'number'
+                        ? av < bv
+                        : String(av ?? '') < String(bv ?? '');
+                    return (lt ? -1 : 1) * dir;
+                  }
+                  return 0;
+                });
+              }
+              if (typeof opts?.limit === 'number') res = res.slice(0, opts.limit);
+              return res.map((r) => ({ ...r }));
+            },
+          ),
         });
         const outboxRows: Array<Record<string, unknown>> = [];
         const eventCol = makeCol(docs, 'eventId');
@@ -10750,7 +13343,19 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
             return noopCol;
           }),
         };
-        return { docs, closures, outboxRows, foldRows, foldCursors, eventCol, closureCol, outboxCol, foldCol, foldCursorCol, dbService };
+        return {
+          docs,
+          closures,
+          outboxRows,
+          foldRows,
+          foldCursors,
+          eventCol,
+          closureCol,
+          outboxCol,
+          foldCol,
+          foldCursorCol,
+          dbService,
+        };
       };
 
       const baseMs = Date.now();
@@ -10786,7 +13391,9 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         const repoB = new GlobalEventRepository(dbService as never);
         await repoA.onModuleInit();
         await repoB.onModuleInit();
-        await repoA.upsertEvent(mkEvent('cf-r54-cas', baseMs, { title: 'Open 1', metadata: { ongoing: true } }));
+        await repoA.upsertEvent(
+          mkEvent('cf-r54-cas', baseMs, { title: 'Open 1', metadata: { ongoing: true } }),
+        );
 
         const origFindOne = closureCol.findOne.getMockImplementation()!;
         let pausedOnce = false;
@@ -10816,7 +13423,10 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         // Restore findOne so repoB commits closure seq 2/3 cleanly while repoA is paused.
         closureCol.findOne.mockImplementation(origFindOne);
         const closeRes = await repoB.upsertEvent(
-          mkEvent('cf-r54-cas', baseMs + 60_000, { title: 'Closed', metadata: { ongoing: false, endDate: tEndIso } }),
+          mkEvent('cf-r54-cas', baseMs + 60_000, {
+            title: 'Closed',
+            metadata: { ongoing: false, endDate: tEndIso },
+          }),
         );
         expect(closeRes.accepted).toBe(true);
         releaseA();
@@ -10825,7 +13435,13 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         expect(closures[0]!['closed']).toBe(true);
         // Simulate 7d TTL deletion of live doc -> late open replay must still be rejected.
         docs.length = 0;
-        expect((await repoA.upsertEvent(mkEvent('cf-r54-cas', baseMs + 120_000, { metadata: { ongoing: true } }))).accepted).toBe(false);
+        expect(
+          (
+            await repoA.upsertEvent(
+              mkEvent('cf-r54-cas', baseMs + 120_000, { metadata: { ongoing: true } }),
+            )
+          ).accepted,
+        ).toBe(false);
       }
 
       // 2. Codex P1-2 & Claude P2-3: Interleaved two-writer FoldJournalRepository lease keeps both records visible to readers.
@@ -10842,7 +13458,10 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
           title: id,
           at: { t, worldDate: '2026-12-28T00:00' },
           author: { kind: 'ingest' as const, id: 'urn:veritas:connector:test' },
-          capture: { scope: { workspace: 'veritas', space: 'global-events' }, mode: 'live' as const },
+          capture: {
+            scope: { workspace: 'veritas', space: 'global-events' },
+            mode: 'live' as const,
+          },
           changes: [],
         });
 
@@ -10871,7 +13490,10 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         const afterA = await writerB.read({ limit: 10 });
         expect(afterA.map((r) => r.eventId)).toEqual(['urn:r54:a']);
         expect(await pB).toBe(1);
-        const afterB = await writerB.read({ after: { t: afterA[0]!.t, eventId: afterA[0]!.eventId }, limit: 10 });
+        const afterB = await writerB.read({
+          after: { t: afterA[0]!.t, eventId: afterA[0]!.eventId },
+          limit: 10,
+        });
         expect(afterB.map((r) => r.eventId)).toEqual(['urn:r54:b']);
         expect(afterB[0]!.t).toBeGreaterThan(afterA[0]!.t);
       }
@@ -10881,14 +13503,22 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         const { docs, closures, eventCol, dbService } = makeFullDb();
         const repo = new GlobalEventRepository(dbService as never);
         await repo.onModuleInit();
-        await repo.upsertEvent(mkEvent('cf-r54-int', baseMs, { title: 'Open', metadata: { ongoing: true } }));
+        await repo.upsertEvent(
+          mkEvent('cf-r54-int', baseMs, { title: 'Open', metadata: { ongoing: true } }),
+        );
         eventCol.updateMany.mockRejectedValueOnce(new Error('live close failed'));
-        const closeEvt = mkEvent('cf-r54-int', baseMs + 60_000, { title: 'Closed', metadata: { ongoing: false, endDate: tEndIso } });
+        const closeEvt = mkEvent('cf-r54-int', baseMs + 60_000, {
+          title: 'Closed',
+          metadata: { ongoing: false, endDate: tEndIso },
+        });
         await expect(repo.upsertEvent(closeEvt)).rejects.toThrow('live close failed');
         expect(closures[0]!['closed']).toBe(true);
         // Ongoing confirmation must be rejected and leave tombstone untouched.
         const rejectedOpen = await repo.upsertEvent(
-          mkEvent('cf-r54-int', baseMs + 120_000, { title: 'Reopen attempt', metadata: { ongoing: true } }),
+          mkEvent('cf-r54-int', baseMs + 120_000, {
+            title: 'Reopen attempt',
+            metadata: { ongoing: true },
+          }),
         );
         expect(rejectedOpen.accepted).toBe(false);
         expect(closures[0]!['revisionSeq']).toBe(2);
@@ -10905,9 +13535,26 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         const { docs, closures, dbService } = makeFullDb();
         const repo = new GlobalEventRepository(dbService as never);
         await repo.onModuleInit();
-        await repo.upsertEvent(mkEvent('cf-r54-wm', baseMs + 200_000, { title: 'Open 200', metadata: { ongoing: true } }));
-        expect((await repo.upsertEvent(mkEvent('cf-r54-wm', baseMs + 100_000, { title: 'Close 100', metadata: { ongoing: false, endDate: tEndIso } }))).accepted).toBe(true);
-        const corrClose = mkEvent('cf-r54-wm', baseMs + 150_000, { title: 'Close 150', metadata: { ongoing: false, endDate: new Date(baseMs - 30 * 60 * 1000).toISOString() } });
+        await repo.upsertEvent(
+          mkEvent('cf-r54-wm', baseMs + 200_000, {
+            title: 'Open 200',
+            metadata: { ongoing: true },
+          }),
+        );
+        expect(
+          (
+            await repo.upsertEvent(
+              mkEvent('cf-r54-wm', baseMs + 100_000, {
+                title: 'Close 100',
+                metadata: { ongoing: false, endDate: tEndIso },
+              }),
+            )
+          ).accepted,
+        ).toBe(true);
+        const corrClose = mkEvent('cf-r54-wm', baseMs + 150_000, {
+          title: 'Close 150',
+          metadata: { ongoing: false, endDate: new Date(baseMs - 30 * 60 * 1000).toISOString() },
+        });
         const corrRes = await repo.upsertEvent(corrClose);
         expect(corrRes.accepted).toBe(true);
         expect(corrRes.revisionSeq).toBe(3);
@@ -10916,7 +13563,16 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         docs.length = 0;
         expect((await repo.upsertEvent(corrClose)).accepted).toBe(true);
         docs.length = 0;
-        expect((await repo.upsertEvent(mkEvent('cf-r54-wm', baseMs + 50_000, { title: 'Close 50', metadata: { ongoing: false, endDate: tEndIso } }))).accepted).toBe(false);
+        expect(
+          (
+            await repo.upsertEvent(
+              mkEvent('cf-r54-wm', baseMs + 50_000, {
+                title: 'Close 50',
+                metadata: { ongoing: false, endDate: tEndIso },
+              }),
+            )
+          ).accepted,
+        ).toBe(false);
       }
 
       // 5. Codex P1-5: Initial ongoing ledger write failure leaves 0 live docs; retry succeeds and publishes SSE + Fold.
@@ -10926,7 +13582,14 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         await repo.onModuleInit();
         const foldRepo = new FoldJournalRepository(dbService as never);
         await foldRepo.onModuleInit();
-        const agg = new GlobalEventAggregationService({ get: jest.fn() } as unknown as ModuleRef, repo as never, foldRepo, [], undefined, []);
+        const agg = new GlobalEventAggregationService(
+          { get: jest.fn() } as unknown as ModuleRef,
+          repo as never,
+          foldRepo,
+          [],
+          undefined,
+          [],
+        );
         const emitted: unknown[] = [];
         const sub = agg.events$.subscribe((e) => emitted.push(e));
         const ev = mkEvent('cf-r54-first', baseMs, { metadata: { ongoing: true } });
@@ -10942,7 +13605,9 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         expect(closures).toHaveLength(1);
         expect(docs).toHaveLength(1);
         expect(emitted).toHaveLength(1);
-        expect((await foldRepo.read({ limit: 10 })).some((r) => r.eventId.includes('cf-r54-first'))).toBe(true);
+        expect(
+          (await foldRepo.read({ limit: 10 })).some((r) => r.eventId.includes('cf-r54-first')),
+        ).toBe(true);
         sub.unsubscribe();
         await agg.onModuleDestroy();
       }
@@ -10958,7 +13623,9 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         const repo = new GlobalEventRepository(dbService as never);
         await expect(repo.onModuleInit()).rejects.toThrow('closure repo unavailable');
         await expect(
-          repo.upsertEvent(mkEvent('cf-r54-noclose', baseMs, { metadata: { ongoing: false, endDate: tEndIso } })),
+          repo.upsertEvent(
+            mkEvent('cf-r54-noclose', baseMs, { metadata: { ongoing: false, endDate: tEndIso } }),
+          ),
         ).rejects.toThrow('closure repo unavailable');
       }
 
@@ -10967,16 +13634,43 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         const { docs, dbService } = makeFullDb();
         const repo = new GlobalEventRepository(dbService as never);
         await repo.onModuleInit();
-        await repo.upsertEvent(mkEvent('cf-r54-ttl-open', baseMs + 200_000, { title: 'Open 200', metadata: { ongoing: true } }));
+        await repo.upsertEvent(
+          mkEvent('cf-r54-ttl-open', baseMs + 200_000, {
+            title: 'Open 200',
+            metadata: { ongoing: true },
+          }),
+        );
         docs.length = 0;
-        expect((await repo.upsertEvent(mkEvent('cf-r54-ttl-open', baseMs + 100_000, { title: 'Stale Open 100', metadata: { ongoing: true } }))).accepted).toBe(false);
-        expect((await repo.upsertEvent(mkEvent('cf-r54-ttl-open', baseMs + 100_000, { title: 'Delayed Close 100', metadata: { ongoing: false, endDate: tEndIso } }))).accepted).toBe(true);
+        expect(
+          (
+            await repo.upsertEvent(
+              mkEvent('cf-r54-ttl-open', baseMs + 100_000, {
+                title: 'Stale Open 100',
+                metadata: { ongoing: true },
+              }),
+            )
+          ).accepted,
+        ).toBe(false);
+        expect(
+          (
+            await repo.upsertEvent(
+              mkEvent('cf-r54-ttl-open', baseMs + 100_000, {
+                title: 'Delayed Close 100',
+                metadata: { ongoing: false, endDate: tEndIso },
+              }),
+            )
+          ).accepted,
+        ).toBe(true);
       }
 
       // 8. Codex P2-8: Stale projection (ongoing:false, ongoingStale:true) accepts delayed closure while remaining inactive for display.
       {
         const staleProj = mkEvent('cf-r54-proj', baseMs + 200_000, {
-          metadata: { ongoing: false, ongoingStale: true, ongoingUntil: new Date(baseMs - 10_000).toISOString() },
+          metadata: {
+            ongoing: false,
+            ongoingStale: true,
+            ongoingUntil: new Date(baseMs - 10_000).toISOString(),
+          },
         });
         const delayedClose = mkEvent('cf-r54-proj', baseMs + 100_000, {
           metadata: { ongoing: false, endDate: tEndIso },
@@ -10992,26 +13686,61 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         await repo.onModuleInit();
         const foldRepo = new FoldJournalRepository(dbService as never);
         await foldRepo.onModuleInit();
-        const agg1 = new GlobalEventAggregationService({ get: jest.fn() } as unknown as ModuleRef, repo as never, foldRepo, [], undefined, []);
+        const agg1 = new GlobalEventAggregationService(
+          { get: jest.fn() } as unknown as ModuleRef,
+          repo as never,
+          foldRepo,
+          [],
+          undefined,
+          [],
+        );
         const ev = mkEvent('cf-r54-fold-retry', baseMs, { metadata: { ongoing: true } });
         foldCol.create.mockRejectedValueOnce(new Error('socket timeout'));
         expect((await agg1.ingestExternalEvents([ev])).accepted).toBe(1);
         expect(await foldRepo.read({ limit: 10 })).toHaveLength(0);
         // Same-process retry recovers the missing Fold entry!
         await agg1.ingestExternalEvents([ev]);
-        expect((await foldRepo.read({ limit: 10 })).filter((r) => r.eventId.includes('cf-r54-fold-retry'))).toHaveLength(1);
+        expect(
+          (await foldRepo.read({ limit: 10 })).filter((r) =>
+            r.eventId.includes('cf-r54-fold-retry'),
+          ),
+        ).toHaveLength(1);
         await agg1.onModuleDestroy();
 
         // Post-restart retry recovers too when a fresh failure occurred before shutdown.
-        const ev2 = mkEvent('cf-r54-fold-restart', baseMs + 10_000, { metadata: { ongoing: true } });
-        const agg2 = new GlobalEventAggregationService({ get: jest.fn() } as unknown as ModuleRef, repo as never, foldRepo, [], undefined, []);
+        const ev2 = mkEvent('cf-r54-fold-restart', baseMs + 10_000, {
+          metadata: { ongoing: true },
+        });
+        const agg2 = new GlobalEventAggregationService(
+          { get: jest.fn() } as unknown as ModuleRef,
+          repo as never,
+          foldRepo,
+          [],
+          undefined,
+          [],
+        );
         foldCol.create.mockRejectedValueOnce(new Error('socket timeout'));
         await agg2.ingestExternalEvents([ev2]);
         await agg2.onModuleDestroy();
-        expect((await foldRepo.read({ limit: 10 })).some((r) => r.eventId.includes('cf-r54-fold-restart'))).toBe(false);
-        const agg3 = new GlobalEventAggregationService({ get: jest.fn() } as unknown as ModuleRef, repo as never, foldRepo, [], undefined, []);
+        expect(
+          (await foldRepo.read({ limit: 10 })).some((r) =>
+            r.eventId.includes('cf-r54-fold-restart'),
+          ),
+        ).toBe(false);
+        const agg3 = new GlobalEventAggregationService(
+          { get: jest.fn() } as unknown as ModuleRef,
+          repo as never,
+          foldRepo,
+          [],
+          undefined,
+          [],
+        );
         await agg3.ingestExternalEvents([ev2]);
-        expect((await foldRepo.read({ limit: 10 })).some((r) => r.eventId.includes('cf-r54-fold-restart'))).toBe(true);
+        expect(
+          (await foldRepo.read({ limit: 10 })).some((r) =>
+            r.eventId.includes('cf-r54-fold-restart'),
+          ),
+        ).toBe(true);
         await agg3.onModuleDestroy();
       }
 
@@ -11022,15 +13751,36 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         await repo.onModuleInit();
         const foldRepo = new FoldJournalRepository(dbService as never);
         await foldRepo.onModuleInit();
-        const aggPre = new GlobalEventAggregationService({ get: jest.fn() } as unknown as ModuleRef, repo as never, foldRepo, [], undefined, []);
+        const aggPre = new GlobalEventAggregationService(
+          { get: jest.fn() } as unknown as ModuleRef,
+          repo as never,
+          foldRepo,
+          [],
+          undefined,
+          [],
+        );
         const preEvt = mkEvent('cf-r54-pre', baseMs - 60_000, { metadata: { ongoing: true } });
         await aggPre.ingestExternalEvents([preEvt]);
         await aggPre.onModuleDestroy();
 
         // Wait 5ms so replicaB/restart start strictly AFTER preEvt persisted and strictly BEFORE liveEvt persists.
         await new Promise((r) => setTimeout(r, 5));
-        const aggA = new GlobalEventAggregationService({ get: jest.fn() } as unknown as ModuleRef, repo as never, foldRepo, [], undefined, []);
-        const aggB = new GlobalEventAggregationService({ get: jest.fn() } as unknown as ModuleRef, repo as never, foldRepo, [], undefined, []);
+        const aggA = new GlobalEventAggregationService(
+          { get: jest.fn() } as unknown as ModuleRef,
+          repo as never,
+          foldRepo,
+          [],
+          undefined,
+          [],
+        );
+        const aggB = new GlobalEventAggregationService(
+          { get: jest.fn() } as unknown as ModuleRef,
+          repo as never,
+          foldRepo,
+          [],
+          undefined,
+          [],
+        );
         const emittedA: string[] = [];
         const emittedB: string[] = [];
         const subA = aggA.events$.subscribe((e) => emittedA.push(e.id));
@@ -11041,7 +13791,9 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         await aggB.ingestExternalEvents([preEvt, liveEvt]);
         expect(emittedA).toEqual(['cf-r54-live']);
         expect(emittedB).toEqual(['cf-r54-live']);
-        expect((await foldRepo.read({ limit: 20 })).filter((r) => r.eventId.includes('cf-r54-live'))).toHaveLength(1);
+        expect(
+          (await foldRepo.read({ limit: 20 })).filter((r) => r.eventId.includes('cf-r54-live')),
+        ).toHaveLength(1);
         subA.unsubscribe();
         subB.unsubscribe();
         await aggA.onModuleDestroy();
@@ -11051,13 +13803,31 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
       // 11. Claude P2-5: selectBoundedEventsWithOngoingReserve caps reserve at floor(limit / 4).
       {
         const items = [
-          ...Array.from({ length: 12 }, (_, i) => ({ id: `old-out-${i}`, ongoing: true, ts: 100 + i })),
-          ...Array.from({ length: 20 }, (_, i) => ({ id: `new-ev-${i}`, ongoing: false, ts: 1000 + i })),
+          ...Array.from({ length: 12 }, (_, i) => ({
+            id: `old-out-${i}`,
+            ongoing: true,
+            ts: 100 + i,
+          })),
+          ...Array.from({ length: 20 }, (_, i) => ({
+            id: `new-ev-${i}`,
+            ongoing: false,
+            ts: 1000 + i,
+          })),
         ];
-        const res10 = selectBoundedEventsWithOngoingReserve(items, 10, (x) => x.ongoing, (x) => x.ts);
+        const res10 = selectBoundedEventsWithOngoingReserve(
+          items,
+          10,
+          (x) => x.ongoing,
+          (x) => x.ts,
+        );
         expect(res10).toHaveLength(10);
         expect(res10.filter((x) => x.ongoing)).toHaveLength(2);
-        const res1 = selectBoundedEventsWithOngoingReserve(items, 1, (x) => x.ongoing, (x) => x.ts);
+        const res1 = selectBoundedEventsWithOngoingReserve(
+          items,
+          1,
+          (x) => x.ongoing,
+          (x) => x.ts,
+        );
         expect(res1.map((x) => x.id)).toEqual(['new-ev-19']);
       }
     });
@@ -11069,14 +13839,26 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         const foldRows: Array<Record<string, unknown>> = [];
         const foldCursors: Array<Record<string, unknown>> = [];
         let nextId = 1;
-        const matchFilter = (row: Record<string, unknown>, filter: Record<string, unknown>): boolean => {
+        const matchFilter = (
+          row: Record<string, unknown>,
+          filter: Record<string, unknown>,
+        ): boolean => {
           for (const [k, cond] of Object.entries(filter)) {
             if (k === '$or' && Array.isArray(cond)) {
-              if (!cond.some((sub) => matchFilter(row, sub as Record<string, unknown>))) return false;
+              if (!cond.some((sub) => matchFilter(row, sub as Record<string, unknown>)))
+                return false;
               continue;
             }
             const val = k.includes('.')
-              ? k.split('.').reduce<unknown>((acc, p) => (acc && typeof acc === 'object' ? (acc as Record<string, unknown>)[p] : undefined), row)
+              ? k
+                  .split('.')
+                  .reduce<unknown>(
+                    (acc, p) =>
+                      acc && typeof acc === 'object'
+                        ? (acc as Record<string, unknown>)[p]
+                        : undefined,
+                    row,
+                  )
               : row[k];
             if (cond && typeof cond === 'object' && !(cond instanceof Date)) {
               const c = cond as Record<string, unknown>;
@@ -11097,25 +13879,45 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
                 const cmp = c['$gt'];
                 const a = val instanceof Date ? val.getTime() : val;
                 const b = cmp instanceof Date ? cmp.getTime() : cmp;
-                if (!(typeof a === 'number' && typeof b === 'number' ? a > b : String(a ?? '') > String(b ?? ''))) return false;
+                if (
+                  !(typeof a === 'number' && typeof b === 'number'
+                    ? a > b
+                    : String(a ?? '') > String(b ?? ''))
+                )
+                  return false;
               }
               if ('$gte' in c) {
                 const cmp = c['$gte'];
                 const a = val instanceof Date ? val.getTime() : val;
                 const b = cmp instanceof Date ? cmp.getTime() : cmp;
-                if (!(typeof a === 'number' && typeof b === 'number' ? a >= b : String(a ?? '') >= String(b ?? ''))) return false;
+                if (
+                  !(typeof a === 'number' && typeof b === 'number'
+                    ? a >= b
+                    : String(a ?? '') >= String(b ?? ''))
+                )
+                  return false;
               }
               if ('$lt' in c) {
                 const cmp = c['$lt'];
                 const a = val instanceof Date ? val.getTime() : val;
                 const b = cmp instanceof Date ? cmp.getTime() : cmp;
-                if (!(typeof a === 'number' && typeof b === 'number' ? a < b : String(a ?? '') < String(b ?? ''))) return false;
+                if (
+                  !(typeof a === 'number' && typeof b === 'number'
+                    ? a < b
+                    : String(a ?? '') < String(b ?? ''))
+                )
+                  return false;
               }
               if ('$lte' in c) {
                 const cmp = c['$lte'];
                 const a = val instanceof Date ? val.getTime() : val;
                 const b = cmp instanceof Date ? cmp.getTime() : cmp;
-                if (!(typeof a === 'number' && typeof b === 'number' ? a <= b : String(a ?? '') <= String(b ?? ''))) return false;
+                if (
+                  !(typeof a === 'number' && typeof b === 'number'
+                    ? a <= b
+                    : String(a ?? '') <= String(b ?? ''))
+                )
+                  return false;
               }
               continue;
             }
@@ -11136,7 +13938,9 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
           }),
           create: jest.fn(async (doc: Record<string, unknown>) => {
             if (uniqueField && rows.some((r) => r[uniqueField] === doc[uniqueField])) {
-              const err = new Error(`E11000 duplicate key on ${uniqueField}`) as Error & { code: number };
+              const err = new Error(`E11000 duplicate key on ${uniqueField}`) as Error & {
+                code: number;
+              };
               err.code = 11000;
               throw err;
             }
@@ -11151,15 +13955,17 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
             rows[idx] = { ...rows[idx], ...doc };
             return { ...rows[idx]! };
           }),
-          updateMany: jest.fn(async (filter: Record<string, unknown>, doc: Record<string, unknown>) => {
-            let modified = 0;
-            for (let i = 0; i < rows.length; i += 1) {
-              if (!matchFilter(rows[i]!, filter)) continue;
-              rows[i] = { ...rows[i], ...doc };
-              modified += 1;
-            }
-            return modified;
-          }),
+          updateMany: jest.fn(
+            async (filter: Record<string, unknown>, doc: Record<string, unknown>) => {
+              let modified = 0;
+              for (let i = 0; i < rows.length; i += 1) {
+                if (!matchFilter(rows[i]!, filter)) continue;
+                rows[i] = { ...rows[i], ...doc };
+                modified += 1;
+              }
+              return modified;
+            },
+          ),
           deleteMany: jest.fn(async (filter: Record<string, unknown>) => {
             let deleted = 0;
             for (let i = rows.length - 1; i >= 0; i -= 1) {
@@ -11169,24 +13975,32 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
             }
             return deleted;
           }),
-          find: jest.fn(async (filter: Record<string, unknown>, opts?: { limit?: number; sort?: Record<string, number> }) => {
-            let res = rows.filter((r) => matchFilter(r, filter));
-            if (opts?.sort) {
-              const keys = Object.entries(opts.sort);
-              res = [...res].sort((a, b) => {
-                for (const [k, dir] of keys) {
-                  const av = a[k] instanceof Date ? (a[k] as Date).getTime() : a[k];
-                  const bv = b[k] instanceof Date ? (b[k] as Date).getTime() : b[k];
-                  if (av === bv) continue;
-                  const lt = typeof av === 'number' && typeof bv === 'number' ? av < bv : String(av ?? '') < String(bv ?? '');
-                  return (lt ? -1 : 1) * dir;
-                }
-                return 0;
-              });
-            }
-            if (typeof opts?.limit === 'number') res = res.slice(0, opts.limit);
-            return res.map((r) => ({ ...r }));
-          }),
+          find: jest.fn(
+            async (
+              filter: Record<string, unknown>,
+              opts?: { limit?: number; sort?: Record<string, number> },
+            ) => {
+              let res = rows.filter((r) => matchFilter(r, filter));
+              if (opts?.sort) {
+                const keys = Object.entries(opts.sort);
+                res = [...res].sort((a, b) => {
+                  for (const [k, dir] of keys) {
+                    const av = a[k] instanceof Date ? (a[k] as Date).getTime() : a[k];
+                    const bv = b[k] instanceof Date ? (b[k] as Date).getTime() : b[k];
+                    if (av === bv) continue;
+                    const lt =
+                      typeof av === 'number' && typeof bv === 'number'
+                        ? av < bv
+                        : String(av ?? '') < String(bv ?? '');
+                    return (lt ? -1 : 1) * dir;
+                  }
+                  return 0;
+                });
+              }
+              if (typeof opts?.limit === 'number') res = res.slice(0, opts.limit);
+              return res.map((r) => ({ ...r }));
+            },
+          ),
         });
         const outboxRows: Array<Record<string, unknown>> = [];
         const eventCol = makeCol(docs, 'eventId');
@@ -11206,7 +14020,19 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
             return noopCol;
           }),
         };
-        return { docs, closures, outboxRows, foldRows, foldCursors, eventCol, closureCol, outboxCol, foldCol, foldCursorCol, dbService };
+        return {
+          docs,
+          closures,
+          outboxRows,
+          foldRows,
+          foldCursors,
+          eventCol,
+          closureCol,
+          outboxCol,
+          foldCol,
+          foldCursorCol,
+          dbService,
+        };
       };
 
       const baseMs = Date.now();
@@ -11307,9 +14133,22 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         await repo.onModuleInit();
         const foldRepo = new FoldJournalRepository(dbService as never);
         await foldRepo.onModuleInit();
-        const agg1 = new GlobalEventAggregationService({ get: jest.fn() } as unknown as ModuleRef, repo as never, foldRepo, [], undefined, []);
-        const openEv = mkEvent('cf-r55-int', baseMs, { title: 'Open 1', metadata: { ongoing: true } });
-        const closeEv = mkEvent('cf-r55-int', baseMs + 60_000, { title: 'Closed 2', metadata: { ongoing: false, endDate: tEndIso } });
+        const agg1 = new GlobalEventAggregationService(
+          { get: jest.fn() } as unknown as ModuleRef,
+          repo as never,
+          foldRepo,
+          [],
+          undefined,
+          [],
+        );
+        const openEv = mkEvent('cf-r55-int', baseMs, {
+          title: 'Open 1',
+          metadata: { ongoing: true },
+        });
+        const closeEv = mkEvent('cf-r55-int', baseMs + 60_000, {
+          title: 'Closed 2',
+          metadata: { ongoing: false, endDate: tEndIso },
+        });
         await agg1.ingestExternalEvents([openEv]);
         eventCol.updateMany.mockRejectedValueOnce(new Error('live close failed'));
         expect(await agg1.ingestExternalEventsDetailed([closeEv])).toEqual({
@@ -11322,10 +14161,19 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         expect(closures[0]!['foldPublishedSeq']).toBe(1);
 
         // Restart and replay openEv: must NOT publish openEv under rev 2 or bump foldPublishedSeq.
-        const agg2 = new GlobalEventAggregationService({ get: jest.fn() } as unknown as ModuleRef, repo as never, foldRepo, [], undefined, []);
+        const agg2 = new GlobalEventAggregationService(
+          { get: jest.fn() } as unknown as ModuleRef,
+          repo as never,
+          foldRepo,
+          [],
+          undefined,
+          [],
+        );
         await agg2.ingestExternalEvents([openEv]);
         expect(closures[0]!['foldPublishedSeq']).toBe(1);
-        expect((await foldRepo.read({ limit: 10 })).filter((r) => r.eventId.includes('cf-r55-int'))).toHaveLength(1);
+        expect(
+          (await foldRepo.read({ limit: 10 })).filter((r) => r.eventId.includes('cf-r55-int')),
+        ).toHaveLength(1);
 
         // Repair closure with transient Fold failure, then restart and recover closed rev 2 cleanly.
         const origCreate = dbService.getRepository('FoldJournal').create.getMockImplementation()!;
@@ -11335,9 +14183,18 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         expect(closures[0]!['foldPublishedSeq']).toBe(1);
 
         dbService.getRepository('FoldJournal').create.mockImplementation(origCreate);
-        const agg3 = new GlobalEventAggregationService({ get: jest.fn() } as unknown as ModuleRef, repo as never, foldRepo, [], undefined, []);
+        const agg3 = new GlobalEventAggregationService(
+          { get: jest.fn() } as unknown as ModuleRef,
+          repo as never,
+          foldRepo,
+          [],
+          undefined,
+          [],
+        );
         await agg3.ingestExternalEvents([closeEv]);
-        const rows = (await foldRepo.read({ limit: 10 })).filter((r) => r.eventId.includes('cf-r55-int'));
+        const rows = (await foldRepo.read({ limit: 10 })).filter((r) =>
+          r.eventId.includes('cf-r55-int'),
+        );
         expect(rows).toHaveLength(2);
         expect(rows[1]!.eventId).toContain(':rev:2:');
         expect(closures[0]!['foldPublishedSeq']).toBe(2);
@@ -11351,12 +14208,30 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         await repo.onModuleInit();
         const foldRepo = new FoldJournalRepository(dbService as never);
         await foldRepo.onModuleInit();
-        const agg = new GlobalEventAggregationService({ get: jest.fn() } as unknown as ModuleRef, repo as never, foldRepo, [], undefined, []);
+        const agg = new GlobalEventAggregationService(
+          { get: jest.fn() } as unknown as ModuleRef,
+          repo as never,
+          foldRepo,
+          [],
+          undefined,
+          [],
+        );
         foldCol.create.mockRejectedValueOnce(new Error('socket timeout'));
-        await agg.ingestExternalEvents([mkEvent('cf-r55-ord', baseMs, { title: 'Open Ord', metadata: { ongoing: true } })]);
-        expect((await foldRepo.read({ limit: 10 })).filter((r) => r.eventId.includes('cf-r55-ord'))).toHaveLength(0);
-        await agg.ingestExternalEvents([mkEvent('cf-r55-ord', baseMs + 60_000, { title: 'Closed Ord', metadata: { ongoing: false, endDate: tEndIso } })]);
-        const rows = (await foldRepo.read({ limit: 10 })).filter((r) => r.eventId.includes('cf-r55-ord'));
+        await agg.ingestExternalEvents([
+          mkEvent('cf-r55-ord', baseMs, { title: 'Open Ord', metadata: { ongoing: true } }),
+        ]);
+        expect(
+          (await foldRepo.read({ limit: 10 })).filter((r) => r.eventId.includes('cf-r55-ord')),
+        ).toHaveLength(0);
+        await agg.ingestExternalEvents([
+          mkEvent('cf-r55-ord', baseMs + 60_000, {
+            title: 'Closed Ord',
+            metadata: { ongoing: false, endDate: tEndIso },
+          }),
+        ]);
+        const rows = (await foldRepo.read({ limit: 10 })).filter((r) =>
+          r.eventId.includes('cf-r55-ord'),
+        );
         expect(rows).toHaveLength(2);
         expect(rows[0]!.eventId).toBe('urn:veritas:event:cf-r55-ord');
         expect(rows[1]!.eventId).toContain(':rev:2:');
@@ -11380,15 +14255,19 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         const resumeWm = new Promise<void>((r) => {
           releaseWm = r;
         });
-        closureCol.updateMany.mockImplementation(async (filter: Record<string, unknown>, doc: Record<string, unknown>) => {
-          if (!paused && 'ingestedAt' in doc) {
-            paused = true;
-            hitWm();
-            await resumeWm;
-          }
-          return origUpdateMany(filter, doc);
-        });
-        const pWm = repo.upsertEvent(mkEvent('cf-r55-ack', baseMs + 60_000, { metadata: { ongoing: true } }));
+        closureCol.updateMany.mockImplementation(
+          async (filter: Record<string, unknown>, doc: Record<string, unknown>) => {
+            if (!paused && 'ingestedAt' in doc) {
+              paused = true;
+              hitWm();
+              await resumeWm;
+            }
+            return origUpdateMany(filter, doc);
+          },
+        );
+        const pWm = repo.upsertEvent(
+          mkEvent('cf-r55-ack', baseMs + 60_000, { metadata: { ongoing: true } }),
+        );
         await wmPaused;
         await repo.markFoldPublished('cf-r55-ack', 1);
         expect(closures[0]!['foldPublishedSeq']).toBe(1);
@@ -11404,18 +14283,36 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         await repo.onModuleInit();
         const foldRepo = new FoldJournalRepository(dbService as never);
         await foldRepo.onModuleInit();
-        const agg1 = new GlobalEventAggregationService({ get: jest.fn() } as unknown as ModuleRef, repo as never, foldRepo, [], undefined, []);
+        const agg1 = new GlobalEventAggregationService(
+          { get: jest.fn() } as unknown as ModuleRef,
+          repo as never,
+          foldRepo,
+          [],
+          undefined,
+          [],
+        );
         const openEv = mkEvent('cf-r55-lsfail', baseMs, { metadata: { ongoing: true } });
-        const closeEv = mkEvent('cf-r55-lsfail', baseMs + 60_000, { metadata: { ongoing: false, endDate: tEndIso } });
+        const closeEv = mkEvent('cf-r55-lsfail', baseMs + 60_000, {
+          metadata: { ongoing: false, endDate: tEndIso },
+        });
         await agg1.ingestExternalEvents([openEv]);
         foldCol.create.mockRejectedValueOnce(new Error('fold blip'));
         await agg1.ingestExternalEvents([closeEv]);
         await agg1.onModuleDestroy();
         expect(closures[0]!['foldPublishedSeq']).toBe(1);
 
-        const agg2 = new GlobalEventAggregationService({ get: jest.fn() } as unknown as ModuleRef, repo as never, foldRepo, [], undefined, []);
+        const agg2 = new GlobalEventAggregationService(
+          { get: jest.fn() } as unknown as ModuleRef,
+          repo as never,
+          foldRepo,
+          [],
+          undefined,
+          [],
+        );
         const origGetLs = repo.getLifecycleState.bind(repo);
-        jest.spyOn(repo, 'getLifecycleState').mockRejectedValueOnce(new Error('ledger read timeout'));
+        jest
+          .spyOn(repo, 'getLifecycleState')
+          .mockRejectedValueOnce(new Error('ledger read timeout'));
         await agg2.ingestExternalEvents([closeEv]);
         expect(closures[0]!['foldPublishedSeq']).toBe(1);
         jest.spyOn(repo, 'getLifecycleState').mockImplementation(origGetLs);
@@ -11429,8 +14326,22 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         const { eventCol, dbService } = makeFullDb();
         const repo = new GlobalEventRepository(dbService as never);
         await repo.onModuleInit();
-        const aggA = new GlobalEventAggregationService({ get: jest.fn() } as unknown as ModuleRef, repo as never, undefined, [], undefined, []);
-        const aggB = new GlobalEventAggregationService({ get: jest.fn() } as unknown as ModuleRef, repo as never, undefined, [], undefined, []);
+        const aggA = new GlobalEventAggregationService(
+          { get: jest.fn() } as unknown as ModuleRef,
+          repo as never,
+          undefined,
+          [],
+          undefined,
+          [],
+        );
+        const aggB = new GlobalEventAggregationService(
+          { get: jest.fn() } as unknown as ModuleRef,
+          repo as never,
+          undefined,
+          [],
+          undefined,
+          [],
+        );
         const openEv = mkEvent('cf-r55-rejsse', baseMs, { metadata: { ongoing: true } });
         await aggA.ingestExternalEvents([openEv]);
         await new Promise((r) => setTimeout(r, 5));
@@ -11455,9 +14366,15 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
           }
           return origUpsert(ev);
         });
-        const pB = aggB.ingestExternalEvents([mkEvent('cf-r55-rejsse', baseMs + 30_000, { metadata: { ongoing: true } })]);
+        const pB = aggB.ingestExternalEvents([
+          mkEvent('cf-r55-rejsse', baseMs + 30_000, { metadata: { ongoing: true } }),
+        ]);
         await pausedB;
-        await aggA.ingestExternalEvents([mkEvent('cf-r55-rejsse', baseMs + 60_000, { metadata: { ongoing: false, endDate: tEndIso } })]);
+        await aggA.ingestExternalEvents([
+          mkEvent('cf-r55-rejsse', baseMs + 60_000, {
+            metadata: { ongoing: false, endDate: tEndIso },
+          }),
+        ]);
         releaseB();
         await pB;
         expect(eventCol.findOne).toHaveBeenCalled();
@@ -11474,7 +14391,14 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         await repo.onModuleInit();
         const foldRepo = new FoldJournalRepository(dbService as never);
         await foldRepo.onModuleInit();
-        const agg = new GlobalEventAggregationService({ get: jest.fn() } as unknown as ModuleRef, repo as never, foldRepo, [], undefined, []);
+        const agg = new GlobalEventAggregationService(
+          { get: jest.fn() } as unknown as ModuleRef,
+          repo as never,
+          foldRepo,
+          [],
+          undefined,
+          [],
+        );
         const quake = mkEvent('usgs-r55-1', baseMs, {
           source: 'USGS',
           category: 'environmental' as const,
@@ -11483,9 +14407,13 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         });
         foldCol.create.mockRejectedValueOnce(new Error('fold unavailable'));
         await agg.ingestExternalEvents([quake]);
-        expect((await foldRepo.read({ limit: 10 })).some((r) => r.eventId.includes('usgs-r55-1'))).toBe(false);
+        expect(
+          (await foldRepo.read({ limit: 10 })).some((r) => r.eventId.includes('usgs-r55-1')),
+        ).toBe(false);
         await agg.ingestExternalEvents([quake]);
-        expect((await foldRepo.read({ limit: 10 })).some((r) => r.eventId.includes('usgs-r55-1'))).toBe(true);
+        expect(
+          (await foldRepo.read({ limit: 10 })).some((r) => r.eventId.includes('usgs-r55-1')),
+        ).toBe(true);
         await agg.onModuleDestroy();
       }
 
@@ -11515,20 +14443,43 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
               description: 'Testing ISO normalization',
               timestamp: '2026-12-28T00:00:00Z',
               magnitude: 0.5,
-              metadata: { category: 'network', coordinates: { latitude: 32, longitude: 53 }, place: 'Iran', ongoing: true },
+              metadata: {
+                category: 'network',
+                coordinates: { latitude: 32, longitude: 53 },
+                place: 'Iran',
+                ongoing: true,
+              },
             },
           ]),
         };
-        const agg1 = new GlobalEventAggregationService({ get: jest.fn() } as unknown as ModuleRef, repo as never, foldRepo, [], undefined, []);
-        await (agg1 as unknown as { pollPluginAdapter: (r: unknown, idx: number) => Promise<void> }).pollPluginAdapter(pluginReg, 0);
+        const agg1 = new GlobalEventAggregationService(
+          { get: jest.fn() } as unknown as ModuleRef,
+          repo as never,
+          foldRepo,
+          [],
+          undefined,
+          [],
+        );
+        await (
+          agg1 as unknown as { pollPluginAdapter: (r: unknown, idx: number) => Promise<void> }
+        ).pollPluginAdapter(pluginReg, 0);
         await agg1.onModuleDestroy();
         const rowsBefore = (await foldRepo.read({ limit: 10 })).length;
         expect(rowsBefore).toBe(1);
 
-        const agg2 = new GlobalEventAggregationService({ get: jest.fn() } as unknown as ModuleRef, repo as never, foldRepo, [], undefined, []);
+        const agg2 = new GlobalEventAggregationService(
+          { get: jest.fn() } as unknown as ModuleRef,
+          repo as never,
+          foldRepo,
+          [],
+          undefined,
+          [],
+        );
         const emitted2: unknown[] = [];
         const sub2 = agg2.events$.subscribe((e) => emitted2.push(e));
-        await (agg2 as unknown as { pollPluginAdapter: (r: unknown, idx: number) => Promise<void> }).pollPluginAdapter(pluginReg, 0);
+        await (
+          agg2 as unknown as { pollPluginAdapter: (r: unknown, idx: number) => Promise<void> }
+        ).pollPluginAdapter(pluginReg, 0);
         expect(emitted2).toHaveLength(0);
         expect((await foldRepo.read({ limit: 10 })).length).toBe(rowsBefore);
         sub2.unsubscribe();
@@ -11561,7 +14512,14 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         const { dbService } = makeFullDb();
         const repo = new GlobalEventRepository(dbService as never);
         await repo.onModuleInit();
-        const agg = new GlobalEventAggregationService({ get: jest.fn() } as unknown as ModuleRef, repo as never, undefined, [], undefined, []);
+        const agg = new GlobalEventAggregationService(
+          { get: jest.fn() } as unknown as ModuleRef,
+          repo as never,
+          undefined,
+          [],
+          undefined,
+          [],
+        );
         jest.spyOn(repo, 'upsertEvent').mockRejectedValueOnce(new Error('save failed'));
         const s1 = mkEvent('src1-r55-dup', baseMs, {
           source: 'Source One',
@@ -11598,7 +14556,10 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         const ids = new Set<string>();
         for (let end = 49; end <= 88; end += 1) {
           const slice = fullRows.slice(0, end);
-          const health = analyzeCountryRoutingHealth('IR', slice, { prefixDropThresholdPct: 10, resolution: '1h' });
+          const health = analyzeCountryRoutingHealth('IR', slice, {
+            prefixDropThresholdPct: 10,
+            resolution: '1h',
+          });
           if (health?.isAnomaly) {
             const sig = mapRipeStatCountryAnomaly(health);
             if (sig) ids.add(sig.id);
@@ -11615,14 +14576,26 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         const foldRows: Array<Record<string, unknown>> = [];
         const foldCursors: Array<Record<string, unknown>> = [];
         let nextId = 1;
-        const matchFilter = (row: Record<string, unknown>, filter: Record<string, unknown>): boolean => {
+        const matchFilter = (
+          row: Record<string, unknown>,
+          filter: Record<string, unknown>,
+        ): boolean => {
           for (const [k, cond] of Object.entries(filter)) {
             if (k === '$or' && Array.isArray(cond)) {
-              if (!cond.some((sub) => matchFilter(row, sub as Record<string, unknown>))) return false;
+              if (!cond.some((sub) => matchFilter(row, sub as Record<string, unknown>)))
+                return false;
               continue;
             }
             const val = k.includes('.')
-              ? k.split('.').reduce<unknown>((acc, p) => (acc && typeof acc === 'object' ? (acc as Record<string, unknown>)[p] : undefined), row)
+              ? k
+                  .split('.')
+                  .reduce<unknown>(
+                    (acc, p) =>
+                      acc && typeof acc === 'object'
+                        ? (acc as Record<string, unknown>)[p]
+                        : undefined,
+                    row,
+                  )
               : row[k];
             if (cond && typeof cond === 'object' && !(cond instanceof Date)) {
               const c = cond as Record<string, unknown>;
@@ -11643,25 +14616,45 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
                 const cmp = c['$gt'];
                 const a = val instanceof Date ? val.getTime() : val;
                 const b = cmp instanceof Date ? cmp.getTime() : cmp;
-                if (!(typeof a === 'number' && typeof b === 'number' ? a > b : String(a ?? '') > String(b ?? ''))) return false;
+                if (
+                  !(typeof a === 'number' && typeof b === 'number'
+                    ? a > b
+                    : String(a ?? '') > String(b ?? ''))
+                )
+                  return false;
               }
               if ('$gte' in c) {
                 const cmp = c['$gte'];
                 const a = val instanceof Date ? val.getTime() : val;
                 const b = cmp instanceof Date ? cmp.getTime() : cmp;
-                if (!(typeof a === 'number' && typeof b === 'number' ? a >= b : String(a ?? '') >= String(b ?? ''))) return false;
+                if (
+                  !(typeof a === 'number' && typeof b === 'number'
+                    ? a >= b
+                    : String(a ?? '') >= String(b ?? ''))
+                )
+                  return false;
               }
               if ('$lt' in c) {
                 const cmp = c['$lt'];
                 const a = val instanceof Date ? val.getTime() : val;
                 const b = cmp instanceof Date ? cmp.getTime() : cmp;
-                if (!(typeof a === 'number' && typeof b === 'number' ? a < b : String(a ?? '') < String(b ?? ''))) return false;
+                if (
+                  !(typeof a === 'number' && typeof b === 'number'
+                    ? a < b
+                    : String(a ?? '') < String(b ?? ''))
+                )
+                  return false;
               }
               if ('$lte' in c) {
                 const cmp = c['$lte'];
                 const a = val instanceof Date ? val.getTime() : val;
                 const b = cmp instanceof Date ? cmp.getTime() : cmp;
-                if (!(typeof a === 'number' && typeof b === 'number' ? a <= b : String(a ?? '') <= String(b ?? ''))) return false;
+                if (
+                  !(typeof a === 'number' && typeof b === 'number'
+                    ? a <= b
+                    : String(a ?? '') <= String(b ?? ''))
+                )
+                  return false;
               }
               continue;
             }
@@ -11682,7 +14675,9 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
           }),
           create: jest.fn(async (doc: Record<string, unknown>) => {
             if (uniqueField && rows.some((r) => r[uniqueField] === doc[uniqueField])) {
-              const err = new Error(`E11000 duplicate key on ${uniqueField}`) as Error & { code: number };
+              const err = new Error(`E11000 duplicate key on ${uniqueField}`) as Error & {
+                code: number;
+              };
               err.code = 11000;
               throw err;
             }
@@ -11697,15 +14692,17 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
             rows[idx] = { ...rows[idx], ...doc };
             return { ...rows[idx]! };
           }),
-          updateMany: jest.fn(async (filter: Record<string, unknown>, doc: Record<string, unknown>) => {
-            let modified = 0;
-            for (let i = 0; i < rows.length; i += 1) {
-              if (!matchFilter(rows[i]!, filter)) continue;
-              rows[i] = { ...rows[i], ...doc };
-              modified += 1;
-            }
-            return modified;
-          }),
+          updateMany: jest.fn(
+            async (filter: Record<string, unknown>, doc: Record<string, unknown>) => {
+              let modified = 0;
+              for (let i = 0; i < rows.length; i += 1) {
+                if (!matchFilter(rows[i]!, filter)) continue;
+                rows[i] = { ...rows[i], ...doc };
+                modified += 1;
+              }
+              return modified;
+            },
+          ),
           deleteMany: jest.fn(async (filter: Record<string, unknown>) => {
             let deleted = 0;
             for (let i = rows.length - 1; i >= 0; i -= 1) {
@@ -11715,24 +14712,32 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
             }
             return deleted;
           }),
-          find: jest.fn(async (filter: Record<string, unknown>, opts?: { limit?: number; sort?: Record<string, number> }) => {
-            let res = rows.filter((r) => matchFilter(r, filter));
-            if (opts?.sort) {
-              const keys = Object.entries(opts.sort);
-              res = [...res].sort((a, b) => {
-                for (const [k, dir] of keys) {
-                  const av = a[k] instanceof Date ? (a[k] as Date).getTime() : a[k];
-                  const bv = b[k] instanceof Date ? (b[k] as Date).getTime() : b[k];
-                  if (av === bv) continue;
-                  const lt = typeof av === 'number' && typeof bv === 'number' ? av < bv : String(av ?? '') < String(bv ?? '');
-                  return (lt ? -1 : 1) * dir;
-                }
-                return 0;
-              });
-            }
-            if (typeof opts?.limit === 'number') res = res.slice(0, opts.limit);
-            return res.map((r) => ({ ...r }));
-          }),
+          find: jest.fn(
+            async (
+              filter: Record<string, unknown>,
+              opts?: { limit?: number; sort?: Record<string, number> },
+            ) => {
+              let res = rows.filter((r) => matchFilter(r, filter));
+              if (opts?.sort) {
+                const keys = Object.entries(opts.sort);
+                res = [...res].sort((a, b) => {
+                  for (const [k, dir] of keys) {
+                    const av = a[k] instanceof Date ? (a[k] as Date).getTime() : a[k];
+                    const bv = b[k] instanceof Date ? (b[k] as Date).getTime() : b[k];
+                    if (av === bv) continue;
+                    const lt =
+                      typeof av === 'number' && typeof bv === 'number'
+                        ? av < bv
+                        : String(av ?? '') < String(bv ?? '');
+                    return (lt ? -1 : 1) * dir;
+                  }
+                  return 0;
+                });
+              }
+              if (typeof opts?.limit === 'number') res = res.slice(0, opts.limit);
+              return res.map((r) => ({ ...r }));
+            },
+          ),
         });
         const outboxRows: Array<Record<string, unknown>> = [];
         const eventCol = makeCol(docs, 'eventId');
@@ -11752,7 +14757,19 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
             return noopCol;
           }),
         };
-        return { docs, closures, outboxRows, foldRows, foldCursors, eventCol, closureCol, outboxCol, foldCol, foldCursorCol, dbService };
+        return {
+          docs,
+          closures,
+          outboxRows,
+          foldRows,
+          foldCursors,
+          eventCol,
+          closureCol,
+          outboxCol,
+          foldCol,
+          foldCursorCol,
+          dbService,
+        };
       };
 
       const baseMs = Date.now();
@@ -11811,11 +14828,13 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
           releaseA = r;
         });
         // Stall Writer A AFTER fence validation (when stagedEventId/stagedEpoch are already durably recorded).
-        foldCol.updateMany.mockImplementationOnce(async (filter: Record<string, unknown>, doc: Record<string, unknown>) => {
-          hitA();
-          await resumeA;
-          return origUpdateMany(filter, doc);
-        });
+        foldCol.updateMany.mockImplementationOnce(
+          async (filter: Record<string, unknown>, doc: Record<string, unknown>) => {
+            hitA();
+            await resumeA;
+            return origUpdateMany(filter, doc);
+          },
+        );
         const pA = writerA.appendChecked([mkFold('urn:r56:a', 100)]);
         await pausedA;
         expect(foldCursors[0]!['stagedEventId']).toBe('urn:r56:a');
@@ -11895,14 +14914,16 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         const resumeX = new Promise<void>((r) => {
           releaseX = r;
         });
-        closureCol.updateMany.mockImplementation(async (filter: Record<string, unknown>, doc: Record<string, unknown>) => {
-          if (!pausedFirst && doc['revisionSeq'] === 2) {
-            pausedFirst = true;
-            hitX();
-            await resumeX;
-          }
-          return origClosureUpdateMany(filter, doc);
-        });
+        closureCol.updateMany.mockImplementation(
+          async (filter: Record<string, unknown>, doc: Record<string, unknown>) => {
+            if (!pausedFirst && doc['revisionSeq'] === 2) {
+              pausedFirst = true;
+              hitX();
+              await resumeX;
+            }
+            return origClosureUpdateMany(filter, doc);
+          },
+        );
 
         const evX = mkEvent('cf-r56-imm', baseMs + 120_000, { title: 'Update X' });
         const evY = mkEvent('cf-r56-imm', baseMs + 60_000, { title: 'Update Y' });
@@ -11918,7 +14939,10 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         expect(seqs).toEqual([2, 3]);
         const snaps = outboxRows
           .filter((r) => r['eventId'] === 'cf-r56-imm')
-          .sort((a, b) => Number(a['seq']) - Number(b['seq'])) as Array<{ seq: number; event: { title: string } }>;
+          .sort((a, b) => Number(a['seq']) - Number(b['seq'])) as Array<{
+          seq: number;
+          event: { title: string };
+        }>;
         expect(snaps.map((s) => [s.seq, s.event.title])).toEqual([
           [1, 'Init 1'],
           [2, 'Update Y'],
@@ -11937,7 +14961,14 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         await repo.onModuleInit();
         const foldRepo = new FoldJournalRepository(dbService as never);
         await foldRepo.onModuleInit();
-        const agg = new GlobalEventAggregationService({ get: jest.fn() } as unknown as ModuleRef, repo as never, foldRepo, [], undefined, []);
+        const agg = new GlobalEventAggregationService(
+          { get: jest.fn() } as unknown as ModuleRef,
+          repo as never,
+          foldRepo,
+          [],
+          undefined,
+          [],
+        );
 
         // (a) rf-comms with provenance (5 revisions).
         for (let rev = 1; rev <= 5; rev += 1) {
@@ -11949,7 +14980,9 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
           });
           await agg.ingestExternalEvents([rfEv]);
         }
-        const rfFold = (await foldRepo.read({ limit: 50 })).filter((r) => r.eventId.includes('rf-r56-5rev'));
+        const rfFold = (await foldRepo.read({ limit: 50 })).filter((r) =>
+          r.eventId.includes('rf-r56-5rev'),
+        );
         expect(rfFold.map((r) => (r.event as { title: string }).title)).toEqual([
           'RF rev 1',
           'RF rev 2',
@@ -11962,7 +14995,10 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         expect(outboxRows.filter((r) => r['eventId'] === 'rf-r56-5rev')).toEqual([]);
 
         // (b) Pre-VF-07 live network event (live doc + rev 1 Fold row, NO closure ledger).
-        const preEvent = mkEvent('net-pre-vf07', baseMs, { title: 'Legacy Open Outage', metadata: { ongoing: true } });
+        const preEvent = mkEvent('net-pre-vf07', baseMs, {
+          title: 'Legacy Open Outage',
+          metadata: { ongoing: true },
+        });
         docs.push({
           _id: 'legacy-net-1',
           eventId: preEvent.id,
@@ -11990,7 +15026,11 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
           workspace: 'veritas',
           space: 'global-events',
           kind: 'x.veritas.global-event',
-          event: { id: `urn:veritas:event:${preEvent.id}`, title: preEvent.title, at: { t: baseMs } },
+          event: {
+            id: `urn:veritas:event:${preEvent.id}`,
+            title: preEvent.title,
+            at: { t: baseMs },
+          },
           published: true,
           createdAt: new Date(baseMs),
         });
@@ -11999,7 +15039,9 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
           metadata: { ongoing: false, endDate: tEndIso },
         });
         expect((await agg.ingestExternalEvents([closePre])).accepted).toBe(1);
-        const preFold = (await foldRepo.read({ limit: 50 })).filter((r) => r.eventId.includes('net-pre-vf07'));
+        const preFold = (await foldRepo.read({ limit: 50 })).filter((r) =>
+          r.eventId.includes('net-pre-vf07'),
+        );
         expect(preFold).toHaveLength(2);
         expect(preFold[0]!.eventId).toBe('urn:veritas:event:net-pre-vf07');
         expect(preFold[1]!.eventId).toContain(':rev:2:');
@@ -12020,16 +15062,37 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         };
         foldCol.create.mockRejectedValueOnce(new Error('fold unavailable'));
         await agg.ingestExternalEvents([usgsBase]);
-        expect((await foldRepo.read({ limit: 50 })).some((r) => r.eventId.includes('usgs-r56-noprov'))).toBe(false);
+        expect(
+          (await foldRepo.read({ limit: 50 })).some((r) => r.eventId.includes('usgs-r56-noprov')),
+        ).toBe(false);
         await agg.ingestExternalEvents([usgsBase]);
-        expect((await foldRepo.read({ limit: 50 })).filter((r) => r.eventId.includes('usgs-r56-noprov'))).toHaveLength(1);
+        expect(
+          (await foldRepo.read({ limit: 50 })).filter((r) => r.eventId.includes('usgs-r56-noprov')),
+        ).toHaveLength(1);
         await agg.onModuleDestroy();
 
-        const agg2 = new GlobalEventAggregationService({ get: jest.fn() } as unknown as ModuleRef, repo as never, foldRepo, [], undefined, []);
-        const usgsUpdated = { ...usgsBase, severity: 'high' as const, title: 'M6.4 Quake', magnitude: 0.7 };
+        const agg2 = new GlobalEventAggregationService(
+          { get: jest.fn() } as unknown as ModuleRef,
+          repo as never,
+          foldRepo,
+          [],
+          undefined,
+          [],
+        );
+        const usgsUpdated = {
+          ...usgsBase,
+          severity: 'high' as const,
+          title: 'M6.4 Quake',
+          magnitude: 0.7,
+        };
         await agg2.ingestExternalEvents([usgsUpdated]);
-        const usgsFold = (await foldRepo.read({ limit: 50 })).filter((r) => r.eventId.includes('usgs-r56-noprov'));
-        expect(usgsFold.map((r) => (r.event as { title: string }).title)).toEqual(['M5.1 Quake', 'M6.4 Quake']);
+        const usgsFold = (await foldRepo.read({ limit: 50 })).filter((r) =>
+          r.eventId.includes('usgs-r56-noprov'),
+        );
+        expect(usgsFold.map((r) => (r.event as { title: string }).title)).toEqual([
+          'M5.1 Quake',
+          'M6.4 Quake',
+        ]);
         await agg2.onModuleDestroy();
       }
 
@@ -12040,12 +15103,22 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         await repo.onModuleInit();
         const foldRepo = new FoldJournalRepository(dbService as never);
         await foldRepo.onModuleInit();
-        const agg = new GlobalEventAggregationService({ get: jest.fn() } as unknown as ModuleRef, repo as never, foldRepo, [], undefined, []);
+        const agg = new GlobalEventAggregationService(
+          { get: jest.fn() } as unknown as ModuleRef,
+          repo as never,
+          foldRepo,
+          [],
+          undefined,
+          [],
+        );
         const origFoldCreate = foldCol.create.getMockImplementation()!;
         foldCol.create.mockRejectedValue(new Error('fold outage'));
         for (let i = 1; i <= 55; i += 1) {
           await agg.ingestExternalEvents([
-            mkEvent('cf-r56-56', baseMs + i * 1000, { title: `Rev ${i}`, metadata: { ongoing: true } }),
+            mkEvent('cf-r56-56', baseMs + i * 1000, {
+              title: `Rev ${i}`,
+              metadata: { ongoing: true },
+            }),
           ]);
         }
         expect(closures[0]!['foldPublishedSeq']).toBe(0);
@@ -12054,9 +15127,14 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         // Recover Fold and close -> drains all 56 revisions in order and prunes outbox rows to [].
         foldCol.create.mockImplementation(origFoldCreate);
         await agg.ingestExternalEvents([
-          mkEvent('cf-r56-56', baseMs + 60_000, { title: 'Rev 56 Closed', metadata: { ongoing: false, endDate: tEndIso } }),
+          mkEvent('cf-r56-56', baseMs + 60_000, {
+            title: 'Rev 56 Closed',
+            metadata: { ongoing: false, endDate: tEndIso },
+          }),
         ]);
-        const drainedRows = (await foldRepo.read({ limit: 100 })).filter((r) => r.eventId.includes('cf-r56-56'));
+        const drainedRows = (await foldRepo.read({ limit: 100 })).filter((r) =>
+          r.eventId.includes('cf-r56-56'),
+        );
         expect(drainedRows).toHaveLength(56);
         expect(drainedRows[0]!.eventId).toBe('urn:veritas:event:cf-r56-56');
         expect(drainedRows[55]!.eventId).toContain(':rev:56:');
@@ -12070,10 +15148,30 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         const { dbService } = makeFullDb();
         const repo = new GlobalEventRepository(dbService as never);
         await repo.onModuleInit();
-        const aggA = new GlobalEventAggregationService({ get: jest.fn() } as unknown as ModuleRef, repo as never, undefined, [], undefined, []);
-        const aggB = new GlobalEventAggregationService({ get: jest.fn() } as unknown as ModuleRef, repo as never, undefined, [], undefined, []);
-        const openEv = mkEvent('cf-r56-stale-ls', baseMs, { title: 'Open Rev 1', metadata: { ongoing: true } });
-        const closeEv = mkEvent('cf-r56-stale-ls', baseMs + 60_000, { title: 'Closed Rev 2', metadata: { ongoing: false, endDate: tEndIso } });
+        const aggA = new GlobalEventAggregationService(
+          { get: jest.fn() } as unknown as ModuleRef,
+          repo as never,
+          undefined,
+          [],
+          undefined,
+          [],
+        );
+        const aggB = new GlobalEventAggregationService(
+          { get: jest.fn() } as unknown as ModuleRef,
+          repo as never,
+          undefined,
+          [],
+          undefined,
+          [],
+        );
+        const openEv = mkEvent('cf-r56-stale-ls', baseMs, {
+          title: 'Open Rev 1',
+          metadata: { ongoing: true },
+        });
+        const closeEv = mkEvent('cf-r56-stale-ls', baseMs + 60_000, {
+          title: 'Closed Rev 2',
+          metadata: { ongoing: false, endDate: tEndIso },
+        });
         await aggA.ingestExternalEvents([openEv]);
 
         const origGetLs = repo.getLifecycleState.bind(repo);
@@ -12088,7 +15186,14 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         expect(emittedB).toHaveLength(1);
         expect(emittedB[0]!.title).toBe('Closed Rev 2');
         expect(emittedB[0]!.metadata['ongoing']).toBe(false);
-        const cachedB = (aggB as unknown as { seen: Map<string, { event: { title: string; metadata: Record<string, unknown> }; revisionSeq: number }> }).seen.get('cf-r56-stale-ls')!;
+        const cachedB = (
+          aggB as unknown as {
+            seen: Map<
+              string,
+              { event: { title: string; metadata: Record<string, unknown> }; revisionSeq: number }
+            >;
+          }
+        ).seen.get('cf-r56-stale-ls')!;
         expect(cachedB.revisionSeq).toBe(2);
         expect(cachedB.event.title).toBe('Closed Rev 2');
         expect(cachedB.event.metadata['ongoing']).toBe(false);
@@ -12108,7 +15213,14 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
           title: 'Mixed Flag Outage',
           metadata: { ongoing: true, endDate: tEndIso },
         });
-        const agg1 = new GlobalEventAggregationService({ get: jest.fn() } as unknown as ModuleRef, repo as never, foldRepo, [], undefined, []);
+        const agg1 = new GlobalEventAggregationService(
+          { get: jest.fn() } as unknown as ModuleRef,
+          repo as never,
+          foldRepo,
+          [],
+          undefined,
+          [],
+        );
         const emitted1: Array<{ metadata: Record<string, unknown> }> = [];
         const sub1 = agg1.events$.subscribe((e) => emitted1.push(e));
         expect((await agg1.ingestExternalEvents([mixedEv])).accepted).toBe(1);
@@ -12117,12 +15229,24 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         sub1.unsubscribe();
         await agg1.onModuleDestroy();
 
-        const agg2 = new GlobalEventAggregationService({ get: jest.fn() } as unknown as ModuleRef, repo as never, foldRepo, [], undefined, []);
+        const agg2 = new GlobalEventAggregationService(
+          { get: jest.fn() } as unknown as ModuleRef,
+          repo as never,
+          foldRepo,
+          [],
+          undefined,
+          [],
+        );
         const emitted2: unknown[] = [];
         const sub2 = agg2.events$.subscribe((e) => emitted2.push(e));
-        expect(await agg2.ingestExternalEvents([mixedEv])).toEqual({ accepted: 0, deduplicated: 1 });
+        expect(await agg2.ingestExternalEvents([mixedEv])).toEqual({
+          accepted: 0,
+          deduplicated: 1,
+        });
         expect(emitted2).toHaveLength(0);
-        expect((await foldRepo.read({ limit: 10 })).filter((r) => r.eventId.includes('cf-r56-norm'))).toHaveLength(1);
+        expect(
+          (await foldRepo.read({ limit: 10 })).filter((r) => r.eventId.includes('cf-r56-norm')),
+        ).toHaveLength(1);
         sub2.unsubscribe();
         await agg2.onModuleDestroy();
       }
@@ -12135,14 +15259,26 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         const foldRows: Array<Record<string, unknown>> = [];
         const foldCursors: Array<Record<string, unknown>> = [];
         let nextId = 1;
-        const matchFilter = (row: Record<string, unknown>, filter: Record<string, unknown>): boolean => {
+        const matchFilter = (
+          row: Record<string, unknown>,
+          filter: Record<string, unknown>,
+        ): boolean => {
           for (const [k, cond] of Object.entries(filter)) {
             if (k === '$or' && Array.isArray(cond)) {
-              if (!cond.some((sub) => matchFilter(row, sub as Record<string, unknown>))) return false;
+              if (!cond.some((sub) => matchFilter(row, sub as Record<string, unknown>)))
+                return false;
               continue;
             }
             const val = k.includes('.')
-              ? k.split('.').reduce<unknown>((acc, p) => (acc && typeof acc === 'object' ? (acc as Record<string, unknown>)[p] : undefined), row)
+              ? k
+                  .split('.')
+                  .reduce<unknown>(
+                    (acc, p) =>
+                      acc && typeof acc === 'object'
+                        ? (acc as Record<string, unknown>)[p]
+                        : undefined,
+                    row,
+                  )
               : row[k];
             if (cond && typeof cond === 'object' && !(cond instanceof Date)) {
               const c = cond as Record<string, unknown>;
@@ -12163,25 +15299,45 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
                 const cmp = c['$gt'];
                 const a = val instanceof Date ? val.getTime() : val;
                 const b = cmp instanceof Date ? cmp.getTime() : cmp;
-                if (!(typeof a === 'number' && typeof b === 'number' ? a > b : String(a ?? '') > String(b ?? ''))) return false;
+                if (
+                  !(typeof a === 'number' && typeof b === 'number'
+                    ? a > b
+                    : String(a ?? '') > String(b ?? ''))
+                )
+                  return false;
               }
               if ('$gte' in c) {
                 const cmp = c['$gte'];
                 const a = val instanceof Date ? val.getTime() : val;
                 const b = cmp instanceof Date ? cmp.getTime() : cmp;
-                if (!(typeof a === 'number' && typeof b === 'number' ? a >= b : String(a ?? '') >= String(b ?? ''))) return false;
+                if (
+                  !(typeof a === 'number' && typeof b === 'number'
+                    ? a >= b
+                    : String(a ?? '') >= String(b ?? ''))
+                )
+                  return false;
               }
               if ('$lt' in c) {
                 const cmp = c['$lt'];
                 const a = val instanceof Date ? val.getTime() : val;
                 const b = cmp instanceof Date ? cmp.getTime() : cmp;
-                if (!(typeof a === 'number' && typeof b === 'number' ? a < b : String(a ?? '') < String(b ?? ''))) return false;
+                if (
+                  !(typeof a === 'number' && typeof b === 'number'
+                    ? a < b
+                    : String(a ?? '') < String(b ?? ''))
+                )
+                  return false;
               }
               if ('$lte' in c) {
                 const cmp = c['$lte'];
                 const a = val instanceof Date ? val.getTime() : val;
                 const b = cmp instanceof Date ? cmp.getTime() : cmp;
-                if (!(typeof a === 'number' && typeof b === 'number' ? a <= b : String(a ?? '') <= String(b ?? ''))) return false;
+                if (
+                  !(typeof a === 'number' && typeof b === 'number'
+                    ? a <= b
+                    : String(a ?? '') <= String(b ?? ''))
+                )
+                  return false;
               }
               continue;
             }
@@ -12202,7 +15358,9 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
           }),
           create: jest.fn(async (doc: Record<string, unknown>) => {
             if (uniqueField && rows.some((r) => r[uniqueField] === doc[uniqueField])) {
-              const err = new Error(`E11000 duplicate key on ${uniqueField}`) as Error & { code: number };
+              const err = new Error(`E11000 duplicate key on ${uniqueField}`) as Error & {
+                code: number;
+              };
               err.code = 11000;
               throw err;
             }
@@ -12217,15 +15375,17 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
             rows[idx] = { ...rows[idx], ...doc };
             return { ...rows[idx]! };
           }),
-          updateMany: jest.fn(async (filter: Record<string, unknown>, doc: Record<string, unknown>) => {
-            let modified = 0;
-            for (let i = 0; i < rows.length; i += 1) {
-              if (!matchFilter(rows[i]!, filter)) continue;
-              rows[i] = { ...rows[i], ...doc };
-              modified += 1;
-            }
-            return modified;
-          }),
+          updateMany: jest.fn(
+            async (filter: Record<string, unknown>, doc: Record<string, unknown>) => {
+              let modified = 0;
+              for (let i = 0; i < rows.length; i += 1) {
+                if (!matchFilter(rows[i]!, filter)) continue;
+                rows[i] = { ...rows[i], ...doc };
+                modified += 1;
+              }
+              return modified;
+            },
+          ),
           deleteMany: jest.fn(async (filter: Record<string, unknown>) => {
             let deleted = 0;
             for (let i = rows.length - 1; i >= 0; i -= 1) {
@@ -12235,24 +15395,32 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
             }
             return deleted;
           }),
-          find: jest.fn(async (filter: Record<string, unknown>, opts?: { limit?: number; sort?: Record<string, number> }) => {
-            let res = rows.filter((r) => matchFilter(r, filter));
-            if (opts?.sort) {
-              const keys = Object.entries(opts.sort);
-              res = [...res].sort((a, b) => {
-                for (const [k, dir] of keys) {
-                  const av = a[k] instanceof Date ? (a[k] as Date).getTime() : a[k];
-                  const bv = b[k] instanceof Date ? (b[k] as Date).getTime() : b[k];
-                  if (av === bv) continue;
-                  const lt = typeof av === 'number' && typeof bv === 'number' ? av < bv : String(av ?? '') < String(bv ?? '');
-                  return (lt ? -1 : 1) * dir;
-                }
-                return 0;
-              });
-            }
-            if (typeof opts?.limit === 'number') res = res.slice(0, opts.limit);
-            return res.map((r) => ({ ...r }));
-          }),
+          find: jest.fn(
+            async (
+              filter: Record<string, unknown>,
+              opts?: { limit?: number; sort?: Record<string, number> },
+            ) => {
+              let res = rows.filter((r) => matchFilter(r, filter));
+              if (opts?.sort) {
+                const keys = Object.entries(opts.sort);
+                res = [...res].sort((a, b) => {
+                  for (const [k, dir] of keys) {
+                    const av = a[k] instanceof Date ? (a[k] as Date).getTime() : a[k];
+                    const bv = b[k] instanceof Date ? (b[k] as Date).getTime() : b[k];
+                    if (av === bv) continue;
+                    const lt =
+                      typeof av === 'number' && typeof bv === 'number'
+                        ? av < bv
+                        : String(av ?? '') < String(bv ?? '');
+                    return (lt ? -1 : 1) * dir;
+                  }
+                  return 0;
+                });
+              }
+              if (typeof opts?.limit === 'number') res = res.slice(0, opts.limit);
+              return res.map((r) => ({ ...r }));
+            },
+          ),
         });
         const outboxRows: Array<Record<string, unknown>> = [];
         const eventCol = makeCol(docs, 'eventId');
@@ -12272,7 +15440,19 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
             return noopCol;
           }),
         };
-        return { docs, closures, outboxRows, foldRows, foldCursors, eventCol, closureCol, outboxCol, foldCol, foldCursorCol, dbService };
+        return {
+          docs,
+          closures,
+          outboxRows,
+          foldRows,
+          foldCursors,
+          eventCol,
+          closureCol,
+          outboxCol,
+          foldCol,
+          foldCursorCol,
+          dbService,
+        };
       };
 
       const baseMs = Date.now();
@@ -12308,7 +15488,14 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         await repo.onModuleInit();
         const foldRepo = new FoldJournalRepository(dbService as never);
         await foldRepo.onModuleInit();
-        const agg = new GlobalEventAggregationService({ get: jest.fn() } as unknown as ModuleRef, repo as never, foldRepo, [], undefined, []);
+        const agg = new GlobalEventAggregationService(
+          { get: jest.fn() } as unknown as ModuleRef,
+          repo as never,
+          foldRepo,
+          [],
+          undefined,
+          [],
+        );
 
         const origFoldCreate = foldCol.create.getMockImplementation()!;
         foldCol.create.mockRejectedValue(new Error('fold down'));
@@ -12340,11 +15527,15 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         expect(outboxRows.filter((r) => r['eventId'] === 'usgs-r57-contig')).toHaveLength(3);
 
         // Branch A retry on non-revision event must drain v1, v2, v3 contiguously (never skip to tip).
-        const seenEntry = (agg as unknown as { seen: Map<string, { revisionSeq: number; foldPublishedSeq: number }> }).seen.get('usgs-r57-contig')!;
+        const seenEntry = (
+          agg as unknown as { seen: Map<string, { revisionSeq: number; foldPublishedSeq: number }> }
+        ).seen.get('usgs-r57-contig')!;
         seenEntry.revisionSeq = 3;
         foldCol.create.mockImplementation(origFoldCreate);
         await agg.ingestExternalEvents([usgsBase]);
-        const usgsFold = (await foldRepo.read({ limit: 20 })).filter((r) => r.eventId.includes('usgs-r57-contig'));
+        const usgsFold = (await foldRepo.read({ limit: 20 })).filter((r) =>
+          r.eventId.includes('usgs-r57-contig'),
+        );
         expect(usgsFold.map((r) => (r.event as { title: string }).title)).toEqual([
           'Quake v1',
           'Quake v2',
@@ -12377,11 +15568,20 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         await foldRepo.onModuleInit();
         expect(foldRepo.enabled).toBe(false);
 
-        const agg = new GlobalEventAggregationService({ get: jest.fn() } as unknown as ModuleRef, repo as never, foldRepo, [], undefined, []);
+        const agg = new GlobalEventAggregationService(
+          { get: jest.fn() } as unknown as ModuleRef,
+          repo as never,
+          foldRepo,
+          [],
+          undefined,
+          [],
+        );
         // Crash live-create BEFORE a committed event to verify uncommitted staging rows never starve committed events.
         eventCol.create.mockRejectedValueOnce(new Error('live create crash'));
         await expect(
-          repo.upsertEvent(mkEvent('cf-r57-uncommitted', baseMs - 10_000, { title: 'Uncommitted Rev 1' })),
+          repo.upsertEvent(
+            mkEvent('cf-r57-uncommitted', baseMs - 10_000, { title: 'Uncommitted Rev 1' }),
+          ),
         ).rejects.toThrow('live create crash');
         const uncommittedRow = outboxRows.find((r) => r['eventId'] === 'cf-r57-uncommitted')!;
         expect(uncommittedRow['status']).toBe('staging');
@@ -12401,14 +15601,21 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         const sweepRes = await agg.drainPendingFoldOutbox();
         expect(foldRepo.enabled).toBe(true);
         expect(sweepRes).toEqual({ drainedEvents: 1, publishedRevisions: 1 });
-        expect(closures.find((c) => c['eventId'] === 'cf-r57-postttl')?.['foldPublishedSeq']).toBe(1);
-        expect(closures.find((c) => c['eventId'] === 'cf-r57-uncommitted')?.['foldPublishedSeq']).toBe(0);
+        expect(closures.find((c) => c['eventId'] === 'cf-r57-postttl')?.['foldPublishedSeq']).toBe(
+          1,
+        );
+        expect(
+          closures.find((c) => c['eventId'] === 'cf-r57-uncommitted')?.['foldPublishedSeq'],
+        ).toBe(0);
         await agg.onModuleDestroy();
 
         // Compaction past 1,000 unpublished snapshots keeps live updates flowing and resumes cleanly.
         for (let i = 1; i <= 1005; i += 1) {
           const res = await repo.upsertEvent(
-            mkEvent('cf-r57-compact', baseMs - 1_005_000 + i * 1000, { title: `Rev ${i}`, metadata: { ongoing: true } }),
+            mkEvent('cf-r57-compact', baseMs - 1_005_000 + i * 1000, {
+              title: `Rev ${i}`,
+              metadata: { ongoing: true },
+            }),
           );
           expect(res.accepted).toBe(true);
         }
@@ -12427,7 +15634,14 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
             return evs.length;
           }),
         };
-        const aggCompact = new GlobalEventAggregationService({ get: jest.fn() } as unknown as ModuleRef, repo as never, fastFoldSink, [], undefined, []);
+        const aggCompact = new GlobalEventAggregationService(
+          { get: jest.fn() } as unknown as ModuleRef,
+          repo as never,
+          fastFoldSink,
+          [],
+          undefined,
+          [],
+        );
         const compactSweep = await aggCompact.drainPendingFoldOutbox();
         expect(compactSweep).toEqual({ drainedEvents: 1, publishedRevisions: 1000 });
         expect(emittedTitles[0]).toBe('Rev 6');
@@ -12443,7 +15657,14 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         const { eventCol, dbService } = makeFullDb();
         const repo = new GlobalEventRepository(dbService as never);
         await repo.onModuleInit();
-        const agg = new GlobalEventAggregationService({ get: jest.fn() } as unknown as ModuleRef, repo as never, undefined, [], undefined, []);
+        const agg = new GlobalEventAggregationService(
+          { get: jest.fn() } as unknown as ModuleRef,
+          repo as never,
+          undefined,
+          [],
+          undefined,
+          [],
+        );
         await repo.upsertEvent(mkEvent('cf-r57-cas', baseMs, { title: 'Initial' }));
         eventCol.updateMany.mockResolvedValue(0);
         const res = await agg.ingestExternalEventsDetailed([
@@ -12460,18 +15681,38 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         await repo.onModuleInit();
         const foldRepo = new FoldJournalRepository(dbService as never);
         await foldRepo.onModuleInit();
-        const aggA = new GlobalEventAggregationService({ get: jest.fn() } as unknown as ModuleRef, repo as never, foldRepo, [], undefined, []);
-        const aggB = new GlobalEventAggregationService({ get: jest.fn() } as unknown as ModuleRef, repo as never, foldRepo, [], undefined, []);
+        const aggA = new GlobalEventAggregationService(
+          { get: jest.fn() } as unknown as ModuleRef,
+          repo as never,
+          foldRepo,
+          [],
+          undefined,
+          [],
+        );
+        const aggB = new GlobalEventAggregationService(
+          { get: jest.fn() } as unknown as ModuleRef,
+          repo as never,
+          foldRepo,
+          [],
+          undefined,
+          [],
+        );
         const emittedA: Array<{ title: string }> = [];
         const subA = aggA.events$.subscribe((e) => emittedA.push(e));
 
         await aggA.ingestExternalEvents([mkEvent('cf-r57-aba', baseMs, { title: 'State A' })]);
-        await aggB.ingestExternalEvents([mkEvent('cf-r57-aba', baseMs + 60_000, { title: 'State B' })]);
-        const resA3 = await aggA.ingestExternalEvents([mkEvent('cf-r57-aba', baseMs + 120_000, { title: 'State A' })]);
+        await aggB.ingestExternalEvents([
+          mkEvent('cf-r57-aba', baseMs + 60_000, { title: 'State B' }),
+        ]);
+        const resA3 = await aggA.ingestExternalEvents([
+          mkEvent('cf-r57-aba', baseMs + 120_000, { title: 'State A' }),
+        ]);
 
         expect(resA3).toEqual({ accepted: 1, deduplicated: 0 });
         expect(emittedA.map((e) => e.title)).toEqual(['State A', 'State A']);
-        const abaFold = (await foldRepo.read({ limit: 20 })).filter((r) => r.eventId.includes('cf-r57-aba'));
+        const abaFold = (await foldRepo.read({ limit: 20 })).filter((r) =>
+          r.eventId.includes('cf-r57-aba'),
+        );
         expect(abaFold.map((r) => (r.event as { title: string }).title)).toEqual([
           'State A',
           'State B',
@@ -12495,7 +15736,14 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         ).rejects.toThrow('live write crash');
         eventCol.updateMany.mockImplementation(origUpdateMany);
 
-        const aggFresh = new GlobalEventAggregationService({ get: jest.fn() } as unknown as ModuleRef, repo as never, undefined, [], undefined, []);
+        const aggFresh = new GlobalEventAggregationService(
+          { get: jest.fn() } as unknown as ModuleRef,
+          repo as never,
+          undefined,
+          [],
+          undefined,
+          [],
+        );
         const revertMs = baseMs + 120_000;
         const revertRes = await aggFresh.ingestExternalEvents([
           mkEvent('cf-r57-revert', revertMs, { title: 'State A' }),
@@ -12515,12 +15763,30 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         await repo.onModuleInit();
         const foldRepo = new FoldJournalRepository(dbService as never);
         await foldRepo.onModuleInit();
-        const agg = new GlobalEventAggregationService({ get: jest.fn() } as unknown as ModuleRef, repo as never, foldRepo, [], undefined, []);
-        await agg.ingestExternalEvents([mkEvent('cf-r57-cat', baseMs, { source: 'SrcA', category: 'network' as const })]);
-        await agg.ingestExternalEvents([mkEvent('cf-r57-cat', baseMs + 60_000, { source: 'SrcA', category: 'rf-comms' as const })]);
-        await agg.ingestExternalEvents([mkEvent('cf-r57-cat', baseMs + 120_000, { source: 'SrcB', category: 'rf-comms' as const })]);
+        const agg = new GlobalEventAggregationService(
+          { get: jest.fn() } as unknown as ModuleRef,
+          repo as never,
+          foldRepo,
+          [],
+          undefined,
+          [],
+        );
+        await agg.ingestExternalEvents([
+          mkEvent('cf-r57-cat', baseMs, { source: 'SrcA', category: 'network' as const }),
+        ]);
+        await agg.ingestExternalEvents([
+          mkEvent('cf-r57-cat', baseMs + 60_000, { source: 'SrcA', category: 'rf-comms' as const }),
+        ]);
+        await agg.ingestExternalEvents([
+          mkEvent('cf-r57-cat', baseMs + 120_000, {
+            source: 'SrcB',
+            category: 'rf-comms' as const,
+          }),
+        ]);
         expect(closures.find((c) => c['eventId'] === 'cf-r57-cat')?.['revisionSeq']).toBe(3);
-        const catFold = (await foldRepo.read({ limit: 20 })).filter((r) => r.eventId.includes('cf-r57-cat'));
+        const catFold = (await foldRepo.read({ limit: 20 })).filter((r) =>
+          r.eventId.includes('cf-r57-cat'),
+        );
         expect(catFold).toHaveLength(3);
         await agg.onModuleDestroy();
       }
@@ -12566,7 +15832,10 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         expect(r1.accepted).toBe(true);
         expect(closures.find((c) => c['eventId'] === 'cf-r57-noend')?.['closed']).toBe(false);
         const r2 = await repo.upsertEvent(
-          mkEvent('cf-r57-noend', baseMs + 60_000, { title: 'Confirmed Ongoing', metadata: { ongoing: true } }),
+          mkEvent('cf-r57-noend', baseMs + 60_000, {
+            title: 'Confirmed Ongoing',
+            metadata: { ongoing: true },
+          }),
         );
         expect(r2.accepted).toBe(true);
         expect((await repo.getEventById('cf-r57-noend'))?.metadata['ongoing']).toBe(true);
@@ -12582,14 +15851,26 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         const foldRows: Array<Record<string, unknown>> = [];
         const foldCursors: Array<Record<string, unknown>> = [];
         let nextId = 1;
-        const matchFilter = (row: Record<string, unknown>, filter: Record<string, unknown>): boolean => {
+        const matchFilter = (
+          row: Record<string, unknown>,
+          filter: Record<string, unknown>,
+        ): boolean => {
           for (const [k, cond] of Object.entries(filter)) {
             if (k === '$or' && Array.isArray(cond)) {
-              if (!cond.some((sub) => matchFilter(row, sub as Record<string, unknown>))) return false;
+              if (!cond.some((sub) => matchFilter(row, sub as Record<string, unknown>)))
+                return false;
               continue;
             }
             const val = k.includes('.')
-              ? k.split('.').reduce<unknown>((acc, p) => (acc && typeof acc === 'object' ? (acc as Record<string, unknown>)[p] : undefined), row)
+              ? k
+                  .split('.')
+                  .reduce<unknown>(
+                    (acc, p) =>
+                      acc && typeof acc === 'object'
+                        ? (acc as Record<string, unknown>)[p]
+                        : undefined,
+                    row,
+                  )
               : row[k];
             if (cond && typeof cond === 'object' && !(cond instanceof Date)) {
               const c = cond as Record<string, unknown>;
@@ -12610,25 +15891,45 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
                 const cmp = c['$gt'];
                 const a = val instanceof Date ? val.getTime() : val;
                 const b = cmp instanceof Date ? cmp.getTime() : cmp;
-                if (!(typeof a === 'number' && typeof b === 'number' ? a > b : String(a ?? '') > String(b ?? ''))) return false;
+                if (
+                  !(typeof a === 'number' && typeof b === 'number'
+                    ? a > b
+                    : String(a ?? '') > String(b ?? ''))
+                )
+                  return false;
               }
               if ('$gte' in c) {
                 const cmp = c['$gte'];
                 const a = val instanceof Date ? val.getTime() : val;
                 const b = cmp instanceof Date ? cmp.getTime() : cmp;
-                if (!(typeof a === 'number' && typeof b === 'number' ? a >= b : String(a ?? '') >= String(b ?? ''))) return false;
+                if (
+                  !(typeof a === 'number' && typeof b === 'number'
+                    ? a >= b
+                    : String(a ?? '') >= String(b ?? ''))
+                )
+                  return false;
               }
               if ('$lt' in c) {
                 const cmp = c['$lt'];
                 const a = val instanceof Date ? val.getTime() : val;
                 const b = cmp instanceof Date ? cmp.getTime() : cmp;
-                if (!(typeof a === 'number' && typeof b === 'number' ? a < b : String(a ?? '') < String(b ?? ''))) return false;
+                if (
+                  !(typeof a === 'number' && typeof b === 'number'
+                    ? a < b
+                    : String(a ?? '') < String(b ?? ''))
+                )
+                  return false;
               }
               if ('$lte' in c) {
                 const cmp = c['$lte'];
                 const a = val instanceof Date ? val.getTime() : val;
                 const b = cmp instanceof Date ? cmp.getTime() : cmp;
-                if (!(typeof a === 'number' && typeof b === 'number' ? a <= b : String(a ?? '') <= String(b ?? ''))) return false;
+                if (
+                  !(typeof a === 'number' && typeof b === 'number'
+                    ? a <= b
+                    : String(a ?? '') <= String(b ?? ''))
+                )
+                  return false;
               }
               continue;
             }
@@ -12649,7 +15950,9 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
           }),
           create: jest.fn(async (doc: Record<string, unknown>) => {
             if (uniqueField && rows.some((r) => r[uniqueField] === doc[uniqueField])) {
-              const err = new Error(`E11000 duplicate key on ${uniqueField}`) as Error & { code: number };
+              const err = new Error(`E11000 duplicate key on ${uniqueField}`) as Error & {
+                code: number;
+              };
               err.code = 11000;
               throw err;
             }
@@ -12664,15 +15967,17 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
             rows[idx] = { ...rows[idx], ...doc };
             return { ...rows[idx]! };
           }),
-          updateMany: jest.fn(async (filter: Record<string, unknown>, doc: Record<string, unknown>) => {
-            let modified = 0;
-            for (let i = 0; i < rows.length; i += 1) {
-              if (!matchFilter(rows[i]!, filter)) continue;
-              rows[i] = { ...rows[i], ...doc };
-              modified += 1;
-            }
-            return modified;
-          }),
+          updateMany: jest.fn(
+            async (filter: Record<string, unknown>, doc: Record<string, unknown>) => {
+              let modified = 0;
+              for (let i = 0; i < rows.length; i += 1) {
+                if (!matchFilter(rows[i]!, filter)) continue;
+                rows[i] = { ...rows[i], ...doc };
+                modified += 1;
+              }
+              return modified;
+            },
+          ),
           deleteMany: jest.fn(async (filter: Record<string, unknown>) => {
             let deleted = 0;
             for (let i = rows.length - 1; i >= 0; i -= 1) {
@@ -12682,24 +15987,32 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
             }
             return deleted;
           }),
-          find: jest.fn(async (filter: Record<string, unknown>, opts?: { limit?: number; sort?: Record<string, number> }) => {
-            let res = rows.filter((r) => matchFilter(r, filter));
-            if (opts?.sort) {
-              const keys = Object.entries(opts.sort);
-              res = [...res].sort((a, b) => {
-                for (const [k, dir] of keys) {
-                  const av = a[k] instanceof Date ? (a[k] as Date).getTime() : a[k];
-                  const bv = b[k] instanceof Date ? (b[k] as Date).getTime() : b[k];
-                  if (av === bv) continue;
-                  const lt = typeof av === 'number' && typeof bv === 'number' ? av < bv : String(av ?? '') < String(bv ?? '');
-                  return (lt ? -1 : 1) * dir;
-                }
-                return 0;
-              });
-            }
-            if (typeof opts?.limit === 'number') res = res.slice(0, opts.limit);
-            return res.map((r) => ({ ...r }));
-          }),
+          find: jest.fn(
+            async (
+              filter: Record<string, unknown>,
+              opts?: { limit?: number; sort?: Record<string, number> },
+            ) => {
+              let res = rows.filter((r) => matchFilter(r, filter));
+              if (opts?.sort) {
+                const keys = Object.entries(opts.sort);
+                res = [...res].sort((a, b) => {
+                  for (const [k, dir] of keys) {
+                    const av = a[k] instanceof Date ? (a[k] as Date).getTime() : a[k];
+                    const bv = b[k] instanceof Date ? (b[k] as Date).getTime() : b[k];
+                    if (av === bv) continue;
+                    const lt =
+                      typeof av === 'number' && typeof bv === 'number'
+                        ? av < bv
+                        : String(av ?? '') < String(bv ?? '');
+                    return (lt ? -1 : 1) * dir;
+                  }
+                  return 0;
+                });
+              }
+              if (typeof opts?.limit === 'number') res = res.slice(0, opts.limit);
+              return res.map((r) => ({ ...r }));
+            },
+          ),
         });
         const eventCol = makeCol(docs, 'eventId');
         const closureCol = makeCol(closures, 'eventId');
@@ -12718,7 +16031,19 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
             return noopCol;
           }),
         };
-        return { docs, closures, outboxRows, foldRows, foldCursors, eventCol, closureCol, outboxCol, foldCol, foldCursorCol, dbService };
+        return {
+          docs,
+          closures,
+          outboxRows,
+          foldRows,
+          foldCursors,
+          eventCol,
+          closureCol,
+          outboxCol,
+          foldCol,
+          foldCursorCol,
+          dbService,
+        };
       };
 
       const baseMs = Date.now();
@@ -12755,7 +16080,9 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         const origOutboxUpdate = outboxCol.updateMany.getMockImplementation()!;
         outboxCol.updateMany.mockResolvedValue(0);
         await expect(
-          repo1.upsertEvent(mkEvent('cf-r58-staging', baseMs, { title: 'Live Committed Marker Lost' })),
+          repo1.upsertEvent(
+            mkEvent('cf-r58-staging', baseMs, { title: 'Live Committed Marker Lost' }),
+          ),
         ).rejects.toThrow(/Failed to promote outbox row/);
         expect(outboxRows[0]!['status']).toBe('staging');
         outboxCol.updateMany.mockImplementation(origOutboxUpdate);
@@ -12765,13 +16092,20 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         await repo2.onModuleInit();
         const foldRepo2 = new FoldJournalRepository(dbService as never);
         await foldRepo2.onModuleInit();
-        const agg2 = new GlobalEventAggregationService({ get: jest.fn() } as unknown as ModuleRef, repo2 as never, foldRepo2, [], undefined, []);
+        const agg2 = new GlobalEventAggregationService(
+          { get: jest.fn() } as unknown as ModuleRef,
+          repo2 as never,
+          foldRepo2,
+          [],
+          undefined,
+          [],
+        );
         expect(await repo2.listPendingFoldOutboxEventIds()).toEqual(['cf-r58-staging']);
         const sweep = await agg2.drainPendingFoldOutbox();
         expect(sweep).toEqual({ drainedEvents: 1, publishedRevisions: 1 });
-        expect((await foldRepo2.read({ limit: 10 })).map((r) => (r.event as { title: string }).title)).toEqual([
-          'Live Committed Marker Lost',
-        ]);
+        expect(
+          (await foldRepo2.read({ limit: 10 })).map((r) => (r.event as { title: string }).title),
+        ).toEqual(['Live Committed Marker Lost']);
         expect(outboxRows).toEqual([]);
         expect(foldCol.create).toHaveBeenCalledTimes(1);
         await agg2.onModuleDestroy();
@@ -12789,7 +16123,9 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         await foldA.onModuleInit();
         await foldB.onModuleInit();
         for (let i = 1; i <= 1000; i += 1) {
-          await repoB.upsertEvent(mkEvent('cf-r58-fence', baseMs + i * 10, { title: `title ${i}` }));
+          await repoB.upsertEvent(
+            mkEvent('cf-r58-fence', baseMs + i * 10, { title: `title ${i}` }),
+          );
         }
 
         // 2a. Pre-publish fence (Replica A still owns FoldJournalCursor while paused inside foldCol.create).
@@ -12813,8 +16149,22 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
           return origFoldCreate(doc);
         });
 
-        const aggA = new GlobalEventAggregationService({ get: jest.fn() } as unknown as ModuleRef, repoA as never, foldA, [], undefined, []);
-        const aggB = new GlobalEventAggregationService({ get: jest.fn() } as unknown as ModuleRef, repoB as never, foldB, [], undefined, []);
+        const aggA = new GlobalEventAggregationService(
+          { get: jest.fn() } as unknown as ModuleRef,
+          repoA as never,
+          foldA,
+          [],
+          undefined,
+          [],
+        );
+        const aggB = new GlobalEventAggregationService(
+          { get: jest.fn() } as unknown as ModuleRef,
+          repoB as never,
+          foldB,
+          [],
+          undefined,
+          [],
+        );
         const drainA = aggA.drainPendingFoldOutbox();
         await rev1Paused;
 
@@ -12823,8 +16173,14 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         releaseRev1();
         await drainA;
 
-        await (aggB as unknown as { drainPendingFoldRevisions: (id: string, seq: number) => Promise<number> }).drainPendingFoldRevisions('cf-r58-fence', 3);
-        const titles = (await foldB.read({ limit: 20 })).map((r) => (r.event as { title: string }).title);
+        await (
+          aggB as unknown as {
+            drainPendingFoldRevisions: (id: string, seq: number) => Promise<number>;
+          }
+        ).drainPendingFoldRevisions('cf-r58-fence', 3);
+        const titles = (await foldB.read({ limit: 20 })).map(
+          (r) => (r.event as { title: string }).title,
+        );
         expect(titles).toEqual(['title 2', 'title 3']);
         expect(outboxRows.find((r) => r['seq'] === 4)?.['attemptCount']).toBe(0);
         await aggA.onModuleDestroy();
@@ -12841,7 +16197,9 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         await foldA.onModuleInit();
         await foldB.onModuleInit();
         for (let i = 1; i <= 1000; i += 1) {
-          await repoB.upsertEvent(mkEvent('cf-r58-fence-pre', baseMs + i * 10, { title: `title ${i}` }));
+          await repoB.upsertEvent(
+            mkEvent('cf-r58-fence-pre', baseMs + i * 10, { title: `title ${i}` }),
+          );
         }
 
         // 2b. Pre-staging fence (Replica A pauses before foldA.appendChecked so Replica B publishes 2 & 3 first).
@@ -12864,19 +16222,45 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
           return origAppendChecked(events, options);
         });
 
-        const aggA = new GlobalEventAggregationService({ get: jest.fn() } as unknown as ModuleRef, repoA as never, foldA, [], undefined, []);
-        const aggB = new GlobalEventAggregationService({ get: jest.fn() } as unknown as ModuleRef, repoB as never, foldB, [], undefined, []);
+        const aggA = new GlobalEventAggregationService(
+          { get: jest.fn() } as unknown as ModuleRef,
+          repoA as never,
+          foldA,
+          [],
+          undefined,
+          [],
+        );
+        const aggB = new GlobalEventAggregationService(
+          { get: jest.fn() } as unknown as ModuleRef,
+          repoB as never,
+          foldB,
+          [],
+          undefined,
+          [],
+        );
         const drainA = aggA.drainPendingFoldOutbox();
         await prePaused;
 
-        await repoB.upsertEvent(mkEvent('cf-r58-fence-pre', baseMs + 10_010, { title: 'title 1001' }));
-        await (aggB as unknown as { drainPendingFoldRevisions: (id: string, seq: number) => Promise<number> }).drainPendingFoldRevisions('cf-r58-fence-pre', 3);
+        await repoB.upsertEvent(
+          mkEvent('cf-r58-fence-pre', baseMs + 10_010, { title: 'title 1001' }),
+        );
+        await (
+          aggB as unknown as {
+            drainPendingFoldRevisions: (id: string, seq: number) => Promise<number>;
+          }
+        ).drainPendingFoldRevisions('cf-r58-fence-pre', 3);
         releasePre();
         await drainA;
 
-        const titlesPre = (await foldB.read({ limit: 20 })).map((r) => (r.event as { title: string }).title);
+        const titlesPre = (await foldB.read({ limit: 20 })).map(
+          (r) => (r.event as { title: string }).title,
+        );
         expect(titlesPre).toEqual(['title 2', 'title 3']);
-        expect(outboxRows.find((r) => r['eventId'] === 'cf-r58-fence-pre' && r['seq'] === 4)?.['attemptCount']).toBe(0);
+        expect(
+          outboxRows.find((r) => r['eventId'] === 'cf-r58-fence-pre' && r['seq'] === 4)?.[
+            'attemptCount'
+          ],
+        ).toBe(0);
         await aggA.onModuleDestroy();
         await aggB.onModuleDestroy();
       }
@@ -12888,11 +16272,20 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         await repo.onModuleInit();
         const foldRepo = new FoldJournalRepository(dbService as never);
         await foldRepo.onModuleInit();
-        const agg = new GlobalEventAggregationService({ get: jest.fn() } as unknown as ModuleRef, repo as never, foldRepo, [], undefined, []);
+        const agg = new GlobalEventAggregationService(
+          { get: jest.fn() } as unknown as ModuleRef,
+          repo as never,
+          foldRepo,
+          [],
+          undefined,
+          [],
+        );
 
         await agg.ingestExternalEvents([mkEvent('cf-r58-abc', baseMs, { title: 'A' })]);
         eventCol.updateMany.mockRejectedValueOnce(new Error('live write failed for B'));
-        const resB = await agg.ingestExternalEventsDetailed([mkEvent('cf-r58-abc', baseMs + 60_000, { title: 'B' })]);
+        const resB = await agg.ingestExternalEventsDetailed([
+          mkEvent('cf-r58-abc', baseMs + 60_000, { title: 'B' }),
+        ]);
         expect(resB.failedEventIds).toEqual(['cf-r58-abc']);
         await agg.ingestExternalEvents([mkEvent('cf-r58-abc', baseMs + 120_000, { title: 'C' })]);
         await agg.drainPendingFoldOutbox();
@@ -12950,13 +16343,20 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
           }
           return origFoldCreate(doc);
         });
-        const agg = new GlobalEventAggregationService({ get: jest.fn() } as unknown as ModuleRef, repo as never, foldRepo, [], undefined, []);
+        const agg = new GlobalEventAggregationService(
+          { get: jest.fn() } as unknown as ModuleRef,
+          repo as never,
+          foldRepo,
+          [],
+          undefined,
+          [],
+        );
         await agg.drainPendingFoldOutbox(2);
         const sweep2 = await agg.drainPendingFoldOutbox(2);
         expect(sweep2).toEqual({ drainedEvents: 1, publishedRevisions: 1 });
-        expect((await foldRepo.read({ limit: 10 })).map((r) => (r.event as { title: string }).title)).toEqual([
-          'cf-r58-fair-3',
-        ]);
+        expect(
+          (await foldRepo.read({ limit: 10 })).map((r) => (r.event as { title: string }).title),
+        ).toEqual(['cf-r58-fair-3']);
 
         await repo.upsertEvent(mkEvent('cf-r58-iso-bad', baseMs + 1000, { title: 'iso-bad' }));
         await repo.upsertEvent(mkEvent('cf-r58-iso-ok', baseMs + 2000, { title: 'iso-ok' }));
@@ -12968,8 +16368,12 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         foldCol.create.mockImplementation(origFoldCreate);
         const sweepIso = await agg.drainPendingFoldOutbox(10);
         expect(sweepIso.drainedEvents).toBeGreaterThanOrEqual(1);
-        expect((await foldRepo.read({ limit: 20 })).some((r) => r.eventId.includes('cf-r58-iso-ok'))).toBe(true);
-        expect(Number(outboxRows.find((r) => r['eventId'] === 'cf-r58-iso-bad')?.['attemptCount'] ?? 0)).toBeGreaterThanOrEqual(1);
+        expect(
+          (await foldRepo.read({ limit: 20 })).some((r) => r.eventId.includes('cf-r58-iso-ok')),
+        ).toBe(true);
+        expect(
+          Number(outboxRows.find((r) => r['eventId'] === 'cf-r58-iso-bad')?.['attemptCount'] ?? 0),
+        ).toBeGreaterThanOrEqual(1);
         await agg.onModuleDestroy();
       }
 
@@ -12982,7 +16386,14 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         await fold1.onModuleInit();
         const origFoldCreate = foldCol.create.getMockImplementation()!;
         foldCol.create.mockRejectedValueOnce(new Error('fold down on first usgs'));
-        const agg1 = new GlobalEventAggregationService({ get: jest.fn() } as unknown as ModuleRef, repo1 as never, fold1, [], undefined, []);
+        const agg1 = new GlobalEventAggregationService(
+          { get: jest.fn() } as unknown as ModuleRef,
+          repo1 as never,
+          fold1,
+          [],
+          undefined,
+          [],
+        );
         await agg1.ingestExternalEvents([
           {
             id: 'usgs-r58-restart',
@@ -13007,10 +16418,19 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         await repo2.onModuleInit();
         const fold2 = new FoldJournalRepository(dbService as never);
         await fold2.onModuleInit();
-        const agg2 = new GlobalEventAggregationService({ get: jest.fn() } as unknown as ModuleRef, repo2 as never, fold2, [], undefined, []);
+        const agg2 = new GlobalEventAggregationService(
+          { get: jest.fn() } as unknown as ModuleRef,
+          repo2 as never,
+          fold2,
+          [],
+          undefined,
+          [],
+        );
         const recovered = await agg2.drainPendingFoldOutbox();
         expect(recovered).toEqual({ drainedEvents: 1, publishedRevisions: 1 });
-        expect((await fold2.read({ limit: 10 })).some((r) => r.eventId.includes('usgs-r58-restart'))).toBe(true);
+        expect(
+          (await fold2.read({ limit: 10 })).some((r) => r.eventId.includes('usgs-r58-restart')),
+        ).toBe(true);
         await agg2.onModuleDestroy();
       }
 
@@ -13021,7 +16441,14 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         await repo.onModuleInit();
         const foldRepo = new FoldJournalRepository(dbService as never);
         await foldRepo.onModuleInit();
-        const agg = new GlobalEventAggregationService({ get: jest.fn() } as unknown as ModuleRef, repo as never, foldRepo, [], undefined, []);
+        const agg = new GlobalEventAggregationService(
+          { get: jest.fn() } as unknown as ModuleRef,
+          repo as never,
+          foldRepo,
+          [],
+          undefined,
+          [],
+        );
 
         await agg.ingestExternalEvents([
           mkEvent('net-r58-postttl-dedup', baseMs, {
@@ -13049,7 +16476,9 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
           }),
         ]);
         expect(closeRes.accepted).toBe(1);
-        expect(closures.find((c) => c['eventId'] === 'net-r58-postttl-dedup')?.['closed']).toBe(true);
+        expect(closures.find((c) => c['eventId'] === 'net-r58-postttl-dedup')?.['closed']).toBe(
+          true,
+        );
         const dedupFold = (await foldRepo.read({ limit: 20 })).filter((r) =>
           r.eventId.includes('net-r58-postttl-dedup'),
         );
@@ -13075,14 +16504,26 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         const foldRows: Array<Record<string, unknown>> = [];
         const foldCursors: Array<Record<string, unknown>> = [];
         let nextId = 1;
-        const matchFilter = (row: Record<string, unknown>, filter: Record<string, unknown>): boolean => {
+        const matchFilter = (
+          row: Record<string, unknown>,
+          filter: Record<string, unknown>,
+        ): boolean => {
           for (const [k, cond] of Object.entries(filter)) {
             if (k === '$or' && Array.isArray(cond)) {
-              if (!cond.some((sub) => matchFilter(row, sub as Record<string, unknown>))) return false;
+              if (!cond.some((sub) => matchFilter(row, sub as Record<string, unknown>)))
+                return false;
               continue;
             }
             const val = k.includes('.')
-              ? k.split('.').reduce<unknown>((acc, p) => (acc && typeof acc === 'object' ? (acc as Record<string, unknown>)[p] : undefined), row)
+              ? k
+                  .split('.')
+                  .reduce<unknown>(
+                    (acc, p) =>
+                      acc && typeof acc === 'object'
+                        ? (acc as Record<string, unknown>)[p]
+                        : undefined,
+                    row,
+                  )
               : row[k];
             if (cond && typeof cond === 'object' && !(cond instanceof Date)) {
               const c = cond as Record<string, unknown>;
@@ -13103,25 +16544,45 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
                 const cmp = c['$gt'];
                 const a = val instanceof Date ? val.getTime() : val;
                 const b = cmp instanceof Date ? cmp.getTime() : cmp;
-                if (!(typeof a === 'number' && typeof b === 'number' ? a > b : String(a ?? '') > String(b ?? ''))) return false;
+                if (
+                  !(typeof a === 'number' && typeof b === 'number'
+                    ? a > b
+                    : String(a ?? '') > String(b ?? ''))
+                )
+                  return false;
               }
               if ('$gte' in c) {
                 const cmp = c['$gte'];
                 const a = val instanceof Date ? val.getTime() : val;
                 const b = cmp instanceof Date ? cmp.getTime() : cmp;
-                if (!(typeof a === 'number' && typeof b === 'number' ? a >= b : String(a ?? '') >= String(b ?? ''))) return false;
+                if (
+                  !(typeof a === 'number' && typeof b === 'number'
+                    ? a >= b
+                    : String(a ?? '') >= String(b ?? ''))
+                )
+                  return false;
               }
               if ('$lt' in c) {
                 const cmp = c['$lt'];
                 const a = val instanceof Date ? val.getTime() : val;
                 const b = cmp instanceof Date ? cmp.getTime() : cmp;
-                if (!(typeof a === 'number' && typeof b === 'number' ? a < b : String(a ?? '') < String(b ?? ''))) return false;
+                if (
+                  !(typeof a === 'number' && typeof b === 'number'
+                    ? a < b
+                    : String(a ?? '') < String(b ?? ''))
+                )
+                  return false;
               }
               if ('$lte' in c) {
                 const cmp = c['$lte'];
                 const a = val instanceof Date ? val.getTime() : val;
                 const b = cmp instanceof Date ? cmp.getTime() : cmp;
-                if (!(typeof a === 'number' && typeof b === 'number' ? a <= b : String(a ?? '') <= String(b ?? ''))) return false;
+                if (
+                  !(typeof a === 'number' && typeof b === 'number'
+                    ? a <= b
+                    : String(a ?? '') <= String(b ?? ''))
+                )
+                  return false;
               }
               continue;
             }
@@ -13146,7 +16607,9 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
           }),
           create: jest.fn(async (doc: Record<string, unknown>) => {
             if (uniqueField && rows.some((r) => r[uniqueField] === doc[uniqueField])) {
-              throw Object.assign(new Error(`E11000 duplicate key on ${uniqueField}`), { code: 11000 });
+              throw Object.assign(new Error(`E11000 duplicate key on ${uniqueField}`), {
+                code: 11000,
+              });
             }
             const created = { _id: `r59-${nextId++}`, createdAt: new Date(), ...doc };
             if (validate) validate(created);
@@ -13162,17 +16625,19 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
             rows[idx] = merged;
             return { ...merged };
           }),
-          updateMany: jest.fn(async (filter: Record<string, unknown>, doc: Record<string, unknown>) => {
-            let modified = 0;
-            for (let i = 0; i < rows.length; i += 1) {
-              if (!matchFilter(rows[i]!, filter)) continue;
-              const merged = { ...rows[i], ...doc };
-              if (validate) validate(merged);
-              rows[i] = merged;
-              modified += 1;
-            }
-            return modified;
-          }),
+          updateMany: jest.fn(
+            async (filter: Record<string, unknown>, doc: Record<string, unknown>) => {
+              let modified = 0;
+              for (let i = 0; i < rows.length; i += 1) {
+                if (!matchFilter(rows[i]!, filter)) continue;
+                const merged = { ...rows[i], ...doc };
+                if (validate) validate(merged);
+                rows[i] = merged;
+                modified += 1;
+              }
+              return modified;
+            },
+          ),
           deleteMany: jest.fn(async (filter: Record<string, unknown>) => {
             let deleted = 0;
             for (let i = rows.length - 1; i >= 0; i -= 1) {
@@ -13185,7 +16650,11 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
           find: jest.fn(
             async (
               filter: Record<string, unknown>,
-              opts?: { limit?: number; sort?: Record<string, number>; projection?: Record<string, 0 | 1> },
+              opts?: {
+                limit?: number;
+                sort?: Record<string, number>;
+                projection?: Record<string, 0 | 1>;
+              },
             ) => {
               let res = rows.filter((r) => matchFilter(r, filter));
               if (opts?.sort) {
@@ -13195,7 +16664,10 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
                     const av = a[k] instanceof Date ? (a[k] as Date).getTime() : a[k];
                     const bv = b[k] instanceof Date ? (b[k] as Date).getTime() : b[k];
                     if (av === bv) continue;
-                    const lt = typeof av === 'number' && typeof bv === 'number' ? av < bv : String(av ?? '') < String(bv ?? '');
+                    const lt =
+                      typeof av === 'number' && typeof bv === 'number'
+                        ? av < bv
+                        : String(av ?? '') < String(bv ?? '');
                     return (lt ? -1 : 1) * dir;
                   }
                   return 0;
@@ -13214,10 +16686,15 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
                       const parts = pk.split('.');
                       let cur: unknown = excluded;
                       for (let pi = 0; pi < parts.length - 1; pi += 1) {
-                        if (cur && typeof cur === 'object') cur = (cur as Record<string, unknown>)[parts[pi]!];
-                        else { cur = undefined; break; }
+                        if (cur && typeof cur === 'object')
+                          cur = (cur as Record<string, unknown>)[parts[pi]!];
+                        else {
+                          cur = undefined;
+                          break;
+                        }
                       }
-                      if (cur && typeof cur === 'object') delete (cur as Record<string, unknown>)[parts[parts.length - 1]!];
+                      if (cur && typeof cur === 'object')
+                        delete (cur as Record<string, unknown>)[parts[parts.length - 1]!];
                     }
                   }
                   return excluded;
@@ -13273,7 +16750,19 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
             return noopCol;
           }),
         };
-        return { docs, closures, outboxRows, foldRows, foldCursors, eventCol, closureCol, outboxCol, foldCol, foldCursorCol, dbService };
+        return {
+          docs,
+          closures,
+          outboxRows,
+          foldRows,
+          foldCursors,
+          eventCol,
+          closureCol,
+          outboxCol,
+          foldCol,
+          foldCursorCol,
+          dbService,
+        };
       };
 
       const baseMs = Date.now();
@@ -13309,36 +16798,71 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         await repo.onModuleInit();
         const foldRepo = new FoldJournalRepository(dbService as never);
         await foldRepo.onModuleInit();
-        const agg = new GlobalEventAggregationService({ get: jest.fn() } as unknown as ModuleRef, repo as never, foldRepo, [], undefined, []);
+        const agg = new GlobalEventAggregationService(
+          { get: jest.fn() } as unknown as ModuleRef,
+          repo as never,
+          foldRepo,
+          [],
+          undefined,
+          [],
+        );
 
         // 1a. First-create failure -> abandoned after 60s -> retried with identical content.
         eventCol.create.mockRejectedValueOnce(new Error('live create failed'));
-        expect((await agg.ingestExternalEventsDetailed([mkEvent('cf-r59-create', baseMs, { title: 'Outage Create' })])).failedEventIds).toEqual(['cf-r59-create']);
+        expect(
+          (
+            await agg.ingestExternalEventsDetailed([
+              mkEvent('cf-r59-create', baseMs, { title: 'Outage Create' }),
+            ])
+          ).failedEventIds,
+        ).toEqual(['cf-r59-create']);
         outboxRows[0]!['createdAt'] = new Date(baseMs - 120_000);
         await agg.drainPendingFoldOutbox();
-        expect(closures.find((c) => c['eventId'] === 'cf-r59-create')?.['foldPublishedSeq']).toBe(1);
-        expect(closures.find((c) => c['eventId'] === 'cf-r59-create')?.['lastAbandonedSeq']).toBe(1);
+        expect(closures.find((c) => c['eventId'] === 'cf-r59-create')?.['foldPublishedSeq']).toBe(
+          1,
+        );
+        expect(closures.find((c) => c['eventId'] === 'cf-r59-create')?.['lastAbandonedSeq']).toBe(
+          1,
+        );
         expect(await foldRepo.read({ limit: 10 })).toHaveLength(0);
 
-        const retryCreate = await agg.ingestExternalEvents([mkEvent('cf-r59-create', baseMs, { title: 'Outage Create' })]);
+        const retryCreate = await agg.ingestExternalEvents([
+          mkEvent('cf-r59-create', baseMs, { title: 'Outage Create' }),
+        ]);
         expect(retryCreate.accepted).toBe(1);
         expect(docs.find((d) => d['eventId'] === 'cf-r59-create')?.['revisionSeq']).toBe(2);
-        const foldAfterCreate = (await foldRepo.read({ limit: 10 })).filter((r) => r.eventId.includes('cf-r59-create'));
-        expect(foldAfterCreate.map((r) => (r.event as { title: string }).title)).toEqual(['Outage Create']);
+        const foldAfterCreate = (await foldRepo.read({ limit: 10 })).filter((r) =>
+          r.eventId.includes('cf-r59-create'),
+        );
+        expect(foldAfterCreate.map((r) => (r.event as { title: string }).title)).toEqual([
+          'Outage Create',
+        ]);
 
         // 1b. Closure update failure -> abandoned after 60s -> retried with identical closed content.
         await agg.ingestExternalEvents([mkEvent('cf-r59-close', baseMs, { title: 'Open Close' })]);
         eventCol.updateMany.mockRejectedValueOnce(new Error('live close failed'));
         expect(
-          (await agg.ingestExternalEventsDetailed([mkEvent('cf-r59-close', baseMs + 10_000, { title: 'Ended Close', metadata: { ongoing: false, endDate: tEndIso } })])).failedEventIds,
+          (
+            await agg.ingestExternalEventsDetailed([
+              mkEvent('cf-r59-close', baseMs + 10_000, {
+                title: 'Ended Close',
+                metadata: { ongoing: false, endDate: tEndIso },
+              }),
+            ])
+          ).failedEventIds,
         ).toEqual(['cf-r59-close']);
-        const staleCloseRow = outboxRows.find((r) => r['eventId'] === 'cf-r59-close' && r['seq'] === 2)!;
+        const staleCloseRow = outboxRows.find(
+          (r) => r['eventId'] === 'cf-r59-close' && r['seq'] === 2,
+        )!;
         staleCloseRow['createdAt'] = new Date(baseMs - 120_000);
         await agg.drainPendingFoldOutbox();
         expect(closures.find((c) => c['eventId'] === 'cf-r59-close')?.['lastAbandonedSeq']).toBe(2);
 
         const retryClose = await agg.ingestExternalEvents([
-          mkEvent('cf-r59-close', baseMs + 10_000, { title: 'Ended Close', metadata: { ongoing: false, endDate: tEndIso } }),
+          mkEvent('cf-r59-close', baseMs + 10_000, {
+            title: 'Ended Close',
+            metadata: { ongoing: false, endDate: tEndIso },
+          }),
         ]);
         expect(retryClose.accepted).toBe(1);
         expect(docs.find((d) => d['eventId'] === 'cf-r59-close')?.['revisionSeq']).toBe(3);
@@ -13356,12 +16880,21 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         await repo.onModuleInit();
         const foldRepo = new FoldJournalRepository(dbService as never);
         await foldRepo.onModuleInit();
-        const agg = new GlobalEventAggregationService({ get: jest.fn() } as unknown as ModuleRef, repo as never, foldRepo, [], undefined, []);
+        const agg = new GlobalEventAggregationService(
+          { get: jest.fn() } as unknown as ModuleRef,
+          repo as never,
+          foldRepo,
+          [],
+          undefined,
+          [],
+        );
 
         await repo.upsertEvent(mkEvent('cf-r59-gap', baseMs, { title: 'A' }));
         const origOutboxCreate = outboxCol.create.getMockImplementation()!;
         outboxCol.create.mockRejectedValueOnce(new Error('outbox insert failed for B'));
-        await expect(repo.upsertEvent(mkEvent('cf-r59-gap', baseMs + 10_000, { title: 'B' }))).rejects.toThrow('outbox insert failed for B');
+        await expect(
+          repo.upsertEvent(mkEvent('cf-r59-gap', baseMs + 10_000, { title: 'B' })),
+        ).rejects.toThrow('outbox insert failed for B');
         await repo.upsertEvent(mkEvent('cf-r59-gap', baseMs + 20_000, { title: 'C' }));
         await repo.upsertEvent(mkEvent('cf-r59-gap', baseMs + 30_000, { title: 'D' }));
         outboxCol.create.mockImplementation(origOutboxCreate);
@@ -13401,7 +16934,9 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         await agg.drainPendingFoldOutbox(50);
         await agg.drainPendingFoldOutbox(50);
         expect(gapSpy).toHaveBeenCalled();
-        expect((await foldRepo.read({ limit: 50 })).some((r) => r.eventId.includes('cf-r59-healthy'))).toBe(true);
+        expect(
+          (await foldRepo.read({ limit: 50 })).some((r) => r.eventId.includes('cf-r59-healthy')),
+        ).toBe(true);
         await agg.onModuleDestroy();
       }
 
@@ -13424,13 +16959,21 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
           magnitude: 0.8,
           metadata: { ongoing: true },
           expiresAt: new Date(ttlIso),
-          provenance: { sourceTier: 'tier-1', observationType: 'sensor', observedAt: tStartIso, ingestedAt: new Date(baseMs).toISOString(), degradedMode: false },
+          provenance: {
+            sourceTier: 'tier-1',
+            observationType: 'sensor',
+            observedAt: tStartIso,
+            ingestedAt: new Date(baseMs).toISOString(),
+            degradedMode: false,
+          },
           createdAt: new Date(baseMs),
         });
         const repo = new GlobalEventRepository(dbService as never);
         await repo.onModuleInit();
         outboxCol.create.mockRejectedValueOnce(new Error('bootstrap stage failed'));
-        await expect(repo.upsertEvent(mkEvent('cf-r59-boot', baseMs + 10_000, { title: 'V2' }))).rejects.toThrow('bootstrap stage failed');
+        await expect(
+          repo.upsertEvent(mkEvent('cf-r59-boot', baseMs + 10_000, { title: 'V2' })),
+        ).rejects.toThrow('bootstrap stage failed');
         expect(closures.find((c) => c['eventId'] === 'cf-r59-boot')).toBeUndefined();
         expect(outboxRows.filter((r) => r['eventId'] === 'cf-r59-boot')).toHaveLength(0);
       }
@@ -13447,13 +16990,16 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
           repo.upsertEvent(mkEvent('cf-r59-race', baseMs + 10_000, { title: 'B' })),
         ).rejects.toThrow(/Failed to promote outbox row/);
         outboxCol.updateMany.mockImplementation(origUpd);
-        const staleSnapshotB = { ...(outboxRows.find((r) => r['seq'] === 2)!) };
+        const staleSnapshotB = { ...outboxRows.find((r) => r['seq'] === 2)! };
         expect(staleSnapshotB['status']).toBe('staging');
         // Replica B promotes B to committed and advances live to C.
         await repo.upsertEvent(mkEvent('cf-r59-race', baseMs + 20_000, { title: 'C' }));
         expect(outboxRows.find((r) => r['seq'] === 2)?.['status']).toBe('committed');
         expect(docs[0]?.['revisionSeq']).toBe(3);
-        const reconciled = await repo.reconcileStagingOutboxRow('cf-r59-race', staleSnapshotB as never);
+        const reconciled = await repo.reconcileStagingOutboxRow(
+          'cf-r59-race',
+          staleSnapshotB as never,
+        );
         expect(reconciled).toBe('committed');
         expect(closures[0]?.['foldPublishedSeq']).toBe(0);
       }
@@ -13465,7 +17011,14 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         await repo.onModuleInit();
         const foldRepo = new FoldJournalRepository(dbService as never);
         await foldRepo.onModuleInit();
-        const agg = new GlobalEventAggregationService({ get: jest.fn() } as unknown as ModuleRef, repo as never, foldRepo, [], undefined, []);
+        const agg = new GlobalEventAggregationService(
+          { get: jest.fn() } as unknown as ModuleRef,
+          repo as never,
+          foldRepo,
+          [],
+          undefined,
+          [],
+        );
 
         for (let i = 0; i < 60; i += 1) {
           const oid = `cf-r59-orphan-${String(i).padStart(2, '0')}`;
@@ -13484,11 +17037,19 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
             nextAttemptAt: new Date(baseMs - 60_000 + i),
           });
         }
-        await repo.upsertEvent(mkEvent('cf-r59-new-pending', baseMs + 1000, { title: 'New Pending' }));
+        await repo.upsertEvent(
+          mkEvent('cf-r59-new-pending', baseMs + 1000, { title: 'New Pending' }),
+        );
         await agg.drainPendingFoldOutbox(50);
         await agg.drainPendingFoldOutbox(50);
-        expect(outboxRows.filter((r) => String(r['eventId']).startsWith('cf-r59-orphan-'))).toHaveLength(0);
-        expect((await foldRepo.read({ limit: 10 })).some((r) => r.eventId.includes('cf-r59-new-pending'))).toBe(true);
+        expect(
+          outboxRows.filter((r) => String(r['eventId']).startsWith('cf-r59-orphan-')),
+        ).toHaveLength(0);
+        expect(
+          (await foldRepo.read({ limit: 10 })).some((r) =>
+            r.eventId.includes('cf-r59-new-pending'),
+          ),
+        ).toBe(true);
         await agg.onModuleDestroy();
       }
 
@@ -13499,7 +17060,14 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         await repo.onModuleInit();
         const foldRepo = new FoldJournalRepository(dbService as never);
         await foldRepo.onModuleInit();
-        const agg = new GlobalEventAggregationService({ get: jest.fn() } as unknown as ModuleRef, repo as never, foldRepo, [], undefined, []);
+        const agg = new GlobalEventAggregationService(
+          { get: jest.fn() } as unknown as ModuleRef,
+          repo as never,
+          foldRepo,
+          [],
+          undefined,
+          [],
+        );
 
         for (let i = 1; i <= 30; i += 1) {
           await repo.upsertEvent(mkEvent('cf-r59-paged', baseMs + i * 1000, { title: `P${i}` }));
@@ -13522,7 +17090,13 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         outboxCol.find.mockClear();
         outboxCol.updateMany.mockClear();
         await repo.deferFoldOutboxRetry('cf-r59-backoff');
-        expect(outboxCol.find).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ limit: 1, projection: expect.objectContaining({ attemptCount: 1 }) }));
+        expect(outboxCol.find).toHaveBeenCalledWith(
+          expect.anything(),
+          expect.objectContaining({
+            limit: 1,
+            projection: expect.objectContaining({ attemptCount: 1 }),
+          }),
+        );
         expect(outboxCol.updateMany).toHaveBeenCalledTimes(1);
         await agg.onModuleDestroy();
       }
@@ -13558,11 +17132,26 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         const { docs, closures, outboxRows, dbService } = makeValidatedDb();
         const repo = new GlobalEventRepository(dbService as never);
         await repo.onModuleInit();
-        await repo.upsertEvent(mkEvent('cf-r59-prec', baseMs, { magnitude: 0.2, location: { lat: 32.0, lng: 53.0, label: 'Iran', countryCode: 'IR' } }));
-        const updMag = await repo.upsertEvent(mkEvent('cf-r59-prec', baseMs + 1000, { magnitude: 0.20001, location: { lat: 32.0, lng: 53.0, label: 'Iran', countryCode: 'IR' } }));
+        await repo.upsertEvent(
+          mkEvent('cf-r59-prec', baseMs, {
+            magnitude: 0.2,
+            location: { lat: 32.0, lng: 53.0, label: 'Iran', countryCode: 'IR' },
+          }),
+        );
+        const updMag = await repo.upsertEvent(
+          mkEvent('cf-r59-prec', baseMs + 1000, {
+            magnitude: 0.20001,
+            location: { lat: 32.0, lng: 53.0, label: 'Iran', countryCode: 'IR' },
+          }),
+        );
         expect(updMag.contentChanged).toBe(true);
         expect(updMag.revisionSeq).toBe(2);
-        const updLat = await repo.upsertEvent(mkEvent('cf-r59-prec', baseMs + 2000, { magnitude: 0.20001, location: { lat: 32.00001, lng: 53.0, label: 'Iran', countryCode: 'IR' } }));
+        const updLat = await repo.upsertEvent(
+          mkEvent('cf-r59-prec', baseMs + 2000, {
+            magnitude: 0.20001,
+            location: { lat: 32.00001, lng: 53.0, label: 'Iran', countryCode: 'IR' },
+          }),
+        );
         expect(updLat.contentChanged).toBe(true);
         expect(updLat.revisionSeq).toBe(3);
         expect(docs[0]?.['revisionSeq']).toBe(3);
@@ -13588,7 +17177,9 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         await repo.upsertEvent(olderHighSeq);
         await repo.upsertEvent(newerLowSeq);
         const recent = await repo.getRecentEvents({ limit: 10 });
-        expect(recent.filter((e) => e.title === 'Outage IR').map((e) => e.id)).toEqual(['sidecar:node-b:ev1']);
+        expect(recent.filter((e) => e.title === 'Outage IR').map((e) => e.id)).toEqual([
+          'sidecar:node-b:ev1',
+        ]);
       }
     });
 
@@ -13598,7 +17189,11 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
       const tEndIso = new Date(baseMs + 30 * 60 * 1000).toISOString();
       const ttlIso = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000).toISOString();
 
-      const mkEvent = (id: string, ingestedMs: number, overrides: Record<string, unknown> = {}) => ({
+      const mkEvent = (
+        id: string,
+        ingestedMs: number,
+        overrides: Record<string, unknown> = {},
+      ) => ({
         id,
         source: 'IODA',
         category: 'network' as const,
@@ -13637,14 +17232,26 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         const foldRows: Array<Record<string, unknown>> = [];
         const foldCursors: Array<Record<string, unknown>> = [];
         let nextId = 1;
-        const matchFilter = (row: Record<string, unknown>, filter: Record<string, unknown>): boolean => {
+        const matchFilter = (
+          row: Record<string, unknown>,
+          filter: Record<string, unknown>,
+        ): boolean => {
           for (const [k, cond] of Object.entries(filter)) {
             if (k === '$or' && Array.isArray(cond)) {
-              if (!cond.some((sub) => matchFilter(row, sub as Record<string, unknown>))) return false;
+              if (!cond.some((sub) => matchFilter(row, sub as Record<string, unknown>)))
+                return false;
               continue;
             }
             const val = k.includes('.')
-              ? k.split('.').reduce<unknown>((acc, p) => (acc && typeof acc === 'object' ? (acc as Record<string, unknown>)[p] : undefined), row)
+              ? k
+                  .split('.')
+                  .reduce<unknown>(
+                    (acc, p) =>
+                      acc && typeof acc === 'object'
+                        ? (acc as Record<string, unknown>)[p]
+                        : undefined,
+                    row,
+                  )
               : row[k];
             if (cond && typeof cond === 'object' && !(cond instanceof Date)) {
               const c = cond as Record<string, unknown>;
@@ -13665,25 +17272,45 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
                 const cmp = c['$gt'];
                 const a = val instanceof Date ? val.getTime() : val;
                 const b = cmp instanceof Date ? cmp.getTime() : cmp;
-                if (!(typeof a === 'number' && typeof b === 'number' ? a > b : String(a ?? '') > String(b ?? ''))) return false;
+                if (
+                  !(typeof a === 'number' && typeof b === 'number'
+                    ? a > b
+                    : String(a ?? '') > String(b ?? ''))
+                )
+                  return false;
               }
               if ('$gte' in c) {
                 const cmp = c['$gte'];
                 const a = val instanceof Date ? val.getTime() : val;
                 const b = cmp instanceof Date ? cmp.getTime() : cmp;
-                if (!(typeof a === 'number' && typeof b === 'number' ? a >= b : String(a ?? '') >= String(b ?? ''))) return false;
+                if (
+                  !(typeof a === 'number' && typeof b === 'number'
+                    ? a >= b
+                    : String(a ?? '') >= String(b ?? ''))
+                )
+                  return false;
               }
               if ('$lt' in c) {
                 const cmp = c['$lt'];
                 const a = val instanceof Date ? val.getTime() : val;
                 const b = cmp instanceof Date ? cmp.getTime() : cmp;
-                if (!(typeof a === 'number' && typeof b === 'number' ? a < b : String(a ?? '') < String(b ?? ''))) return false;
+                if (
+                  !(typeof a === 'number' && typeof b === 'number'
+                    ? a < b
+                    : String(a ?? '') < String(b ?? ''))
+                )
+                  return false;
               }
               if ('$lte' in c) {
                 const cmp = c['$lte'];
                 const a = val instanceof Date ? val.getTime() : val;
                 const b = cmp instanceof Date ? cmp.getTime() : cmp;
-                if (!(typeof a === 'number' && typeof b === 'number' ? a <= b : String(a ?? '') <= String(b ?? ''))) return false;
+                if (
+                  !(typeof a === 'number' && typeof b === 'number'
+                    ? a <= b
+                    : String(a ?? '') <= String(b ?? ''))
+                )
+                  return false;
               }
               continue;
             }
@@ -13708,7 +17335,9 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
           }),
           create: jest.fn(async (doc: Record<string, unknown>) => {
             if (uniqueField && rows.some((r) => r[uniqueField] === doc[uniqueField])) {
-              throw Object.assign(new Error(`E11000 duplicate key on ${uniqueField}`), { code: 11000 });
+              throw Object.assign(new Error(`E11000 duplicate key on ${uniqueField}`), {
+                code: 11000,
+              });
             }
             const created = { _id: `r60-${nextId++}`, createdAt: new Date(), ...doc };
             if (validate) validate(created);
@@ -13724,17 +17353,19 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
             rows[idx] = merged;
             return { ...merged };
           }),
-          updateMany: jest.fn(async (filter: Record<string, unknown>, doc: Record<string, unknown>) => {
-            let modified = 0;
-            for (let i = 0; i < rows.length; i += 1) {
-              if (!matchFilter(rows[i]!, filter)) continue;
-              const merged = { ...rows[i], ...doc };
-              if (validate) validate(merged);
-              rows[i] = merged;
-              modified += 1;
-            }
-            return modified;
-          }),
+          updateMany: jest.fn(
+            async (filter: Record<string, unknown>, doc: Record<string, unknown>) => {
+              let modified = 0;
+              for (let i = 0; i < rows.length; i += 1) {
+                if (!matchFilter(rows[i]!, filter)) continue;
+                const merged = { ...rows[i], ...doc };
+                if (validate) validate(merged);
+                rows[i] = merged;
+                modified += 1;
+              }
+              return modified;
+            },
+          ),
           deleteMany: jest.fn(async (filter: Record<string, unknown>) => {
             let deleted = 0;
             for (let i = rows.length - 1; i >= 0; i -= 1) {
@@ -13747,7 +17378,11 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
           find: jest.fn(
             async (
               filter: Record<string, unknown>,
-              opts?: { limit?: number; sort?: Record<string, number>; projection?: Record<string, 0 | 1> },
+              opts?: {
+                limit?: number;
+                sort?: Record<string, number>;
+                projection?: Record<string, 0 | 1>;
+              },
             ) => {
               let res = rows.filter((r) => matchFilter(r, filter));
               if (opts?.sort) {
@@ -13757,7 +17392,10 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
                     const av = a[k] instanceof Date ? (a[k] as Date).getTime() : a[k];
                     const bv = b[k] instanceof Date ? (b[k] as Date).getTime() : b[k];
                     if (av === bv) continue;
-                    const lt = typeof av === 'number' && typeof bv === 'number' ? av < bv : String(av ?? '') < String(bv ?? '');
+                    const lt =
+                      typeof av === 'number' && typeof bv === 'number'
+                        ? av < bv
+                        : String(av ?? '') < String(bv ?? '');
                     return (lt ? -1 : 1) * dir;
                   }
                   return 0;
@@ -13776,10 +17414,15 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
                       const parts = pk.split('.');
                       let cur: unknown = excluded;
                       for (let pi = 0; pi < parts.length - 1; pi += 1) {
-                        if (cur && typeof cur === 'object') cur = (cur as Record<string, unknown>)[parts[pi]!];
-                        else { cur = undefined; break; }
+                        if (cur && typeof cur === 'object')
+                          cur = (cur as Record<string, unknown>)[parts[pi]!];
+                        else {
+                          cur = undefined;
+                          break;
+                        }
                       }
-                      if (cur && typeof cur === 'object') delete (cur as Record<string, unknown>)[parts[parts.length - 1]!];
+                      if (cur && typeof cur === 'object')
+                        delete (cur as Record<string, unknown>)[parts[parts.length - 1]!];
                     }
                   }
                   return excluded;
@@ -13845,7 +17488,14 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         await repo.onModuleInit();
         const foldRepo = new FoldJournalRepository(dbService as never);
         await foldRepo.onModuleInit();
-        const agg = new GlobalEventAggregationService({ get: jest.fn() } as unknown as ModuleRef, repo as never, foldRepo, [], undefined, []);
+        const agg = new GlobalEventAggregationService(
+          { get: jest.fn() } as unknown as ModuleRef,
+          repo as never,
+          foldRepo,
+          [],
+          undefined,
+          [],
+        );
 
         // Pre-write fence: abandon seq 1 right before repo.create executes.
         const origCreate = eventCol.create.getMockImplementation()!;
@@ -13864,7 +17514,11 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
           return hit;
         });
         // Abandon deterministically via spy on closureCol.create after staging via hook on outboxCol.create.
-        const origOutboxCreate = (dbService.getRepository('GlobalEventFoldOutbox') as ReturnType<typeof makeValidatedDb>['outboxCol']).create;
+        const origOutboxCreate = (
+          dbService.getRepository('GlobalEventFoldOutbox') as ReturnType<
+            typeof makeValidatedDb
+          >['outboxCol']
+        ).create;
         const outboxCreateImpl = origOutboxCreate.getMockImplementation()!;
         let preAbandonedOnce = false;
         origOutboxCreate.mockImplementation(async (doc: Record<string, unknown>) => {
@@ -13875,14 +17529,22 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
           }
           return res;
         });
-        const resPre = await repo.upsertEvent(mkEvent('cf-r60-pre-fence', baseMs, { title: 'Pre Fence' }));
+        const resPre = await repo.upsertEvent(
+          mkEvent('cf-r60-pre-fence', baseMs, { title: 'Pre Fence' }),
+        );
         expect(resPre.accepted).toBe(true);
         expect(resPre.revisionSeq).toBe(2);
         expect(docs.find((d) => d['eventId'] === 'cf-r60-pre-fence')?.['revisionSeq']).toBe(2);
-        expect(outboxRows.some((r) => r['outboxKey'] === 'cf-r60-pre-fence#2' && r['status'] === 'committed')).toBe(true);
+        expect(
+          outboxRows.some(
+            (r) => r['outboxKey'] === 'cf-r60-pre-fence#2' && r['status'] === 'committed',
+          ),
+        ).toBe(true);
         expect(interceptedPre).toBe(true);
         await agg.drainPendingFoldOutbox();
-        expect((await foldRepo.read({ limit: 10 })).some((r) => r.eventId.includes('cf-r60-pre-fence'))).toBe(true);
+        expect(
+          (await foldRepo.read({ limit: 10 })).some((r) => r.eventId.includes('cf-r60-pre-fence')),
+        ).toBe(true);
 
         // Post-write fence: abandon seq 1 during repo.create RTT itself.
         let postAbandonedOnce = false;
@@ -13894,19 +17556,32 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
           }
           return created;
         });
-        const resPost = await repo.upsertEvent(mkEvent('cf-r60-post-fence', baseMs + 1000, { title: 'Post Fence' }));
+        const resPost = await repo.upsertEvent(
+          mkEvent('cf-r60-post-fence', baseMs + 1000, { title: 'Post Fence' }),
+        );
         expect(resPost.accepted).toBe(true);
         expect(resPost.revisionSeq).toBe(2);
         expect(closures.find((c) => c['eventId'] === 'cf-r60-post-fence')?.['revisionSeq']).toBe(2);
-        expect(outboxRows.some((r) => r['outboxKey'] === 'cf-r60-post-fence#2' && r['status'] === 'committed')).toBe(true);
+        expect(
+          outboxRows.some(
+            (r) => r['outboxKey'] === 'cf-r60-post-fence#2' && r['status'] === 'committed',
+          ),
+        ).toBe(true);
 
         // reconcileStagingOutboxRow repairs fingerprint mismatch when live.revisionSeq === row.seq instead of abandoning.
-        await repo.upsertEvent(mkEvent('cf-r60-fp-repair', baseMs + 2000, { title: 'Repaired Live' }));
+        await repo.upsertEvent(
+          mkEvent('cf-r60-fp-repair', baseMs + 2000, { title: 'Repaired Live' }),
+        );
         const repairRow = outboxRows.find((r) => r['outboxKey'] === 'cf-r60-fp-repair#1')!;
         repairRow['status'] = 'staging';
         repairRow['fingerprint'] = 'f'.repeat(64);
-        repairRow['event'] = { ...mkEvent('cf-r60-fp-repair', baseMs + 2000, { title: 'Stale Staged' }) };
-        const recStatus = await repo.reconcileStagingOutboxRow('cf-r60-fp-repair', repairRow as never);
+        repairRow['event'] = {
+          ...mkEvent('cf-r60-fp-repair', baseMs + 2000, { title: 'Stale Staged' }),
+        };
+        const recStatus = await repo.reconcileStagingOutboxRow(
+          'cf-r60-fp-repair',
+          repairRow as never,
+        );
         expect(recStatus).toBe('committed');
         expect((repairRow['event'] as Record<string, unknown>)['title']).toBe('Repaired Live');
         expect(repairRow['fingerprint']).not.toBe('f'.repeat(64));
@@ -13920,7 +17595,14 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         await repo.onModuleInit();
         const foldRepo = new FoldJournalRepository(dbService as never);
         await foldRepo.onModuleInit();
-        const agg = new GlobalEventAggregationService({ get: jest.fn() } as unknown as ModuleRef, repo as never, foldRepo, [], undefined, []);
+        const agg = new GlobalEventAggregationService(
+          { get: jest.fn() } as unknown as ModuleRef,
+          repo as never,
+          foldRepo,
+          [],
+          undefined,
+          [],
+        );
 
         const ev1 = mkEvent('cf-r60-live-seq', baseMs, { title: 'Rev1' });
         const ev2 = mkEvent('cf-r60-live-seq', baseMs + 20_000, { title: 'Rev2' });
@@ -13943,7 +17625,9 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
           if (outboxRows[i]!['eventId'] === 'cf-r60-live-seq') outboxRows.splice(i, 1);
         }
         const broadcasted: Array<{ id: string; revisionSeq?: number }> = [];
-        const sub = agg.events$.subscribe((ev) => broadcasted.push({ id: ev.id, revisionSeq: ev.revisionSeq }));
+        const sub = agg.events$.subscribe((ev) =>
+          broadcasted.push({ id: ev.id, revisionSeq: ev.revisionSeq }),
+        );
         await agg.ingestExternalEvents([ev1Refresh]);
         await agg.drainPendingFoldOutbox();
         const foldEntries = await foldRepo.read({ limit: 20 });
@@ -13998,12 +17682,22 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         await repo.onModuleInit();
         const foldRepo = new FoldJournalRepository(dbService as never);
         await foldRepo.onModuleInit();
-        const agg = new GlobalEventAggregationService({ get: jest.fn() } as unknown as ModuleRef, repo as never, foldRepo, [], undefined, []);
+        const agg = new GlobalEventAggregationService(
+          { get: jest.fn() } as unknown as ModuleRef,
+          repo as never,
+          foldRepo,
+          [],
+          undefined,
+          [],
+        );
 
         // Case A: live exists, ledger missing -> bootstraps and drains immediately.
         const liveEv = mkEvent('cf-r60-orphan-live', baseMs, { title: 'Orphan Live' });
         await repo.upsertEvent(liveEv);
-        closures.splice(closures.findIndex((c) => c['eventId'] === 'cf-r60-orphan-live'), 1);
+        closures.splice(
+          closures.findIndex((c) => c['eventId'] === 'cf-r60-orphan-live'),
+          1,
+        );
         expect(closures.some((c) => c['eventId'] === 'cf-r60-orphan-live')).toBe(false);
         expect(docs.some((d) => d['eventId'] === 'cf-r60-orphan-live')).toBe(true);
         const drainedLive = await agg.drainPendingFoldOutbox(50);
@@ -14054,7 +17748,14 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         await repo.onModuleInit();
         const foldRepo = new FoldJournalRepository(dbService as never);
         await foldRepo.onModuleInit();
-        const agg = new GlobalEventAggregationService({ get: jest.fn() } as unknown as ModuleRef, repo as never, foldRepo, [], undefined, []);
+        const agg = new GlobalEventAggregationService(
+          { get: jest.fn() } as unknown as ModuleRef,
+          repo as never,
+          foldRepo,
+          [],
+          undefined,
+          [],
+        );
 
         const twoMiB = 2 * 1024 * 1024;
         const evBase = mkEvent('cf-r60-budget', baseMs, { title: 'Budget 1' });
@@ -14062,13 +17763,16 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         const firstRow = outboxRows.find((r) => r['eventId'] === 'cf-r60-budget')!;
         firstRow['payloadBytes'] = twoMiB;
         firstRow['status'] = 'committed';
-        const closureDoc = await repo.getLifecycleState('cf-r60-budget', { includeSnapshots: false });
+        const closureDoc = await repo.getLifecycleState('cf-r60-budget', {
+          includeSnapshots: false,
+        });
         expect(closureDoc).not.toBeNull();
         // Inject 9 more committed rows of 2 MiB each directly (updating ledger revisionSeq to 10).
-        await (dbService.getRepository('GlobalEventClosure') as ReturnType<typeof makeValidatedDb>['closureCol']).updateMany(
-          { eventId: 'cf-r60-budget' },
-          { revisionSeq: 10, liveCommittedSeq: 10 },
-        );
+        await (
+          dbService.getRepository('GlobalEventClosure') as ReturnType<
+            typeof makeValidatedDb
+          >['closureCol']
+        ).updateMany({ eventId: 'cf-r60-budget' }, { revisionSeq: 10, liveCommittedSeq: 10 });
         const snapFp = (ev: unknown): string =>
           (
             repo as unknown as { computeSnapshotEventFingerprint: (e: unknown) => string }
@@ -14103,7 +17807,9 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         const { docs, dbService } = makeValidatedDb();
         const repo = new GlobalEventRepository(dbService as never);
         await repo.onModuleInit();
-        await repo.upsertEvent(mkEvent('cf-r60-enddate-only', baseMs, { metadata: { ongoing: true, endDate: null } }));
+        await repo.upsertEvent(
+          mkEvent('cf-r60-enddate-only', baseMs, { metadata: { ongoing: true, endDate: null } }),
+        );
         await repo.upsertEvent(
           mkEvent('cf-r60-enddate-only', baseMs + 60_000, {
             metadata: { endDate: tEndIso },
@@ -14120,7 +17826,11 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
       const tStartIso = new Date(baseMs).toISOString();
       const ttlIso = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000).toISOString();
 
-      const mkEvent = (id: string, ingestedMs: number, overrides: Record<string, unknown> = {}) => ({
+      const mkEvent = (
+        id: string,
+        ingestedMs: number,
+        overrides: Record<string, unknown> = {},
+      ) => ({
         id,
         source: 'IODA',
         category: 'network' as const,
@@ -14159,14 +17869,26 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         const foldRows: Array<Record<string, unknown>> = [];
         const foldCursors: Array<Record<string, unknown>> = [];
         let nextId = 1;
-        const matchFilter = (row: Record<string, unknown>, filter: Record<string, unknown>): boolean => {
+        const matchFilter = (
+          row: Record<string, unknown>,
+          filter: Record<string, unknown>,
+        ): boolean => {
           for (const [k, cond] of Object.entries(filter)) {
             if (k === '$or' && Array.isArray(cond)) {
-              if (!cond.some((sub) => matchFilter(row, sub as Record<string, unknown>))) return false;
+              if (!cond.some((sub) => matchFilter(row, sub as Record<string, unknown>)))
+                return false;
               continue;
             }
             const val = k.includes('.')
-              ? k.split('.').reduce<unknown>((acc, p) => (acc && typeof acc === 'object' ? (acc as Record<string, unknown>)[p] : undefined), row)
+              ? k
+                  .split('.')
+                  .reduce<unknown>(
+                    (acc, p) =>
+                      acc && typeof acc === 'object'
+                        ? (acc as Record<string, unknown>)[p]
+                        : undefined,
+                    row,
+                  )
               : row[k];
             if (cond && typeof cond === 'object' && !(cond instanceof Date)) {
               const c = cond as Record<string, unknown>;
@@ -14187,25 +17909,45 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
                 const cmp = c['$gt'];
                 const a = val instanceof Date ? val.getTime() : val;
                 const b = cmp instanceof Date ? cmp.getTime() : cmp;
-                if (!(typeof a === 'number' && typeof b === 'number' ? a > b : String(a ?? '') > String(b ?? ''))) return false;
+                if (
+                  !(typeof a === 'number' && typeof b === 'number'
+                    ? a > b
+                    : String(a ?? '') > String(b ?? ''))
+                )
+                  return false;
               }
               if ('$gte' in c) {
                 const cmp = c['$gte'];
                 const a = val instanceof Date ? val.getTime() : val;
                 const b = cmp instanceof Date ? cmp.getTime() : cmp;
-                if (!(typeof a === 'number' && typeof b === 'number' ? a >= b : String(a ?? '') >= String(b ?? ''))) return false;
+                if (
+                  !(typeof a === 'number' && typeof b === 'number'
+                    ? a >= b
+                    : String(a ?? '') >= String(b ?? ''))
+                )
+                  return false;
               }
               if ('$lt' in c) {
                 const cmp = c['$lt'];
                 const a = val instanceof Date ? val.getTime() : val;
                 const b = cmp instanceof Date ? cmp.getTime() : cmp;
-                if (!(typeof a === 'number' && typeof b === 'number' ? a < b : String(a ?? '') < String(b ?? ''))) return false;
+                if (
+                  !(typeof a === 'number' && typeof b === 'number'
+                    ? a < b
+                    : String(a ?? '') < String(b ?? ''))
+                )
+                  return false;
               }
               if ('$lte' in c) {
                 const cmp = c['$lte'];
                 const a = val instanceof Date ? val.getTime() : val;
                 const b = cmp instanceof Date ? cmp.getTime() : cmp;
-                if (!(typeof a === 'number' && typeof b === 'number' ? a <= b : String(a ?? '') <= String(b ?? ''))) return false;
+                if (
+                  !(typeof a === 'number' && typeof b === 'number'
+                    ? a <= b
+                    : String(a ?? '') <= String(b ?? ''))
+                )
+                  return false;
               }
               continue;
             }
@@ -14230,7 +17972,9 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
           }),
           create: jest.fn(async (doc: Record<string, unknown>) => {
             if (uniqueField && rows.some((r) => r[uniqueField] === doc[uniqueField])) {
-              throw Object.assign(new Error(`E11000 duplicate key on ${uniqueField}`), { code: 11000 });
+              throw Object.assign(new Error(`E11000 duplicate key on ${uniqueField}`), {
+                code: 11000,
+              });
             }
             const created = { _id: `r61-${nextId++}`, createdAt: new Date(), ...doc };
             if (validate) validate(created);
@@ -14247,30 +17991,32 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
             return { ...merged };
           }),
           // MongoDB-accurate modifiedCount: returns 0 if every updated field already matches.
-          updateMany: jest.fn(async (filter: Record<string, unknown>, doc: Record<string, unknown>) => {
-            let modified = 0;
-            for (let i = 0; i < rows.length; i += 1) {
-              if (!matchFilter(rows[i]!, filter)) continue;
-              const prev = rows[i]!;
-              const merged = { ...prev, ...doc };
-              let changed = false;
-              for (const [k, v] of Object.entries(doc)) {
-                const pv = prev[k];
-                const eq =
-                  pv instanceof Date && v instanceof Date
-                    ? pv.getTime() === v.getTime()
-                    : JSON.stringify(pv) === JSON.stringify(v);
-                if (!eq) {
-                  changed = true;
-                  break;
+          updateMany: jest.fn(
+            async (filter: Record<string, unknown>, doc: Record<string, unknown>) => {
+              let modified = 0;
+              for (let i = 0; i < rows.length; i += 1) {
+                if (!matchFilter(rows[i]!, filter)) continue;
+                const prev = rows[i]!;
+                const merged = { ...prev, ...doc };
+                let changed = false;
+                for (const [k, v] of Object.entries(doc)) {
+                  const pv = prev[k];
+                  const eq =
+                    pv instanceof Date && v instanceof Date
+                      ? pv.getTime() === v.getTime()
+                      : JSON.stringify(pv) === JSON.stringify(v);
+                  if (!eq) {
+                    changed = true;
+                    break;
+                  }
                 }
+                if (validate) validate(merged);
+                rows[i] = merged;
+                if (changed) modified += 1;
               }
-              if (validate) validate(merged);
-              rows[i] = merged;
-              if (changed) modified += 1;
-            }
-            return modified;
-          }),
+              return modified;
+            },
+          ),
           deleteMany: jest.fn(async (filter: Record<string, unknown>) => {
             let deleted = 0;
             for (let i = rows.length - 1; i >= 0; i -= 1) {
@@ -14283,7 +18029,11 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
           find: jest.fn(
             async (
               filter: Record<string, unknown>,
-              opts?: { limit?: number; sort?: Record<string, number>; projection?: Record<string, 0 | 1> },
+              opts?: {
+                limit?: number;
+                sort?: Record<string, number>;
+                projection?: Record<string, 0 | 1>;
+              },
             ) => {
               let res = rows.filter((r) => matchFilter(r, filter));
               if (opts?.sort) {
@@ -14293,7 +18043,10 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
                     const av = a[k] instanceof Date ? (a[k] as Date).getTime() : a[k];
                     const bv = b[k] instanceof Date ? (b[k] as Date).getTime() : b[k];
                     if (av === bv) continue;
-                    const lt = typeof av === 'number' && typeof bv === 'number' ? av < bv : String(av ?? '') < String(bv ?? '');
+                    const lt =
+                      typeof av === 'number' && typeof bv === 'number'
+                        ? av < bv
+                        : String(av ?? '') < String(bv ?? '');
                     return (lt ? -1 : 1) * dir;
                   }
                   return 0;
@@ -14312,10 +18065,15 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
                       const parts = pk.split('.');
                       let cur: unknown = excluded;
                       for (let pi = 0; pi < parts.length - 1; pi += 1) {
-                        if (cur && typeof cur === 'object') cur = (cur as Record<string, unknown>)[parts[pi]!];
-                        else { cur = undefined; break; }
+                        if (cur && typeof cur === 'object')
+                          cur = (cur as Record<string, unknown>)[parts[pi]!];
+                        else {
+                          cur = undefined;
+                          break;
+                        }
                       }
-                      if (cur && typeof cur === 'object') delete (cur as Record<string, unknown>)[parts[parts.length - 1]!];
+                      if (cur && typeof cur === 'object')
+                        delete (cur as Record<string, unknown>)[parts[parts.length - 1]!];
                     }
                   }
                   return excluded;
@@ -14381,7 +18139,14 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         await repo.onModuleInit();
         const foldRepo = new FoldJournalRepository(dbService as never);
         await foldRepo.onModuleInit();
-        const agg = new GlobalEventAggregationService({ get: jest.fn() } as unknown as ModuleRef, repo as never, foldRepo, [], undefined, []);
+        const agg = new GlobalEventAggregationService(
+          { get: jest.fn() } as unknown as ModuleRef,
+          repo as never,
+          foldRepo,
+          [],
+          undefined,
+          [],
+        );
 
         const origCreate = eventCol.create.getMockImplementation()!;
         let interleavedOnce = false;
@@ -14399,14 +18164,20 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
           }
           return origCreate(doc);
         });
-        const res = await repo.upsertEvent(mkEvent('cf-r61-interleave', baseMs, { title: 'Interleaved' }));
+        const res = await repo.upsertEvent(
+          mkEvent('cf-r61-interleave', baseMs, { title: 'Interleaved' }),
+        );
         expect(res.accepted).toBe(true);
         expect(res.revisionSeq).toBe(2);
         expect(docs.find((d) => d['eventId'] === 'cf-r61-interleave')?.['revisionSeq']).toBe(2);
         // Recovery now executes its delayed markFoldPublished(id, 1, { abandoned: true }).
         await repo.markFoldPublished('cf-r61-interleave', 1, { abandoned: true });
         await agg.drainPendingFoldOutbox();
-        expect((await foldRepo.read({ limit: 10 })).some((r) => r.eventId.includes('cf-r61-interleave:rev:2'))).toBe(true);
+        expect(
+          (await foldRepo.read({ limit: 10 })).some((r) =>
+            r.eventId.includes('cf-r61-interleave:rev:2'),
+          ),
+        ).toBe(true);
         await agg.onModuleDestroy();
       }
 
@@ -14417,7 +18188,14 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         await repo.onModuleInit();
         const foldRepo = new FoldJournalRepository(dbService as never);
         await foldRepo.onModuleInit();
-        const agg = new GlobalEventAggregationService({ get: jest.fn() } as unknown as ModuleRef, repo as never, foldRepo, [], undefined, []);
+        const agg = new GlobalEventAggregationService(
+          { get: jest.fn() } as unknown as ModuleRef,
+          repo as never,
+          foldRepo,
+          [],
+          undefined,
+          [],
+        );
 
         const usgsA = {
           id: 'usgs-r61-quake',
@@ -14435,12 +18213,16 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         const usgsB = { ...usgsA, title: 'Quake B', description: 'Corrected report' };
         eventCol.create.mockRejectedValueOnce(new Error('transient ledger outage'));
         await agg.ingestExternalEvents([usgsA]);
-        expect((await foldRepo.read({ limit: 10 })).some((r) => r.eventId.includes('usgs-r61-quake'))).toBe(false);
+        expect(
+          (await foldRepo.read({ limit: 10 })).some((r) => r.eventId.includes('usgs-r61-quake')),
+        ).toBe(false);
 
         const retryRes = await agg.ingestExternalEvents([usgsB]);
         expect(retryRes.accepted).toBe(1);
         expect(docs.find((d) => d['eventId'] === 'usgs-r61-quake')?.['title']).toBe('Quake B');
-        const foldEntries = (await foldRepo.read({ limit: 10 })).filter((r) => r.eventId.includes('usgs-r61-quake'));
+        const foldEntries = (await foldRepo.read({ limit: 10 })).filter((r) =>
+          r.eventId.includes('usgs-r61-quake'),
+        );
         expect(foldEntries).toHaveLength(1);
         expect(foldEntries[0]?.event.title).toBe('Quake B');
         await agg.onModuleDestroy();
@@ -14453,10 +18235,19 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         await repo.onModuleInit();
         const foldRepo = new FoldJournalRepository(dbService as never);
         await foldRepo.onModuleInit();
-        const agg = new GlobalEventAggregationService({ get: jest.fn() } as unknown as ModuleRef, repo as never, foldRepo, [], undefined, []);
+        const agg = new GlobalEventAggregationService(
+          { get: jest.fn() } as unknown as ModuleRef,
+          repo as never,
+          foldRepo,
+          [],
+          undefined,
+          [],
+        );
 
         const threeMiBBlob = 'x'.repeat(3 * 1024 * 1024);
-        await repo.upsertEvent(mkEvent('cf-r61-strict-budget', baseMs, { title: 'B1', description: threeMiBBlob }));
+        await repo.upsertEvent(
+          mkEvent('cf-r61-strict-budget', baseMs, { title: 'B1', description: threeMiBBlob }),
+        );
         await closureCol.updateMany({ eventId: 'cf-r61-strict-budget' }, { revisionSeq: 4 });
         const first = outboxRows.find((r) => r['eventId'] === 'cf-r61-strict-budget')!;
         first['status'] = 'committed';
@@ -14467,7 +18258,10 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
             seq,
             fingerprint: String(seq).padStart(64, '0'),
             emitTs: baseMs + seq * 1000,
-            event: mkEvent('cf-r61-strict-budget', baseMs + seq * 1000, { title: `B${seq}`, description: threeMiBBlob }),
+            event: mkEvent('cf-r61-strict-budget', baseMs + seq * 1000, {
+              title: `B${seq}`,
+              description: threeMiBBlob,
+            }),
             payloadBytes: 3 * 1024 * 1024 + 512,
             status: 'committed',
             attemptCount: 0,
@@ -14507,13 +18301,22 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         const { dbService } = makeMongoDb();
         const repo = new GlobalEventRepository(dbService as never);
         await repo.onModuleInit();
-        const agg = new GlobalEventAggregationService({ get: jest.fn() } as unknown as ModuleRef, repo as never, undefined, [], undefined, []);
+        const agg = new GlobalEventAggregationService(
+          { get: jest.fn() } as unknown as ModuleRef,
+          repo as never,
+          undefined,
+          [],
+          undefined,
+          [],
+        );
         const bigMeta = { pad: 'a'.repeat(20 * 1024) };
         const batch = Array.from({ length: 5_200 }, (_, i) =>
           mkEvent(`cf-r61-mem-${i}`, baseMs + i, { title: `Mem ${i}`, metadata: bigMeta }),
         );
         // Directly ingest without persisting all 5200 into mock array to keep unit test fast.
-        jest.spyOn(repo, 'upsertEvent').mockResolvedValue({ accepted: true, revisionSeq: 1, contentChanged: true });
+        jest
+          .spyOn(repo, 'upsertEvent')
+          .mockResolvedValue({ accepted: true, revisionSeq: 1, contentChanged: true });
         await agg.ingestExternalEvents(batch);
         const internals = agg as unknown as {
           seen: Map<string, { fingerprint: string; approxBytes: number }>;
@@ -14531,15 +18334,21 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         const { closureCol, outboxCol, eventCol, dbService } = makeMongoDb();
         const repo = new GlobalEventRepository(dbService as never);
         await repo.onModuleInit();
-        const nineMiBDesc = mkEvent('cf-r61-fold-9mb', baseMs, { description: 'd'.repeat(9 * 1024 * 1024) });
-        await expect(repo.upsertEvent(nineMiBDesc)).rejects.toBeInstanceOf(EventPayloadTooLargeError);
+        const nineMiBDesc = mkEvent('cf-r61-fold-9mb', baseMs, {
+          description: 'd'.repeat(9 * 1024 * 1024),
+        });
+        await expect(repo.upsertEvent(nineMiBDesc)).rejects.toBeInstanceOf(
+          EventPayloadTooLargeError,
+        );
         expect(closureCol.create).not.toHaveBeenCalled();
         expect(outboxCol.create).not.toHaveBeenCalled();
         expect(eventCol.create).not.toHaveBeenCalled();
 
         // Isolated total-event cap: 254 KiB metadata passes metadata cap, +12 KiB description trips 260 KiB event cap.
         const meta254 = { pad: 'm'.repeat(254 * 1024) };
-        expect(Buffer.byteLength(JSON.stringify(meta254), 'utf8')).toBeLessThanOrEqual(MAX_SIDECAR_METADATA_BYTES);
+        expect(Buffer.byteLength(JSON.stringify(meta254), 'utf8')).toBeLessThanOrEqual(
+          MAX_SIDECAR_METADATA_BYTES,
+        );
         const isoFail = sidecarEventItemSchema.safeParse({
           id: 'sc-iso-260',
           category: 'network',
@@ -14571,21 +18380,17 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
           addEvidenceSeed: jest.fn(),
         };
         const evSvc = { prepareSeed: jest.fn(async (s: unknown) => s) };
-        const sidecarSvc = new SidecarIngestService(
-          invRepo as never,
-          evSvc as never,
-          [
-            {
-              nodeId: 'n1',
-              token: 'tok-1234567890123456',
-              name: 'N1',
-              collectorType: 'net',
-              enabled: true,
-              allowedScopes: ['events', 'evidence-seeds'],
-              defaultPrivacyScope: 'local-only',
-            },
-          ],
-        );
+        const sidecarSvc = new SidecarIngestService(invRepo as never, evSvc as never, [
+          {
+            nodeId: 'n1',
+            token: 'tok-1234567890123456',
+            name: 'N1',
+            collectorType: 'net',
+            enabled: true,
+            allowedScopes: ['events', 'evidence-seeds'],
+            defaultPrivacyScope: 'local-only',
+          },
+        ]);
         await expect(
           sidecarSvc.ingestEvidenceSeeds('n1', {
             investigationId: 'inv-1',
@@ -14619,12 +18424,14 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         );
         const emittedProv = emittedEvents[0]!['provenance'] as { ingestedAt: string };
         expect(Date.parse(emittedProv.ingestedAt)).toBeLessThan(Date.now() + 60_000);
-        expect((emittedEvents[0]!['metadata'] as Record<string, unknown>)['collectorIngestedAt']).toBe(
-          '2099-01-01T00:00:00.000Z',
-        );
+        expect(
+          (emittedEvents[0]!['metadata'] as Record<string, unknown>)['collectorIngestedAt'],
+        ).toBe('2099-01-01T00:00:00.000Z');
 
         await repo.upsertEvent(
-          mkEvent('cf-r61-future-repo', Date.parse('2099-01-01T00:00:00.000Z'), { severity: 'low' }),
+          mkEvent('cf-r61-future-repo', Date.parse('2099-01-01T00:00:00.000Z'), {
+            severity: 'low',
+          }),
         );
         const updatedAfterFuture = await repo.upsertEvent(
           mkEvent('cf-r61-future-repo', Date.now() + 1_000, { severity: 'critical' }),
@@ -14643,8 +18450,20 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
           const lease = await repo.acquireFoldDrainLease('cf-r61-frozen-lease');
           expect(lease).not.toBeNull();
           expect(lease).not.toBe('missing');
-          expect(await repo.verifyFoldDrainLease('cf-r61-frozen-lease', lease as { owner: string; epoch: number }, 1)).toBe(true);
-          expect(await repo.verifyFoldDrainLease('cf-r61-frozen-lease', lease as { owner: string; epoch: number }, 1)).toBe(true);
+          expect(
+            await repo.verifyFoldDrainLease(
+              'cf-r61-frozen-lease',
+              lease as { owner: string; epoch: number },
+              1,
+            ),
+          ).toBe(true);
+          expect(
+            await repo.verifyFoldDrainLease(
+              'cf-r61-frozen-lease',
+              lease as { owner: string; epoch: number },
+              1,
+            ),
+          ).toBe(true);
         } finally {
           nowSpy.mockRestore();
         }
@@ -14655,10 +18474,23 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         const { dbService } = makeMongoDb();
         const repo = new GlobalEventRepository(dbService as never);
         await repo.onModuleInit();
-        const agg = new GlobalEventAggregationService({ get: jest.fn() } as unknown as ModuleRef, repo as never, undefined, [], undefined, []);
-        const deep = (leaf: string) => ({ a: { b: { c: { d: { e: { f: { g: { x: leaf } } } } } } } });
-        const r1 = await agg.ingestExternalEvents([mkEvent('cf-r61-depth8', baseMs, { metadata: deep('one') })]);
-        const r2 = await agg.ingestExternalEvents([mkEvent('cf-r61-depth8', baseMs + 1000, { metadata: deep('two') })]);
+        const agg = new GlobalEventAggregationService(
+          { get: jest.fn() } as unknown as ModuleRef,
+          repo as never,
+          undefined,
+          [],
+          undefined,
+          [],
+        );
+        const deep = (leaf: string) => ({
+          a: { b: { c: { d: { e: { f: { g: { x: leaf } } } } } } },
+        });
+        const r1 = await agg.ingestExternalEvents([
+          mkEvent('cf-r61-depth8', baseMs, { metadata: deep('one') }),
+        ]);
+        const r2 = await agg.ingestExternalEvents([
+          mkEvent('cf-r61-depth8', baseMs + 1000, { metadata: deep('two') }),
+        ]);
         expect(r1.accepted).toBe(1);
         expect(r2.accepted).toBe(1);
         const live = await repo.getEventById('cf-r61-depth8');
@@ -14668,9 +18500,9 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         for (let d = 0; d <= MAX_CANONICAL_METADATA_DEPTH + 1; d += 1) {
           tooDeep = { n: tooDeep };
         }
-        await expect(repo.upsertEvent(mkEvent('cf-r61-toodeep', baseMs, { metadata: tooDeep }))).rejects.toBeInstanceOf(
-          EventMetadataTooDeepError,
-        );
+        await expect(
+          repo.upsertEvent(mkEvent('cf-r61-toodeep', baseMs, { metadata: tooDeep })),
+        ).rejects.toBeInstanceOf(EventMetadataTooDeepError);
         await agg.onModuleDestroy();
       }
 
@@ -14679,13 +18511,18 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         const { docs, dbService } = makeMongoDb();
         const repo = new GlobalEventRepository(dbService as never);
         await repo.onModuleInit();
-        for (const [idx, badEnd] of ['not-a-time', new Date(baseMs - 60_000).toISOString()].entries()) {
+        for (const [idx, badEnd] of [
+          'not-a-time',
+          new Date(baseMs - 60_000).toISOString(),
+        ].entries()) {
           const ev = mkEvent(`cf-r61-badend-${idx}`, Date.now(), {
             metadata: { ongoing: true, endDate: badEnd },
           });
           const norm = normalizeEventLifecycleMetadata(ev.timestamp, ev.metadata);
           expect(norm['endDate']).toBeNull();
-          expect(readEventLifecycleState({ timestamp: ev.timestamp, metadata: norm }).isOngoing).toBe(true);
+          expect(
+            readEventLifecycleState({ timestamp: ev.timestamp, metadata: norm }).isOngoing,
+          ).toBe(true);
           expect(isOngoingEventActive({ ...ev, metadata: norm }, Date.now())).toBe(true);
           await repo.upsertEvent(ev);
           const stored = docs.find((d) => d['eventId'] === `cf-r61-badend-${idx}`)!;
@@ -14698,7 +18535,8 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
       {
         const pivotSpy = jest.spyOn(infraPivotEvidenceAdapter, 'getHealth').mockReturnValue({
           degraded: true,
-          lastError: 'RDAP ldhName mismatch for secret-target-98123.internal: got evil.example AS64512 198.51.100.7',
+          lastError:
+            'RDAP ldhName mismatch for secret-target-98123.internal: got evil.example AS64512 198.51.100.7',
           lastSuccessAt: null,
         });
         try {
@@ -14719,7 +18557,14 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         const { dbService } = makeMongoDb();
         const repo = new GlobalEventRepository(dbService as never);
         await repo.onModuleInit();
-        const agg = new GlobalEventAggregationService({ get: jest.fn() } as unknown as ModuleRef, repo as never, undefined, [], undefined, []);
+        const agg = new GlobalEventAggregationService(
+          { get: jest.fn() } as unknown as ModuleRef,
+          repo as never,
+          undefined,
+          [],
+          undefined,
+          [],
+        );
         const ctrl = new EventsController(agg, repo);
         ctrl.onModuleInit();
         const now = Date.now();
@@ -14771,7 +18616,10 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
       const investigations: Array<Record<string, unknown>> = [];
       let nextId = 1;
 
-      const matchFilter = (row: Record<string, unknown>, filter: Record<string, unknown>): boolean => {
+      const matchFilter = (
+        row: Record<string, unknown>,
+        filter: Record<string, unknown>,
+      ): boolean => {
         for (const [k, cond] of Object.entries(filter)) {
           if (k === '$or' && Array.isArray(cond)) {
             if (!cond.some((sub) => matchFilter(row, sub as Record<string, unknown>))) return false;
@@ -14781,7 +18629,10 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
             ? k
                 .split('.')
                 .reduce<unknown>(
-                  (acc, p) => (acc && typeof acc === 'object' ? (acc as Record<string, unknown>)[p] : undefined),
+                  (acc, p) =>
+                    acc && typeof acc === 'object'
+                      ? (acc as Record<string, unknown>)[p]
+                      : undefined,
                   row,
                 )
             : row[k];
@@ -14807,7 +18658,11 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
               const cmp = c['$gt'];
               const a = val instanceof Date ? val.getTime() : val;
               const b = cmp instanceof Date ? cmp.getTime() : cmp;
-              if (!(typeof a === 'number' && typeof b === 'number' ? a > b : String(a ?? '') > String(b ?? ''))) {
+              if (
+                !(typeof a === 'number' && typeof b === 'number'
+                  ? a > b
+                  : String(a ?? '') > String(b ?? ''))
+              ) {
                 return false;
               }
             }
@@ -14815,7 +18670,11 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
               const cmp = c['$gte'];
               const a = val instanceof Date ? val.getTime() : val;
               const b = cmp instanceof Date ? cmp.getTime() : cmp;
-              if (!(typeof a === 'number' && typeof b === 'number' ? a >= b : String(a ?? '') >= String(b ?? ''))) {
+              if (
+                !(typeof a === 'number' && typeof b === 'number'
+                  ? a >= b
+                  : String(a ?? '') >= String(b ?? ''))
+              ) {
                 return false;
               }
             }
@@ -14823,7 +18682,11 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
               const cmp = c['$lt'];
               const a = val instanceof Date ? val.getTime() : val;
               const b = cmp instanceof Date ? cmp.getTime() : cmp;
-              if (!(typeof a === 'number' && typeof b === 'number' ? a < b : String(a ?? '') < String(b ?? ''))) {
+              if (
+                !(typeof a === 'number' && typeof b === 'number'
+                  ? a < b
+                  : String(a ?? '') < String(b ?? ''))
+              ) {
                 return false;
               }
             }
@@ -14831,7 +18694,11 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
               const cmp = c['$lte'];
               const a = val instanceof Date ? val.getTime() : val;
               const b = cmp instanceof Date ? cmp.getTime() : cmp;
-              if (!(typeof a === 'number' && typeof b === 'number' ? a <= b : String(a ?? '') <= String(b ?? ''))) {
+              if (
+                !(typeof a === 'number' && typeof b === 'number'
+                  ? a <= b
+                  : String(a ?? '') <= String(b ?? ''))
+              ) {
                 return false;
               }
             }
@@ -14841,7 +18708,10 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
             if (val !== null && val !== undefined) return false;
           } else if (cond instanceof Date) {
             if (!(val instanceof Date) || val.getTime() !== cond.getTime()) return false;
-          } else if (cond instanceof mongoose.Types.ObjectId && val instanceof mongoose.Types.ObjectId) {
+          } else if (
+            cond instanceof mongoose.Types.ObjectId &&
+            val instanceof mongoose.Types.ObjectId
+          ) {
             if (!val.equals(cond)) return false;
           } else if (val !== cond) {
             return false;
@@ -14850,14 +18720,19 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         return true;
       };
 
-      const applyUpdate = (row: Record<string, unknown>, update: Record<string, unknown>): boolean => {
+      const applyUpdate = (
+        row: Record<string, unknown>,
+        update: Record<string, unknown>,
+      ): boolean => {
         const hasOps = '$set' in update || '$push' in update || '$inc' in update;
         if (!hasOps) {
           let changed = false;
           for (const [k, v] of Object.entries(update)) {
             const prev = row[k];
             const same =
-              prev instanceof Date && v instanceof Date ? prev.getTime() === v.getTime() : prev === v;
+              prev instanceof Date && v instanceof Date
+                ? prev.getTime() === v.getTime()
+                : prev === v;
             if (!same) changed = true;
             row[k] = v;
           }
@@ -14898,20 +18773,24 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         }),
         create: jest.fn(async (doc: Record<string, unknown>) => {
           if (uniqueField && rows.some((r) => r[uniqueField] === doc[uniqueField])) {
-            throw Object.assign(new Error(`E11000 duplicate key on ${uniqueField}`), { code: 11000 });
+            throw Object.assign(new Error(`E11000 duplicate key on ${uniqueField}`), {
+              code: 11000,
+            });
           }
           const created = { _id: `r62-${nextId++}`, createdAt: new Date(), ...doc };
           rows.push(created);
           return { ...created };
         }),
-        updateMany: jest.fn(async (filter: Record<string, unknown>, update: Record<string, unknown>) => {
-          let modified = 0;
-          for (const row of rows) {
-            if (!matchFilter(row, filter)) continue;
-            if (applyUpdate(row, update)) modified += 1;
-          }
-          return modified;
-        }),
+        updateMany: jest.fn(
+          async (filter: Record<string, unknown>, update: Record<string, unknown>) => {
+            let modified = 0;
+            for (const row of rows) {
+              if (!matchFilter(row, filter)) continue;
+              if (applyUpdate(row, update)) modified += 1;
+            }
+            return modified;
+          },
+        ),
         updateById: jest.fn(async (id: string, update: Record<string, unknown>) => {
           const hit = rows.find((r) => r['_id'] === id || r['id'] === id);
           if (!hit) return null;
@@ -14931,7 +18810,11 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         find: jest.fn(
           async (
             filter: Record<string, unknown> = {},
-            opts?: { sort?: Record<string, 1 | -1>; limit?: number; projection?: Record<string, 0 | 1> },
+            opts?: {
+              sort?: Record<string, 1 | -1>;
+              limit?: number;
+              projection?: Record<string, 0 | 1>;
+            },
           ) => {
             let res = rows.filter((r) => matchFilter(r, filter));
             if (opts?.sort) {
@@ -15006,7 +18889,11 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
       };
     };
 
-    const mkR62Event = (id: string, ingestedMs: number, overrides: Record<string, unknown> = {}) => {
+    const mkR62Event = (
+      id: string,
+      ingestedMs: number,
+      overrides: Record<string, unknown> = {},
+    ) => {
       const startIso = new Date(Date.now() - 2 * 60 * 60 * 1000).toISOString();
       return {
         id,
@@ -15066,7 +18953,9 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
       expect(retryRes.accepted).toBe(true);
       expect(retryRes.revisionSeq).toBe(2);
       expect(docs[0]?.['revisionSeq']).toBe(2);
-      expect(outboxRows.find((r) => r['outboxKey'] === 'cf-r62-reused-abandon#2')?.['status']).toBe('committed');
+      expect(outboxRows.find((r) => r['outboxKey'] === 'cf-r62-reused-abandon#2')?.['status']).toBe(
+        'committed',
+      );
 
       const sweep = await agg.drainPendingFoldOutbox();
       expect(sweep).toEqual({ drainedEvents: 1, publishedRevisions: 1 });
@@ -15161,7 +19050,10 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         ],
       );
       const startIso = '2026-02-01T12:00:00.000Z';
-      for (const [idx, badEnd] of ['2026-02-30T12:00:00.000Z', '2099-01-01T00:00:00.000Z'].entries()) {
+      for (const [idx, badEnd] of [
+        '2026-02-30T12:00:00.000Z',
+        '2099-01-01T00:00:00.000Z',
+      ].entries()) {
         await sidecar.ingestEvents(
           'r62-node',
           {
@@ -15222,7 +19114,10 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
           },
         ],
       });
-      const jsonBytes = Buffer.byteLength(JSON.stringify(hydrated.toObject({ depopulate: true, virtuals: false, versionKey: true })), 'utf8');
+      const jsonBytes = Buffer.byteLength(
+        JSON.stringify(hydrated.toObject({ depopulate: true, virtuals: false, versionKey: true })),
+        'utf8',
+      );
       const bsonBytes = measurePersistedBsonBytes(hydrated);
       expect(bsonBytes).not.toBeNull();
       expect(bsonBytes!).toBeGreaterThan(jsonBytes * 3);
@@ -15236,7 +19131,11 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
       const { investigations, investigationCol, dbService } = makeR62MongoDb();
       const invRepo = new InvestigationRepository(dbService as never);
       await invRepo.onModuleInit();
-      const plain = hydrated.toObject({ depopulate: true, virtuals: false, versionKey: true }) as Record<string, unknown>;
+      const plain = hydrated.toObject({
+        depopulate: true,
+        virtuals: false,
+        versionKey: true,
+      }) as Record<string, unknown>;
       investigations.push({ ...plain, _id: 'inv-r62', id: 'inv-r62', __v: 0 });
       const extraSeed = {
         id: 'seed-extra',
@@ -15270,10 +19169,16 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         },
       );
       await Promise.all([
-        invRepo.addEvidenceSeed('inv-r62', seedA, { maxPersistedBsonBytes: MAX_PERSISTED_INVESTIGATION_BYTES }),
-        invRepo.addEvidenceSeed('inv-r62', seedB, { maxPersistedBsonBytes: MAX_PERSISTED_INVESTIGATION_BYTES }),
+        invRepo.addEvidenceSeed('inv-r62', seedA, {
+          maxPersistedBsonBytes: MAX_PERSISTED_INVESTIGATION_BYTES,
+        }),
+        invRepo.addEvidenceSeed('inv-r62', seedB, {
+          maxPersistedBsonBytes: MAX_PERSISTED_INVESTIGATION_BYTES,
+        }),
       ]);
-      const finalSeeds = (investigations[0]!['evidenceSeeds'] as Array<{ id: string }>).map((s) => s.id);
+      const finalSeeds = (investigations[0]!['evidenceSeeds'] as Array<{ id: string }>).map(
+        (s) => s.id,
+      );
       expect(finalSeeds.sort()).toEqual(['seed-0', 'seed-a', 'seed-b']);
     });
 
@@ -15493,14 +19398,18 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         foldCol.updateMany.mockRejectedValueOnce(new Error('crash after create'));
         const resA = await writerA.appendChecked([mkFold('evt-orphan', frozenNow)]);
         expect(resA.failed).toBe(1);
-        expect(foldRows.some((r) => r['eventId'] === 'evt-orphan' && r['published'] === false)).toBe(true);
+        expect(
+          foldRows.some((r) => r['eventId'] === 'evt-orphan' && r['published'] === false),
+        ).toBe(true);
         expect(foldCursors[0]?.['stagedEventId']).toBe('evt-orphan');
 
         // Next lease holder writing a DIFFERENT event cleans up the orphaned unpublished row first.
         const resB = await writerB.appendChecked([mkFold('evt-clean', frozenNow + 10)]);
         expect(resB.written).toBe(1);
         expect(foldRows.some((r) => r['eventId'] === 'evt-orphan')).toBe(false);
-        expect(foldRows.some((r) => r['eventId'] === 'evt-clean' && r['published'] === true)).toBe(true);
+        expect(foldRows.some((r) => r['eventId'] === 'evt-clean' && r['published'] === true)).toBe(
+          true,
+        );
       } finally {
         nowSpy.mockRestore();
       }
@@ -15553,9 +19462,7 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
       const oldPromise = new Promise<unknown[]>((resolve) => {
         resolveOld = resolve;
       });
-      repoSpy
-        .mockReturnValueOnce(oldPromise as never)
-        .mockResolvedValueOnce([closedEv] as never);
+      repoSpy.mockReturnValueOnce(oldPromise as never).mockResolvedValueOnce([closedEv] as never);
       const staleReq = ctrl.getRecent('50', 'network', undefined, undefined, undefined, '1');
       await new Promise((r) => setImmediate(r));
       const freshReq = await ctrl.getRecent('50', 'network', undefined, undefined, undefined, '1');
@@ -15577,7 +19484,10 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         const http = new NetOpsHttpClient();
         // Long token echoed in AbortError via NetOpsHttpClient.
         globalThis.fetch = jest.fn(async () => {
-          throw new DOMException('aborted Authorization: Bearer cf-super-secret-123456', 'AbortError');
+          throw new DOMException(
+            'aborted Authorization: Bearer cf-super-secret-123456',
+            'AbortError',
+          );
         }) as unknown as typeof fetch;
         await expect(
           http.getJson({
@@ -15607,9 +19517,11 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
 
         // CloudflareRadarSignalAdapter redacts AbortError carrying short token "tok1" and preserves AbortError name.
         const fakeHttp = {
-          getJson: jest.fn().mockRejectedValue(
-            new DOMException('aborted with tok1 and Authorization: Bearer tok1', 'AbortError'),
-          ),
+          getJson: jest
+            .fn()
+            .mockRejectedValue(
+              new DOMException('aborted with tok1 and Authorization: Bearer tok1', 'AbortError'),
+            ),
         } as unknown as NetOpsHttpClient;
         const adapter = new CloudflareRadarSignalAdapter({
           http: fakeHttp,
@@ -15655,7 +19567,9 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
           if (Array.isArray(cur)) {
             const rest = parts.slice(idx).join('.');
             return cur.map((el) =>
-              el && typeof el === 'object' ? readDotPath(el as Record<string, unknown>, rest) : undefined,
+              el && typeof el === 'object'
+                ? readDotPath(el as Record<string, unknown>, rest)
+                : undefined,
             );
           }
           if (cur && typeof cur === 'object') {
@@ -15667,7 +19581,10 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         return cur;
       };
 
-      const matchFilter = (row: Record<string, unknown>, filter: Record<string, unknown>): boolean => {
+      const matchFilter = (
+        row: Record<string, unknown>,
+        filter: Record<string, unknown>,
+      ): boolean => {
         for (const [k, cond] of Object.entries(filter)) {
           if (k === '$or' && Array.isArray(cond)) {
             if (!cond.some((sub) => matchFilter(row, sub as Record<string, unknown>))) return false;
@@ -15702,7 +19619,11 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
               const cmp = c['$gt'];
               const a = val instanceof Date ? val.getTime() : val;
               const b = cmp instanceof Date ? cmp.getTime() : cmp;
-              if (!(typeof a === 'number' && typeof b === 'number' ? a > b : String(a ?? '') > String(b ?? ''))) {
+              if (
+                !(typeof a === 'number' && typeof b === 'number'
+                  ? a > b
+                  : String(a ?? '') > String(b ?? ''))
+              ) {
                 return false;
               }
             }
@@ -15710,7 +19631,11 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
               const cmp = c['$gte'];
               const a = val instanceof Date ? val.getTime() : val;
               const b = cmp instanceof Date ? cmp.getTime() : cmp;
-              if (!(typeof a === 'number' && typeof b === 'number' ? a >= b : String(a ?? '') >= String(b ?? ''))) {
+              if (
+                !(typeof a === 'number' && typeof b === 'number'
+                  ? a >= b
+                  : String(a ?? '') >= String(b ?? ''))
+              ) {
                 return false;
               }
             }
@@ -15718,7 +19643,11 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
               const cmp = c['$lt'];
               const a = val instanceof Date ? val.getTime() : val;
               const b = cmp instanceof Date ? cmp.getTime() : cmp;
-              if (!(typeof a === 'number' && typeof b === 'number' ? a < b : String(a ?? '') < String(b ?? ''))) {
+              if (
+                !(typeof a === 'number' && typeof b === 'number'
+                  ? a < b
+                  : String(a ?? '') < String(b ?? ''))
+              ) {
                 return false;
               }
             }
@@ -15726,7 +19655,11 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
               const cmp = c['$lte'];
               const a = val instanceof Date ? val.getTime() : val;
               const b = cmp instanceof Date ? cmp.getTime() : cmp;
-              if (!(typeof a === 'number' && typeof b === 'number' ? a <= b : String(a ?? '') <= String(b ?? ''))) {
+              if (
+                !(typeof a === 'number' && typeof b === 'number'
+                  ? a <= b
+                  : String(a ?? '') <= String(b ?? ''))
+              ) {
                 return false;
               }
             }
@@ -15736,7 +19669,10 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
             if (val !== null && val !== undefined) return false;
           } else if (cond instanceof Date) {
             if (!(val instanceof Date) || val.getTime() !== cond.getTime()) return false;
-          } else if (cond instanceof mongoose.Types.ObjectId && val instanceof mongoose.Types.ObjectId) {
+          } else if (
+            cond instanceof mongoose.Types.ObjectId &&
+            val instanceof mongoose.Types.ObjectId
+          ) {
             if (!val.equals(cond)) return false;
           } else if (val !== cond) {
             return false;
@@ -15745,14 +19681,19 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         return true;
       };
 
-      const applyUpdate = (row: Record<string, unknown>, update: Record<string, unknown>): boolean => {
+      const applyUpdate = (
+        row: Record<string, unknown>,
+        update: Record<string, unknown>,
+      ): boolean => {
         const hasOps = '$set' in update || '$push' in update || '$inc' in update;
         if (!hasOps) {
           let changed = false;
           for (const [k, v] of Object.entries(update)) {
             const prev = row[k];
             const same =
-              prev instanceof Date && v instanceof Date ? prev.getTime() === v.getTime() : prev === v;
+              prev instanceof Date && v instanceof Date
+                ? prev.getTime() === v.getTime()
+                : prev === v;
             if (!same) changed = true;
             row[k] = v;
           }
@@ -15793,20 +19734,24 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         }),
         create: jest.fn(async (doc: Record<string, unknown>) => {
           if (uniqueField && rows.some((r) => r[uniqueField] === doc[uniqueField])) {
-            throw Object.assign(new Error(`E11000 duplicate key on ${uniqueField}`), { code: 11000 });
+            throw Object.assign(new Error(`E11000 duplicate key on ${uniqueField}`), {
+              code: 11000,
+            });
           }
           const created = { _id: `r63-${nextId++}`, createdAt: new Date(), ...doc };
           rows.push(created);
           return { ...created };
         }),
-        updateMany: jest.fn(async (filter: Record<string, unknown>, update: Record<string, unknown>) => {
-          let modified = 0;
-          for (const row of rows) {
-            if (!matchFilter(row, filter)) continue;
-            if (applyUpdate(row, update)) modified += 1;
-          }
-          return modified;
-        }),
+        updateMany: jest.fn(
+          async (filter: Record<string, unknown>, update: Record<string, unknown>) => {
+            let modified = 0;
+            for (const row of rows) {
+              if (!matchFilter(row, filter)) continue;
+              if (applyUpdate(row, update)) modified += 1;
+            }
+            return modified;
+          },
+        ),
         updateById: jest.fn(async (id: string, update: Record<string, unknown>) => {
           const hit = rows.find((r) => r['_id'] === id || r['id'] === id);
           if (!hit) return null;
@@ -15826,7 +19771,11 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         find: jest.fn(
           async (
             filter: Record<string, unknown> = {},
-            findOpts?: { sort?: Record<string, 1 | -1>; limit?: number; projection?: Record<string, 0 | 1> },
+            findOpts?: {
+              sort?: Record<string, 1 | -1>;
+              limit?: number;
+              projection?: Record<string, 0 | 1>;
+            },
           ) => {
             let res = rows.filter((r) => matchFilter(r, filter));
             if (findOpts?.sort) {
@@ -15903,7 +19852,11 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
       };
     };
 
-    const mkR63Event = (id: string, ingestedMs: number, overrides: Record<string, unknown> = {}) => {
+    const mkR63Event = (
+      id: string,
+      ingestedMs: number,
+      overrides: Record<string, unknown> = {},
+    ) => {
       const startIso = new Date(Date.now() - 2 * 60 * 60 * 1000).toISOString();
       return {
         id,
@@ -15966,9 +19919,9 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
       expect(retryRes.accepted).toBe(true);
       expect(retryRes.revisionSeq).toBe(2);
       expect(docs[0]?.['revisionSeq']).toBe(2);
-      expect(
-        outboxRows.find((r) => r['outboxKey'] === 'cf-r63-wm-abandon#2')?.['status'],
-      ).toBe('committed');
+      expect(outboxRows.find((r) => r['outboxKey'] === 'cf-r63-wm-abandon#2')?.['status']).toBe(
+        'committed',
+      );
       const sweep = await agg.drainPendingFoldOutbox();
       expect(sweep).toEqual({ drainedEvents: 1, publishedRevisions: 1 });
       const rows = await foldRepo.read({ limit: 10 });
@@ -16139,39 +20092,44 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
       outboxCol.find.mockImplementationOnce(
         async (
           filter?: Record<string, unknown>,
-          findOpts?: { sort?: Record<string, 1 | -1>; limit?: number; projection?: Record<string, 0 | 1> },
+          findOpts?: {
+            sort?: Record<string, 1 | -1>;
+            limit?: number;
+            projection?: Record<string, 0 | 1>;
+          },
         ) => {
           const res = await origFind(filter, findOpts);
-        closures.push({
-          _id: 'c-race',
-          eventId: 'cf-r63-orphan-race',
-          closed: false,
-          revisionSeq: 2,
-          foldPublishedSeq: 0,
-          lastAbandonedSeq: 0,
-          liveCommittedSeq: 2,
-          outboxCompactedThroughSeq: 0,
-          drainLeaseOwner: null,
-          drainLeaseExpiresAt: 0,
-          drainLeaseEpoch: 0,
-          contentPersistedAt: new Date(now),
-          contentFingerprint: 'fp-new',
-          source: 'IODA',
-        });
-        docs.push({ eventId: 'cf-r63-orphan-race', revisionSeq: 2 });
-        outboxRows.push({
-          _id: 'committed-new',
-          outboxKey: 'cf-r63-orphan-race#2',
-          eventId: 'cf-r63-orphan-race',
-          seq: 2,
-          status: 'committed',
-          fingerprint: 'fp-new',
-          emitTs: now,
-          createdAt: new Date(now),
-          event: { title: 'New committed' },
-        });
-        return res;
-      });
+          closures.push({
+            _id: 'c-race',
+            eventId: 'cf-r63-orphan-race',
+            closed: false,
+            revisionSeq: 2,
+            foldPublishedSeq: 0,
+            lastAbandonedSeq: 0,
+            liveCommittedSeq: 2,
+            outboxCompactedThroughSeq: 0,
+            drainLeaseOwner: null,
+            drainLeaseExpiresAt: 0,
+            drainLeaseEpoch: 0,
+            contentPersistedAt: new Date(now),
+            contentFingerprint: 'fp-new',
+            source: 'IODA',
+          });
+          docs.push({ eventId: 'cf-r63-orphan-race', revisionSeq: 2 });
+          outboxRows.push({
+            _id: 'committed-new',
+            outboxKey: 'cf-r63-orphan-race#2',
+            eventId: 'cf-r63-orphan-race',
+            seq: 2,
+            status: 'committed',
+            fingerprint: 'fp-new',
+            emitTs: now,
+            createdAt: new Date(now),
+            event: { title: 'New committed' },
+          });
+          return res;
+        },
+      );
       const raceRes = await repo.repairOrDeferMissingLedgerOutbox('cf-r63-orphan-race', now);
       expect(raceRes).toBe('bootstrapped');
       expect(outboxRows.some((r) => r['outboxKey'] === 'cf-r63-orphan-race#2')).toBe(true);
@@ -16285,7 +20243,11 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
 
       // Oversized saveSessionState itself throws InvestigationPayloadTooLargeError.
       await expect(
-        invRepo.saveSessionState('inv-r63-ver', { blob: 'x'.repeat(2000) }, { maxPersistedBsonBytes: tightLimit }),
+        invRepo.saveSessionState(
+          'inv-r63-ver',
+          { blob: 'x'.repeat(2000) },
+          { maxPersistedBsonBytes: tightLimit },
+        ),
       ).rejects.toBeInstanceOf(InvestigationPayloadTooLargeError);
 
       // Delay seed append updateMany so saveSessionState grows doc and bumps __v first; retry must reject over budget.
@@ -16295,7 +20257,9 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         async (filter: Record<string, unknown>, update: Record<string, unknown>) => {
           const isSeedWrite =
             '$push' in update ||
-            Array.isArray((update['$set'] as Record<string, unknown> | undefined)?.['evidenceSeeds']);
+            Array.isArray(
+              (update['$set'] as Record<string, unknown> | undefined)?.['evidenceSeeds'],
+            );
           if (!delayedOnce && isSeedWrite) {
             delayedOnce = true;
             await invRepo.saveSessionState(
@@ -16333,7 +20297,10 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         await repo.upsertEvent(
           mkR63Event(`cf-r63-closed-${i}`, now - 1000 + i, {
             timestamp: new Date(now - 5 * 24 * 60 * 60 * 1000).toISOString(),
-            metadata: { ongoing: false, endDate: new Date(now - 30 * 60_000 + i * 1000).toISOString() },
+            metadata: {
+              ongoing: false,
+              endDate: new Date(now - 30 * 60_000 + i * 1000).toISOString(),
+            },
           }),
         );
       }
@@ -16411,7 +20378,9 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
       expect((await sidecar.ingestEvents('r63-lc', openPayload, emit)).deduplicated).toBe(1);
       expect((await sidecar.ingestEvents('r63-lc', closedPayload, emit)).accepted).toBe(1);
       expect((await sidecar.ingestEvents('r63-lc', closedPayload, emit)).deduplicated).toBe(1);
-      expect(docs.find((d) => d['eventId'] === 'sidecar:r63-lc:outage-lc')?.['ongoing']).toBe(false);
+      expect(docs.find((d) => d['eventId'] === 'sidecar:r63-lc:outage-lc')?.['ongoing']).toBe(
+        false,
+      );
       await agg.onModuleDestroy();
     });
 
@@ -16486,7 +20455,9 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
           if (Array.isArray(cur)) {
             const rest = parts.slice(idx).join('.');
             return cur.map((el) =>
-              el && typeof el === 'object' ? readDotPath(el as Record<string, unknown>, rest) : undefined,
+              el && typeof el === 'object'
+                ? readDotPath(el as Record<string, unknown>, rest)
+                : undefined,
             );
           }
           if (cur && typeof cur === 'object') {
@@ -16525,10 +20496,15 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
               const parts = path.split('.');
               let cur: unknown = excluded;
               for (let pi = 0; pi < parts.length - 1; pi += 1) {
-                if (cur && typeof cur === 'object') cur = (cur as Record<string, unknown>)[parts[pi]!];
-                else { cur = undefined; break; }
+                if (cur && typeof cur === 'object')
+                  cur = (cur as Record<string, unknown>)[parts[pi]!];
+                else {
+                  cur = undefined;
+                  break;
+                }
               }
-              if (cur && typeof cur === 'object') delete (cur as Record<string, unknown>)[parts[parts.length - 1]!];
+              if (cur && typeof cur === 'object')
+                delete (cur as Record<string, unknown>)[parts[parts.length - 1]!];
             }
           }
           return excluded;
@@ -16548,7 +20524,10 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         return out;
       };
 
-      const matchFilter = (row: Record<string, unknown>, filter: Record<string, unknown>): boolean => {
+      const matchFilter = (
+        row: Record<string, unknown>,
+        filter: Record<string, unknown>,
+      ): boolean => {
         for (const [k, cond] of Object.entries(filter)) {
           if (k === '$or' && Array.isArray(cond)) {
             if (!cond.some((sub) => matchFilter(row, sub as Record<string, unknown>))) return false;
@@ -16609,7 +20588,10 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
             if (val !== null && val !== undefined) return false;
           } else if (cond instanceof Date) {
             if (!(val instanceof Date) || val.getTime() !== cond.getTime()) return false;
-          } else if (cond instanceof mongoose.Types.ObjectId && val instanceof mongoose.Types.ObjectId) {
+          } else if (
+            cond instanceof mongoose.Types.ObjectId &&
+            val instanceof mongoose.Types.ObjectId
+          ) {
             if (!val.equals(cond)) return false;
           } else if (val !== cond) {
             return false;
@@ -16618,14 +20600,19 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         return true;
       };
 
-      const applyUpdate = (row: Record<string, unknown>, update: Record<string, unknown>): boolean => {
+      const applyUpdate = (
+        row: Record<string, unknown>,
+        update: Record<string, unknown>,
+      ): boolean => {
         const hasOps = '$set' in update || '$push' in update || '$inc' in update;
         if (!hasOps) {
           let changed = false;
           for (const [k, v] of Object.entries(update)) {
             const prev = row[k];
             const same =
-              prev instanceof Date && v instanceof Date ? prev.getTime() === v.getTime() : prev === v;
+              prev instanceof Date && v instanceof Date
+                ? prev.getTime() === v.getTime()
+                : prev === v;
             if (!same) changed = true;
             row[k] = v;
           }
@@ -16666,20 +20653,24 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         }),
         create: jest.fn(async (doc: Record<string, unknown>) => {
           if (uniqueField && rows.some((r) => r[uniqueField] === doc[uniqueField])) {
-            throw Object.assign(new Error(`E11000 duplicate key on ${uniqueField}`), { code: 11000 });
+            throw Object.assign(new Error(`E11000 duplicate key on ${uniqueField}`), {
+              code: 11000,
+            });
           }
           const created = { _id: `r64-${nextId++}`, createdAt: new Date(), ...doc };
           rows.push(created);
           return { ...created };
         }),
-        updateMany: jest.fn(async (filter: Record<string, unknown>, update: Record<string, unknown>) => {
-          let modified = 0;
-          for (const row of rows) {
-            if (!matchFilter(row, filter)) continue;
-            if (applyUpdate(row, update)) modified += 1;
-          }
-          return modified;
-        }),
+        updateMany: jest.fn(
+          async (filter: Record<string, unknown>, update: Record<string, unknown>) => {
+            let modified = 0;
+            for (const row of rows) {
+              if (!matchFilter(row, filter)) continue;
+              if (applyUpdate(row, update)) modified += 1;
+            }
+            return modified;
+          },
+        ),
         updateById: jest.fn(async (id: string, update: Record<string, unknown>) => {
           const hit = rows.find((r) => r['_id'] === id || r['id'] === id);
           if (!hit) return null;
@@ -16699,7 +20690,11 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         find: jest.fn(
           async (
             filter: Record<string, unknown> = {},
-            findOpts?: { sort?: Record<string, 1 | -1>; limit?: number; projection?: Record<string, 0 | 1> },
+            findOpts?: {
+              sort?: Record<string, 1 | -1>;
+              limit?: number;
+              projection?: Record<string, 0 | 1>;
+            },
           ) => {
             let res = rows.filter((r) => matchFilter(r, filter));
             if (findOpts?.sort) {
@@ -16764,7 +20759,11 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
       };
     };
 
-    const mkR64Event = (id: string, ingestedMs: number, overrides: Record<string, unknown> = {}) => {
+    const mkR64Event = (
+      id: string,
+      ingestedMs: number,
+      overrides: Record<string, unknown> = {},
+    ) => {
       const iso = new Date(ingestedMs).toISOString();
       return {
         id,
@@ -16831,7 +20830,11 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
       await repo.onModuleInit();
 
       const now = Date.now();
-      const mkMetaOnly = (ingestedMs: number, title: string, extraMeta: Record<string, unknown> = {}) => ({
+      const mkMetaOnly = (
+        ingestedMs: number,
+        title: string,
+        extraMeta: Record<string, unknown> = {},
+      ) => ({
         id: 'cf-r64-meta-prov',
         source: 'Cloudflare Radar',
         category: 'network' as const,
@@ -16868,7 +20871,10 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
             live['metadata'] = {
               ...(live['metadata'] as Record<string, unknown>),
               provenance: {
-                ...(((live['metadata'] as Record<string, unknown>)['provenance'] as Record<string, unknown>)),
+                ...((live['metadata'] as Record<string, unknown>)['provenance'] as Record<
+                  string,
+                  unknown
+                >),
                 ingestedAt: new Date(now + 60_000).toISOString(),
               },
             };
@@ -16880,9 +20886,9 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
 
       // Post-TTL stale replay with metadata-only provenance is also rejected by the durable ledger.
       docs.splice(0, docs.length);
-      expect((await repo.upsertEvent(mkMetaOnly(now - 10_000, 'Meta post-TTL stale'))).accepted).toBe(
-        false,
-      );
+      expect(
+        (await repo.upsertEvent(mkMetaOnly(now - 10_000, 'Meta post-TTL stale'))).accepted,
+      ).toBe(false);
       expect(docs).toHaveLength(0);
     });
 
@@ -16918,15 +20924,17 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
       });
 
       const phase1Calls = eventCol.find.mock.calls.filter(
-        (c) => (c[1] as { projection?: Record<string, 0 | 1> } | undefined)?.projection?.['eventId'] === 1,
+        (c) =>
+          (c[1] as { projection?: Record<string, 0 | 1> } | undefined)?.projection?.['eventId'] ===
+          1,
       );
-      const phase2Calls = eventCol.find.mock.calls.filter(
-        (c) => Boolean((c[0] as { eventId?: { $in?: unknown } } | undefined)?.eventId?.$in),
+      const phase2Calls = eventCol.find.mock.calls.filter((c) =>
+        Boolean((c[0] as { eventId?: { $in?: unknown } } | undefined)?.eventId?.$in),
       );
       expect(phase1Calls.length).toBe(4);
       expect(phase2Calls.length).toBeGreaterThanOrEqual(1);
       const hydratedIds = phase2Calls.flatMap(
-        (c) => ((c[0] as { eventId: { $in: string[] } }).eventId.$in),
+        (c) => (c[0] as { eventId: { $in: string[] } }).eventId.$in,
       );
       expect(hydratedIds).not.toContain('cf-r64-big-4');
       expect(hydratedIds).not.toContain('cf-r64-big-5');
@@ -16974,10 +20982,19 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
       });
       const emit = async (evs: unknown[]) => agg.ingestExternalEventsDetailed(evs as never);
 
-      expect((await sidecar.ingestEvents('r64-aba', { events: [mkItem('low', 1000)] }, emit)).accepted).toBe(1);
-      expect((await sidecar.ingestEvents('r64-aba', { events: [mkItem('low', 1000)] }, emit)).deduplicated).toBe(1);
-      expect((await sidecar.ingestEvents('r64-aba', { events: [mkItem('high', 2000)] }, emit)).accepted).toBe(1);
-      expect((await sidecar.ingestEvents('r64-aba', { events: [mkItem('low', 3000)] }, emit)).accepted).toBe(1);
+      expect(
+        (await sidecar.ingestEvents('r64-aba', { events: [mkItem('low', 1000)] }, emit)).accepted,
+      ).toBe(1);
+      expect(
+        (await sidecar.ingestEvents('r64-aba', { events: [mkItem('low', 1000)] }, emit))
+          .deduplicated,
+      ).toBe(1);
+      expect(
+        (await sidecar.ingestEvents('r64-aba', { events: [mkItem('high', 2000)] }, emit)).accepted,
+      ).toBe(1);
+      expect(
+        (await sidecar.ingestEvents('r64-aba', { events: [mkItem('low', 3000)] }, emit)).accepted,
+      ).toBe(1);
 
       const emittedTitles: string[] = [];
       const batchRes = await sidecar.ingestEvents(
@@ -17185,9 +21202,7 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
       const aRes = await writerA.appendChecked([makeFoldEv('urn:veritas:r64-dup', 'Writer A')]);
       expect(aRes.written).toBe(0);
       expect(foldRows.filter((r) => r['eventId'] === 'urn:veritas:r64-dup')).toHaveLength(1);
-      expect(
-        (foldRows[0]!['event'] as Record<string, unknown>)['title'],
-      ).toBe('Writer B');
+      expect((foldRows[0]!['event'] as Record<string, unknown>)['title']).toBe('Writer B');
     });
 
     it('preserves MicroCache in-flight fence across more than 500 intervening keys', async () => {
@@ -17373,12 +21388,34 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
 
     it('rotates RIPEstat watchlist round-robin across budget timeouts and names skipped countries in health', async () => {
       const watchlist = [
-        'IR', 'UA', 'SD', 'MM', 'VE', 'SY', 'YE', 'RU', 'CN', 'CU', 'PK', 'IQ', 'BY', 'KP', 'TR',
+        'IR',
+        'UA',
+        'SD',
+        'MM',
+        'VE',
+        'SY',
+        'YE',
+        'RU',
+        'CN',
+        'CU',
+        'PK',
+        'IQ',
+        'BY',
+        'KP',
+        'TR',
       ];
       const fetched = new Set<string>();
       const makeStats = () => [
-        { timeline: [{ starttime: '2026-12-21T00:00:00', endtime: '2026-12-21T00:00:00' }], v4_prefixes_ris: 5000, asns_ris: 400 },
-        { timeline: [{ starttime: '2026-12-28T00:00:00', endtime: '2026-12-28T00:00:00' }], v4_prefixes_ris: 5000, asns_ris: 400 },
+        {
+          timeline: [{ starttime: '2026-12-21T00:00:00', endtime: '2026-12-21T00:00:00' }],
+          v4_prefixes_ris: 5000,
+          asns_ris: 400,
+        },
+        {
+          timeline: [{ starttime: '2026-12-28T00:00:00', endtime: '2026-12-28T00:00:00' }],
+          v4_prefixes_ris: 5000,
+          asns_ris: 400,
+        },
       ];
       const adapter = new RipeStatSignalAdapter({
         nowFn: fixedNowFn,
@@ -17401,7 +21438,11 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
               );
             });
             fetched.add(cc);
-            return jsonResponse({ status: 'ok', status_code: 200, data: { resource: cc, stats: makeStats() } });
+            return jsonResponse({
+              status: 'ok',
+              status_code: 200,
+              data: { resource: cc, stats: makeStats() },
+            });
           }) as unknown as typeof fetch,
         }),
       });
@@ -17500,10 +21541,15 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
               const parts = path.split('.');
               let cur: unknown = excluded;
               for (let pi = 0; pi < parts.length - 1; pi += 1) {
-                if (cur && typeof cur === 'object') cur = (cur as Record<string, unknown>)[parts[pi]!];
-                else { cur = undefined; break; }
+                if (cur && typeof cur === 'object')
+                  cur = (cur as Record<string, unknown>)[parts[pi]!];
+                else {
+                  cur = undefined;
+                  break;
+                }
               }
-              if (cur && typeof cur === 'object') delete (cur as Record<string, unknown>)[parts[parts.length - 1]!];
+              if (cur && typeof cur === 'object')
+                delete (cur as Record<string, unknown>)[parts[parts.length - 1]!];
             }
           }
           return excluded;
@@ -17523,7 +21569,10 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         return out;
       };
 
-      const matchFilter = (row: Record<string, unknown>, filter: Record<string, unknown>): boolean => {
+      const matchFilter = (
+        row: Record<string, unknown>,
+        filter: Record<string, unknown>,
+      ): boolean => {
         for (const [k, cond] of Object.entries(filter)) {
           if (k === '$or' && Array.isArray(cond)) {
             if (!cond.some((sub) => matchFilter(row, sub as Record<string, unknown>))) return false;
@@ -17536,7 +21585,10 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
                   const parts = expr.slice(2).split('.');
                   let cur: unknown = vars[parts[0]!];
                   for (let i = 1; i < parts.length; i += 1) {
-                    cur = cur && typeof cur === 'object' ? (cur as Record<string, unknown>)[parts[i]!] : undefined;
+                    cur =
+                      cur && typeof cur === 'object'
+                        ? (cur as Record<string, unknown>)[parts[i]!]
+                        : undefined;
                   }
                   return cur;
                 }
@@ -17547,7 +21599,13 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
                 return expr;
               }
               if (Array.isArray(expr)) return expr.map((item) => evalFilterExpr(item, vars));
-              if (expr === null || typeof expr !== 'object' || expr instanceof Date || '_bsontype' in (expr as Record<string, unknown>)) return expr;
+              if (
+                expr === null ||
+                typeof expr !== 'object' ||
+                expr instanceof Date ||
+                '_bsontype' in (expr as Record<string, unknown>)
+              )
+                return expr;
               const op = expr as Record<string, unknown>;
               if ('$literal' in op) return op['$literal'];
               if ('$let' in op) {
@@ -17558,8 +21616,10 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
                 }
                 return evalFilterExpr(spec.in, nextVars);
               }
-              if ('$and' in op) return (op['$and'] as unknown[]).every((sub) => Boolean(evalFilterExpr(sub, vars)));
-              if ('$or' in op) return (op['$or'] as unknown[]).some((sub) => Boolean(evalFilterExpr(sub, vars)));
+              if ('$and' in op)
+                return (op['$and'] as unknown[]).every((sub) => Boolean(evalFilterExpr(sub, vars)));
+              if ('$or' in op)
+                return (op['$or'] as unknown[]).some((sub) => Boolean(evalFilterExpr(sub, vars)));
               if ('$cond' in op) {
                 const [t, a, b] = op['$cond'] as [unknown, unknown, unknown];
                 return evalFilterExpr(t, vars) ? evalFilterExpr(a, vars) : evalFilterExpr(b, vars);
@@ -17578,23 +21638,45 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
                 const av = evalFilterExpr(arr, vars);
                 return Array.isArray(av) && av.includes(evalFilterExpr(needle, vars));
               }
-              if ('$eq' in op) return evalFilterExpr((op['$eq'] as [unknown, unknown])[0], vars) === evalFilterExpr((op['$eq'] as [unknown, unknown])[1], vars);
-              if ('$ne' in op) return evalFilterExpr((op['$ne'] as [unknown, unknown])[0], vars) !== evalFilterExpr((op['$ne'] as [unknown, unknown])[1], vars);
+              if ('$eq' in op)
+                return (
+                  evalFilterExpr((op['$eq'] as [unknown, unknown])[0], vars) ===
+                  evalFilterExpr((op['$eq'] as [unknown, unknown])[1], vars)
+                );
+              if ('$ne' in op)
+                return (
+                  evalFilterExpr((op['$ne'] as [unknown, unknown])[0], vars) !==
+                  evalFilterExpr((op['$ne'] as [unknown, unknown])[1], vars)
+                );
               if ('$subtract' in op) {
                 const [a, b] = op['$subtract'] as [unknown, unknown];
                 return Number(evalFilterExpr(a, vars)) - Number(evalFilterExpr(b, vars));
               }
               if ('$floor' in op) return Math.floor(Number(evalFilterExpr(op['$floor'], vars)));
               if ('$gt' in op || '$gte' in op || '$lt' in op || '$lte' in op) {
-                const ck = ('$gt' in op ? '$gt' : '$gte' in op ? '$gte' : '$lt' in op ? '$lt' : '$lte') as '$gt' | '$gte' | '$lt' | '$lte';
+                const ck = (
+                  '$gt' in op ? '$gt' : '$gte' in op ? '$gte' : '$lt' in op ? '$lt' : '$lte'
+                ) as '$gt' | '$gte' | '$lt' | '$lte';
                 const [a, b] = op[ck] as [unknown, unknown];
                 const av = evalFilterExpr(a, vars);
                 const bv = evalFilterExpr(b, vars);
                 if (typeof av === 'number' && typeof bv === 'number') {
-                  return ck === '$gt' ? av > bv : ck === '$gte' ? av >= bv : ck === '$lt' ? av < bv : av <= bv;
+                  return ck === '$gt'
+                    ? av > bv
+                    : ck === '$gte'
+                      ? av >= bv
+                      : ck === '$lt'
+                        ? av < bv
+                        : av <= bv;
                 }
                 if (typeof av === 'string' && typeof bv === 'string') {
-                  return ck === '$gt' ? av > bv : ck === '$gte' ? av >= bv : ck === '$lt' ? av < bv : av <= bv;
+                  return ck === '$gt'
+                    ? av > bv
+                    : ck === '$gte'
+                      ? av >= bv
+                      : ck === '$lt'
+                        ? av < bv
+                        : av <= bv;
                 }
                 return false;
               }
@@ -17692,7 +21774,10 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
             if (val !== null && val !== undefined) return false;
           } else if (cond instanceof Date) {
             if (!(val instanceof Date) || val.getTime() !== cond.getTime()) return false;
-          } else if (cond instanceof mongoose.Types.ObjectId && val instanceof mongoose.Types.ObjectId) {
+          } else if (
+            cond instanceof mongoose.Types.ObjectId &&
+            val instanceof mongoose.Types.ObjectId
+          ) {
             if (!val.equals(cond)) return false;
           } else if (val !== cond) {
             return false;
@@ -17701,14 +21786,19 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         return true;
       };
 
-      const applyUpdate = (row: Record<string, unknown>, update: Record<string, unknown>): boolean => {
+      const applyUpdate = (
+        row: Record<string, unknown>,
+        update: Record<string, unknown>,
+      ): boolean => {
         const hasOps = '$set' in update || '$push' in update || '$inc' in update;
         if (!hasOps) {
           let changed = false;
           for (const [k, v] of Object.entries(update)) {
             const prev = row[k];
             const same =
-              prev instanceof Date && v instanceof Date ? prev.getTime() === v.getTime() : prev === v;
+              prev instanceof Date && v instanceof Date
+                ? prev.getTime() === v.getTime()
+                : prev === v;
             if (!same) changed = true;
             row[k] = v;
           }
@@ -17761,20 +21851,24 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         }),
         create: jest.fn(async (doc: Record<string, unknown>) => {
           if (uniqueField && rows.some((r) => r[uniqueField] === doc[uniqueField])) {
-            throw Object.assign(new Error(`E11000 duplicate key on ${uniqueField}`), { code: 11000 });
+            throw Object.assign(new Error(`E11000 duplicate key on ${uniqueField}`), {
+              code: 11000,
+            });
           }
           const created = { _id: `r65-${nextId++}`, createdAt: new Date(), ...doc };
           rows.push(created);
           return { ...created };
         }),
-        updateMany: jest.fn(async (filter: Record<string, unknown>, update: Record<string, unknown>) => {
-          let modified = 0;
-          for (const row of rows) {
-            if (!matchFilter(row, filter)) continue;
-            if (applyUpdate(row, update)) modified += 1;
-          }
-          return modified;
-        }),
+        updateMany: jest.fn(
+          async (filter: Record<string, unknown>, update: Record<string, unknown>) => {
+            let modified = 0;
+            for (const row of rows) {
+              if (!matchFilter(row, filter)) continue;
+              if (applyUpdate(row, update)) modified += 1;
+            }
+            return modified;
+          },
+        ),
         updateById: jest.fn(async (id: string, update: Record<string, unknown>) => {
           const hit = rows.find((r) => r['_id'] === id || r['id'] === id);
           if (!hit) return null;
@@ -17794,7 +21888,11 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         find: jest.fn(
           async (
             filter: Record<string, unknown> = {},
-            findOpts?: { sort?: Record<string, 1 | -1>; limit?: number; projection?: Record<string, 0 | 1> },
+            findOpts?: {
+              sort?: Record<string, 1 | -1>;
+              limit?: number;
+              projection?: Record<string, 0 | 1>;
+            },
           ) => {
             let res = rows.filter((r) => matchFilter(r, filter));
             if (findOpts?.sort) {
@@ -17861,7 +21959,11 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
       };
     };
 
-    const mkR65Event = (id: string, ingestedMs: number, overrides: Record<string, unknown> = {}) => {
+    const mkR65Event = (
+      id: string,
+      ingestedMs: number,
+      overrides: Record<string, unknown> = {},
+    ) => {
       const iso = new Date(ingestedMs).toISOString();
       return {
         id,
@@ -17939,7 +22041,11 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         await repo.upsertEvent(
           mkR65Event(`cf-r65-lim-${i}`, now - i * 1000, {
             source: i % 2 === 0 ? 'RSS:A' : 'RSS:B',
-            metadata: { ongoing: false, endDate: null, feedOwnership: i % 2 === 0 ? 'independent' : 'public-broadcaster' },
+            metadata: {
+              ongoing: false,
+              endDate: null,
+              feedOwnership: i % 2 === 0 ? 'independent' : 'public-broadcaster',
+            },
           }),
         );
       }
@@ -17956,7 +22062,8 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
       eventCol.find.mockClear();
       const fracRepo = await repo.getRecentEvents({ limit: 0.5 });
       expect(fracRepo).toHaveLength(1);
-      const firstPhase1Limit = (eventCol.find.mock.calls[0]?.[1] as { limit?: number } | undefined)?.limit;
+      const firstPhase1Limit = (eventCol.find.mock.calls[0]?.[1] as { limit?: number } | undefined)
+        ?.limit;
       expect(firstPhase1Limit).toBe(1);
 
       const spy = jest.spyOn(repo, 'getRecentEvents');
@@ -18012,7 +22119,9 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
       const results = await repo.getRecentEvents({ limit: 4, maxHydratedBytes: budget });
 
       const phase1Calls = eventCol.find.mock.calls.filter(
-        (c) => (c[1] as { projection?: Record<string, 0 | 1> } | undefined)?.projection?.['eventId'] === 1,
+        (c) =>
+          (c[1] as { projection?: Record<string, 0 | 1> } | undefined)?.projection?.['eventId'] ===
+          1,
       );
       expect(phase1Calls.length).toBeGreaterThanOrEqual(1);
       for (const call of phase1Calls) {
@@ -18022,7 +22131,8 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         expect(proj['description']).toBeUndefined();
         expect(proj['provenance.rawRef']).toBeUndefined();
         expect(proj['candidateMeta']).toBe(1);
-        const rawProjected = await eventCol.find.mock.results[eventCol.find.mock.calls.indexOf(call)]?.value;
+        const rawProjected =
+          await eventCol.find.mock.results[eventCol.find.mock.calls.indexOf(call)]?.value;
         for (const pDoc of rawProjected as Array<Record<string, unknown>>) {
           expect(Buffer.byteLength(JSON.stringify(pDoc), 'utf8')).toBeLessThan(4096);
         }
@@ -18054,14 +22164,23 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
 
       const origFind = eventCol.find.getMockImplementation()!;
       let mutatedSev = false;
-      eventCol.find.mockImplementation(async (filter: Record<string, unknown> = {}, opts?: { sort?: Record<string, 1 | -1>; limit?: number; projection?: Record<string, 0 | 1> }) => {
-        if (!mutatedSev && (filter['eventId'] as { $in?: string[] } | undefined)?.$in) {
-          mutatedSev = true;
-          const sevDoc = docs.find((d) => d['eventId'] === 'cf-r65-sev-drift');
-          if (sevDoc) sevDoc['severity'] = 'low';
-        }
-        return origFind(filter, opts);
-      });
+      eventCol.find.mockImplementation(
+        async (
+          filter: Record<string, unknown> = {},
+          opts?: {
+            sort?: Record<string, 1 | -1>;
+            limit?: number;
+            projection?: Record<string, 0 | 1>;
+          },
+        ) => {
+          if (!mutatedSev && (filter['eventId'] as { $in?: string[] } | undefined)?.$in) {
+            mutatedSev = true;
+            const sevDoc = docs.find((d) => d['eventId'] === 'cf-r65-sev-drift');
+            if (sevDoc) sevDoc['severity'] = 'low';
+          }
+          return origFind(filter, opts);
+        },
+      );
       const sevResults = await repo.getRecentEvents({
         severity: 'critical',
         since: new Date(now - 3600_000).toISOString(),
@@ -18069,14 +22188,23 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
       expect(sevResults.map((e) => e.id)).toEqual(['cf-r65-src-drift']);
 
       let mutatedSrc = false;
-      eventCol.find.mockImplementation(async (filter: Record<string, unknown> = {}, opts?: { sort?: Record<string, 1 | -1>; limit?: number; projection?: Record<string, 0 | 1> }) => {
-        if (!mutatedSrc && (filter['eventId'] as { $in?: string[] } | undefined)?.$in) {
-          mutatedSrc = true;
-          const srcDoc = docs.find((d) => d['eventId'] === 'cf-r65-src-drift');
-          if (srcDoc) srcDoc['source'] = 'USGS';
-        }
-        return origFind(filter, opts);
-      });
+      eventCol.find.mockImplementation(
+        async (
+          filter: Record<string, unknown> = {},
+          opts?: {
+            sort?: Record<string, 1 | -1>;
+            limit?: number;
+            projection?: Record<string, 0 | 1>;
+          },
+        ) => {
+          if (!mutatedSrc && (filter['eventId'] as { $in?: string[] } | undefined)?.$in) {
+            mutatedSrc = true;
+            const srcDoc = docs.find((d) => d['eventId'] === 'cf-r65-src-drift');
+            if (srcDoc) srcDoc['source'] = 'USGS';
+          }
+          return origFind(filter, opts);
+        },
+      );
       const rssResults = await repo.getRecentEvents({
         since: new Date(now - 3600_000).toISOString(),
         selectCandidates: (cands) => cands.filter((c) => c.source.startsWith('RSS:')),
@@ -18097,7 +22225,9 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
 
       const baseMs = Date.now() - 60_000;
       for (let i = 1; i <= 1000; i += 1) {
-        await repoB.upsertEvent(mkR65Event('cf-r65-fence', baseMs + i * 10, { title: `title ${i}` }));
+        await repoB.upsertEvent(
+          mkR65Event('cf-r65-fence', baseMs + i * 10, { title: `title ${i}` }),
+        );
       }
 
       const origFoldUpdateMany = foldCol.updateMany.getMockImplementation()!;
@@ -18147,8 +22277,14 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
       releasePublish();
       await drainA;
 
-      await (aggB as unknown as { drainPendingFoldRevisions: (id: string, seq: number) => Promise<number> }).drainPendingFoldRevisions('cf-r65-fence', 3);
-      const titles = (await foldB.read({ limit: 20 })).map((r) => (r.event as { title: string }).title);
+      await (
+        aggB as unknown as {
+          drainPendingFoldRevisions: (id: string, seq: number) => Promise<number>;
+        }
+      ).drainPendingFoldRevisions('cf-r65-fence', 3);
+      const titles = (await foldB.read({ limit: 20 })).map(
+        (r) => (r.event as { title: string }).title,
+      );
       expect(titles).toEqual(['title 2', 'title 3']);
       await aggA.onModuleDestroy();
       await aggB.onModuleDestroy();
@@ -18232,7 +22368,9 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         { events: [mkPayload('evt-x', 'State A')] },
         emit,
       );
-      expect(batchD).toEqual(expect.objectContaining({ accepted: 0, deduplicated: 1, eventIds: [] }));
+      expect(batchD).toEqual(
+        expect.objectContaining({ accepted: 0, deduplicated: 1, eventIds: [] }),
+      );
       await agg.onModuleDestroy();
     });
 
@@ -18314,7 +22452,10 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
       const controller = new InvestigationController(
         repo as never,
         { buildDossier: jest.fn(() => ({})) } as never,
-        { findByInvestigationId: jest.fn(async () => null), findAll: jest.fn(async () => []) } as never,
+        {
+          findByInvestigationId: jest.fn(async () => null),
+          findAll: jest.fn(async () => []),
+        } as never,
         { findByInvestigationId: jest.fn(async () => null) } as never,
         {} as never,
         {} as never,
@@ -18464,10 +22605,15 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
               const parts = path.split('.');
               let cur: unknown = excluded;
               for (let pi = 0; pi < parts.length - 1; pi += 1) {
-                if (cur && typeof cur === 'object') cur = (cur as Record<string, unknown>)[parts[pi]!];
-                else { cur = undefined; break; }
+                if (cur && typeof cur === 'object')
+                  cur = (cur as Record<string, unknown>)[parts[pi]!];
+                else {
+                  cur = undefined;
+                  break;
+                }
               }
-              if (cur && typeof cur === 'object') delete (cur as Record<string, unknown>)[parts[parts.length - 1]!];
+              if (cur && typeof cur === 'object')
+                delete (cur as Record<string, unknown>)[parts[parts.length - 1]!];
             }
           }
           return excluded;
@@ -18484,7 +22630,10 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         return out;
       };
 
-      const matchFilter = (row: Record<string, unknown>, filter: Record<string, unknown>): boolean => {
+      const matchFilter = (
+        row: Record<string, unknown>,
+        filter: Record<string, unknown>,
+      ): boolean => {
         for (const [k, cond] of Object.entries(filter)) {
           if (k === '$or' && Array.isArray(cond)) {
             if (!cond.some((sub) => matchFilter(row, sub as Record<string, unknown>))) return false;
@@ -18494,12 +22643,20 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
           if (cond && typeof cond === 'object' && !(cond instanceof Date)) {
             const c = cond as Record<string, unknown>;
             if ('$in' in c && Array.isArray(c['$in'])) {
-              if (!c['$in'].some((item) => (item === null ? val === null || val === undefined : val === item))) {
+              if (
+                !c['$in'].some((item) =>
+                  item === null ? val === null || val === undefined : val === item,
+                )
+              ) {
                 return false;
               }
             }
             if ('$nin' in c && Array.isArray(c['$nin'])) {
-              if (c['$nin'].some((item) => (item === null ? val === null || val === undefined : val === item))) {
+              if (
+                c['$nin'].some((item) =>
+                  item === null ? val === null || val === undefined : val === item,
+                )
+              ) {
                 return false;
               }
             }
@@ -18530,7 +22687,10 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
             if (val !== null && val !== undefined) return false;
           } else if (cond instanceof Date) {
             if (!(val instanceof Date) || val.getTime() !== cond.getTime()) return false;
-          } else if (cond instanceof mongoose.Types.ObjectId && val instanceof mongoose.Types.ObjectId) {
+          } else if (
+            cond instanceof mongoose.Types.ObjectId &&
+            val instanceof mongoose.Types.ObjectId
+          ) {
             if (!val.equals(cond)) return false;
           } else if (val !== cond) {
             return false;
@@ -18546,25 +22706,29 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         }),
         create: jest.fn(async (doc: Record<string, unknown>) => {
           if (uniqueField && rows.some((r) => r[uniqueField] === doc[uniqueField])) {
-            throw Object.assign(new Error(`E11000 duplicate key on ${uniqueField}`), { code: 11000 });
+            throw Object.assign(new Error(`E11000 duplicate key on ${uniqueField}`), {
+              code: 11000,
+            });
           }
           const created = { _id: `r66-${nextId++}`, createdAt: new Date(), ...doc };
           rows.push(created);
           return { ...created };
         }),
-        updateMany: jest.fn(async (filter: Record<string, unknown>, update: Record<string, unknown>) => {
-          let modified = 0;
-          for (const row of rows) {
-            if (!matchFilter(row, filter)) continue;
-            let changed = false;
-            for (const [k, v] of Object.entries(update)) {
-              if (row[k] !== v) changed = true;
-              row[k] = v;
+        updateMany: jest.fn(
+          async (filter: Record<string, unknown>, update: Record<string, unknown>) => {
+            let modified = 0;
+            for (const row of rows) {
+              if (!matchFilter(row, filter)) continue;
+              let changed = false;
+              for (const [k, v] of Object.entries(update)) {
+                if (row[k] !== v) changed = true;
+                row[k] = v;
+              }
+              if (changed) modified += 1;
             }
-            if (changed) modified += 1;
-          }
-          return modified;
-        }),
+            return modified;
+          },
+        ),
         deleteMany: jest.fn(async (filter: Record<string, unknown>) => {
           let deleted = 0;
           for (let i = rows.length - 1; i >= 0; i -= 1) {
@@ -18578,7 +22742,11 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         find: jest.fn(
           async (
             filter: Record<string, unknown> = {},
-            findOpts?: { sort?: Record<string, 1 | -1>; limit?: number; projection?: Record<string, 0 | 1> },
+            findOpts?: {
+              sort?: Record<string, 1 | -1>;
+              limit?: number;
+              projection?: Record<string, 0 | 1>;
+            },
           ) => {
             let res = rows.filter((r) => matchFilter(r, filter));
             if (findOpts?.sort) {
@@ -18653,10 +22821,26 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         }),
       };
 
-      return { docs, closures, outboxRows, foldRows, foldCursors, eventCol, closureCol, outboxCol, foldCol, foldCursorCol, dbService };
+      return {
+        docs,
+        closures,
+        outboxRows,
+        foldRows,
+        foldCursors,
+        eventCol,
+        closureCol,
+        outboxCol,
+        foldCol,
+        foldCursorCol,
+        dbService,
+      };
     };
 
-    const mkR66Event = (id: string, ingestedMs: number, overrides: Record<string, unknown> = {}) => {
+    const mkR66Event = (
+      id: string,
+      ingestedMs: number,
+      overrides: Record<string, unknown> = {},
+    ) => {
       const iso = new Date(ingestedMs).toISOString();
       return {
         id,
@@ -18724,15 +22908,19 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         return origDeleteMany(filter);
       });
       const origClosureUpdate = closureCol.updateMany.getMockImplementation()!;
-      closureCol.updateMany.mockImplementation(async (filter: Record<string, unknown>, update: Record<string, unknown>) => {
-        if ('outboxCompactedThroughSeq' in update) {
-          order.push('advance-watermark');
-        }
-        return origClosureUpdate(filter, update);
-      });
+      closureCol.updateMany.mockImplementation(
+        async (filter: Record<string, unknown>, update: Record<string, unknown>) => {
+          if ('outboxCompactedThroughSeq' in update) {
+            order.push('advance-watermark');
+          }
+          return origClosureUpdate(filter, update);
+        },
+      );
       await repo.upsertEvent(mkR66Event('cf-r66-compact', baseMs + 10_030, { title: 't-1003' }));
       expect(order).toEqual(['purge-fold', 'advance-watermark']);
-      expect(closures.find((c) => c['eventId'] === 'cf-r66-compact')!['outboxCompactedThroughSeq']).toBeGreaterThanOrEqual(1);
+      expect(
+        closures.find((c) => c['eventId'] === 'cf-r66-compact')!['outboxCompactedThroughSeq'],
+      ).toBeGreaterThanOrEqual(1);
     });
 
     it('bypasses stale implicit cache while another batch for the same event is in flight', async () => {
@@ -18818,7 +23006,9 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         { events: [mkPayload('evt-x', 'State A')] },
         emit,
       );
-      expect(repeatA).toEqual(expect.objectContaining({ accepted: 0, deduplicated: 1, eventIds: [] }));
+      expect(repeatA).toEqual(
+        expect.objectContaining({ accepted: 0, deduplicated: 1, eventIds: [] }),
+      );
       await agg.onModuleDestroy();
     });
 
@@ -18829,13 +23019,17 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
 
       const now = Date.now();
       await expect(
-        repo.upsertEvent(mkR66Event('e-big-title', now, { title: 't'.repeat(MAX_EVENT_TITLE_BYTES + 1) })),
+        repo.upsertEvent(
+          mkR66Event('e-big-title', now, { title: 't'.repeat(MAX_EVENT_TITLE_BYTES + 1) }),
+        ),
       ).rejects.toBeInstanceOf(EventPayloadTooLargeError);
       await expect(
         repo.upsertEvent(mkR66Event('i'.repeat(MAX_EVENT_ID_BYTES + 1), now)),
       ).rejects.toBeInstanceOf(EventPayloadTooLargeError);
       await expect(
-        repo.upsertEvent(mkR66Event('e-big-src', now, { source: 's'.repeat(MAX_EVENT_SOURCE_BYTES + 1) })),
+        repo.upsertEvent(
+          mkR66Event('e-big-src', now, { source: 's'.repeat(MAX_EVENT_SOURCE_BYTES + 1) }),
+        ),
       ).rejects.toBeInstanceOf(EventPayloadTooLargeError);
       await expect(
         repo.upsertEvent(
@@ -18847,7 +23041,14 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
 
       await repo.upsertEvent(
         mkR66Event('e-rogue-loc', now, {
-          location: { lat: 32, lng: 53, label: 'Iran', countryCode: 'IR', region: 'me', rogue: 'x'.repeat(5000) },
+          location: {
+            lat: 32,
+            lng: 53,
+            label: 'Iran',
+            countryCode: 'IR',
+            region: 'me',
+            rogue: 'x'.repeat(5000),
+          },
         }),
       );
       expect((docs[0]?.['location'] as Record<string, unknown>)['rogue']).toBeUndefined();
@@ -18901,8 +23102,8 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
       eventCol.find.mockClear();
       const unkRes = await repo.getRecentEvents({ limit: 5 });
       expect(unkRes).toHaveLength(2);
-      const phase2Calls = eventCol.find.mock.calls.filter(
-        (c) => Boolean((c[0] as { eventId?: { $in?: string[] } } | undefined)?.eventId?.$in),
+      const phase2Calls = eventCol.find.mock.calls.filter((c) =>
+        Boolean((c[0] as { eventId?: { $in?: string[] } } | undefined)?.eventId?.$in),
       );
       expect(phase2Calls).toHaveLength(2);
       for (const call of phase2Calls) {
@@ -18929,7 +23130,11 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
           timestamp: new Date(now - 1000),
           location: { lat: 35.0, lng: 139.0, label: 'Japan', countryCode: 'JP' },
           magnitude: 3.0,
-          metadata: { type: 'earthquake', mag: 3.0, coordinates: { latitude: 35.0, longitude: 139.0 } },
+          metadata: {
+            type: 'earthquake',
+            mag: 3.0,
+            coordinates: { latitude: 35.0, longitude: 139.0 },
+          },
           expiresAt: new Date(now + 3600_000),
         },
         {
@@ -18943,7 +23148,11 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
           timestamp: new Date(now),
           location: { lat: 35.2, lng: 139.1, label: 'Japan', countryCode: 'JP' },
           magnitude: 7.0,
-          metadata: { type: 'earthquake', mag: 7.0, coordinates: { latitude: 35.2, longitude: 139.1 } },
+          metadata: {
+            type: 'earthquake',
+            mag: 7.0,
+            coordinates: { latitude: 35.2, longitude: 139.1 },
+          },
           expiresAt: new Date(now + 3600_000),
         },
       );
@@ -19026,9 +23235,9 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
       const deduped = (
         repo as unknown as { dedupeDocs: (docs: unknown[]) => Array<Record<string, unknown>> }
       ).dedupeDocs([newerRss, olderRss, rev5, rev4]);
-      expect(deduped.filter((d) => d['source'] === 'RSS:Example').map((d) => d['eventId'])).toEqual([
-        'rss-newer',
-      ]);
+      expect(deduped.filter((d) => d['source'] === 'RSS:Example').map((d) => d['eventId'])).toEqual(
+        ['rss-newer'],
+      );
       expect(deduped.find((d) => d['eventId'] === 'same-id-rev')?.['revisionSeq']).toBe(5);
 
       const mapped = (
@@ -19048,7 +23257,9 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         [],
       );
       const compacted = (
-        agg as unknown as { compactSeenEvent: (ev: Record<string, unknown>) => Record<string, unknown> }
+        agg as unknown as {
+          compactSeenEvent: (ev: Record<string, unknown>) => Record<string, unknown>;
+        }
       ).compactSeenEvent({
         ...mapped,
         location: rev5.location,
@@ -19077,7 +23288,11 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
       eventCol.find.mockImplementation(
         async (
           filter: Record<string, unknown> = {},
-          opts?: { sort?: Record<string, 1 | -1>; limit?: number; projection?: Record<string, 0 | 1> },
+          opts?: {
+            sort?: Record<string, 1 | -1>;
+            limit?: number;
+            projection?: Record<string, 0 | 1>;
+          },
         ) => {
           if (!mutated && (filter['eventId'] as { $in?: string[] } | undefined)?.$in) {
             mutated = true;
@@ -19182,10 +23397,15 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
               const parts = path.split('.');
               let cur: unknown = excluded;
               for (let pi = 0; pi < parts.length - 1; pi += 1) {
-                if (cur && typeof cur === 'object') cur = (cur as Record<string, unknown>)[parts[pi]!];
-                else { cur = undefined; break; }
+                if (cur && typeof cur === 'object')
+                  cur = (cur as Record<string, unknown>)[parts[pi]!];
+                else {
+                  cur = undefined;
+                  break;
+                }
               }
-              if (cur && typeof cur === 'object') delete (cur as Record<string, unknown>)[parts[parts.length - 1]!];
+              if (cur && typeof cur === 'object')
+                delete (cur as Record<string, unknown>)[parts[parts.length - 1]!];
             }
           }
           return excluded;
@@ -19202,7 +23422,10 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         return out;
       };
 
-      const matchFilter = (row: Record<string, unknown>, filter: Record<string, unknown>): boolean => {
+      const matchFilter = (
+        row: Record<string, unknown>,
+        filter: Record<string, unknown>,
+      ): boolean => {
         for (const [k, cond] of Object.entries(filter)) {
           if (k === '$or' && Array.isArray(cond)) {
             if (!cond.some((sub) => matchFilter(row, sub as Record<string, unknown>))) return false;
@@ -19213,12 +23436,20 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
           if (cond && typeof cond === 'object' && !(cond instanceof Date)) {
             const c = cond as Record<string, unknown>;
             if ('$in' in c && Array.isArray(c['$in'])) {
-              if (!c['$in'].some((item) => (item === null ? val === null || val === undefined : val === item))) {
+              if (
+                !c['$in'].some((item) =>
+                  item === null ? val === null || val === undefined : val === item,
+                )
+              ) {
                 return false;
               }
             }
             if ('$nin' in c && Array.isArray(c['$nin'])) {
-              if (c['$nin'].some((item) => (item === null ? val === null || val === undefined : val === item))) {
+              if (
+                c['$nin'].some((item) =>
+                  item === null ? val === null || val === undefined : val === item,
+                )
+              ) {
                 return false;
               }
             }
@@ -19249,7 +23480,10 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
             if (val !== null && val !== undefined) return false;
           } else if (cond instanceof Date) {
             if (!(val instanceof Date) || val.getTime() !== cond.getTime()) return false;
-          } else if (cond instanceof mongoose.Types.ObjectId && val instanceof mongoose.Types.ObjectId) {
+          } else if (
+            cond instanceof mongoose.Types.ObjectId &&
+            val instanceof mongoose.Types.ObjectId
+          ) {
             if (!val.equals(cond)) return false;
           } else if (val !== cond) {
             return false;
@@ -19275,14 +23509,20 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         });
       };
 
-      const makeCol = (rows: Array<Record<string, unknown>>, uniqueField?: string, omitUpdateMany = false) => ({
+      const makeCol = (
+        rows: Array<Record<string, unknown>>,
+        uniqueField?: string,
+        omitUpdateMany = false,
+      ) => ({
         findOne: jest.fn(async (filter: Record<string, unknown>) => {
           const hit = rows.find((r) => matchFilter(r, filter));
           return hit ? { ...hit } : null;
         }),
         create: jest.fn(async (doc: Record<string, unknown>) => {
           if (uniqueField && rows.some((r) => r[uniqueField] === doc[uniqueField])) {
-            throw Object.assign(new Error(`E11000 duplicate key on ${uniqueField}`), { code: 11000 });
+            throw Object.assign(new Error(`E11000 duplicate key on ${uniqueField}`), {
+              code: 11000,
+            });
           }
           const created = { _id: `r67-${nextId++}`, createdAt: new Date(), ...doc };
           rows.push(created);
@@ -19298,19 +23538,21 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
               }),
             }
           : {
-              updateMany: jest.fn(async (filter: Record<string, unknown>, update: Record<string, unknown>) => {
-                let modified = 0;
-                for (const row of rows) {
-                  if (!matchFilter(row, filter)) continue;
-                  let changed = false;
-                  for (const [k, v] of Object.entries(update)) {
-                    if (row[k] !== v) changed = true;
-                    row[k] = v;
+              updateMany: jest.fn(
+                async (filter: Record<string, unknown>, update: Record<string, unknown>) => {
+                  let modified = 0;
+                  for (const row of rows) {
+                    if (!matchFilter(row, filter)) continue;
+                    let changed = false;
+                    for (const [k, v] of Object.entries(update)) {
+                      if (row[k] !== v) changed = true;
+                      row[k] = v;
+                    }
+                    if (changed) modified += 1;
                   }
-                  if (changed) modified += 1;
-                }
-                return modified;
-              }),
+                  return modified;
+                },
+              ),
             }),
         deleteMany: jest.fn(async (filter: Record<string, unknown>) => {
           let deleted = 0;
@@ -19351,7 +23593,9 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
           ? {
               aggregate: jest.fn(async (pipeline: Array<Record<string, unknown>>) => {
                 const match = (pipeline[0]?.['$match'] as Record<string, unknown>) ?? {};
-                const isPhase2 = pipeline.some((s) => '$expr' in ((s['$match'] as Record<string, unknown>) ?? {}));
+                const isPhase2 = pipeline.some(
+                  (s) => '$expr' in ((s['$match'] as Record<string, unknown>) ?? {}),
+                );
                 const hasSort = pipeline.some((s) => '$sort' in s);
                 const projStage = pipeline.find((s) => '$project' in s) as
                   | { $project?: Record<string, 0 | 1> }
@@ -19364,9 +23608,13 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
                   return res.map((r) => applyProjection(r, projStage.$project!));
                 }
                 if (isPhase2) {
-                  const exprStage = pipeline.find((s) => '$expr' in ((s['$match'] as Record<string, unknown>) ?? {}));
-                  const lteArgs = ((exprStage?.['$match'] as { $expr?: { $lte?: unknown[] } })?.$expr?.$lte) ?? [];
-                  const cap = typeof lteArgs[1] === 'number' ? lteArgs[1] : Number.POSITIVE_INFINITY;
+                  const exprStage = pipeline.find(
+                    (s) => '$expr' in ((s['$match'] as Record<string, unknown>) ?? {}),
+                  );
+                  const lteArgs =
+                    (exprStage?.['$match'] as { $expr?: { $lte?: unknown[] } })?.$expr?.$lte ?? [];
+                  const cap =
+                    typeof lteArgs[1] === 'number' ? lteArgs[1] : Number.POSITIVE_INFINITY;
                   res = res.filter((r) => {
                     const sz =
                       typeof r['payloadBytes'] === 'number'
@@ -19446,7 +23694,11 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
       };
     };
 
-    const mkR67Event = (id: string, ingestedMs: number, overrides: Record<string, unknown> = {}) => ({
+    const mkR67Event = (
+      id: string,
+      ingestedMs: number,
+      overrides: Record<string, unknown> = {},
+    ) => ({
       id,
       source: 'Cloudflare Radar',
       category: 'network' as const,
@@ -19482,10 +23734,14 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
       );
       const nowIso = new Date().toISOString();
       const normalizeAcled = (
-        agg as unknown as { normalizeAcled: (s: Record<string, unknown>) => Record<string, unknown> }
+        agg as unknown as {
+          normalizeAcled: (s: Record<string, unknown>) => Record<string, unknown>;
+        }
       ).normalizeAcled.bind(agg);
       const normalizeGdelt = (
-        agg as unknown as { normalizeGdelt: (s: Record<string, unknown>) => Record<string, unknown> }
+        agg as unknown as {
+          normalizeGdelt: (s: Record<string, unknown>) => Record<string, unknown>;
+        }
       ).normalizeGdelt.bind(agg);
 
       for (const [country, expectedIso2] of [
@@ -19506,7 +23762,9 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
             fatalities: 2,
           },
         });
-        expect((acledCoords['location'] as Record<string, unknown>)['countryCode']).toBe(expectedIso2);
+        expect((acledCoords['location'] as Record<string, unknown>)['countryCode']).toBe(
+          expectedIso2,
+        );
         expect((await repo.upsertEvent(acledCoords as never)).accepted).toBe(true);
 
         const gdeltEv = normalizeGdelt({
@@ -19525,11 +23783,20 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
       const longCountry = '国'.repeat(40);
       const truncRes = await repo.upsertEvent(
         mkR67Event('e-trunc-opt', Date.now(), {
-          location: { lat: 35, lng: 139, label: 'Tokyo', countryCode: longCountry, region: longRegion },
+          location: {
+            lat: 35,
+            lng: 139,
+            label: 'Tokyo',
+            countryCode: longCountry,
+            region: longRegion,
+          },
         }),
       );
       expect(truncRes.accepted).toBe(true);
-      const storedLoc = docs.find((d) => d['eventId'] === 'e-trunc-opt')?.['location'] as Record<string, string>;
+      const storedLoc = docs.find((d) => d['eventId'] === 'e-trunc-opt')?.['location'] as Record<
+        string,
+        string
+      >;
       expect(Buffer.byteLength(storedLoc['countryCode']!, 'utf8')).toBeLessThanOrEqual(
         MAX_EVENT_LOCATION_COUNTRY_BYTES,
       );
@@ -19618,9 +23885,7 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
     it('aborts outbox compaction when FoldJournal is unavailable or closureRepo lacks updateMany', async () => {
       for (const scenario of ['no-fold', 'no-updatemany'] as const) {
         const { closures, outboxRows, dbService } = makeR67MongoDb(
-          scenario === 'no-fold'
-            ? { withFoldJournal: false }
-            : { withClosureUpdateMany: false },
+          scenario === 'no-fold' ? { withFoldJournal: false } : { withClosureUpdateMany: false },
         );
         const repo = new GlobalEventRepository(dbService as never);
         await repo.onModuleInit();
@@ -19643,8 +23908,22 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
       const repoB = new GlobalEventRepository(dbService as never);
       await repoA.onModuleInit();
       await repoB.onModuleInit();
-      const aggA = new GlobalEventAggregationService({ get: jest.fn() } as unknown as ModuleRef, repoA as never, undefined, [], undefined, []);
-      const aggB = new GlobalEventAggregationService({ get: jest.fn() } as unknown as ModuleRef, repoB as never, undefined, [], undefined, []);
+      const aggA = new GlobalEventAggregationService(
+        { get: jest.fn() } as unknown as ModuleRef,
+        repoA as never,
+        undefined,
+        [],
+        undefined,
+        [],
+      );
+      const aggB = new GlobalEventAggregationService(
+        { get: jest.fn() } as unknown as ModuleRef,
+        repoB as never,
+        undefined,
+        [],
+        undefined,
+        [],
+      );
       const cfg = [
         {
           nodeId: 'r67-rep',
@@ -19675,15 +23954,35 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
             },
           ],
         });
-        expect((await sc1.ingestEvents('r67-rep', mkP('State A'), (evs) => aggA.ingestExternalEvents(evs))).accepted).toBe(1);
-        expect((await sc2.ingestEvents('r67-rep', mkP('State B'), (evs) => aggB.ingestExternalEvents(evs))).accepted).toBe(1);
-        const revert = await sc1.ingestEvents('r67-rep', mkP('State A'), (evs) => aggA.ingestExternalEvents(evs));
+        expect(
+          (
+            await sc1.ingestEvents('r67-rep', mkP('State A'), (evs) =>
+              aggA.ingestExternalEvents(evs),
+            )
+          ).accepted,
+        ).toBe(1);
+        expect(
+          (
+            await sc2.ingestEvents('r67-rep', mkP('State B'), (evs) =>
+              aggB.ingestExternalEvents(evs),
+            )
+          ).accepted,
+        ).toBe(1);
+        const revert = await sc1.ingestEvents('r67-rep', mkP('State A'), (evs) =>
+          aggA.ingestExternalEvents(evs),
+        );
         expect(revert.accepted).toBe(1);
         expect(revert.deduplicated).toBe(0);
-        expect(docs.find((d) => d['eventId'] === 'sidecar:r67-rep:evt-rep')?.['title']).toBe('State A');
-        expect(docs.find((d) => d['eventId'] === 'sidecar:r67-rep:evt-rep')?.['revisionSeq']).toBe(3);
+        expect(docs.find((d) => d['eventId'] === 'sidecar:r67-rep:evt-rep')?.['title']).toBe(
+          'State A',
+        );
+        expect(docs.find((d) => d['eventId'] === 'sidecar:r67-rep:evt-rep')?.['revisionSeq']).toBe(
+          3,
+        );
         expect(emittedOn1).toEqual(['State A', 'State A']);
-        const repeat = await sc1.ingestEvents('r67-rep', mkP('State A'), (evs) => aggA.ingestExternalEvents(evs));
+        const repeat = await sc1.ingestEvents('r67-rep', mkP('State A'), (evs) =>
+          aggA.ingestExternalEvents(evs),
+        );
         expect(repeat).toEqual({ accepted: 0, deduplicated: 1, eventIds: [] });
       } finally {
         nowSpy.mockRestore();
@@ -19827,7 +24126,13 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         const repo = new GlobalEventRepository(dbService as never);
         await repo.onModuleInit();
         await repo.upsertEvent(mkR67Event('cf-r67-fin', Date.now()));
-        for (const bad of [Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY, 0, -10]) {
+        for (const bad of [
+          Number.NaN,
+          Number.POSITIVE_INFINITY,
+          Number.NEGATIVE_INFINITY,
+          0,
+          -10,
+        ]) {
           expect(await repo.getRecentEvents({ maxHydratedBytes: bad })).toEqual([]);
         }
       }
@@ -19857,7 +24162,9 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         }
         eventCol.find.mockClear();
         expect(await repo.getRecentEvents({ limit: 4, maxHydratedBytes: 4096 })).toEqual([]);
-        const p2Calls = eventCol.find.mock.calls.filter((c) => Boolean((c[0] as { eventId?: { $in?: unknown } })?.eventId?.$in));
+        const p2Calls = eventCol.find.mock.calls.filter((c) =>
+          Boolean((c[0] as { eventId?: { $in?: unknown } })?.eventId?.$in),
+        );
         expect(p2Calls).toHaveLength(1);
       }
 
@@ -19867,24 +24174,38 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         const repo = new GlobalEventRepository(dbService as never);
         await repo.onModuleInit();
         const now = Date.now();
-        await repo.upsertEvent(mkR67Event('grow-big', now, { metadata: { ongoing: true, endDate: null, blob: 'a'.repeat(50_000) } }));
-        await repo.upsertEvent(mkR67Event('grow-modest', now - 1000, { metadata: { ongoing: true, endDate: null, blob: 'b'.repeat(50_000) } }));
+        await repo.upsertEvent(
+          mkR67Event('grow-big', now, {
+            metadata: { ongoing: true, endDate: null, blob: 'a'.repeat(50_000) },
+          }),
+        );
+        await repo.upsertEvent(
+          mkR67Event('grow-modest', now - 1000, {
+            metadata: { ongoing: true, endDate: null, blob: 'b'.repeat(50_000) },
+          }),
+        );
         const origFind = eventCol.find.getMockImplementation()!;
         let mutated = false;
-        eventCol.find.mockImplementation(async (filter: Record<string, unknown> = {}, opts?: Record<string, unknown>) => {
-          if (!mutated && (filter['eventId'] as { $in?: string[] } | undefined)?.$in) {
-            mutated = true;
-            const big = docs.find((d) => d['eventId'] === 'grow-big')!;
-            big['metadata'] = { ongoing: true, endDate: null, blob: 'X'.repeat(10 * 1024 * 1024) };
-            big['payloadBytes'] = 10 * 1024 * 1024;
-            big['livePayloadBytes'] = 10 * 1024 * 1024;
-            const modest = docs.find((d) => d['eventId'] === 'grow-modest')!;
-            modest['metadata'] = { ongoing: true, endDate: null, blob: 'M'.repeat(160_000) };
-            modest['payloadBytes'] = 165_000;
-            modest['livePayloadBytes'] = 165_000;
-          }
-          return origFind(filter, opts as never);
-        });
+        eventCol.find.mockImplementation(
+          async (filter: Record<string, unknown> = {}, opts?: Record<string, unknown>) => {
+            if (!mutated && (filter['eventId'] as { $in?: string[] } | undefined)?.$in) {
+              mutated = true;
+              const big = docs.find((d) => d['eventId'] === 'grow-big')!;
+              big['metadata'] = {
+                ongoing: true,
+                endDate: null,
+                blob: 'X'.repeat(10 * 1024 * 1024),
+              };
+              big['payloadBytes'] = 10 * 1024 * 1024;
+              big['livePayloadBytes'] = 10 * 1024 * 1024;
+              const modest = docs.find((d) => d['eventId'] === 'grow-modest')!;
+              modest['metadata'] = { ongoing: true, endDate: null, blob: 'M'.repeat(160_000) };
+              modest['payloadBytes'] = 165_000;
+              modest['livePayloadBytes'] = 165_000;
+            }
+            return origFind(filter, opts as never);
+          },
+        );
         const res = await repo.getRecentEvents({ limit: 2, maxHydratedBytes: 250_000 });
         expect(res.map((e) => e.id)).toEqual(['grow-modest']);
       }
@@ -19914,7 +24235,9 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         const res = await repo.getRecentEvents({ limit: 5 });
         expect(res.map((e) => e.id)).toEqual([longId]);
         const aggMock = (eventCol as unknown as { aggregate: jest.Mock }).aggregate;
-        const p1Project = (aggMock.mock.calls[0]?.[0] as Array<Record<string, unknown>>)?.[3]?.['$project'] as Record<string, unknown>;
+        const p1Project = (aggMock.mock.calls[0]?.[0] as Array<Record<string, unknown>>)?.[3]?.[
+          '$project'
+        ] as Record<string, unknown>;
         expect(JSON.stringify(p1Project['payloadBytes'])).toContain('$bsonSize');
         expect(JSON.stringify(p1Project['eventIdTruncated'])).toContain('$strLenCP');
         expect(JSON.stringify(p1Project['eventId'])).toContain('#');
@@ -19948,8 +24271,12 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         });
         const proj = await repo.getRecentEvents({ limit: 10, projectedOnly: true });
         expect(proj).toHaveLength(1);
-        expect(Buffer.byteLength(proj[0]!.title, 'utf8')).toBeLessThanOrEqual(MAX_EVENT_TITLE_BYTES);
-        expect(Buffer.byteLength(proj[0]!.source, 'utf8')).toBeLessThanOrEqual(MAX_EVENT_SOURCE_BYTES);
+        expect(Buffer.byteLength(proj[0]!.title, 'utf8')).toBeLessThanOrEqual(
+          MAX_EVENT_TITLE_BYTES,
+        );
+        expect(Buffer.byteLength(proj[0]!.source, 'utf8')).toBeLessThanOrEqual(
+          MAX_EVENT_SOURCE_BYTES,
+        );
         expect(Buffer.byteLength(proj[0]!.location.label, 'utf8')).toBeLessThanOrEqual(
           MAX_EVENT_LOCATION_LABEL_BYTES,
         );
@@ -19966,21 +24293,26 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
           mkR67Event('cand-a', now, { metadata: { ongoing: true, endDate: null, asn: '64512' } }),
         );
         await repo.upsertEvent(
-          mkR67Event('cand-b', now - 1000, { metadata: { ongoing: true, endDate: null, asn: '64513' } }),
+          mkR67Event('cand-b', now - 1000, {
+            metadata: { ongoing: true, endDate: null, asn: '64513' },
+          }),
         );
         const origFind = eventCol.find.getMockImplementation()!;
         let mutated = false;
-        eventCol.find.mockImplementation(async (filter: Record<string, unknown> = {}, opts?: Record<string, unknown>) => {
-          if (!mutated && (filter['eventId'] as { $in?: string[] } | undefined)?.$in) {
-            mutated = true;
-            const docA = docs.find((d) => d['eventId'] === 'cand-a')!;
-            docA['metadata'] = { ongoing: true, endDate: null, asn: '99999' };
-          }
-          return origFind(filter, opts as never);
-        });
+        eventCol.find.mockImplementation(
+          async (filter: Record<string, unknown> = {}, opts?: Record<string, unknown>) => {
+            if (!mutated && (filter['eventId'] as { $in?: string[] } | undefined)?.$in) {
+              mutated = true;
+              const docA = docs.find((d) => d['eventId'] === 'cand-a')!;
+              docA['metadata'] = { ongoing: true, endDate: null, asn: '99999' };
+            }
+            return origFind(filter, opts as never);
+          },
+        );
         const res = await repo.getRecentEvents({
           limit: 5,
-          selectCandidates: (cands) => cands.filter((c) => c.metadata['asn'] !== '99999').slice(0, 1),
+          selectCandidates: (cands) =>
+            cands.filter((c) => c.metadata['asn'] !== '99999').slice(0, 1),
         });
         expect(res.map((e) => e.id)).toEqual(['cand-b']);
       }
@@ -20036,10 +24368,15 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
               const parts = path.split('.');
               let cur: unknown = excluded;
               for (let pi = 0; pi < parts.length - 1; pi += 1) {
-                if (cur && typeof cur === 'object') cur = (cur as Record<string, unknown>)[parts[pi]!];
-                else { cur = undefined; break; }
+                if (cur && typeof cur === 'object')
+                  cur = (cur as Record<string, unknown>)[parts[pi]!];
+                else {
+                  cur = undefined;
+                  break;
+                }
               }
-              if (cur && typeof cur === 'object') delete (cur as Record<string, unknown>)[parts[parts.length - 1]!];
+              if (cur && typeof cur === 'object')
+                delete (cur as Record<string, unknown>)[parts[parts.length - 1]!];
             }
           }
           return excluded;
@@ -20056,7 +24393,10 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         return out;
       };
 
-      const matchFilter = (row: Record<string, unknown>, filter: Record<string, unknown>): boolean => {
+      const matchFilter = (
+        row: Record<string, unknown>,
+        filter: Record<string, unknown>,
+      ): boolean => {
         for (const [k, cond] of Object.entries(filter)) {
           if (k === '$or' && Array.isArray(cond)) {
             if (!cond.some((sub) => matchFilter(row, sub as Record<string, unknown>))) return false;
@@ -20067,12 +24407,20 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
           if (cond && typeof cond === 'object' && !(cond instanceof Date)) {
             const c = cond as Record<string, unknown>;
             if ('$in' in c && Array.isArray(c['$in'])) {
-              if (!c['$in'].some((item) => (item === null ? val === null || val === undefined : val === item))) {
+              if (
+                !c['$in'].some((item) =>
+                  item === null ? val === null || val === undefined : val === item,
+                )
+              ) {
                 return false;
               }
             }
             if ('$nin' in c && Array.isArray(c['$nin'])) {
-              if (c['$nin'].some((item) => (item === null ? val === null || val === undefined : val === item))) {
+              if (
+                c['$nin'].some((item) =>
+                  item === null ? val === null || val === undefined : val === item,
+                )
+              ) {
                 return false;
               }
             }
@@ -20103,7 +24451,10 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
             if (val !== null && val !== undefined) return false;
           } else if (cond instanceof Date) {
             if (!(val instanceof Date) || val.getTime() !== cond.getTime()) return false;
-          } else if (cond instanceof mongoose.Types.ObjectId && val instanceof mongoose.Types.ObjectId) {
+          } else if (
+            cond instanceof mongoose.Types.ObjectId &&
+            val instanceof mongoose.Types.ObjectId
+          ) {
             if (!val.equals(cond)) return false;
           } else if (val !== cond) {
             return false;
@@ -20136,25 +24487,29 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         }),
         create: jest.fn(async (doc: Record<string, unknown>) => {
           if (uniqueField && rows.some((r) => r[uniqueField] === doc[uniqueField])) {
-            throw Object.assign(new Error(`E11000 duplicate key on ${uniqueField}`), { code: 11000 });
+            throw Object.assign(new Error(`E11000 duplicate key on ${uniqueField}`), {
+              code: 11000,
+            });
           }
           const created = { _id: `r68-${nextId++}`, createdAt: new Date(), ...doc };
           rows.push(created);
           return { ...created };
         }),
-        updateMany: jest.fn(async (filter: Record<string, unknown>, update: Record<string, unknown>) => {
-          let modified = 0;
-          for (const row of rows) {
-            if (!matchFilter(row, filter)) continue;
-            let changed = false;
-            for (const [k, v] of Object.entries(update)) {
-              if (row[k] !== v) changed = true;
-              row[k] = v;
+        updateMany: jest.fn(
+          async (filter: Record<string, unknown>, update: Record<string, unknown>) => {
+            let modified = 0;
+            for (const row of rows) {
+              if (!matchFilter(row, filter)) continue;
+              let changed = false;
+              for (const [k, v] of Object.entries(update)) {
+                if (row[k] !== v) changed = true;
+                row[k] = v;
+              }
+              if (changed) modified += 1;
             }
-            if (changed) modified += 1;
-          }
-          return modified;
-        }),
+            return modified;
+          },
+        ),
         deleteMany: jest.fn(async (filter: Record<string, unknown>) => {
           let deleted = 0;
           for (let i = rows.length - 1; i >= 0; i -= 1) {
@@ -20199,11 +24554,15 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
           ? {
               aggregate: jest.fn(async (pipeline: Array<Record<string, unknown>>) => {
                 const match = (pipeline[0]?.['$match'] as Record<string, unknown>) ?? {};
-                const exprStage = pipeline.find((s) => '$expr' in ((s['$match'] as Record<string, unknown>) ?? {}));
+                const exprStage = pipeline.find(
+                  (s) => '$expr' in ((s['$match'] as Record<string, unknown>) ?? {}),
+                );
                 let res = rows.filter((r) => matchFilter(r, match));
                 if (exprStage) {
-                  const lteArgs = ((exprStage['$match'] as { $expr?: { $lte?: unknown[] } })?.$expr?.$lte) ?? [];
-                  const cap = typeof lteArgs[1] === 'number' ? lteArgs[1] : Number.POSITIVE_INFINITY;
+                  const lteArgs =
+                    (exprStage['$match'] as { $expr?: { $lte?: unknown[] } })?.$expr?.$lte ?? [];
+                  const cap =
+                    typeof lteArgs[1] === 'number' ? lteArgs[1] : Number.POSITIVE_INFINITY;
                   res = res.filter((r) => {
                     const sz =
                       typeof r['payloadBytes'] === 'number'
@@ -20253,10 +24612,24 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         }),
       };
 
-      return { docs, closures, outboxRows, foldRows, eventCol, closureCol, outboxCol, foldCol, dbService };
+      return {
+        docs,
+        closures,
+        outboxRows,
+        foldRows,
+        eventCol,
+        closureCol,
+        outboxCol,
+        foldCol,
+        dbService,
+      };
     };
 
-    const mkR68Event = (id: string, ingestedMs: number, overrides: Record<string, unknown> = {}) => ({
+    const mkR68Event = (
+      id: string,
+      ingestedMs: number,
+      overrides: Record<string, unknown> = {},
+    ) => ({
       id,
       source: 'Cloudflare Radar',
       category: 'network' as const,
@@ -20333,9 +24706,15 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         const aRes = await aPromise;
         expect(aRes.accepted).toBe(false);
         expect(await repoA.getEventById('cf-r68-resurrect-pre')).toBeNull();
-        expect(closures.find((c) => c['eventId'] === 'cf-r68-resurrect-pre')?.['closed']).toBe(true);
-        expect(closures.find((c) => c['eventId'] === 'cf-r68-resurrect-pre')?.['revisionSeq']).toBe(2);
-        expect(outboxRows.find((r) => r['outboxKey'] === 'cf-r68-resurrect-pre#1')?.['status']).toBe('abandoned');
+        expect(closures.find((c) => c['eventId'] === 'cf-r68-resurrect-pre')?.['closed']).toBe(
+          true,
+        );
+        expect(closures.find((c) => c['eventId'] === 'cf-r68-resurrect-pre')?.['revisionSeq']).toBe(
+          2,
+        );
+        expect(
+          outboxRows.find((r) => r['outboxKey'] === 'cf-r68-resurrect-pre#1')?.['status'],
+        ).toBe('abandoned');
       }
 
       // 2. Post-create TOCTOU fence: B commits closed rev 2 and TTL removes it AFTER A passed pre-create check but before A finishes create.
@@ -20372,9 +24751,15 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         );
         expect(aRes.accepted).toBe(false);
         expect(await repoA.getEventById('cf-r68-resurrect-toctou')).toBeNull();
-        expect(closures.find((c) => c['eventId'] === 'cf-r68-resurrect-toctou')?.['closed']).toBe(true);
-        expect(closures.find((c) => c['eventId'] === 'cf-r68-resurrect-toctou')?.['revisionSeq']).toBe(2);
-        expect(outboxRows.find((r) => r['outboxKey'] === 'cf-r68-resurrect-toctou#1')?.['status']).toBe('abandoned');
+        expect(closures.find((c) => c['eventId'] === 'cf-r68-resurrect-toctou')?.['closed']).toBe(
+          true,
+        );
+        expect(
+          closures.find((c) => c['eventId'] === 'cf-r68-resurrect-toctou')?.['revisionSeq'],
+        ).toBe(2);
+        expect(
+          outboxRows.find((r) => r['outboxKey'] === 'cf-r68-resurrect-toctou#1')?.['status'],
+        ).toBe('abandoned');
       }
     });
 
@@ -20387,9 +24772,30 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
       await repoCold.onModuleInit();
       await repo3.onModuleInit();
 
-      const agg1 = new GlobalEventAggregationService({ get: jest.fn() } as unknown as ModuleRef, repo1 as never, undefined, [], undefined, []);
-      const aggCold = new GlobalEventAggregationService({ get: jest.fn() } as unknown as ModuleRef, repoCold as never, undefined, [], undefined, []);
-      const agg3 = new GlobalEventAggregationService({ get: jest.fn() } as unknown as ModuleRef, repo3 as never, undefined, [], undefined, []);
+      const agg1 = new GlobalEventAggregationService(
+        { get: jest.fn() } as unknown as ModuleRef,
+        repo1 as never,
+        undefined,
+        [],
+        undefined,
+        [],
+      );
+      const aggCold = new GlobalEventAggregationService(
+        { get: jest.fn() } as unknown as ModuleRef,
+        repoCold as never,
+        undefined,
+        [],
+        undefined,
+        [],
+      );
+      const agg3 = new GlobalEventAggregationService(
+        { get: jest.fn() } as unknown as ModuleRef,
+        repo3 as never,
+        undefined,
+        [],
+        undefined,
+        [],
+      );
 
       const baseMs = Date.now() - 120_000;
       const serverIso = new Date(baseMs).toISOString();
@@ -20413,20 +24819,28 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         });
 
       // 1. Persist A with collector time 1000.
-      expect((await agg1.ingestExternalEvents([mkColEv('State A', baseMs + 1000)])).accepted).toBe(1);
+      expect((await agg1.ingestExternalEvents([mkColEv('State A', baseMs + 1000)])).accepted).toBe(
+        1,
+      );
       // 2. Cold replica receives identical A with collector time 3000 at the SAME server ms.
       await aggCold.ingestExternalEvents([mkColEv('State A', baseMs + 3000)]);
       expect((closures[0]?.['collectorOrderAt'] as Date).getTime()).toBe(baseMs + 3000);
       // 3. Delayed B with collector time 2000 on another replica must be rejected.
-      const delayedB = await agg3.ingestExternalEvents([mkColEv('State B', baseMs + 2000, new Date(baseMs + 5000).toISOString())]);
+      const delayedB = await agg3.ingestExternalEvents([
+        mkColEv('State B', baseMs + 2000, new Date(baseMs + 5000).toISOString()),
+      ]);
       expect(delayedB.accepted).toBe(0);
       expect(delayedB.deduplicated).toBe(1);
       expect(docs[0]?.['title']).toBe('State A');
 
       // 4. Warm replica receives identical A with collector time 4000 and a REGRESSED server ms.
-      await agg1.ingestExternalEvents([mkColEv('State A', baseMs + 4000, new Date(baseMs - 5000).toISOString())]);
+      await agg1.ingestExternalEvents([
+        mkColEv('State A', baseMs + 4000, new Date(baseMs - 5000).toISOString()),
+      ]);
       expect((closures[0]?.['collectorOrderAt'] as Date).getTime()).toBe(baseMs + 4000);
-      const delayedC = await agg3.ingestExternalEvents([mkColEv('State C', baseMs + 3500, new Date(baseMs + 10_000).toISOString())]);
+      const delayedC = await agg3.ingestExternalEvents([
+        mkColEv('State C', baseMs + 3500, new Date(baseMs + 10_000).toISOString()),
+      ]);
       expect(delayedC.accepted).toBe(0);
       expect(delayedC.deduplicated).toBe(1);
       expect(docs[0]?.['title']).toBe('State A');
@@ -20458,35 +24872,41 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
       await repo.onModuleInit();
       const now = Date.now();
       await repo.upsertEvent(
-        mkR68Event('c1-grow', now, { metadata: { ongoing: true, endDate: null, blob: 'a'.repeat(50_000) } }),
+        mkR68Event('c1-grow', now, {
+          metadata: { ongoing: true, endDate: null, blob: 'a'.repeat(50_000) },
+        }),
       );
       await repo.upsertEvent(
-        mkR68Event('c2-grow', now - 1000, { metadata: { ongoing: true, endDate: null, blob: 'b'.repeat(50_000) } }),
+        mkR68Event('c2-grow', now - 1000, {
+          metadata: { ongoing: true, endDate: null, blob: 'b'.repeat(50_000) },
+        }),
       );
 
       let totalFetchedBytes = 0;
       let mutated = false;
       const origFind = eventCol.find.getMockImplementation()!;
-      eventCol.find.mockImplementation(async (filter: Record<string, unknown> = {}, opts?: Record<string, unknown>) => {
-        if (!mutated && (filter['eventId'] as { $in?: string[] } | undefined)?.$in) {
-          mutated = true;
-          const d1 = docs.find((d) => d['eventId'] === 'c1-grow')!;
-          d1['metadata'] = { ongoing: true, endDate: null, blob: '1'.repeat(210_000) };
-          d1['payloadBytes'] = 210_800;
-          d1['livePayloadBytes'] = 210_800;
-          const d2 = docs.find((d) => d['eventId'] === 'c2-grow')!;
-          d2['metadata'] = { ongoing: true, endDate: null, blob: '2'.repeat(115_000) };
-          d2['payloadBytes'] = 115_800;
-          d2['livePayloadBytes'] = 115_800;
-        }
-        const rows = await origFind(filter, opts as never);
-        if ((filter['eventId'] as { $in?: string[] } | undefined)?.$in) {
-          for (const r of rows as Array<Record<string, unknown>>) {
-            totalFetchedBytes += Buffer.byteLength(JSON.stringify(r), 'utf8');
+      eventCol.find.mockImplementation(
+        async (filter: Record<string, unknown> = {}, opts?: Record<string, unknown>) => {
+          if (!mutated && (filter['eventId'] as { $in?: string[] } | undefined)?.$in) {
+            mutated = true;
+            const d1 = docs.find((d) => d['eventId'] === 'c1-grow')!;
+            d1['metadata'] = { ongoing: true, endDate: null, blob: '1'.repeat(210_000) };
+            d1['payloadBytes'] = 210_800;
+            d1['livePayloadBytes'] = 210_800;
+            const d2 = docs.find((d) => d['eventId'] === 'c2-grow')!;
+            d2['metadata'] = { ongoing: true, endDate: null, blob: '2'.repeat(115_000) };
+            d2['payloadBytes'] = 115_800;
+            d2['livePayloadBytes'] = 115_800;
           }
-        }
-        return rows;
-      });
+          const rows = await origFind(filter, opts as never);
+          if ((filter['eventId'] as { $in?: string[] } | undefined)?.$in) {
+            for (const r of rows as Array<Record<string, unknown>>) {
+              totalFetchedBytes += Buffer.byteLength(JSON.stringify(r), 'utf8');
+            }
+          }
+          return rows;
+        },
+      );
 
       const budget = 250_000;
       const res = await repo.getRecentEvents({ limit: 5, maxHydratedBytes: budget });
@@ -20619,8 +25039,12 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
       });
       await repo.getRecentEvents({ limit: 5 });
       const aggMock = (eventCol as unknown as { aggregate: jest.Mock }).aggregate;
-      const p1Project = (aggMock.mock.calls[0]?.[0] as Array<Record<string, unknown>>)?.[3]?.['$project'] as Record<string, unknown>;
-      const eqExpr = JSON.stringify((p1Project['candidateMeta'] as Record<string, unknown>)['$ifNull']);
+      const p1Project = (aggMock.mock.calls[0]?.[0] as Array<Record<string, unknown>>)?.[3]?.[
+        '$project'
+      ] as Record<string, unknown>;
+      const eqExpr = JSON.stringify(
+        (p1Project['candidateMeta'] as Record<string, unknown>)['$ifNull'],
+      );
       expect(eqExpr).toContain('earthquake|[^a-z0-9,-]seismic[^a-z0-9,-]');
       const re = new RegExp('earthquake|[^a-z0-9,-]seismic[^a-z0-9,-]', 'i');
       expect(re.test('M 5.8 earthquake - 30km W of Santiago  ')).toBe(true);
@@ -20690,10 +25114,15 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
               const parts = path.split('.');
               let cur: unknown = excluded;
               for (let pi = 0; pi < parts.length - 1; pi += 1) {
-                if (cur && typeof cur === 'object') cur = (cur as Record<string, unknown>)[parts[pi]!];
-                else { cur = undefined; break; }
+                if (cur && typeof cur === 'object')
+                  cur = (cur as Record<string, unknown>)[parts[pi]!];
+                else {
+                  cur = undefined;
+                  break;
+                }
               }
-              if (cur && typeof cur === 'object') delete (cur as Record<string, unknown>)[parts[parts.length - 1]!];
+              if (cur && typeof cur === 'object')
+                delete (cur as Record<string, unknown>)[parts[parts.length - 1]!];
             }
           }
           return excluded;
@@ -20710,7 +25139,10 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         return out;
       };
 
-      const matchFilter = (row: Record<string, unknown>, filter: Record<string, unknown>): boolean => {
+      const matchFilter = (
+        row: Record<string, unknown>,
+        filter: Record<string, unknown>,
+      ): boolean => {
         for (const [k, cond] of Object.entries(filter)) {
           if (k === '$or' && Array.isArray(cond)) {
             if (!cond.some((sub) => matchFilter(row, sub as Record<string, unknown>))) return false;
@@ -20721,12 +25153,20 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
           if (cond && typeof cond === 'object' && !(cond instanceof Date)) {
             const c = cond as Record<string, unknown>;
             if ('$in' in c && Array.isArray(c['$in'])) {
-              if (!c['$in'].some((item) => (item === null ? val === null || val === undefined : val === item))) {
+              if (
+                !c['$in'].some((item) =>
+                  item === null ? val === null || val === undefined : val === item,
+                )
+              ) {
                 return false;
               }
             }
             if ('$nin' in c && Array.isArray(c['$nin'])) {
-              if (c['$nin'].some((item) => (item === null ? val === null || val === undefined : val === item))) {
+              if (
+                c['$nin'].some((item) =>
+                  item === null ? val === null || val === undefined : val === item,
+                )
+              ) {
                 return false;
               }
             }
@@ -20757,7 +25197,10 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
             if (val !== null && val !== undefined) return false;
           } else if (cond instanceof Date) {
             if (!(val instanceof Date) || val.getTime() !== cond.getTime()) return false;
-          } else if (cond instanceof mongoose.Types.ObjectId && val instanceof mongoose.Types.ObjectId) {
+          } else if (
+            cond instanceof mongoose.Types.ObjectId &&
+            val instanceof mongoose.Types.ObjectId
+          ) {
             if (!val.equals(cond)) return false;
           } else if (val !== cond) {
             return false;
@@ -20790,58 +25233,64 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         }),
         create: jest.fn(async (doc: Record<string, unknown>) => {
           if (uniqueField && rows.some((r) => r[uniqueField] === doc[uniqueField])) {
-            throw Object.assign(new Error(`E11000 duplicate key on ${uniqueField}`), { code: 11000 });
+            throw Object.assign(new Error(`E11000 duplicate key on ${uniqueField}`), {
+              code: 11000,
+            });
           }
           const created = { _id: `r69-${nextId++}`, createdAt: new Date(), ...doc };
           rows.push(created);
           return { ...created };
         }),
-        updateMany: jest.fn(async (filter: Record<string, unknown>, update: Record<string, unknown>) => {
-          let modified = 0;
-          const hasOp = '$set' in update || '$unset' in update || '$inc' in update;
-          for (const row of rows) {
-            if (!matchFilter(row, filter)) continue;
-            let changed = false;
-            if (hasOp) {
-              if (update['$set'] && typeof update['$set'] === 'object') {
-                for (const [k, v] of Object.entries(update['$set'] as Record<string, unknown>)) {
-                  if (k.includes('.')) {
-                    if (readDotPath(row, k) !== v) changed = true;
-                    setDotPath(row, k, v);
-                  } else {
-                    if (row[k] !== v) changed = true;
-                    row[k] = v;
+        updateMany: jest.fn(
+          async (filter: Record<string, unknown>, update: Record<string, unknown>) => {
+            let modified = 0;
+            const hasOp = '$set' in update || '$unset' in update || '$inc' in update;
+            for (const row of rows) {
+              if (!matchFilter(row, filter)) continue;
+              let changed = false;
+              if (hasOp) {
+                if (update['$set'] && typeof update['$set'] === 'object') {
+                  for (const [k, v] of Object.entries(update['$set'] as Record<string, unknown>)) {
+                    if (k.includes('.')) {
+                      if (readDotPath(row, k) !== v) changed = true;
+                      setDotPath(row, k, v);
+                    } else {
+                      if (row[k] !== v) changed = true;
+                      row[k] = v;
+                    }
                   }
                 }
-              }
-              if (update['$unset'] && typeof update['$unset'] === 'object') {
-                for (const k of Object.keys(update['$unset'] as Record<string, unknown>)) {
-                  if (k.includes('.')) {
-                    if (readDotPath(row, k) !== undefined) changed = true;
-                    deleteDotPath(row, k);
-                  } else if (k in row) {
+                if (update['$unset'] && typeof update['$unset'] === 'object') {
+                  for (const k of Object.keys(update['$unset'] as Record<string, unknown>)) {
+                    if (k.includes('.')) {
+                      if (readDotPath(row, k) !== undefined) changed = true;
+                      deleteDotPath(row, k);
+                    } else if (k in row) {
+                      changed = true;
+                      delete row[k];
+                    }
+                  }
+                }
+                if (update['$inc'] && typeof update['$inc'] === 'object') {
+                  for (const [k, delta] of Object.entries(
+                    update['$inc'] as Record<string, number>,
+                  )) {
+                    const prev = typeof row[k] === 'number' ? (row[k] as number) : 0;
+                    row[k] = prev + delta;
                     changed = true;
-                    delete row[k];
                   }
                 }
-              }
-              if (update['$inc'] && typeof update['$inc'] === 'object') {
-                for (const [k, delta] of Object.entries(update['$inc'] as Record<string, number>)) {
-                  const prev = typeof row[k] === 'number' ? (row[k] as number) : 0;
-                  row[k] = prev + delta;
-                  changed = true;
+              } else {
+                for (const [k, v] of Object.entries(update)) {
+                  if (row[k] !== v) changed = true;
+                  row[k] = v;
                 }
               }
-            } else {
-              for (const [k, v] of Object.entries(update)) {
-                if (row[k] !== v) changed = true;
-                row[k] = v;
-              }
+              if (changed) modified += 1;
             }
-            if (changed) modified += 1;
-          }
-          return modified;
-        }),
+            return modified;
+          },
+        ),
         deleteMany: jest.fn(async (filter: Record<string, unknown>) => {
           let deleted = 0;
           for (let i = rows.length - 1; i >= 0; i -= 1) {
@@ -20886,11 +25335,15 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
           ? {
               aggregate: jest.fn(async (pipeline: Array<Record<string, unknown>>) => {
                 const match = (pipeline[0]?.['$match'] as Record<string, unknown>) ?? {};
-                const exprStage = pipeline.find((s) => '$expr' in ((s['$match'] as Record<string, unknown>) ?? {}));
+                const exprStage = pipeline.find(
+                  (s) => '$expr' in ((s['$match'] as Record<string, unknown>) ?? {}),
+                );
                 let res = rows.filter((r) => matchFilter(r, match));
                 if (exprStage) {
-                  const lteArgs = ((exprStage['$match'] as { $expr?: { $lte?: unknown[] } })?.$expr?.$lte) ?? [];
-                  const cap = typeof lteArgs[1] === 'number' ? lteArgs[1] : Number.POSITIVE_INFINITY;
+                  const lteArgs =
+                    (exprStage['$match'] as { $expr?: { $lte?: unknown[] } })?.$expr?.$lte ?? [];
+                  const cap =
+                    typeof lteArgs[1] === 'number' ? lteArgs[1] : Number.POSITIVE_INFINITY;
                   res = res.filter((r) => {
                     const sz =
                       typeof r['payloadBytes'] === 'number'
@@ -20940,10 +25393,24 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         }),
       };
 
-      return { docs, closures, outboxRows, foldRows, eventCol, closureCol, outboxCol, foldCol, dbService };
+      return {
+        docs,
+        closures,
+        outboxRows,
+        foldRows,
+        eventCol,
+        closureCol,
+        outboxCol,
+        foldCol,
+        dbService,
+      };
     };
 
-    const mkR69Event = (id: string, ingestedMs: number, overrides: Record<string, unknown> = {}) => ({
+    const mkR69Event = (
+      id: string,
+      ingestedMs: number,
+      overrides: Record<string, unknown> = {},
+    ) => ({
       id,
       source: 'Cloudflare Radar',
       category: 'network' as const,
@@ -21076,7 +25543,9 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
       expect((await repo.upsertEvent(mkEv('State A', 1000, 0))).accepted).toBe(true);
       // 2. Submit B (collector=4000, server=-5000) and fail live update after ledger advances.
       eventCol.updateMany.mockRejectedValueOnce(new Error('live update crash'));
-      await expect(repo.upsertEvent(mkEv('State B', 4000, -5000))).rejects.toThrow(/live update crash/);
+      await expect(repo.upsertEvent(mkEv('State B', 4000, -5000))).rejects.toThrow(
+        /live update crash/,
+      );
       expect((closures[0]?.['collectorOrderAt'] as Date).getTime()).toBe(baseMs + 4000);
       expect((closures[0]?.['collectorOrderIngestedAt'] as Date).getTime()).toBe(baseMs - 5000);
 
@@ -21243,7 +25712,9 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
           return res;
         });
         // Even with matching live doc, ledger supersession on final markRevisionLiveCommitted must throw.
-        await expect(repo.upsertEvent(retryEv)).rejects.toThrow(/Exhausted CAS retries|retry required/i);
+        await expect(repo.upsertEvent(retryEv)).rejects.toThrow(
+          /Exhausted CAS retries|retry required/i,
+        );
       }
     });
 
@@ -21319,7 +25790,10 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
 
       const unwrapDoc = (val: unknown): Record<string, unknown> => {
         if (val && typeof val === 'object' && '_doc' in (val as Record<string, unknown>)) {
-          return ((val as { _doc?: Record<string, unknown> })._doc ?? val) as Record<string, unknown>;
+          return ((val as { _doc?: Record<string, unknown> })._doc ?? val) as Record<
+            string,
+            unknown
+          >;
         }
         return val as Record<string, unknown>;
       };
@@ -21377,10 +25851,15 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
               const parts = path.split('.');
               let cur: unknown = excluded;
               for (let pi = 0; pi < parts.length - 1; pi += 1) {
-                if (cur && typeof cur === 'object') cur = (cur as Record<string, unknown>)[parts[pi]!];
-                else { cur = undefined; break; }
+                if (cur && typeof cur === 'object')
+                  cur = (cur as Record<string, unknown>)[parts[pi]!];
+                else {
+                  cur = undefined;
+                  break;
+                }
               }
-              if (cur && typeof cur === 'object') delete (cur as Record<string, unknown>)[parts[parts.length - 1]!];
+              if (cur && typeof cur === 'object')
+                delete (cur as Record<string, unknown>)[parts[parts.length - 1]!];
             }
           }
           return excluded;
@@ -21397,7 +25876,10 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         return out;
       };
 
-      const matchFilter = (rawRow: Record<string, unknown>, filter: Record<string, unknown>): boolean => {
+      const matchFilter = (
+        rawRow: Record<string, unknown>,
+        filter: Record<string, unknown>,
+      ): boolean => {
         const row = unwrapDoc(rawRow);
         for (const [k, cond] of Object.entries(filter)) {
           if (k === '$or' && Array.isArray(cond)) {
@@ -21409,12 +25891,20 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
           if (cond && typeof cond === 'object' && !(cond instanceof Date)) {
             const c = cond as Record<string, unknown>;
             if ('$in' in c && Array.isArray(c['$in'])) {
-              if (!c['$in'].some((item) => (item === null ? val === null || val === undefined : val === item))) {
+              if (
+                !c['$in'].some((item) =>
+                  item === null ? val === null || val === undefined : val === item,
+                )
+              ) {
                 return false;
               }
             }
             if ('$nin' in c && Array.isArray(c['$nin'])) {
-              if (c['$nin'].some((item) => (item === null ? val === null || val === undefined : val === item))) {
+              if (
+                c['$nin'].some((item) =>
+                  item === null ? val === null || val === undefined : val === item,
+                )
+              ) {
                 return false;
               }
             }
@@ -21445,7 +25935,10 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
             if (val !== null && val !== undefined) return false;
           } else if (cond instanceof Date) {
             if (!(val instanceof Date) || val.getTime() !== cond.getTime()) return false;
-          } else if (cond instanceof mongoose.Types.ObjectId && val instanceof mongoose.Types.ObjectId) {
+          } else if (
+            cond instanceof mongoose.Types.ObjectId &&
+            val instanceof mongoose.Types.ObjectId
+          ) {
             if (!val.equals(cond)) return false;
           } else if (val !== cond) {
             return false;
@@ -21454,10 +25947,12 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         return true;
       };
 
-      const applyUpdate = (row: Record<string, unknown>, update: Record<string, unknown>): boolean => {
+      const applyUpdate = (
+        row: Record<string, unknown>,
+        update: Record<string, unknown>,
+      ): boolean => {
         let changed = false;
-        const hasOp =
-          '$set' in update || '$unset' in update || '$inc' in update;
+        const hasOp = '$set' in update || '$unset' in update || '$inc' in update;
         if (hasOp) {
           if (update['$set'] && typeof update['$set'] === 'object') {
             for (const [k, v] of Object.entries(update['$set'] as Record<string, unknown>)) {
@@ -21518,25 +26013,29 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
       const makeCol = (rows: Array<Record<string, unknown>>, uniqueField?: string) => ({
         findOne: jest.fn(async (filter: Record<string, unknown>) => {
           const hit = rows.find((r) => matchFilter(r, filter));
-          return hit ? (('_doc' in hit ? hit : { ...hit })) : null;
+          return hit ? ('_doc' in hit ? hit : { ...hit }) : null;
         }),
         create: jest.fn(async (doc: Record<string, unknown>) => {
           if (uniqueField && rows.some((r) => unwrapDoc(r)[uniqueField] === doc[uniqueField])) {
-            throw Object.assign(new Error(`E11000 duplicate key on ${uniqueField}`), { code: 11000 });
+            throw Object.assign(new Error(`E11000 duplicate key on ${uniqueField}`), {
+              code: 11000,
+            });
           }
           const created = { _id: `r70-${nextId++}`, createdAt: new Date(), ...doc };
           rows.push(created);
           return { ...created };
         }),
-        updateMany: jest.fn(async (filter: Record<string, unknown>, update: Record<string, unknown>) => {
-          let modified = 0;
-          for (const row of rows) {
-            if (!matchFilter(row, filter)) continue;
-            const target = unwrapDoc(row);
-            if (applyUpdate(target, update)) modified += 1;
-          }
-          return modified;
-        }),
+        updateMany: jest.fn(
+          async (filter: Record<string, unknown>, update: Record<string, unknown>) => {
+            let modified = 0;
+            for (const row of rows) {
+              if (!matchFilter(row, filter)) continue;
+              const target = unwrapDoc(row);
+              if (applyUpdate(target, update)) modified += 1;
+            }
+            return modified;
+          },
+        ),
         updateById: jest.fn(async (id: string, update: Record<string, unknown>) => {
           const row = rows.find((r) => String(unwrapDoc(r)['_id'] ?? '') === String(id));
           if (!row) return null;
@@ -21587,7 +26086,9 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
           ? {
               aggregate: jest.fn(async (pipeline: Array<Record<string, unknown>>) => {
                 const match = (pipeline[0]?.['$match'] as Record<string, unknown>) ?? {};
-                const exprStage = pipeline.find((s) => '$expr' in ((s['$match'] as Record<string, unknown>) ?? {}));
+                const exprStage = pipeline.find(
+                  (s) => '$expr' in ((s['$match'] as Record<string, unknown>) ?? {}),
+                );
                 const versionedSize = (r: Record<string, unknown>): number => {
                   const p = unwrapDoc(r);
                   const hasV2 =
@@ -21600,8 +26101,10 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
                 };
                 let res = rows.filter((r) => matchFilter(r, match));
                 if (exprStage) {
-                  const lteArgs = ((exprStage['$match'] as { $expr?: { $lte?: unknown[] } })?.$expr?.$lte) ?? [];
-                  const cap = typeof lteArgs[1] === 'number' ? lteArgs[1] : Number.POSITIVE_INFINITY;
+                  const lteArgs =
+                    (exprStage['$match'] as { $expr?: { $lte?: unknown[] } })?.$expr?.$lte ?? [];
+                  const cap =
+                    typeof lteArgs[1] === 'number' ? lteArgs[1] : Number.POSITIVE_INFINITY;
                   res = res.filter((r) => versionedSize(r) <= cap);
                   const lim = pipeline.find((s) => '$limit' in s)?.['$limit'] as number | undefined;
                   if (typeof lim === 'number' && lim > 0) res = res.slice(0, lim);
@@ -21649,10 +26152,24 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         }),
       };
 
-      return { docs, closures, outboxRows, foldRows, eventCol, closureCol, outboxCol, foldCol, dbService };
+      return {
+        docs,
+        closures,
+        outboxRows,
+        foldRows,
+        eventCol,
+        closureCol,
+        outboxCol,
+        foldCol,
+        dbService,
+      };
     };
 
-    const mkR70Event = (id: string, ingestedMs: number, overrides: Record<string, unknown> = {}) => ({
+    const mkR70Event = (
+      id: string,
+      ingestedMs: number,
+      overrides: Record<string, unknown> = {},
+    ) => ({
       id,
       source: 'Cloudflare Radar',
       category: 'network' as const,
@@ -21732,7 +26249,10 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
           // Recovery runs while live holds uncommitted rev 2 and ledger is closed rev 3.
           const stagedRev2 = outboxRows.find((r) => r['outboxKey'] === 'cf-r70-reconcile#2')!;
           expect(stagedRev2['status']).toBe('staging');
-          const recRes = await repoB.reconcileStagingOutboxRow('cf-r70-reconcile', stagedRev2 as never);
+          const recRes = await repoB.reconcileStagingOutboxRow(
+            'cf-r70-reconcile',
+            stagedRev2 as never,
+          );
           expect(recRes).toBe('in_flight');
           expect(stagedRev2['status']).toBe('staging');
 
@@ -22021,7 +26541,9 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
 
       // 1. Real Mongoose-hydrated legacy closure doc (schema must NOT default paired fields to null).
       const ClosureModel =
-        (mongoose.models['GlobalEventClosureR70Legacy'] as mongoose.Model<Record<string, unknown>>) ??
+        (mongoose.models['GlobalEventClosureR70Legacy'] as mongoose.Model<
+          Record<string, unknown>
+        >) ??
         mongoose.model(
           'GlobalEventClosureR70Legacy',
           GlobalEventClosureModel as unknown as mongoose.Schema,
@@ -22037,7 +26559,8 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         contentFingerprint: 'a'.repeat(64),
         source: 'Cloudflare Radar',
       });
-      const legacyClosureRaw = (hydratedLegacy as unknown as { _doc: Record<string, unknown> })._doc;
+      const legacyClosureRaw = (hydratedLegacy as unknown as { _doc: Record<string, unknown> })
+        ._doc;
       expect(legacyClosureRaw['collectorOrderIngestedAt']).toBeUndefined();
       expect(legacyClosureRaw['closedCollectorOrderIngestedAt']).toBeUndefined();
       {
@@ -22045,7 +26568,9 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         closures.push(hydratedLegacy as unknown as Record<string, unknown>);
         const repo = new GlobalEventRepository(dbService as never);
         await repo.onModuleInit();
-        const stale = await repo.upsertEvent(mkColEv('sidecar:r70-col:legacy-hyd', 1000, 1000, 'Stale Replay'));
+        const stale = await repo.upsertEvent(
+          mkColEv('sidecar:r70-col:legacy-hyd', 1000, 1000, 'Stale Replay'),
+        );
         expect(stale.accepted).toBe(false);
       }
 
@@ -22068,7 +26593,9 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         });
         const repo = new GlobalEventRepository(dbService as never);
         await repo.onModuleInit();
-        const stale = await repo.upsertEvent(mkColEv('sidecar:r70-col:null-pair', 1000, 1000, 'Stale Replay'));
+        const stale = await repo.upsertEvent(
+          mkColEv('sidecar:r70-col:null-pair', 1000, 1000, 'Stale Replay'),
+        );
         expect(stale.accepted).toBe(false);
       }
 
@@ -22084,7 +26611,9 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         expect((closures[0]!['collectorOrderIngestedAt'] as Date).getTime()).toBe(baseMs + 5000);
         // Expire live doc and confirm stale equal-collector replay is rejected.
         docs.splice(0, docs.length);
-        const stale = await repo.upsertEvent(mkColEv('sidecar:r70-col:repaired', 1000, 1000, 'Stale Replay'));
+        const stale = await repo.upsertEvent(
+          mkColEv('sidecar:r70-col:repaired', 1000, 1000, 'Stale Replay'),
+        );
         expect(stale.accepted).toBe(false);
       }
     });
@@ -22194,9 +26723,7 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
       ).rejects.toBeInstanceOf(ConflictException);
 
       // 2. Concurrent deletion between controller pre-check and repository update -> InvestigationNotFoundError -> NotFoundException (404).
-      invCol.findById
-        .mockResolvedValueOnce({ ...invDocs[0]! })
-        .mockResolvedValueOnce(null);
+      invCol.findById.mockResolvedValueOnce({ ...invDocs[0]! }).mockResolvedValueOnce(null);
       await expect(
         controller.saveSessionState(invId, { sessionState: { tab: 'events' } }),
       ).rejects.toBeInstanceOf(NotFoundException);
@@ -22223,7 +26750,13 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
       const repo = new GlobalEventRepository(dbService as never);
       await repo.onModuleInit();
       const baseMs = Date.now() - 60_000;
-      const baseDoc = (id: string, source: string, rev: number, ingestedOffsetMs: number, title: string) => ({
+      const baseDoc = (
+        id: string,
+        source: string,
+        rev: number,
+        ingestedOffsetMs: number,
+        title: string,
+      ) => ({
         _id: `d-${id}-${rev}`,
         eventId: id,
         source,
@@ -22250,14 +26783,20 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         createdAt: new Date(baseMs),
       });
 
-      const dedupeDocs = (repo as unknown as { dedupeDocs: (docs: Array<Record<string, unknown>>) => Array<Record<string, unknown>> }).dedupeDocs.bind(repo);
+      const dedupeDocs = (
+        repo as unknown as {
+          dedupeDocs: (docs: Array<Record<string, unknown>>) => Array<Record<string, unknown>>;
+        }
+      ).dedupeDocs.bind(repo);
       const case1 = dedupeDocs([
         baseDoc('a-evt', 'ACLED', 3, 30_000, 'Distinct updated headline'),
         baseDoc('b-evt', 'ACLED', 1, 10_000, 'Shared border incident'),
         baseDoc('a-evt', 'ACLED', 2, 20_000, 'Shared border incident'),
       ]);
       expect(case1.find((d) => d['eventId'] === 'a-evt')?.['revisionSeq']).toBe(3);
-      expect(case1.find((d) => d['eventId'] === 'a-evt')?.['title']).toBe('Distinct updated headline');
+      expect(case1.find((d) => d['eventId'] === 'a-evt')?.['title']).toBe(
+        'Distinct updated headline',
+      );
       expect(case1.some((d) => d['eventId'] === 'b-evt')).toBe(true);
 
       const case2 = dedupeDocs([
@@ -22306,7 +26845,10 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
 
       const unwrapDoc = (val: unknown): Record<string, unknown> => {
         if (val && typeof val === 'object' && '_doc' in (val as Record<string, unknown>)) {
-          return ((val as { _doc?: Record<string, unknown> })._doc ?? val) as Record<string, unknown>;
+          return ((val as { _doc?: Record<string, unknown> })._doc ?? val) as Record<
+            string,
+            unknown
+          >;
         }
         return val as Record<string, unknown>;
       };
@@ -22349,7 +26891,10 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         delete cur[parts[parts.length - 1]!];
       };
 
-      const matchFilter = (rawRow: Record<string, unknown>, filter: Record<string, unknown>): boolean => {
+      const matchFilter = (
+        rawRow: Record<string, unknown>,
+        filter: Record<string, unknown>,
+      ): boolean => {
         const row = unwrapDoc(rawRow);
         for (const [k, cond] of Object.entries(filter)) {
           if (k === '$or' && Array.isArray(cond)) {
@@ -22361,12 +26906,20 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
           if (cond && typeof cond === 'object' && !(cond instanceof Date)) {
             const c = cond as Record<string, unknown>;
             if ('$in' in c && Array.isArray(c['$in'])) {
-              if (!c['$in'].some((item) => (item === null ? val === null || val === undefined : val === item))) {
+              if (
+                !c['$in'].some((item) =>
+                  item === null ? val === null || val === undefined : val === item,
+                )
+              ) {
                 return false;
               }
             }
             if ('$nin' in c && Array.isArray(c['$nin'])) {
-              if (c['$nin'].some((item) => (item === null ? val === null || val === undefined : val === item))) {
+              if (
+                c['$nin'].some((item) =>
+                  item === null ? val === null || val === undefined : val === item,
+                )
+              ) {
                 return false;
               }
             }
@@ -22425,7 +26978,10 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
             if (val !== null && val !== undefined) return false;
           } else if (cond instanceof Date) {
             if (!(val instanceof Date) || val.getTime() !== cond.getTime()) return false;
-          } else if (cond instanceof mongoose.Types.ObjectId && val instanceof mongoose.Types.ObjectId) {
+          } else if (
+            cond instanceof mongoose.Types.ObjectId &&
+            val instanceof mongoose.Types.ObjectId
+          ) {
             if (!val.equals(cond)) return false;
           } else if (val !== cond) {
             return false;
@@ -22434,7 +26990,10 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         return true;
       };
 
-      const applyUpdate = (row: Record<string, unknown>, update: Record<string, unknown>): boolean => {
+      const applyUpdate = (
+        row: Record<string, unknown>,
+        update: Record<string, unknown>,
+      ): boolean => {
         let changed = false;
         const hasOp = '$set' in update || '$unset' in update || '$inc' in update;
         if (hasOp) {
@@ -22501,20 +27060,24 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         }),
         create: jest.fn(async (doc: Record<string, unknown>) => {
           if (uniqueField && rows.some((r) => unwrapDoc(r)[uniqueField] === doc[uniqueField])) {
-            throw Object.assign(new Error(`E11000 duplicate key on ${uniqueField}`), { code: 11000 });
+            throw Object.assign(new Error(`E11000 duplicate key on ${uniqueField}`), {
+              code: 11000,
+            });
           }
           const created = { _id: `r71-${nextId++}`, createdAt: new Date(), ...doc };
           rows.push(created);
           return { ...created };
         }),
-        updateMany: jest.fn(async (filter: Record<string, unknown>, update: Record<string, unknown>) => {
-          let modified = 0;
-          for (const row of rows) {
-            if (!matchFilter(row, filter)) continue;
-            if (applyUpdate(unwrapDoc(row), update)) modified += 1;
-          }
-          return modified;
-        }),
+        updateMany: jest.fn(
+          async (filter: Record<string, unknown>, update: Record<string, unknown>) => {
+            let modified = 0;
+            for (const row of rows) {
+              if (!matchFilter(row, filter)) continue;
+              if (applyUpdate(unwrapDoc(row), update)) modified += 1;
+            }
+            return modified;
+          },
+        ),
         updateById: jest.fn(async (id: string, update: Record<string, unknown>) => {
           const row = rows.find((r) => String(unwrapDoc(r)['_id'] ?? '') === String(id));
           if (!row) return null;
@@ -22576,10 +27139,24 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         }),
       };
 
-      return { docs, closures, outboxRows, foldRows, eventCol, closureCol, outboxCol, foldCol, dbService };
+      return {
+        docs,
+        closures,
+        outboxRows,
+        foldRows,
+        eventCol,
+        closureCol,
+        outboxCol,
+        foldCol,
+        dbService,
+      };
     };
 
-    const mkR71Event = (id: string, ingestedMs: number, overrides: Record<string, unknown> = {}) => ({
+    const mkR71Event = (
+      id: string,
+      ingestedMs: number,
+      overrides: Record<string, unknown> = {},
+    ) => ({
       id,
       source: 'Cloudflare Radar',
       category: 'network' as const,
@@ -22627,7 +27204,9 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         ).toBe(true);
         expect(closures[0]!['foldPublishedSeq']).toBe(0);
         expect(
-          outboxRows.some((r) => r['outboxKey'] === 'cf-r71-unpub-refresh#1' && r['status'] === 'committed'),
+          outboxRows.some(
+            (r) => r['outboxKey'] === 'cf-r71-unpub-refresh#1' && r['status'] === 'committed',
+          ),
         ).toBe(true);
         const initialOngoingUntilMs = (docs[0]!['ongoingUntil'] as Date).getTime();
 
@@ -22696,7 +27275,9 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         expect(closures[0]!['liveCommittedSeq']).toBe(1);
         expect(closures[0]!['foldPublishedSeq']).toBe(0);
         expect(
-          outboxRows.some((r) => r['outboxKey'] === 'cf-r71-unpub-create#1' && r['status'] === 'committed'),
+          outboxRows.some(
+            (r) => r['outboxKey'] === 'cf-r71-unpub-create#1' && r['status'] === 'committed',
+          ),
         ).toBe(true);
         docs.splice(0, docs.length);
 
@@ -22767,9 +27348,9 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
       outboxCol.updateMany.mockImplementation(origOutboxUpdateMany);
 
       expect(closures[0]!['liveCommittedSeq']).toBe(1);
-      expect(
-        outboxRows.find((r) => r['outboxKey'] === 'cf-r71-ttl-promote#1')?.['status'],
-      ).toBe('staging');
+      expect(outboxRows.find((r) => r['outboxKey'] === 'cf-r71-ttl-promote#1')?.['status']).toBe(
+        'staging',
+      );
 
       // TTL deletes live rev 1 before recovery runs, then rev 2 arrives post-TTL.
       docs.splice(0, docs.length);
@@ -22782,12 +27363,12 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
       );
       expect(rev2.accepted).toBe(true);
       expect(rev2.revisionSeq).toBe(2);
-      expect(
-        outboxRows.find((r) => r['outboxKey'] === 'cf-r71-ttl-promote#1')?.['status'],
-      ).toBe('committed');
-      expect(
-        outboxRows.find((r) => r['outboxKey'] === 'cf-r71-ttl-promote#2')?.['status'],
-      ).toBe('committed');
+      expect(outboxRows.find((r) => r['outboxKey'] === 'cf-r71-ttl-promote#1')?.['status']).toBe(
+        'committed',
+      );
+      expect(outboxRows.find((r) => r['outboxKey'] === 'cf-r71-ttl-promote#2')?.['status']).toBe(
+        'committed',
+      );
 
       await agg.drainPendingFoldOutbox();
       const foldTitles = (await foldRepo.read({ limit: 10 }))
@@ -23032,7 +27613,9 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
 
       // 1. archiveInvestigation: deleted between controller pre-check and repository update.
       invCol.findById.mockResolvedValueOnce({ ...baseInv }).mockResolvedValueOnce(null);
-      await expect(controller.archiveInvestigation(invId)).rejects.toBeInstanceOf(NotFoundException);
+      await expect(controller.archiveInvestigation(invId)).rejects.toBeInstanceOf(
+        NotFoundException,
+      );
 
       // 2. addEvidenceSeed: deleted immediately after controller pre-check.
       invCol.findById.mockResolvedValueOnce({ ...baseInv }).mockResolvedValueOnce(null);
@@ -23060,7 +27643,9 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
 
   describe('Round 72 lifecycle, hydrated ledger, abandonment tracking, and provenance staleness regressions', () => {
     const ClosureHydratedModel =
-      (mongoose.models['GlobalEventClosureHydratedTest'] as mongoose.Model<Record<string, unknown>>) ??
+      (mongoose.models['GlobalEventClosureHydratedTest'] as mongoose.Model<
+        Record<string, unknown>
+      >) ??
       mongoose.model(
         'GlobalEventClosureHydratedTest',
         GlobalEventClosureModel as unknown as mongoose.Schema,
@@ -23076,7 +27661,10 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
 
       const unwrapDoc = (val: unknown): Record<string, unknown> => {
         if (val && typeof val === 'object' && '_doc' in (val as Record<string, unknown>)) {
-          return ((val as { _doc?: Record<string, unknown> })._doc ?? val) as Record<string, unknown>;
+          return ((val as { _doc?: Record<string, unknown> })._doc ?? val) as Record<
+            string,
+            unknown
+          >;
         }
         return val as Record<string, unknown>;
       };
@@ -23131,7 +27719,10 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         delete cur[parts[parts.length - 1]!];
       };
 
-      const matchFilter = (rawRow: Record<string, unknown>, filter: Record<string, unknown>): boolean => {
+      const matchFilter = (
+        rawRow: Record<string, unknown>,
+        filter: Record<string, unknown>,
+      ): boolean => {
         const row = unwrapDoc(rawRow);
         for (const [k, cond] of Object.entries(filter)) {
           if (k === '$or' && Array.isArray(cond)) {
@@ -23139,10 +27730,7 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
             continue;
           }
           if (k === '$expr') {
-            const evalFilterExpr = (
-              expr: unknown,
-              vars: Record<string, unknown>,
-            ): unknown => {
+            const evalFilterExpr = (expr: unknown, vars: Record<string, unknown>): unknown => {
               if (typeof expr === 'string') {
                 if (expr.startsWith('$$')) {
                   const parts = expr.slice(2).split('.');
@@ -23211,14 +27799,25 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
                 const [a, b] = op['$eq'] as [unknown, unknown];
                 const av = evalFilterExpr(a, vars);
                 const bv = evalFilterExpr(b, vars);
-                if (typeof av === 'number' && typeof bv === 'number' && Number.isNaN(av) && Number.isNaN(bv)) {
+                if (
+                  typeof av === 'number' &&
+                  typeof bv === 'number' &&
+                  Number.isNaN(av) &&
+                  Number.isNaN(bv)
+                ) {
                   return true;
                 }
                 const toNum = (x: unknown): number | null => {
                   if (typeof x === 'number') return x;
                   if (x && typeof x === 'object' && '_bsontype' in (x as Record<string, unknown>)) {
-                    const bt = (x as { _bsontype: unknown; valueOf?: () => unknown; toNumber?: () => number; toString?: () => string });
-                    if (bt._bsontype === 'Int32' || bt._bsontype === 'Double') return Number(bt.valueOf?.());
+                    const bt = x as {
+                      _bsontype: unknown;
+                      valueOf?: () => unknown;
+                      toNumber?: () => number;
+                      toString?: () => string;
+                    };
+                    if (bt._bsontype === 'Int32' || bt._bsontype === 'Double')
+                      return Number(bt.valueOf?.());
                     if (bt._bsontype === 'Long') return bt.toNumber?.() ?? null;
                     if (bt._bsontype === 'Decimal128') return Number(bt.toString?.());
                   }
@@ -23229,8 +27828,20 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
                 if (an !== null && bn !== null) {
                   return (Number.isNaN(an) && Number.isNaN(bn)) || an === bn;
                 }
-                if (av && typeof av === 'object' && bv && typeof bv === 'object' && '_bsontype' in (av as Record<string, unknown>) && '_bsontype' in (bv as Record<string, unknown>)) {
-                  return (av as { toString: () => string }).toString() === (bv as { toString: () => string }).toString() && (av as { _bsontype: unknown })._bsontype === (bv as { _bsontype: unknown })._bsontype;
+                if (
+                  av &&
+                  typeof av === 'object' &&
+                  bv &&
+                  typeof bv === 'object' &&
+                  '_bsontype' in (av as Record<string, unknown>) &&
+                  '_bsontype' in (bv as Record<string, unknown>)
+                ) {
+                  return (
+                    (av as { toString: () => string }).toString() ===
+                      (bv as { toString: () => string }).toString() &&
+                    (av as { _bsontype: unknown })._bsontype ===
+                      (bv as { _bsontype: unknown })._bsontype
+                  );
                 }
                 return av === bv;
               }
@@ -23240,7 +27851,9 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
               }
               if ('$cond' in op) {
                 const [test, tVal, fVal] = op['$cond'] as [unknown, unknown, unknown];
-                return evalFilterExpr(test, vars) ? evalFilterExpr(tVal, vars) : evalFilterExpr(fVal, vars);
+                return evalFilterExpr(test, vars)
+                  ? evalFilterExpr(tVal, vars)
+                  : evalFilterExpr(fVal, vars);
               }
               if ('$subtract' in op) {
                 const [a, b] = op['$subtract'] as [unknown, unknown];
@@ -23250,15 +27863,23 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
                 return Math.floor(Number(evalFilterExpr(op['$floor'], vars)));
               }
               if ('$gt' in op || '$gte' in op || '$lt' in op || '$lte' in op) {
-                const cmpKey = ('$gt' in op ? '$gt' : '$gte' in op ? '$gte' : '$lt' in op ? '$lt' : '$lte') as '$gt' | '$gte' | '$lt' | '$lte';
+                const cmpKey = (
+                  '$gt' in op ? '$gt' : '$gte' in op ? '$gte' : '$lt' in op ? '$lt' : '$lte'
+                ) as '$gt' | '$gte' | '$lt' | '$lte';
                 const [a, b] = op[cmpKey] as [unknown, unknown];
                 const av = evalFilterExpr(a, vars);
                 const bv = evalFilterExpr(b, vars);
                 const toNum = (x: unknown): number | null => {
                   if (typeof x === 'number') return x;
                   if (x && typeof x === 'object' && '_bsontype' in (x as Record<string, unknown>)) {
-                    const bt = (x as { _bsontype: unknown; valueOf?: () => unknown; toNumber?: () => number; toString?: () => string });
-                    if (bt._bsontype === 'Int32' || bt._bsontype === 'Double') return Number(bt.valueOf?.());
+                    const bt = x as {
+                      _bsontype: unknown;
+                      valueOf?: () => unknown;
+                      toNumber?: () => number;
+                      toString?: () => string;
+                    };
+                    if (bt._bsontype === 'Int32' || bt._bsontype === 'Double')
+                      return Number(bt.valueOf?.());
                     if (bt._bsontype === 'Long') return bt.toNumber?.() ?? null;
                     if (bt._bsontype === 'Decimal128') return Number(bt.toString?.());
                   }
@@ -23267,10 +27888,22 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
                 const an = toNum(av);
                 const bn = toNum(bv);
                 if (an !== null && bn !== null) {
-                  return cmpKey === '$gt' ? an > bn : cmpKey === '$gte' ? an >= bn : cmpKey === '$lt' ? an < bn : an <= bn;
+                  return cmpKey === '$gt'
+                    ? an > bn
+                    : cmpKey === '$gte'
+                      ? an >= bn
+                      : cmpKey === '$lt'
+                        ? an < bn
+                        : an <= bn;
                 }
                 if (typeof av === 'string' && typeof bv === 'string') {
-                  return cmpKey === '$gt' ? av > bv : cmpKey === '$gte' ? av >= bv : cmpKey === '$lt' ? av < bv : av <= bv;
+                  return cmpKey === '$gt'
+                    ? av > bv
+                    : cmpKey === '$gte'
+                      ? av >= bv
+                      : cmpKey === '$lt'
+                        ? av < bv
+                        : av <= bv;
                 }
                 return false;
               }
@@ -23280,7 +27913,12 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
             continue;
           }
           const val = k.includes('.') ? readDotPath(row, k) : row[k];
-          if (cond && typeof cond === 'object' && !(cond instanceof Date) && !(cond instanceof mongoose.Types.ObjectId)) {
+          if (
+            cond &&
+            typeof cond === 'object' &&
+            !(cond instanceof Date) &&
+            !(cond instanceof mongoose.Types.ObjectId)
+          ) {
             const c = cond as Record<string, unknown>;
             if ('$exists' in c && Boolean(val !== undefined) !== Boolean(c['$exists'])) {
               return false;
@@ -23293,8 +27931,14 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
               const toNum = (x: unknown): number | null => {
                 if (typeof x === 'number') return x;
                 if (x && typeof x === 'object' && '_bsontype' in (x as Record<string, unknown>)) {
-                  const bt = x as { _bsontype: unknown; valueOf?: () => unknown; toNumber?: () => number; toString?: () => string };
-                  if (bt._bsontype === 'Int32' || bt._bsontype === 'Double') return Number(bt.valueOf?.());
+                  const bt = x as {
+                    _bsontype: unknown;
+                    valueOf?: () => unknown;
+                    toNumber?: () => number;
+                    toString?: () => string;
+                  };
+                  if (bt._bsontype === 'Int32' || bt._bsontype === 'Double')
+                    return Number(bt.valueOf?.());
                   if (bt._bsontype === 'Long') return bt.toNumber?.() ?? null;
                   if (bt._bsontype === 'Decimal128') return Number(bt.toString?.());
                 }
@@ -23337,10 +27981,22 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
                 const a = rawVal instanceof Date ? rawVal.getTime() : rawVal;
                 const b = bound instanceof Date ? bound.getTime() : bound;
                 if (typeof a === 'number' && typeof b === 'number') {
-                  return op === '$gt' ? a > b : op === '$gte' ? a >= b : op === '$lt' ? a < b : a <= b;
+                  return op === '$gt'
+                    ? a > b
+                    : op === '$gte'
+                      ? a >= b
+                      : op === '$lt'
+                        ? a < b
+                        : a <= b;
                 }
                 if (typeof a === 'string' && typeof b === 'string') {
-                  return op === '$gt' ? a > b : op === '$gte' ? a >= b : op === '$lt' ? a < b : a <= b;
+                  return op === '$gt'
+                    ? a > b
+                    : op === '$gte'
+                      ? a >= b
+                      : op === '$lt'
+                        ? a < b
+                        : a <= b;
                 }
                 return false;
               };
@@ -23356,7 +28012,10 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
             if (val !== null && val !== undefined) return false;
           } else if (cond instanceof Date) {
             if (!(val instanceof Date) || val.getTime() !== cond.getTime()) return false;
-          } else if (cond instanceof mongoose.Types.ObjectId && val instanceof mongoose.Types.ObjectId) {
+          } else if (
+            cond instanceof mongoose.Types.ObjectId &&
+            val instanceof mongoose.Types.ObjectId
+          ) {
             if (!val.equals(cond)) return false;
           } else if (Array.isArray(val) && typeof cond !== 'object') {
             if (!val.includes(cond)) return false;
@@ -23364,8 +28023,14 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
             const toNum = (x: unknown): number | null => {
               if (typeof x === 'number') return x;
               if (x && typeof x === 'object' && '_bsontype' in (x as Record<string, unknown>)) {
-                const bt = x as { _bsontype: unknown; valueOf?: () => unknown; toNumber?: () => number; toString?: () => string };
-                if (bt._bsontype === 'Int32' || bt._bsontype === 'Double') return Number(bt.valueOf?.());
+                const bt = x as {
+                  _bsontype: unknown;
+                  valueOf?: () => unknown;
+                  toNumber?: () => number;
+                  toString?: () => string;
+                };
+                if (bt._bsontype === 'Int32' || bt._bsontype === 'Double')
+                  return Number(bt.valueOf?.());
                 if (bt._bsontype === 'Long') return bt.toNumber?.() ?? null;
                 if (bt._bsontype === 'Decimal128') return Number(bt.toString?.());
               }
@@ -23379,7 +28044,10 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         return true;
       };
 
-      const applyUpdate = (row: Record<string, unknown>, update: Record<string, unknown>): boolean => {
+      const applyUpdate = (
+        row: Record<string, unknown>,
+        update: Record<string, unknown>,
+      ): boolean => {
         let changed = false;
         const hasOp = '$set' in update || '$unset' in update || '$inc' in update;
         if (hasOp) {
@@ -23465,25 +28133,31 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         ),
         create: jest.fn(async (doc: Record<string, unknown>) => {
           if (uniqueField && rows.some((r) => unwrapDoc(r)[uniqueField] === doc[uniqueField])) {
-            throw Object.assign(new Error(`E11000 duplicate key on ${uniqueField}`), { code: 11000 });
+            throw Object.assign(new Error(`E11000 duplicate key on ${uniqueField}`), {
+              code: 11000,
+            });
           }
           const created: Record<string, unknown> = {
             _id: useHydratedClosure ? new mongoose.Types.ObjectId() : `r72-${nextId++}`,
             createdAt: new Date(),
             ...doc,
-            ...(Array.isArray(doc['abandonedSeqs']) ? { abandonedSeqs: [...(doc['abandonedSeqs'] as number[])] } : {}),
+            ...(Array.isArray(doc['abandonedSeqs'])
+              ? { abandonedSeqs: [...(doc['abandonedSeqs'] as number[])] }
+              : {}),
           };
           rows.push(created);
           return useHydratedClosure ? hydrateClosure(created) : { ...created };
         }),
-        updateMany: jest.fn(async (filter: Record<string, unknown>, update: Record<string, unknown>) => {
-          let modified = 0;
-          for (const row of rows) {
-            if (!matchFilter(row, filter)) continue;
-            if (applyUpdate(unwrapDoc(row), update)) modified += 1;
-          }
-          return modified;
-        }),
+        updateMany: jest.fn(
+          async (filter: Record<string, unknown>, update: Record<string, unknown>) => {
+            let modified = 0;
+            for (const row of rows) {
+              if (!matchFilter(row, filter)) continue;
+              if (applyUpdate(unwrapDoc(row), update)) modified += 1;
+            }
+            return modified;
+          },
+        ),
         updateById: jest.fn(async (id: string, update: Record<string, unknown>) => {
           const row = rows.find((r) => String(unwrapDoc(r)['_id'] ?? '') === String(id));
           if (!row) return null;
@@ -23534,9 +28208,7 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
                 }
                 return excluded;
               }
-              const includeKeys = projEntries
-                .filter(([, v]) => v === 1)
-                .map(([k]) => k);
+              const includeKeys = projEntries.filter(([, v]) => v === 1).map(([k]) => k);
               if (includeKeys.length === 0) return plain;
               const out: Record<string, unknown> = {};
               if (projection['_id'] !== 0 && '_id' in plain) {
@@ -23614,10 +28286,25 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         }),
       };
 
-      return { docs, closures, outboxRows, foldRows, eventCol, closureCol, outboxCol, foldCol, dbService, hydrateClosure };
+      return {
+        docs,
+        closures,
+        outboxRows,
+        foldRows,
+        eventCol,
+        closureCol,
+        outboxCol,
+        foldCol,
+        dbService,
+        hydrateClosure,
+      };
     };
 
-    const mkR72Event = (id: string, ingestedMs: number, overrides: Record<string, unknown> = {}) => ({
+    const mkR72Event = (
+      id: string,
+      ingestedMs: number,
+      overrides: Record<string, unknown> = {},
+    ) => ({
       id,
       source: 'Cloudflare Radar',
       category: 'network' as const,
@@ -23760,7 +28447,9 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
           outboxCol.updateMany.mockImplementation(origOutboxUpdateMany);
           expect(closures[0]!['revisionSeq']).toBe(2);
           expect(closures[0]!['liveCommittedSeq']).toBe(2);
-          expect(outboxRows.find((r) => r['outboxKey'] === `${eventId}#2`)?.['status']).toBe('staging');
+          expect(outboxRows.find((r) => r['outboxKey'] === `${eventId}#2`)?.['status']).toBe(
+            'staging',
+          );
           docs.splice(0, docs.length);
         }
         return snapshot;
@@ -23777,9 +28466,15 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
       expect(bRan).toBe(true);
       expect(rev3.accepted).toBe(true);
       expect(rev3.revisionSeq).toBe(3);
-      expect(outboxRows.find((r) => r['outboxKey'] === `${eventId}#1`)?.['status']).toBe('committed');
-      expect(outboxRows.find((r) => r['outboxKey'] === `${eventId}#2`)?.['status']).toBe('committed');
-      expect(outboxRows.find((r) => r['outboxKey'] === `${eventId}#3`)?.['status']).toBe('committed');
+      expect(outboxRows.find((r) => r['outboxKey'] === `${eventId}#1`)?.['status']).toBe(
+        'committed',
+      );
+      expect(outboxRows.find((r) => r['outboxKey'] === `${eventId}#2`)?.['status']).toBe(
+        'committed',
+      );
+      expect(outboxRows.find((r) => r['outboxKey'] === `${eventId}#3`)?.['status']).toBe(
+        'committed',
+      );
 
       await agg.drainPendingFoldOutbox();
       const foldTitles = (await foldRepo.read({ limit: 10 }))
@@ -24018,7 +28713,9 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
           contentFingerprint: 'd'.repeat(64),
           source: 'Cloudflare Radar',
         });
-        const hydrated = hydrateClosure(closures[0]!) as unknown as { toObject: () => Record<string, unknown> };
+        const hydrated = hydrateClosure(closures[0]!) as unknown as {
+          toObject: () => Record<string, unknown>;
+        };
         expect(hydrated.toObject()['abandonedSeqs']).toBeUndefined();
 
         const isAbandoned = (
@@ -24047,8 +28744,8 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         closures[0]!['revisionSeq'] = 3;
         await repo.markFoldPublished(eventId, 3, { abandoned: true });
         expect(closures[0]!['lastAbandonedSeq']).toBe(3);
-        expect(closures[0]!['abandonedSeqsOverflowThroughSeq']).toBe(2);
-        expect(closures[0]!['abandonedSeqs']).toEqual([3]);
+        expect(closures[0]!['abandonedSeqsOverflowThroughSeq']).toBe(1);
+        expect(closures[0]!['abandonedSeqs']).toEqual([2, 3]);
       }
     });
 
@@ -24187,9 +28884,15 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
       expect(rev3CasAttempts).toBe(2);
       expect(rev3.accepted).toBe(true);
       expect(rev3.revisionSeq).toBe(3);
-      expect(outboxRows.find((r) => r['outboxKey'] === `${eventId}#1`)?.['status']).toBe('committed');
-      expect(outboxRows.find((r) => r['outboxKey'] === `${eventId}#2`)?.['status']).toBe('committed');
-      expect(outboxRows.find((r) => r['outboxKey'] === `${eventId}#3`)?.['status']).toBe('committed');
+      expect(outboxRows.find((r) => r['outboxKey'] === `${eventId}#1`)?.['status']).toBe(
+        'committed',
+      );
+      expect(outboxRows.find((r) => r['outboxKey'] === `${eventId}#2`)?.['status']).toBe(
+        'committed',
+      );
+      expect(outboxRows.find((r) => r['outboxKey'] === `${eventId}#3`)?.['status']).toBe(
+        'committed',
+      );
       expect(outboxCol.updateMany).toHaveBeenCalled();
 
       await agg.drainPendingFoldOutbox();
@@ -24292,10 +28995,15 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         Date.now(),
       );
       expect(recOutcome).toBe('committed');
-      expect(outboxRows.find((r) => r['outboxKey'] === `${eventId}#2`)?.['status']).toBe('committed');
+      expect(outboxRows.find((r) => r['outboxKey'] === `${eventId}#2`)?.['status']).toBe(
+        'committed',
+      );
 
       releaseWriter();
-      const writerRes = await (writerPromise as Promise<{ accepted: boolean; revisionSeq?: number }> | null);
+      const writerRes = await (writerPromise as Promise<{
+        accepted: boolean;
+        revisionSeq?: number;
+      }> | null);
       expect(writerRes?.accepted).toBe(true);
       expect(writerRes?.revisionSeq).toBe(2);
       expect(docs[0]!['revisionSeq']).toBe(2);
@@ -24386,7 +29094,9 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         expect(writerWon).toBe(true);
         expect(outcome).toBe('committed');
         expect(closures[0]!['abandonedSeqs']).toEqual([]);
-        expect(outboxRows.find((r) => r['outboxKey'] === `${eventId}#2`)?.['status']).toBe('committed');
+        expect(outboxRows.find((r) => r['outboxKey'] === `${eventId}#2`)?.['status']).toBe(
+          'committed',
+        );
 
         await agg.drainPendingFoldOutbox();
         const foldTitles = (await foldRepo.read({ limit: 10 }))
@@ -24398,8 +29108,7 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
 
       // Subcase 2: Drainer wins abandonment CAS first; Writer rolls back and fails before seq 3; next poll emits seq 3.
       {
-        const { docs, closures, outboxRows, eventCol, closureCol, dbService } =
-          makeR72HydratedDb();
+        const { docs, closures, outboxRows, eventCol, closureCol, dbService } = makeR72HydratedDb();
         const repoA = new GlobalEventRepository(dbService as never);
         const repoB = new GlobalEventRepository(dbService as never);
         await repoA.onModuleInit();
@@ -24472,7 +29181,9 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
           }
           return origClosureFindOne(q);
         });
-        await expect(repoB.upsertEvent(rev2Event)).rejects.toThrow(/crash before reallocating seq 3/);
+        await expect(repoB.upsertEvent(rev2Event)).rejects.toThrow(
+          /crash before reallocating seq 3/,
+        );
         closureCol.findOne.mockImplementation(origClosureFindOne);
         eventCol.updateMany.mockImplementation(origEventUpdateMany);
         expect(drainerWon).toBe(true);
@@ -24678,10 +29389,7 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         [],
       );
 
-      const concurrent = Promise.all([
-        agg.drainPendingFoldOutbox(),
-        agg.drainPendingFoldOutbox(),
-      ]);
+      const concurrent = Promise.all([agg.drainPendingFoldOutbox(), agg.drainPendingFoldOutbox()]);
       expect(foldStub.tryInitialize).toHaveBeenCalledTimes(1);
       resolveInit();
       await concurrent;
@@ -24756,7 +29464,9 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
       expect(state?.liveCommittedSeq).toBe(1);
       expect(state?.liveEvent).toBeNull();
       expect(await repoA.getEventById(eventId)).toBeNull();
-      expect((await repoA.getRecentEvents({ limit: 10 })).some((e) => e.id === eventId)).toBe(false);
+      expect((await repoA.getRecentEvents({ limit: 10 })).some((e) => e.id === eventId)).toBe(
+        false,
+      );
       expect(
         (await repoA.getRecentEvents({ limit: 10, projectedOnly: true })).some(
           (e) => e.id === eventId,
@@ -25044,8 +29754,13 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
 
     it('prefers logical eventId over Mongoose ObjectId virtual id during revision ordering', async () => {
       const EventHydratedModel =
-        (mongoose.models['GlobalEventHydratedR74Test'] as mongoose.Model<Record<string, unknown>>) ??
-        mongoose.model('GlobalEventHydratedR74Test', GlobalEventModel as unknown as mongoose.Schema);
+        (mongoose.models['GlobalEventHydratedR74Test'] as mongoose.Model<
+          Record<string, unknown>
+        >) ??
+        mongoose.model(
+          'GlobalEventHydratedR74Test',
+          GlobalEventModel as unknown as mongoose.Schema,
+        );
       const baseMs = Date.now() - 60_000;
       const startIso = new Date(baseMs).toISOString();
       const hydratedStored = EventHydratedModel.hydrate({
@@ -25081,12 +29796,20 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         revisionSeq: 3,
       });
       expect(
-        shouldAcceptEventRevision(hydratedStored as unknown as Parameters<typeof shouldAcceptEventRevision>[0], incomingRev3, true),
+        shouldAcceptEventRevision(
+          hydratedStored as unknown as Parameters<typeof shouldAcceptEventRevision>[0],
+          incomingRev3,
+          true,
+        ),
       ).toBe(false);
 
       const { docs, eventCol, dbService } = makeR72HydratedDb();
-      docs.push((hydratedStored as unknown as { toObject: () => Record<string, unknown> }).toObject());
-      eventCol.findOne.mockImplementation(async () => hydratedStored as unknown as Record<string, unknown>);
+      docs.push(
+        (hydratedStored as unknown as { toObject: () => Record<string, unknown> }).toObject(),
+      );
+      eventCol.findOne.mockImplementation(
+        async () => hydratedStored as unknown as Record<string, unknown>,
+      );
       const repo = new GlobalEventRepository(dbService as never);
       await repo.onModuleInit();
       const res = await repo.upsertEvent(incomingRev3);
@@ -25117,7 +29840,9 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
       );
       expect(closures[0]!['liveCommittedSeq']).toBe(2);
       expect(closures[0]!['foldPublishedSeq']).toBe(0);
-      expect(outboxRows.find((r) => r['outboxKey'] === `${eventId}#1`)?.['status']).toBe('committed');
+      expect(outboxRows.find((r) => r['outboxKey'] === `${eventId}#1`)?.['status']).toBe(
+        'committed',
+      );
 
       const staleSnap = {
         ...outboxRows.find((r) => r['outboxKey'] === `${eventId}#1`)!,
@@ -25196,7 +29921,9 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
 
     it('acquires leases on hydrated legacy GlobalEventClosure and FoldJournalCursor docs missing expiry fields', async () => {
       const CursorHydratedModel =
-        (mongoose.models['FoldJournalCursorHydratedR74Test'] as mongoose.Model<Record<string, unknown>>) ??
+        (mongoose.models['FoldJournalCursorHydratedR74Test'] as mongoose.Model<
+          Record<string, unknown>
+        >) ??
         mongoose.model(
           'FoldJournalCursorHydratedR74Test',
           FoldJournalCursorModel as unknown as mongoose.Schema,
@@ -25207,28 +29934,38 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
       ];
       const origGetRepo = dbService.getRepository.getMockImplementation()!;
       const foldCursorCol = {
-        findOne: jest.fn(async () =>
-          CursorHydratedModel.hydrate({ ...cursorRows[0]! }) as unknown as Record<string, unknown>,
+        findOne: jest.fn(
+          async () =>
+            CursorHydratedModel.hydrate({ ...cursorRows[0]! }) as unknown as Record<
+              string,
+              unknown
+            >,
         ),
         create: jest.fn(async (d: Record<string, unknown>) => d),
-        updateMany: jest.fn(async (filter: Record<string, unknown>, update: Record<string, unknown>) => {
-          const raw = cursorRows[0]!;
-          for (const [k, cond] of Object.entries(filter)) {
-            const val = raw[k];
-            if (cond && typeof cond === 'object' && '$in' in (cond as Record<string, unknown>)) {
-              const arr = (cond as { $in: unknown[] }).$in;
-              if (!arr.some((item) => (item === null ? val === null || val === undefined : val === item))) {
+        updateMany: jest.fn(
+          async (filter: Record<string, unknown>, update: Record<string, unknown>) => {
+            const raw = cursorRows[0]!;
+            for (const [k, cond] of Object.entries(filter)) {
+              const val = raw[k];
+              if (cond && typeof cond === 'object' && '$in' in (cond as Record<string, unknown>)) {
+                const arr = (cond as { $in: unknown[] }).$in;
+                if (
+                  !arr.some((item) =>
+                    item === null ? val === null || val === undefined : val === item,
+                  )
+                ) {
+                  return 0;
+                }
+              } else if (cond === null) {
+                if (val !== null && val !== undefined) return 0;
+              } else if (val !== cond) {
                 return 0;
               }
-            } else if (cond === null) {
-              if (val !== null && val !== undefined) return 0;
-            } else if (val !== cond) {
-              return 0;
             }
-          }
-          Object.assign(raw, update);
-          return 1;
-        }),
+            Object.assign(raw, update);
+            return 1;
+          },
+        ),
         ensureIndexes: jest.fn(async () => undefined),
       };
       dbService.getRepository.mockImplementation((name: string) =>
@@ -25262,7 +29999,12 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
           title: 'Legacy Lease Event',
           at: { t: Date.now(), worldDate: '2026-12-29' },
           author: { kind: 'ingest', id: 'urn:veritas:connector:test' },
-          magnitude: { value: 0.5, basis: 'estimated', scale: '0-1', method: { kind: 'system', id: 't' } },
+          magnitude: {
+            value: 0.5,
+            basis: 'estimated',
+            scale: '0-1',
+            method: { kind: 'system', id: 't' },
+          },
           capture: { scope: { workspace: 'veritas', space: 'global-events' } },
           changes: [],
         } as never,
@@ -25361,7 +30103,10 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         const win = series.slice(endIdx - 21, endIdx + 1);
         const health = analyzeCountryRoutingHealth('IR', win);
         expect(health?.isAnomaly).toBe(true);
-        const sig = mapRipeStatCountryAnomaly(health!, new Date(startMs + endIdx * stepMs).toISOString());
+        const sig = mapRipeStatCountryAnomaly(
+          health!,
+          new Date(startMs + endIdx * stepMs).toISOString(),
+        );
         expect(sig?.id).toBe(expectedId);
       }
 
@@ -25371,10 +30116,18 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         getJson: jest.fn(async () => {
           poll += 1;
           if (poll === 1) {
-            return { status: 'ok', status_code: 200, data: { resource: 'IR', stats: series.slice(0, 22) } };
+            return {
+              status: 'ok',
+              status_code: 200,
+              data: { resource: 'IR', stats: series.slice(0, 22) },
+            };
           }
           if (poll === 2) {
-            return { status: 'ok', status_code: 200, data: { resource: 'IR', stats: series.slice(5, 27) } };
+            return {
+              status: 'ok',
+              status_code: 200,
+              data: { resource: 'IR', stats: series.slice(5, 27) },
+            };
           }
           if (poll === 3) {
             const recovered = Array.from({ length: 22 }, (_, i) => ({
@@ -25452,7 +30205,10 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
 
       const eventId = 'cf-r75-legacy-partial-mig';
       const ev1 = mkR72Event(eventId, baseMs, { title: 'Legacy Rev 1', timestamp: startIso });
-      const ev2 = mkR72Event(eventId, baseMs + 10_000, { title: 'Legacy Rev 2', timestamp: startIso });
+      const ev2 = mkR72Event(eventId, baseMs + 10_000, {
+        title: 'Legacy Rev 2',
+        timestamp: startIso,
+      });
       const snapFp = (e: unknown): string =>
         (
           repo as unknown as { computeSnapshotEventFingerprint: (x: unknown) => string }
@@ -25475,8 +30231,18 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         contentFingerprint: fp2,
         source: 'Cloudflare Radar',
         revisionSnapshots: [
-          { seq: 2, fingerprint: fp2, emitTs: baseMs + 10_000, event: ev2 as unknown as Record<string, unknown> },
-          { seq: 1, fingerprint: fp1, emitTs: baseMs, event: ev1 as unknown as Record<string, unknown> },
+          {
+            seq: 2,
+            fingerprint: fp2,
+            emitTs: baseMs + 10_000,
+            event: ev2 as unknown as Record<string, unknown>,
+          },
+          {
+            seq: 1,
+            fingerprint: fp1,
+            emitTs: baseMs,
+            event: ev1 as unknown as Record<string, unknown>,
+          },
         ],
       });
 
@@ -25507,7 +30273,12 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         nextAttemptAt: new Date(baseMs),
         createdAt: new Date(baseMs - 120_000),
       });
-      const gapRes = await repo.reconcileOutboxGap(eventId, 1, new Date(baseMs - 120_000), Date.now());
+      const gapRes = await repo.reconcileOutboxGap(
+        eventId,
+        1,
+        new Date(baseMs - 120_000),
+        Date.now(),
+      );
       expect(gapRes).toBe('in_flight');
       expect(closures[0]?.['abandonedSeqs']).toEqual([]);
       expect(closures[0]?.['foldPublishedSeq']).toBe(0);
@@ -25583,9 +30354,8 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
       closureCol.find.mockClear();
       const firstIds = await repo.listPendingFoldOutboxEventIds(10);
       expect(firstIds).toEqual(['legacy-z-pending-first']);
-      const scanCalls = closureCol.find.mock.calls.filter(
-        (c) =>
-          Boolean((c[0] as Record<string, unknown> | undefined)?.['revisionSnapshots.seq']),
+      const scanCalls = closureCol.find.mock.calls.filter((c) =>
+        Boolean((c[0] as Record<string, unknown> | undefined)?.['revisionSnapshots.seq']),
       );
       expect(scanCalls.length).toBeGreaterThanOrEqual(2);
       for (const call of scanCalls) {
@@ -25806,7 +30576,9 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
     it('never fails ingest when Fold outbox storage reads reject transiently and drains later', async () => {
       const baseMs = Date.now() - 60_000;
       const startIso = new Date(baseMs - 30_000).toISOString();
-      const runCase = async (faultMethod: 'getPendingFoldOutboxIndex' | 'getPendingFoldOutboxRows') => {
+      const runCase = async (
+        faultMethod: 'getPendingFoldOutboxIndex' | 'getPendingFoldOutboxRows',
+      ) => {
         const { closures, outboxRows, dbService } = makeR72HydratedDb();
         const repo = new GlobalEventRepository(dbService as never);
         await repo.onModuleInit();
@@ -25838,24 +30610,28 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         (foldRepo as unknown as { appendBatchChecked?: unknown }).appendBatchChecked = undefined;
         let injected = false;
         if (faultMethod === 'getPendingFoldOutboxIndex') {
-          jest.spyOn(repo, 'getPendingFoldOutboxIndex').mockImplementation(async (id, after, opts) => {
-            if (!injected) {
-              injected = true;
-              throw new Error('transient outbox index error');
-            }
-            return origIndex(id, after, opts);
-          });
+          jest
+            .spyOn(repo, 'getPendingFoldOutboxIndex')
+            .mockImplementation(async (id, after, opts) => {
+              if (!injected) {
+                injected = true;
+                throw new Error('transient outbox index error');
+              }
+              return origIndex(id, after, opts);
+            });
         } else {
           // Force the getPendingFoldOutboxRows fallback branch inside drainPendingFoldRevisionsDetailed.
           (repo as unknown as { getPendingFoldOutboxIndex?: unknown }).getPendingFoldOutboxIndex =
             undefined;
-          jest.spyOn(repo, 'getPendingFoldOutboxRows').mockImplementation(async (id, after, opts) => {
-            if (!injected) {
-              injected = true;
-              throw new Error('transient outbox rows error');
-            }
-            return origRows(id, after, opts);
-          });
+          jest
+            .spyOn(repo, 'getPendingFoldOutboxRows')
+            .mockImplementation(async (id, after, opts) => {
+              if (!injected) {
+                injected = true;
+                throw new Error('transient outbox rows error');
+              }
+              return origRows(id, after, opts);
+            });
         }
 
         const sidecarRes = await sidecar.ingestEvents(
@@ -26087,8 +30863,14 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
       const { docs, closures, outboxRows, eventCol, closureCol, dbService } = makeR72HydratedDb();
 
       const REMOVE_SENTINEL = Symbol('REMOVE');
-      const isBsonWrapper = (v: unknown): v is { _bsontype: unknown; valueOf: () => unknown; toNumber?: () => number; toString: () => string } =>
-        Boolean(v && typeof v === 'object' && '_bsontype' in (v as Record<string, unknown>));
+      const isBsonWrapper = (
+        v: unknown,
+      ): v is {
+        _bsontype: unknown;
+        valueOf: () => unknown;
+        toNumber?: () => number;
+        toString: () => string;
+      } => Boolean(v && typeof v === 'object' && '_bsontype' in (v as Record<string, unknown>));
       const bsonTypeName = (v: unknown): string => {
         if (v === undefined) return 'missing';
         if (v === null) return 'null';
@@ -26118,14 +30900,21 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         return null;
       };
 
-      const evalExpr = (expr: unknown, doc: Record<string, unknown>, vars: Record<string, unknown>): unknown => {
+      const evalExpr = (
+        expr: unknown,
+        doc: Record<string, unknown>,
+        vars: Record<string, unknown>,
+      ): unknown => {
         if (typeof expr === 'string') {
           if (expr === '$$REMOVE') return REMOVE_SENTINEL;
           if (expr.startsWith('$$')) {
             const parts = expr.slice(2).split('.');
             let cur: unknown = vars[parts[0]!];
             for (let i = 1; i < parts.length; i += 1) {
-              cur = cur && typeof cur === 'object' ? (cur as Record<string, unknown>)[parts[i]!] : undefined;
+              cur =
+                cur && typeof cur === 'object'
+                  ? (cur as Record<string, unknown>)[parts[i]!]
+                  : undefined;
             }
             return cur;
           }
@@ -26134,7 +30923,8 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
             if (!path.includes('.')) return doc[path];
             let cur: unknown = doc;
             for (const p of path.split('.')) {
-              cur = cur && typeof cur === 'object' ? (cur as Record<string, unknown>)[p] : undefined;
+              cur =
+                cur && typeof cur === 'object' ? (cur as Record<string, unknown>)[p] : undefined;
             }
             return cur;
           }
@@ -26143,7 +30933,13 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         if (Array.isArray(expr)) {
           return expr.map((item) => evalExpr(item, doc, vars));
         }
-        if (expr === null || typeof expr !== 'object' || expr instanceof Date || '_bsontype' in (expr as Record<string, unknown>)) return expr;
+        if (
+          expr === null ||
+          typeof expr !== 'object' ||
+          expr instanceof Date ||
+          '_bsontype' in (expr as Record<string, unknown>)
+        )
+          return expr;
         const opObj = expr as Record<string, unknown>;
         if ('$ifNull' in opObj) {
           const [a, b] = opObj['$ifNull'] as [unknown, unknown];
@@ -26237,14 +31033,18 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         if ('$strLenCP' in opObj) {
           const v = evalExpr(opObj['$strLenCP'], doc, vars);
           if (typeof v !== 'string') {
-            throw new Error(`MongoDB $strLenCP requires a string, got ${v === null ? 'null' : typeof v}`);
+            throw new Error(
+              `MongoDB $strLenCP requires a string, got ${v === null ? 'null' : typeof v}`,
+            );
           }
           return Array.from(v).length;
         }
         if ('$strLenBytes' in opObj) {
           const v = evalExpr(opObj['$strLenBytes'], doc, vars);
           if (typeof v !== 'string') {
-            throw new Error(`MongoDB $strLenBytes requires a string, got ${v === null ? 'null' : typeof v}`);
+            throw new Error(
+              `MongoDB $strLenBytes requires a string, got ${v === null ? 'null' : typeof v}`,
+            );
           }
           return Buffer.byteLength(v, 'utf8');
         }
@@ -26254,13 +31054,17 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
           const start = Number(evalExpr(startExpr, doc, vars));
           const count = Number(evalExpr(countExpr, doc, vars));
           if (typeof s !== 'string') return '';
-          return Array.from(s).slice(start, start + count).join('');
+          return Array.from(s)
+            .slice(start, start + count)
+            .join('');
         }
         if ('$filter' in opObj) {
           const spec = opObj['$filter'] as { input: unknown; as: string; cond: unknown };
           const arr = evalExpr(spec.input, doc, vars);
           if (!Array.isArray(arr)) return [];
-          return arr.filter((item) => Boolean(evalExpr(spec.cond, doc, { ...vars, [spec.as]: item })));
+          return arr.filter((item) =>
+            Boolean(evalExpr(spec.cond, doc, { ...vars, [spec.as]: item })),
+          );
         }
         if ('$toString' in opObj) {
           const v = evalExpr(opObj['$toString'], doc, vars);
@@ -26294,7 +31098,9 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
           const resolved = parts.map((part) => evalExpr(part, doc, vars));
           for (const item of resolved) {
             if (typeof item !== 'string') {
-              throw new Error(`MongoDB $concat only supports strings, got ${item === null ? 'null' : typeof item}`);
+              throw new Error(
+                `MongoDB $concat only supports strings, got ${item === null ? 'null' : typeof item}`,
+              );
             }
           }
           return (resolved as string[]).join('');
@@ -26311,7 +31117,9 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         if ('$size' in opObj) {
           const v = evalExpr(opObj['$size'], doc, vars);
           if (!Array.isArray(v)) {
-            throw new Error(`MongoDB $size requires an array, got ${v === null ? 'null' : typeof v}`);
+            throw new Error(
+              `MongoDB $size requires an array, got ${v === null ? 'null' : typeof v}`,
+            );
           }
           return v.length;
         }
@@ -26320,7 +31128,9 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
           const nv = evalExpr(needle, doc, vars);
           const av = evalExpr(arr, doc, vars);
           if (!Array.isArray(av)) {
-            throw new Error(`MongoDB $in requires an array, got ${av === null ? 'null' : typeof av}`);
+            throw new Error(
+              `MongoDB $in requires an array, got ${av === null ? 'null' : typeof av}`,
+            );
           }
           return av.includes(nv);
         }
@@ -26330,9 +31140,11 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
             ? evalExpr(tBranch, doc, vars)
             : evalExpr(fBranch, doc, vars);
         }
-        if ('$floor' in opObj) return Math.floor(toNumericForAgg(evalExpr(opObj['$floor'], doc, vars)) ?? Number.NaN);
+        if ('$floor' in opObj)
+          return Math.floor(toNumericForAgg(evalExpr(opObj['$floor'], doc, vars)) ?? Number.NaN);
         if ('$bsonSize' in opObj) {
-          const target = opObj['$bsonSize'] === '$$ROOT' ? doc : evalExpr(opObj['$bsonSize'], doc, vars);
+          const target =
+            opObj['$bsonSize'] === '$$ROOT' ? doc : evalExpr(opObj['$bsonSize'], doc, vars);
           if (!target || typeof target !== 'object') return 0;
           try {
             return mongoose.mongo.BSON.calculateObjectSize(target as Record<string, unknown>);
@@ -26342,15 +31154,24 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         }
         if ('$divide' in opObj) {
           const [a, b] = opObj['$divide'] as [unknown, unknown];
-          return (toNumericForAgg(evalExpr(a, doc, vars)) ?? Number.NaN) / (toNumericForAgg(evalExpr(b, doc, vars)) ?? Number.NaN);
+          return (
+            (toNumericForAgg(evalExpr(a, doc, vars)) ?? Number.NaN) /
+            (toNumericForAgg(evalExpr(b, doc, vars)) ?? Number.NaN)
+          );
         }
         if ('$subtract' in opObj) {
           const [a, b] = opObj['$subtract'] as [unknown, unknown];
-          return (toNumericForAgg(evalExpr(a, doc, vars)) ?? Number.NaN) - (toNumericForAgg(evalExpr(b, doc, vars)) ?? Number.NaN);
+          return (
+            (toNumericForAgg(evalExpr(a, doc, vars)) ?? Number.NaN) -
+            (toNumericForAgg(evalExpr(b, doc, vars)) ?? Number.NaN)
+          );
         }
         if ('$add' in opObj) {
           const [a, b] = opObj['$add'] as [unknown, unknown];
-          return (toNumericForAgg(evalExpr(a, doc, vars)) ?? Number.NaN) + (toNumericForAgg(evalExpr(b, doc, vars)) ?? Number.NaN);
+          return (
+            (toNumericForAgg(evalExpr(a, doc, vars)) ?? Number.NaN) +
+            (toNumericForAgg(evalExpr(b, doc, vars)) ?? Number.NaN)
+          );
         }
         const opKeys = Object.keys(opObj);
         if (opKeys.length > 0 && opKeys.every((k) => !k.startsWith('$'))) {
@@ -26364,10 +31185,14 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         return undefined;
       };
 
-      const matchStageDoc = (doc: Record<string, unknown>, cond: Record<string, unknown>): boolean => {
+      const matchStageDoc = (
+        doc: Record<string, unknown>,
+        cond: Record<string, unknown>,
+      ): boolean => {
         for (const [k, raw] of Object.entries(cond)) {
           if (k === '$or' && Array.isArray(raw)) {
-            if (!raw.some((sub) => matchStageDoc(doc, sub as Record<string, unknown>))) return false;
+            if (!raw.some((sub) => matchStageDoc(doc, sub as Record<string, unknown>)))
+              return false;
             continue;
           }
           if (k === '$nor' && Array.isArray(raw)) {
@@ -26379,7 +31204,15 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
             continue;
           }
           const val = k.includes('.')
-            ? k.split('.').reduce<unknown>((acc, part) => (acc && typeof acc === 'object' ? (acc as Record<string, unknown>)[part] : undefined), doc)
+            ? k
+                .split('.')
+                .reduce<unknown>(
+                  (acc, part) =>
+                    acc && typeof acc === 'object'
+                      ? (acc as Record<string, unknown>)[part]
+                      : undefined,
+                  doc,
+                )
             : doc[k];
           if (raw === null) {
             if (val !== null && val !== undefined) return false;
@@ -26391,12 +31224,23 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
           }
           if (raw && typeof raw === 'object' && !Array.isArray(raw) && !(raw instanceof RegExp)) {
             const ops = raw as Record<string, unknown>;
-            if ('$exists' in ops && Boolean(val !== undefined) !== Boolean(ops['$exists'])) return false;
+            if ('$exists' in ops && Boolean(val !== undefined) !== Boolean(ops['$exists']))
+              return false;
             if ('$in' in ops && Array.isArray(ops['$in'])) {
-              if (!ops['$in'].some((item) => (item === null ? val === null || val === undefined : val === item))) return false;
+              if (
+                !ops['$in'].some((item) =>
+                  item === null ? val === null || val === undefined : val === item,
+                )
+              )
+                return false;
             }
             if ('$nin' in ops && Array.isArray(ops['$nin'])) {
-              if (ops['$nin'].some((item) => (item === null ? val === null || val === undefined : val === item))) return false;
+              if (
+                ops['$nin'].some((item) =>
+                  item === null ? val === null || val === undefined : val === item,
+                )
+              )
+                return false;
             }
             if ('$type' in ops && bsonTypeName(val) !== ops['$type']) return false;
             if ('$ne' in ops && val === ops['$ne']) return false;
@@ -26414,12 +31258,14 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
             }
             if ('$gte' in ops) {
               const av = val instanceof Date ? val.getTime() : val;
-              const bv = ops['$gte'] instanceof Date ? (ops['$gte'] as Date).getTime() : ops['$gte'];
+              const bv =
+                ops['$gte'] instanceof Date ? (ops['$gte'] as Date).getTime() : ops['$gte'];
               if (typeof av !== 'number' || typeof bv !== 'number' || av < bv) return false;
             }
             if ('$lte' in ops) {
               const av = val instanceof Date ? val.getTime() : val;
-              const bv = ops['$lte'] instanceof Date ? (ops['$lte'] as Date).getTime() : ops['$lte'];
+              const bv =
+                ops['$lte'] instanceof Date ? (ops['$lte'] as Date).getTime() : ops['$lte'];
               if (typeof av !== 'number' || typeof bv !== 'number' || av > bv) return false;
             }
             continue;
@@ -26442,7 +31288,9 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
           const opObj = expr as Record<string, unknown>;
           if ('$cond' in opObj) {
             const [cond, tBranch, fBranch] = opObj['$cond'] as [unknown, unknown, unknown];
-            return evalExpr(cond, doc, {}) ? evalGroupExpr(tBranch, doc) : evalGroupExpr(fBranch, doc);
+            return evalExpr(cond, doc, {})
+              ? evalGroupExpr(tBranch, doc)
+              : evalGroupExpr(fBranch, doc);
           }
           const entries = Object.entries(opObj);
           if (entries.length > 0 && entries.every(([k]) => !k.startsWith('$'))) {
@@ -26469,337 +31317,370 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
                 const cond = stage['$match'] as Record<string, unknown>;
                 current = current.filter((d) => matchStageDoc(d, cond));
               } else if ('$lookup' in stage) {
-              const runSubPipeline = (
-                fromName: string,
-                subPipeline: Array<Record<string, unknown>>,
-                initialVars: Record<string, unknown>,
-                seedRows?: Array<Record<string, unknown>>,
-              ): Array<Record<string, unknown>> => {
-                const sourceRows =
-                  seedRows ??
-                  (fromName === 'global_event_closures'
-                    ? closures
-                    : fromName === 'global_event_fold_outbox'
-                      ? outboxRows
-                      : []);
-                let subCur: Array<Record<string, unknown>> = sourceRows.map((r) => ({ ...r }));
-                for (const subStage of subPipeline) {
-                  if ('$match' in subStage) {
-                    const m = subStage['$match'] as Record<string, unknown>;
-                    subCur = subCur.filter((row) => {
-                      for (const [mk, mv] of Object.entries(m)) {
-                        if (mk === '$expr') {
-                          if (!evalExpr(mv, row, initialVars)) return false;
-                        } else if (mk === '$or' && Array.isArray(mv)) {
-                          if (
-                            !mv.some((branch) => {
-                              const br = branch as Record<string, unknown>;
-                              return Object.entries(br).every(([bk, bv]) => {
-                                if (bk === '$expr') return Boolean(evalExpr(bv, row, initialVars));
-                                if (bk.includes('.0') && bv && typeof bv === 'object' && '$exists' in bv) {
-                                  const arrKey = bk.split('.')[0]!;
-                                  const arr = row[arrKey];
-                                  const exists = Array.isArray(arr) && arr.length > 0;
-                                  return exists === Boolean((bv as { $exists: boolean }).$exists);
-                                }
-                                return row[bk] === bv;
-                              });
-                            })
+                const runSubPipeline = (
+                  fromName: string,
+                  subPipeline: Array<Record<string, unknown>>,
+                  initialVars: Record<string, unknown>,
+                  seedRows?: Array<Record<string, unknown>>,
+                ): Array<Record<string, unknown>> => {
+                  const sourceRows =
+                    seedRows ??
+                    (fromName === 'global_event_closures'
+                      ? closures
+                      : fromName === 'global_event_fold_outbox'
+                        ? outboxRows
+                        : []);
+                  let subCur: Array<Record<string, unknown>> = sourceRows.map((r) => ({ ...r }));
+                  for (const subStage of subPipeline) {
+                    if ('$match' in subStage) {
+                      const m = subStage['$match'] as Record<string, unknown>;
+                      subCur = subCur.filter((row) => {
+                        for (const [mk, mv] of Object.entries(m)) {
+                          if (mk === '$expr') {
+                            if (!evalExpr(mv, row, initialVars)) return false;
+                          } else if (mk === '$or' && Array.isArray(mv)) {
+                            if (
+                              !mv.some((branch) => {
+                                const br = branch as Record<string, unknown>;
+                                return Object.entries(br).every(([bk, bv]) => {
+                                  if (bk === '$expr')
+                                    return Boolean(evalExpr(bv, row, initialVars));
+                                  if (
+                                    bk.includes('.0') &&
+                                    bv &&
+                                    typeof bv === 'object' &&
+                                    '$exists' in bv
+                                  ) {
+                                    const arrKey = bk.split('.')[0]!;
+                                    const arr = row[arrKey];
+                                    const exists = Array.isArray(arr) && arr.length > 0;
+                                    return exists === Boolean((bv as { $exists: boolean }).$exists);
+                                  }
+                                  return row[bk] === bv;
+                                });
+                              })
+                            ) {
+                              return false;
+                            }
+                          } else if (
+                            mk.includes('.0') &&
+                            mv &&
+                            typeof mv === 'object' &&
+                            '$exists' in mv
                           ) {
+                            const arrKey = mk.split('.')[0]!;
+                            const arr = row[arrKey];
+                            const exists = Array.isArray(arr) && arr.length > 0;
+                            if (exists !== Boolean((mv as { $exists: boolean }).$exists))
+                              return false;
+                          } else if (row[mk] !== mv) {
                             return false;
                           }
-                        } else if (mk.includes('.0') && mv && typeof mv === 'object' && '$exists' in mv) {
-                          const arrKey = mk.split('.')[0]!;
-                          const arr = row[arrKey];
-                          const exists = Array.isArray(arr) && arr.length > 0;
-                          if (exists !== Boolean((mv as { $exists: boolean }).$exists)) return false;
-                        } else if (row[mk] !== mv) {
-                          return false;
                         }
-                      }
-                      return true;
-                    });
-                  } else if ('$addFields' in subStage) {
-                    const af = subStage['$addFields'] as Record<string, unknown>;
-                    subCur = subCur.map((row) => {
-                      const next = { ...row };
-                      for (const [ak, av] of Object.entries(af)) {
-                        next[ak] = evalExpr(av, row, initialVars);
-                      }
-                      return next;
-                    });
-                  } else if ('$lookup' in subStage) {
-                    const nested = subStage['$lookup'] as {
-                      from: string;
-                      let: Record<string, unknown>;
-                      pipeline: Array<Record<string, unknown>>;
-                      as: string;
-                    };
-                    subCur = subCur.map((row) => {
-                      const nestedVars: Record<string, unknown> = { ...initialVars };
-                      for (const [vk, vexpr] of Object.entries(nested.let)) {
-                        nestedVars[vk] = evalExpr(vexpr, row, initialVars);
-                      }
-                      return {
-                        ...row,
-                        [nested.as]: runSubPipeline(nested.from, nested.pipeline, nestedVars),
+                        return true;
+                      });
+                    } else if ('$addFields' in subStage) {
+                      const af = subStage['$addFields'] as Record<string, unknown>;
+                      subCur = subCur.map((row) => {
+                        const next = { ...row };
+                        for (const [ak, av] of Object.entries(af)) {
+                          next[ak] = evalExpr(av, row, initialVars);
+                        }
+                        return next;
+                      });
+                    } else if ('$lookup' in subStage) {
+                      const nested = subStage['$lookup'] as {
+                        from: string;
+                        let: Record<string, unknown>;
+                        pipeline: Array<Record<string, unknown>>;
+                        as: string;
                       };
-                    });
-                  } else if ('$project' in subStage) {
-                    const proj = subStage['$project'] as Record<string, number>;
-                    const projectNested = (
-                      src: Record<string, unknown>,
-                      parts: string[],
-                      dst: Record<string, unknown>,
-                    ): void => {
-                      const [head, ...rest] = parts;
-                      if (!head || !(head in src)) return;
-                      if (rest.length === 0) {
-                        dst[head] = src[head];
-                        return;
-                      }
-                      const cur = src[head];
-                      if (Array.isArray(cur)) {
-                        const existingArr = Array.isArray(dst[head])
-                          ? (dst[head] as unknown[])
-                          : cur.map((item) => (item && typeof item === 'object' ? {} : item));
-                        dst[head] = cur.map((item, idx) => {
-                          if (!item || typeof item !== 'object') return item;
-                          const elemDst =
-                            existingArr[idx] && typeof existingArr[idx] === 'object'
-                              ? (existingArr[idx] as Record<string, unknown>)
-                              : {};
+                      subCur = subCur.map((row) => {
+                        const nestedVars: Record<string, unknown> = { ...initialVars };
+                        for (const [vk, vexpr] of Object.entries(nested.let)) {
+                          nestedVars[vk] = evalExpr(vexpr, row, initialVars);
+                        }
+                        return {
+                          ...row,
+                          [nested.as]: runSubPipeline(nested.from, nested.pipeline, nestedVars),
+                        };
+                      });
+                    } else if ('$project' in subStage) {
+                      const proj = subStage['$project'] as Record<string, number>;
+                      const projectNested = (
+                        src: Record<string, unknown>,
+                        parts: string[],
+                        dst: Record<string, unknown>,
+                      ): void => {
+                        const [head, ...rest] = parts;
+                        if (!head || !(head in src)) return;
+                        if (rest.length === 0) {
+                          dst[head] = src[head];
+                          return;
+                        }
+                        const cur = src[head];
+                        if (Array.isArray(cur)) {
+                          const existingArr = Array.isArray(dst[head])
+                            ? (dst[head] as unknown[])
+                            : cur.map((item) => (item && typeof item === 'object' ? {} : item));
+                          dst[head] = cur.map((item, idx) => {
+                            if (!item || typeof item !== 'object') return item;
+                            const elemDst =
+                              existingArr[idx] && typeof existingArr[idx] === 'object'
+                                ? (existingArr[idx] as Record<string, unknown>)
+                                : {};
+                            projectNested(item as Record<string, unknown>, rest, elemDst);
+                            return elemDst;
+                          });
+                        } else if (cur && typeof cur === 'object') {
+                          if (
+                            !dst[head] ||
+                            typeof dst[head] !== 'object' ||
+                            Array.isArray(dst[head])
+                          ) {
+                            dst[head] = {};
+                          }
+                          projectNested(
+                            cur as Record<string, unknown>,
+                            rest,
+                            dst[head] as Record<string, unknown>,
+                          );
+                        }
+                      };
+                      subCur = subCur.map((row) => {
+                        const out: Record<string, unknown> = {};
+                        for (const [pk, pv] of Object.entries(proj)) {
+                          if (pv !== 1) continue;
+                          if (!pk.includes('.')) {
+                            if (pk in row) out[pk] = row[pk];
+                          } else {
+                            projectNested(row, pk.split('.'), out);
+                          }
+                        }
+                        return out;
+                      });
+                    } else if ('$limit' in subStage) {
+                      subCur = subCur.slice(0, subStage['$limit'] as number);
+                    }
+                  }
+                  return subCur;
+                };
+                const spec = stage['$lookup'] as {
+                  from: string;
+                  localField?: string;
+                  foreignField?: string;
+                  let?: Record<string, unknown>;
+                  pipeline: Array<Record<string, unknown>>;
+                  as: string;
+                };
+                expect(spec.from).toBe('global_event_closures');
+                current = current.map((d) => {
+                  if (spec.localField && spec.foreignField) {
+                    const localVal = d[spec.localField];
+                    const matched = Array.isArray(localVal)
+                      ? closures.filter((r) => localVal.includes(r[spec.foreignField!]))
+                      : closures.filter((r) => r[spec.foreignField!] === localVal);
+                    return {
+                      ...d,
+                      [spec.as]: runSubPipeline(spec.from, spec.pipeline, {}, matched),
+                    };
+                  }
+                  const vars: Record<string, unknown> = {};
+                  for (const [k, expr] of Object.entries(spec.let ?? {})) {
+                    vars[k] = evalExpr(expr, d, {});
+                  }
+                  return { ...d, [spec.as]: runSubPipeline(spec.from, spec.pipeline, vars) };
+                });
+              } else if ('$addFields' in stage) {
+                const spec = stage['$addFields'] as Record<string, unknown>;
+                current = current.map((d) => {
+                  const next = { ...d };
+                  for (const [ak, av] of Object.entries(spec)) {
+                    next[ak] = evalExpr(av, next, {});
+                  }
+                  return next;
+                });
+              } else if ('$sort' in stage) {
+                const sortSpec = stage['$sort'] as Record<string, 1 | -1>;
+                const entries = Object.entries(sortSpec);
+                current = [...current].sort((a, b) => {
+                  for (const [sk, dir] of entries) {
+                    const av = a[sk];
+                    const bv = b[sk];
+                    if (av === bv) continue;
+                    if (av === undefined || av === null) return -1 * dir;
+                    if (bv === undefined || bv === null) return 1 * dir;
+                    return (String(av) < String(bv) ? -1 : 1) * dir;
+                  }
+                  return 0;
+                });
+              } else if ('$limit' in stage) {
+                current = current.slice(0, stage['$limit'] as number);
+              } else if ('$project' in stage) {
+                const proj = stage['$project'] as Record<string, unknown>;
+                const projectNested = (
+                  src: Record<string, unknown>,
+                  parts: string[],
+                  dst: Record<string, unknown>,
+                ): void => {
+                  const [head, ...rest] = parts;
+                  if (!head || !(head in src)) return;
+                  if (rest.length === 0) {
+                    dst[head] = src[head];
+                    return;
+                  }
+                  const cur = src[head];
+                  if (Array.isArray(cur)) {
+                    const existingArr = Array.isArray(dst[head])
+                      ? (dst[head] as unknown[])
+                      : cur.map((item) => (item && typeof item === 'object' ? {} : item));
+                    dst[head] = cur.map((item, idx) => {
+                      if (!item || typeof item === 'object') {
+                        const elemDst =
+                          existingArr[idx] && typeof existingArr[idx] === 'object'
+                            ? (existingArr[idx] as Record<string, unknown>)
+                            : {};
+                        if (item && typeof item === 'object') {
                           projectNested(item as Record<string, unknown>, rest, elemDst);
-                          return elemDst;
-                        });
-                      } else if (cur && typeof cur === 'object') {
-                        if (!dst[head] || typeof dst[head] !== 'object' || Array.isArray(dst[head])) {
-                          dst[head] = {};
                         }
-                        projectNested(cur as Record<string, unknown>, rest, dst[head] as Record<string, unknown>);
+                        return elemDst;
                       }
-                    };
-                    subCur = subCur.map((row) => {
-                      const out: Record<string, unknown> = {};
-                      for (const [pk, pv] of Object.entries(proj)) {
-                        if (pv !== 1) continue;
-                        if (!pk.includes('.')) {
-                          if (pk in row) out[pk] = row[pk];
-                        } else {
-                          projectNested(row, pk.split('.'), out);
-                        }
-                      }
-                      return out;
+                      return item;
                     });
-                  } else if ('$limit' in subStage) {
-                    subCur = subCur.slice(0, subStage['$limit'] as number);
-                  }
-                }
-                return subCur;
-              };
-              const spec = stage['$lookup'] as {
-                from: string;
-                localField?: string;
-                foreignField?: string;
-                let?: Record<string, unknown>;
-                pipeline: Array<Record<string, unknown>>;
-                as: string;
-              };
-              expect(spec.from).toBe('global_event_closures');
-              current = current.map((d) => {
-                if (spec.localField && spec.foreignField) {
-                  const localVal = d[spec.localField];
-                  const matched = Array.isArray(localVal)
-                    ? closures.filter((r) => localVal.includes(r[spec.foreignField!]))
-                    : closures.filter((r) => r[spec.foreignField!] === localVal);
-                  return { ...d, [spec.as]: runSubPipeline(spec.from, spec.pipeline, {}, matched) };
-                }
-                const vars: Record<string, unknown> = {};
-                for (const [k, expr] of Object.entries(spec.let ?? {})) {
-                  vars[k] = evalExpr(expr, d, {});
-                }
-                return { ...d, [spec.as]: runSubPipeline(spec.from, spec.pipeline, vars) };
-              });
-            } else if ('$addFields' in stage) {
-              const spec = stage['$addFields'] as Record<string, unknown>;
-              current = current.map((d) => {
-                const next = { ...d };
-                for (const [ak, av] of Object.entries(spec)) {
-                  next[ak] = evalExpr(av, next, {});
-                }
-                return next;
-              });
-            } else if ('$sort' in stage) {
-              const sortSpec = stage['$sort'] as Record<string, 1 | -1>;
-              const entries = Object.entries(sortSpec);
-              current = [...current].sort((a, b) => {
-                for (const [sk, dir] of entries) {
-                  const av = a[sk];
-                  const bv = b[sk];
-                  if (av === bv) continue;
-                  if (av === undefined || av === null) return -1 * dir;
-                  if (bv === undefined || bv === null) return 1 * dir;
-                  return (String(av) < String(bv) ? -1 : 1) * dir;
-                }
-                return 0;
-              });
-            } else if ('$limit' in stage) {
-              current = current.slice(0, stage['$limit'] as number);
-            } else if ('$project' in stage) {
-              const proj = stage['$project'] as Record<string, unknown>;
-              const projectNested = (
-                src: Record<string, unknown>,
-                parts: string[],
-                dst: Record<string, unknown>,
-              ): void => {
-                const [head, ...rest] = parts;
-                if (!head || !(head in src)) return;
-                if (rest.length === 0) {
-                  dst[head] = src[head];
-                  return;
-                }
-                const cur = src[head];
-                if (Array.isArray(cur)) {
-                  const existingArr = Array.isArray(dst[head])
-                    ? (dst[head] as unknown[])
-                    : cur.map((item) => (item && typeof item === 'object' ? {} : item));
-                  dst[head] = cur.map((item, idx) => {
-                    if (!item || typeof item === 'object') {
-                      const elemDst =
-                        existingArr[idx] && typeof existingArr[idx] === 'object'
-                          ? (existingArr[idx] as Record<string, unknown>)
-                          : {};
-                      if (item && typeof item === 'object') {
-                        projectNested(item as Record<string, unknown>, rest, elemDst);
-                      }
-                      return elemDst;
+                  } else if (cur && typeof cur === 'object') {
+                    if (!dst[head] || typeof dst[head] !== 'object' || Array.isArray(dst[head])) {
+                      dst[head] = {};
                     }
-                    return item;
-                  });
-                } else if (cur && typeof cur === 'object') {
-                  if (!dst[head] || typeof dst[head] !== 'object' || Array.isArray(dst[head])) {
-                    dst[head] = {};
+                    projectNested(
+                      cur as Record<string, unknown>,
+                      rest,
+                      dst[head] as Record<string, unknown>,
+                    );
                   }
-                  projectNested(cur as Record<string, unknown>, rest, dst[head] as Record<string, unknown>);
-                }
-              };
-              current = current.map((d) => {
-                const out: Record<string, unknown> = {};
-                for (const [pk, pv] of Object.entries(proj)) {
-                  if (pv === 0) continue;
-                  if (pv === 1) {
-                    if (!pk.includes('.')) {
-                      if (pk in d) out[pk] = d[pk];
+                };
+                current = current.map((d) => {
+                  const out: Record<string, unknown> = {};
+                  for (const [pk, pv] of Object.entries(proj)) {
+                    if (pv === 0) continue;
+                    if (pv === 1) {
+                      if (!pk.includes('.')) {
+                        if (pk in d) out[pk] = d[pk];
+                      } else {
+                        projectNested(d, pk.split('.'), out);
+                      }
                     } else {
-                      projectNested(d, pk.split('.'), out);
+                      const val = evalExpr(pv, d, {});
+                      if (val !== REMOVE_SENTINEL && val !== undefined) out[pk] = val;
                     }
-                  } else {
-                    const val = evalExpr(pv, d, {});
-                    if (val !== REMOVE_SENTINEL && val !== undefined) out[pk] = val;
                   }
+                  return out;
+                });
+              } else if ('$group' in stage) {
+                const spec = stage['$group'] as Record<string, unknown>;
+                const cmpAggVal = (av: unknown, bv: unknown): number => {
+                  if (av === bv) return 0;
+                  if (av === null || av === undefined) return -1;
+                  if (bv === null || bv === undefined) return 1;
+                  if (av instanceof Date && bv instanceof Date) return av.getTime() - bv.getTime();
+                  if (typeof av === 'number' && typeof bv === 'number') return av - bv;
+                  return String(av) < String(bv) ? -1 : String(av) > String(bv) ? 1 : 0;
+                };
+                const groups = new Map<
+                  string,
+                  { _id: unknown; docs: Array<Record<string, unknown>> }
+                >();
+                for (const d of current) {
+                  const gid = evalGroupExpr(spec['_id'], d);
+                  const key = JSON.stringify(gid);
+                  let g = groups.get(key);
+                  if (!g) {
+                    g = { _id: gid, docs: [] };
+                    groups.set(key, g);
+                  }
+                  g.docs.push(d);
                 }
-                return out;
-              });
-            } else if ('$group' in stage) {
-              const spec = stage['$group'] as Record<string, unknown>;
-              const cmpAggVal = (av: unknown, bv: unknown): number => {
-                if (av === bv) return 0;
-                if (av === null || av === undefined) return -1;
-                if (bv === null || bv === undefined) return 1;
-                if (av instanceof Date && bv instanceof Date) return av.getTime() - bv.getTime();
-                if (typeof av === 'number' && typeof bv === 'number') return av - bv;
-                return String(av) < String(bv) ? -1 : String(av) > String(bv) ? 1 : 0;
-              };
-              const groups = new Map<string, { _id: unknown; docs: Array<Record<string, unknown>> }>();
-              for (const d of current) {
-                const gid = evalGroupExpr(spec['_id'], d);
-                const key = JSON.stringify(gid);
-                let g = groups.get(key);
-                if (!g) {
-                  g = { _id: gid, docs: [] };
-                  groups.set(key, g);
-                }
-                g.docs.push(d);
-              }
-              current = Array.from(groups.values()).map((g) => {
-                const out: Record<string, unknown> = { _id: g._id };
-                for (const [ak, av] of Object.entries(spec)) {
-                  if (ak === '_id') continue;
-                  const acc = av as Record<string, unknown>;
-                  if ('$sum' in acc) {
-                    let total = 0;
-                    for (const d of g.docs) {
-                      const v = evalExpr(acc['$sum'], d, {});
-                      const n = typeof v === 'number' ? v : toNumericForAgg(v);
-                      if (n !== null && Number.isFinite(n)) total += n;
-                    }
-                    out[ak] = total;
-                  } else if ('$min' in acc) {
-                    let minVal: unknown = undefined;
-                    for (const d of g.docs) {
-                      const v = evalExpr(acc['$min'], d, {});
-                      if (v === null || v === undefined || v === REMOVE_SENTINEL) continue;
-                      if (minVal === undefined || cmpAggVal(v, minVal) < 0) minVal = v;
-                    }
-                    out[ak] = minVal ?? null;
-                  } else if ('$max' in acc) {
-                    let maxVal: unknown = undefined;
-                    for (const d of g.docs) {
-                      const v = evalExpr(acc['$max'], d, {});
-                      if (v === null || v === undefined || v === REMOVE_SENTINEL) continue;
-                      if (maxVal === undefined || cmpAggVal(v, maxVal) > 0) maxVal = v;
-                    }
-                    out[ak] = maxVal ?? null;
-                  } else if ('$first' in acc) {
-                    const v = g.docs.length > 0 ? evalExpr(acc['$first'], g.docs[0]!, {}) : null;
-                    out[ak] = v === REMOVE_SENTINEL ? null : (v ?? null);
-                  } else if ('$addToSet' in acc) {
-                    const set = new Set<unknown>();
-                    for (const d of g.docs) {
-                      const v = evalExpr(acc['$addToSet'], d, {});
-                      if (v !== REMOVE_SENTINEL && v !== undefined) set.add(v);
-                    }
-                    out[ak] = Array.from(set);
-                  } else if ('$topN' in acc) {
-                    const topSpec = acc['$topN'] as {
-                      n: number;
-                      sortBy: Record<string, 1 | -1>;
-                      output: unknown;
-                    };
-                    const sortEntries = Object.entries(topSpec.sortBy);
-                    const sorted = [...g.docs].sort((a, b) => {
-                      for (const [sk, dir] of sortEntries) {
-                        const diff = cmpAggVal(a[sk], b[sk]);
-                        if (diff !== 0) return diff * dir;
+                current = Array.from(groups.values()).map((g) => {
+                  const out: Record<string, unknown> = { _id: g._id };
+                  for (const [ak, av] of Object.entries(spec)) {
+                    if (ak === '_id') continue;
+                    const acc = av as Record<string, unknown>;
+                    if ('$sum' in acc) {
+                      let total = 0;
+                      for (const d of g.docs) {
+                        const v = evalExpr(acc['$sum'], d, {});
+                        const n = typeof v === 'number' ? v : toNumericForAgg(v);
+                        if (n !== null && Number.isFinite(n)) total += n;
                       }
-                      return 0;
-                    });
-                    out[ak] = sorted
-                      .slice(0, topSpec.n)
-                      .map((d) => evalExpr(topSpec.output, d, {}));
+                      out[ak] = total;
+                    } else if ('$min' in acc) {
+                      let minVal: unknown = undefined;
+                      for (const d of g.docs) {
+                        const v = evalExpr(acc['$min'], d, {});
+                        if (v === null || v === undefined || v === REMOVE_SENTINEL) continue;
+                        if (minVal === undefined || cmpAggVal(v, minVal) < 0) minVal = v;
+                      }
+                      out[ak] = minVal ?? null;
+                    } else if ('$max' in acc) {
+                      let maxVal: unknown = undefined;
+                      for (const d of g.docs) {
+                        const v = evalExpr(acc['$max'], d, {});
+                        if (v === null || v === undefined || v === REMOVE_SENTINEL) continue;
+                        if (maxVal === undefined || cmpAggVal(v, maxVal) > 0) maxVal = v;
+                      }
+                      out[ak] = maxVal ?? null;
+                    } else if ('$first' in acc) {
+                      const v = g.docs.length > 0 ? evalExpr(acc['$first'], g.docs[0]!, {}) : null;
+                      out[ak] = v === REMOVE_SENTINEL ? null : (v ?? null);
+                    } else if ('$addToSet' in acc) {
+                      const set = new Set<unknown>();
+                      for (const d of g.docs) {
+                        const v = evalExpr(acc['$addToSet'], d, {});
+                        if (v !== REMOVE_SENTINEL && v !== undefined) set.add(v);
+                      }
+                      out[ak] = Array.from(set);
+                    } else if ('$topN' in acc) {
+                      const topSpec = acc['$topN'] as {
+                        n: number;
+                        sortBy: Record<string, 1 | -1>;
+                        output: unknown;
+                      };
+                      const sortEntries = Object.entries(topSpec.sortBy);
+                      const sorted = [...g.docs].sort((a, b) => {
+                        for (const [sk, dir] of sortEntries) {
+                          const diff = cmpAggVal(a[sk], b[sk]);
+                          if (diff !== 0) return diff * dir;
+                        }
+                        return 0;
+                      });
+                      out[ak] = sorted
+                        .slice(0, topSpec.n)
+                        .map((d) => evalExpr(topSpec.output, d, {}));
+                    }
                   }
+                  return out;
+                });
+              } else if ('$count' in stage) {
+                const field = stage['$count'] as string;
+                current = current.length > 0 ? [{ [field]: current.length }] : [];
+              } else if ('$facet' in stage) {
+                const facetSpec = stage['$facet'] as Record<string, Array<Record<string, unknown>>>;
+                const facetOut: Record<string, unknown> = {};
+                for (const [fk, subStages] of Object.entries(facetSpec)) {
+                  facetOut[fk] = runStages(
+                    current.map((d) => ({ ...d })),
+                    subStages,
+                  );
                 }
-                return out;
-              });
-            } else if ('$count' in stage) {
-              const field = stage['$count'] as string;
-              current = current.length > 0 ? [{ [field]: current.length }] : [];
-            } else if ('$facet' in stage) {
-              const facetSpec = stage['$facet'] as Record<string, Array<Record<string, unknown>>>;
-              const facetOut: Record<string, unknown> = {};
-              for (const [fk, subStages] of Object.entries(facetSpec)) {
-                facetOut[fk] = runStages(current.map((d) => ({ ...d })), subStages);
+                current = [facetOut];
               }
-              current = [facetOut];
             }
-          }
-          return current;
-        };
-        return runStages(
-          docs.map((d) => ({ ...d })),
-          pipeline,
-        );
-      },
+            return current;
+          };
+          return runStages(
+            docs.map((d) => ({ ...d })),
+            pipeline,
+          );
+        },
       );
 
       const mkZoneDoc = (eventId: string, source: string, tsMs: number, revisionSeq?: number) => ({
@@ -26867,20 +31748,72 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         mkZoneDoc('abandoned-legacy-seq1', 'SourceD', nowMs - 1 * hourMs),
       );
       closures.push(
-        { _id: new mongoose.Types.ObjectId(), eventId: 'valid-recent-rev3', revisionSeq: 3, liveCommittedSeq: 3, abandonedSeqs: [2], lastAbandonedSeq: 2, abandonedSeqsOverflowThroughSeq: 0, source: 'SourceA' },
-        { _id: new mongoose.Types.ObjectId(), eventId: 'abandoned-recent-srcb', revisionSeq: 2, liveCommittedSeq: 1, abandonedSeqs: [2], lastAbandonedSeq: 2, abandonedSeqsOverflowThroughSeq: 0, source: 'SourceB' },
-        { _id: new mongoose.Types.ObjectId(), eventId: 'abandoned-overflow-recent', revisionSeq: 2, liveCommittedSeq: 1, abandonedSeqs: [5], lastAbandonedSeq: 5, abandonedSeqsOverflowThroughSeq: 3, source: 'SourceC' },
-        { _id: new mongoose.Types.ObjectId(), eventId: 'abandoned-prior-oldest', revisionSeq: 1, liveCommittedSeq: 0, abandonedSeqs: [1], lastAbandonedSeq: 1, abandonedSeqsOverflowThroughSeq: 0, source: 'SourceA' },
-        { _id: new mongoose.Types.ObjectId(), eventId: 'abandoned-legacy-seq1', revisionSeq: 1, liveCommittedSeq: 0, lastAbandonedSeq: 1, source: 'SourceD' },
+        {
+          _id: new mongoose.Types.ObjectId(),
+          eventId: 'valid-recent-rev3',
+          revisionSeq: 3,
+          liveCommittedSeq: 3,
+          abandonedSeqs: [2],
+          lastAbandonedSeq: 2,
+          abandonedSeqsOverflowThroughSeq: 0,
+          source: 'SourceA',
+        },
+        {
+          _id: new mongoose.Types.ObjectId(),
+          eventId: 'abandoned-recent-srcb',
+          revisionSeq: 2,
+          liveCommittedSeq: 1,
+          abandonedSeqs: [2],
+          lastAbandonedSeq: 2,
+          abandonedSeqsOverflowThroughSeq: 0,
+          source: 'SourceB',
+        },
+        {
+          _id: new mongoose.Types.ObjectId(),
+          eventId: 'abandoned-overflow-recent',
+          revisionSeq: 2,
+          liveCommittedSeq: 1,
+          abandonedSeqs: [5],
+          lastAbandonedSeq: 5,
+          abandonedSeqsOverflowThroughSeq: 3,
+          source: 'SourceC',
+        },
+        {
+          _id: new mongoose.Types.ObjectId(),
+          eventId: 'abandoned-prior-oldest',
+          revisionSeq: 1,
+          liveCommittedSeq: 0,
+          abandonedSeqs: [1],
+          lastAbandonedSeq: 1,
+          abandonedSeqsOverflowThroughSeq: 0,
+          source: 'SourceA',
+        },
+        {
+          _id: new mongoose.Types.ObjectId(),
+          eventId: 'abandoned-legacy-seq1',
+          revisionSeq: 1,
+          liveCommittedSeq: 0,
+          lastAbandonedSeq: 1,
+          source: 'SourceD',
+        },
       );
 
       // Missing abandonedSeqs with overflowThrough=5, lastAbandonedSeq=9, liveCommittedSeq=8, liveSeq=7 must succeed under strict $size/$in and be excluded.
       docs.push(mkZoneDoc('abandoned-missing-arr', 'SourceE', nowMs - 1 * hourMs, 7));
       // Malformed live docs (non-string eventId, object revisionSeq, revisionSeq=0) must not abort aggregation and must be excluded.
       docs.push(
-        { ...mkZoneDoc('malformed-eid-num', 'SourceBadEidNum', nowMs - 1 * hourMs, 1), eventId: 12345 },
-        { ...mkZoneDoc('malformed-eid-obj', 'SourceBadEidObj', nowMs - 1 * hourMs, 1), eventId: { bad: 1 } },
-        { ...mkZoneDoc('malformed-rev-obj', 'SourceBadRevObj', nowMs - 1 * hourMs, 1), revisionSeq: { bad: 1 } },
+        {
+          ...mkZoneDoc('malformed-eid-num', 'SourceBadEidNum', nowMs - 1 * hourMs, 1),
+          eventId: 12345,
+        },
+        {
+          ...mkZoneDoc('malformed-eid-obj', 'SourceBadEidObj', nowMs - 1 * hourMs, 1),
+          eventId: { bad: 1 },
+        },
+        {
+          ...mkZoneDoc('malformed-rev-obj', 'SourceBadRevObj', nowMs - 1 * hourMs, 1),
+          revisionSeq: { bad: 1 },
+        },
         mkZoneDoc('zero-rev-seq', 'SourceZeroRev', nowMs - 1 * hourMs, 0),
       );
       closures.push(
@@ -27041,12 +31974,22 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         ['float', 1.5],
       ] as const) {
         docs.push(
-          mkZoneDoc(`no-closure-bad-rev-${suffix}`, 'SourceBadRev', nowMs - 1 * hourMs, badRev as unknown as number),
+          mkZoneDoc(
+            `no-closure-bad-rev-${suffix}`,
+            'SourceBadRev',
+            nowMs - 1 * hourMs,
+            badRev as unknown as number,
+          ),
         );
       }
 
       // Committed outbox fallback (liveCommittedSeq=1, outbox #2 committed) MUST remain visible.
-      const committedOutboxDoc = mkZoneDoc('committed-outbox-rev2', 'SourceA', nowMs - 30 * 60 * 1000, 2);
+      const committedOutboxDoc = mkZoneDoc(
+        'committed-outbox-rev2',
+        'SourceA',
+        nowMs - 30 * 60 * 1000,
+        2,
+      );
       docs.push(committedOutboxDoc);
       const committedOutboxFp = (
         repo as unknown as { computeSubstantiveFingerprint: (d: Record<string, unknown>) => string }
@@ -27090,7 +32033,11 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
 
       capturedPipelines.length = 0;
       capturedOptions.length = 0;
-      const zones = await repo.aggregateZoneActivity({ cellDeg: 6, sinceMs: 7 * dayMs, recentMs: dayMs });
+      const zones = await repo.aggregateZoneActivity({
+        cellDeg: 6,
+        sinceMs: 7 * dayMs,
+        recentMs: dayMs,
+      });
       assertIndexedLookupShape(capturedPipelines[0]!, capturedOptions[0]);
       assertOnlyPendingClosureLookups();
       expect(zones).toHaveLength(1);
@@ -27124,7 +32071,11 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
       }
       capturedPipelines.length = 0;
       capturedOptions.length = 0;
-      const histZones = await repo.aggregateZoneActivity({ cellDeg: 6, sinceMs: 7 * dayMs, recentMs: dayMs });
+      const histZones = await repo.aggregateZoneActivity({
+        cellDeg: 6,
+        sinceMs: 7 * dayMs,
+        recentMs: dayMs,
+      });
       assertIndexedLookupShape(capturedPipelines[0]!, capturedOptions[0]);
       assertOnlyPendingClosureLookups();
       expect(histZones).toHaveLength(1);
@@ -27148,7 +32099,11 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
       }
       capturedPipelines.length = 0;
       capturedOptions.length = 0;
-      const overflowZones = await repo.aggregateZoneActivity({ cellDeg: 6, sinceMs: 7 * dayMs, recentMs: dayMs });
+      const overflowZones = await repo.aggregateZoneActivity({
+        cellDeg: 6,
+        sinceMs: 7 * dayMs,
+        recentMs: dayMs,
+      });
       assertIndexedLookupShape(capturedPipelines[0]!, capturedOptions[0]);
       assertOnlyPendingClosureLookups();
       expect(overflowZones).toHaveLength(1);
@@ -27178,7 +32133,11 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
             source: 'SourceZ',
           },
         );
-        const noOutboxZones = await repo.aggregateZoneActivity({ cellDeg: 6, sinceMs: 7 * dayMs, recentMs: dayMs });
+        const noOutboxZones = await repo.aggregateZoneActivity({
+          cellDeg: 6,
+          sinceMs: 7 * dayMs,
+          recentMs: dayMs,
+        });
         expect(noOutboxZones).toHaveLength(1);
         // committed-outbox-rev2 (numeric liveCommittedSeq=1 < 2) hides without outboxRepo while legacy-no-outbox-visible shows (5 - 1 + 1 = 5).
         expect(noOutboxZones[0]?.recent).toBe(5);
@@ -27197,16 +32156,55 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         const int2 = new BSON.Int32(2);
         docs.push(
           mkZoneDoc('bson-dec2', 'SourceDec', nowMs - 25 * 60 * 1000, dec2 as unknown as number),
-          mkZoneDoc('bson-long2', 'SourceLongSafe', nowMs - 25 * 60 * 1000, long2 as unknown as number),
-          mkZoneDoc('bson-long-unsafe', 'SourceLongUnsafe', nowMs - 25 * 60 * 1000, longUnsafe as unknown as number),
-          mkZoneDoc('bson-int2', 'SourceIntSafe', nowMs - 25 * 60 * 1000, int2 as unknown as number),
+          mkZoneDoc(
+            'bson-long2',
+            'SourceLongSafe',
+            nowMs - 25 * 60 * 1000,
+            long2 as unknown as number,
+          ),
+          mkZoneDoc(
+            'bson-long-unsafe',
+            'SourceLongUnsafe',
+            nowMs - 25 * 60 * 1000,
+            longUnsafe as unknown as number,
+          ),
+          mkZoneDoc(
+            'bson-int2',
+            'SourceIntSafe',
+            nowMs - 25 * 60 * 1000,
+            int2 as unknown as number,
+          ),
           mkZoneDoc('cross-event-snap-zone', 'SourceCrossSnap', nowMs - 25 * 60 * 1000, 2),
         );
         closures.push(
-          { _id: new mongoose.Types.ObjectId(), eventId: 'bson-dec2', revisionSeq: 2, liveCommittedSeq: 2, source: 'SourceDec' },
-          { _id: new mongoose.Types.ObjectId(), eventId: 'bson-long2', revisionSeq: 2, liveCommittedSeq: long2, source: 'SourceLongSafe' },
-          { _id: new mongoose.Types.ObjectId(), eventId: 'bson-long-unsafe', revisionSeq: longUnsafe, liveCommittedSeq: longUnsafe, source: 'SourceLongUnsafe' },
-          { _id: new mongoose.Types.ObjectId(), eventId: 'bson-int2', revisionSeq: 2, liveCommittedSeq: int2, source: 'SourceIntSafe' },
+          {
+            _id: new mongoose.Types.ObjectId(),
+            eventId: 'bson-dec2',
+            revisionSeq: 2,
+            liveCommittedSeq: 2,
+            source: 'SourceDec',
+          },
+          {
+            _id: new mongoose.Types.ObjectId(),
+            eventId: 'bson-long2',
+            revisionSeq: 2,
+            liveCommittedSeq: long2,
+            source: 'SourceLongSafe',
+          },
+          {
+            _id: new mongoose.Types.ObjectId(),
+            eventId: 'bson-long-unsafe',
+            revisionSeq: longUnsafe,
+            liveCommittedSeq: longUnsafe,
+            source: 'SourceLongUnsafe',
+          },
+          {
+            _id: new mongoose.Types.ObjectId(),
+            eventId: 'bson-int2',
+            revisionSeq: 2,
+            liveCommittedSeq: int2,
+            source: 'SourceIntSafe',
+          },
           {
             _id: new mongoose.Types.ObjectId(),
             eventId: 'cross-event-snap-zone',
@@ -27217,7 +32215,12 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
             abandonedSeqs: [],
             abandonedSeqsOverflowThroughSeq: 0,
             revisionSnapshots: [
-              { seq: 2, fingerprint: 'a'.repeat(64), emitTs: nowMs - 25 * 60 * 1000, event: { id: 'other-event' } },
+              {
+                seq: 2,
+                fingerprint: 'a'.repeat(64),
+                emitTs: nowMs - 25 * 60 * 1000,
+                event: { id: 'other-event' },
+              },
             ],
             source: 'SourceCrossSnap',
           },
@@ -27235,7 +32238,11 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
           attemptCount: 0,
           nextAttemptAt: new Date(nowMs),
         });
-        const bsonZones = await repo.aggregateZoneActivity({ cellDeg: 6, sinceMs: 7 * dayMs, recentMs: dayMs });
+        const bsonZones = await repo.aggregateZoneActivity({
+          cellDeg: 6,
+          sinceMs: 7 * dayMs,
+          recentMs: dayMs,
+        });
         expect(bsonZones).toHaveLength(1);
         expect(bsonZones[0]?.recentSources).toContain('SourceLongSafe');
         expect(bsonZones[0]?.recentSources).toContain('SourceIntSafe');
@@ -27296,11 +32303,15 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
       });
       // Pause Writer B right after writing live doc rev 2, before liveCommittedSeq advances past 1.
       const origEventUpdateMany = eventCol.updateMany.getMockImplementation()!;
-      eventCol.updateMany.mockImplementationOnce(async (filter: Record<string, unknown>, update: Record<string, unknown>) => {
-        await origEventUpdateMany(filter, update);
-        throw new Error('pause before claimDurableLiveCommit');
-      });
-      await expect(repoB.upsertEvent(rev2Event)).rejects.toThrow(/pause before claimDurableLiveCommit/);
+      eventCol.updateMany.mockImplementationOnce(
+        async (filter: Record<string, unknown>, update: Record<string, unknown>) => {
+          await origEventUpdateMany(filter, update);
+          throw new Error('pause before claimDurableLiveCommit');
+        },
+      );
+      await expect(repoB.upsertEvent(rev2Event)).rejects.toThrow(
+        /pause before claimDurableLiveCommit/,
+      );
       eventCol.updateMany.mockImplementation(origEventUpdateMany);
 
       expect(docs[0]!['revisionSeq']).toBe(2);
@@ -27363,7 +32374,9 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
       expect(warmEmitted).toEqual([]);
       expect(coldEmitted).toEqual([]);
       const warmSeen = (
-        warmAgg as unknown as { seen: Map<string, { revisionSeq: number; event: { title: string } }> }
+        warmAgg as unknown as {
+          seen: Map<string, { revisionSeq: number; event: { title: string } }>;
+        }
       ).seen.get(eventId);
       expect(warmSeen?.revisionSeq).toBe(1);
       expect(warmSeen?.event.title).toBe('Committed Rev 1');
@@ -27372,7 +32385,11 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
       stagingRow['createdAt'] = new Date(Date.now() - 120_000);
       stagingRow['emitTs'] = Date.now() - 120_000;
       eventCol.findOne.mockResolvedValueOnce(committedRev1Doc as never);
-      const recOutcome = await repoA.reconcileStagingOutboxRow(eventId, { ...stagingRow } as never, Date.now());
+      const recOutcome = await repoA.reconcileStagingOutboxRow(
+        eventId,
+        { ...stagingRow } as never,
+        Date.now(),
+      );
       expect(recOutcome).toBe('abandoned');
       expect(closures[0]!['abandonedSeqs']).toContain(2);
       expect(closures[0]!['liveCommittedSeq']).toBe(1);
@@ -27447,7 +32464,11 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
       });
 
       // evt-blocked: rev 1 deferred +300s, rev 2 due now.
-      closures.push(mkClosure('evt-blocked', 2), mkClosure('evt-ready', 1), mkClosure('evt-prefix', 2));
+      closures.push(
+        mkClosure('evt-blocked', 2),
+        mkClosure('evt-ready', 1),
+        mkClosure('evt-prefix', 2),
+      );
       outboxRows.push(
         mkOutboxRow('evt-blocked', 1, 'Blocked Rev 1', new Date(nowMs + 300_000)),
         mkOutboxRow('evt-blocked', 2, 'Blocked Rev 2', new Date(nowMs - 1_000)),
@@ -27473,7 +32494,7 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
       expect(prefixDrain.publishedRevisions).toBe(1);
       expect(outboxRows.some((r) => r['outboxKey'] === 'evt-prefix#1')).toBe(false);
       expect(outboxRows.some((r) => r['outboxKey'] === 'evt-prefix#2')).toBe(true);
-      expect((closures.find((c) => c['eventId'] === 'evt-prefix')!['foldPublishedSeq'])).toBe(1);
+      expect(closures.find((c) => c['eventId'] === 'evt-prefix')!['foldPublishedSeq']).toBe(1);
 
       // Once evt-blocked#1 passes its backoff window, discovery finds it and drains both revisions in order.
       const blockedRev1 = outboxRows.find((r) => r['outboxKey'] === 'evt-blocked#1')!;
@@ -27495,7 +32516,12 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
       const startMs = Date.parse('2026-12-01T00:00:00.000Z');
       const stepMs = 6 * 60 * 60 * 1000;
       const makePoint = (idx: number, v4: number, asns: number) => ({
-        timeline: [{ starttime: new Date(startMs + idx * stepMs).toISOString(), endtime: new Date(startMs + (idx + 1) * stepMs).toISOString() }],
+        timeline: [
+          {
+            starttime: new Date(startMs + idx * stepMs).toISOString(),
+            endtime: new Date(startMs + (idx + 1) * stepMs).toISOString(),
+          },
+        ],
         v4_prefixes_ris: v4,
         asns_ris: asns,
       });
@@ -27611,24 +32637,44 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
               parsed.searchParams.get('resource') === 'IR'
                 ? [
                     ...Array.from({ length: 16 }, (_, i) => ({
-                      timeline: [{ starttime: new Date(startMs + i * stepMs).toISOString(), endtime: new Date(startMs + (i + 1) * stepMs).toISOString() }],
+                      timeline: [
+                        {
+                          starttime: new Date(startMs + i * stepMs).toISOString(),
+                          endtime: new Date(startMs + (i + 1) * stepMs).toISOString(),
+                        },
+                      ],
                       v4_prefixes_ris: 5000,
                       asns_ris: 350,
                     })),
                     ...Array.from({ length: 36 }, (_, i) => ({
-                      timeline: [{ starttime: new Date(startMs + (16 + i) * stepMs).toISOString(), endtime: new Date(startMs + (17 + i) * stepMs).toISOString() }],
+                      timeline: [
+                        {
+                          starttime: new Date(startMs + (16 + i) * stepMs).toISOString(),
+                          endtime: new Date(startMs + (17 + i) * stepMs).toISOString(),
+                        },
+                      ],
                       v4_prefixes_ris: 1500,
                       asns_ris: 110,
                     })),
                   ]
                 : [
                     ...Array.from({ length: 12 }, (_, i) => ({
-                      timeline: [{ starttime: new Date(startMs + i * stepMs).toISOString(), endtime: new Date(startMs + (i + 1) * stepMs).toISOString() }],
+                      timeline: [
+                        {
+                          starttime: new Date(startMs + i * stepMs).toISOString(),
+                          endtime: new Date(startMs + (i + 1) * stepMs).toISOString(),
+                        },
+                      ],
                       v4_prefixes_ris: 5000,
                       asns_ris: 350,
                     })),
                     ...Array.from({ length: 16 }, (_, i) => ({
-                      timeline: [{ starttime: new Date(startMs + (12 + i) * stepMs).toISOString(), endtime: new Date(startMs + (13 + i) * stepMs).toISOString() }],
+                      timeline: [
+                        {
+                          starttime: new Date(startMs + (12 + i) * stepMs).toISOString(),
+                          endtime: new Date(startMs + (13 + i) * stepMs).toISOString(),
+                        },
+                      ],
                       v4_prefixes_ris: 1500,
                       asns_ris: 110,
                     })),
@@ -27641,13 +32687,21 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
           }) as unknown as typeof fetch,
         }),
       });
-      const irEv = await evAdapter.fetchEvidence({ claim: 'Internet outage in Iran', entities: [] });
+      const irEv = await evAdapter.fetchEvidence({
+        claim: 'Internet outage in Iran',
+        entities: [],
+      });
       expect(irEv[0]?.data['isAnomaly']).toBe(true);
       expect(irEv[0]?.excerpt).toContain('BGP anomaly detected');
-      const expectedDefaultStart = new Date(evNow - 14 * 24 * 60 * 60 * 1000).toISOString().slice(0, 19);
+      const expectedDefaultStart = new Date(evNow - 14 * 24 * 60 * 60 * 1000)
+        .toISOString()
+        .slice(0, 19);
       expect(requestedStarts[0]).toBe(expectedDefaultStart);
 
-      const cuEv = await evAdapter.fetchEvidence({ claim: 'Internet outage in Cuba', entities: [] });
+      const cuEv = await evAdapter.fetchEvidence({
+        claim: 'Internet outage in Cuba',
+        entities: [],
+      });
       expect(cuEv[0]?.data['isAnomaly']).toBe(true);
       expect(cuEv[0]?.excerpt).toContain('BGP anomaly detected');
 
@@ -27669,12 +32723,22 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
       ];
       const compressed4d = [
         {
-          timeline: [{ starttime: new Date(startMs).toISOString(), endtime: new Date(startMs + 12 * stepMs).toISOString() }],
+          timeline: [
+            {
+              starttime: new Date(startMs).toISOString(),
+              endtime: new Date(startMs + 12 * stepMs).toISOString(),
+            },
+          ],
           v4_prefixes_ris: 5000,
           asns_ris: 350,
         },
         {
-          timeline: [{ starttime: new Date(startMs + 12 * stepMs).toISOString(), endtime: new Date(startMs + 28 * stepMs).toISOString() }],
+          timeline: [
+            {
+              starttime: new Date(startMs + 12 * stepMs).toISOString(),
+              endtime: new Date(startMs + 28 * stepMs).toISOString(),
+            },
+          ],
           v4_prefixes_ris: 1500,
           asns_ris: 110,
         },
@@ -27878,10 +32942,12 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         metadata: { ongoing: true, endDate: null },
       });
       const origUpdate = eventCol.updateMany.getMockImplementation()!;
-      eventCol.updateMany.mockImplementationOnce(async (filter: Record<string, unknown>, update: Record<string, unknown>) => {
-        await origUpdate(filter, update);
-        throw new Error('pause after live rev 2 write');
-      });
+      eventCol.updateMany.mockImplementationOnce(
+        async (filter: Record<string, unknown>, update: Record<string, unknown>) => {
+          await origUpdate(filter, update);
+          throw new Error('pause after live rev 2 write');
+        },
+      );
       await expect(repoB.upsertEvent(rev2)).rejects.toThrow(/pause after live rev 2 write/);
       eventCol.updateMany.mockImplementation(origUpdate);
 
@@ -27894,7 +32960,10 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
       const pubById = await repoA.getEventById(eventId);
       expect(pubById?.revisionSeq).toBe(1);
       expect(pubById?.title).toBe('Rev 1 Committed');
-      expect((await repoA.getEventById(eventId, { rawLifecycle: true, includeUncommitted: true }))?.revisionSeq).toBe(2);
+      expect(
+        (await repoA.getEventById(eventId, { rawLifecycle: true, includeUncommitted: true }))
+          ?.revisionSeq,
+      ).toBe(2);
       const pubRecent = await repoA.getRecentEvents({ limit: 10 });
       const pubRecentMatch = pubRecent.find((e) => e.id === eventId);
       expect(pubRecentMatch?.revisionSeq).toBe(1);
@@ -27981,11 +33050,76 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
       const earlyEvs = [1, 2, 3, 4, 5].map((s) => mkObsEvent('evt-early-later-seqs', `R${s}`));
       closures.push(mkClosure('evt-early-later-seqs', 5));
       outboxRows.push(
-        { _id: new mongoose.Types.ObjectId(), outboxKey: 'evt-early-later-seqs#1', eventId: 'evt-early-later-seqs', seq: 1, fingerprint: snapFpEarly(earlyEvs[0]), emitTs: nowMs - 5000, event: earlyEvs[0], payloadBytes: 64, status: 'committed', attemptCount: 0, nextAttemptAt: new Date(nowMs - 1_000), createdAt: new Date(nowMs - 5000) },
-        { _id: new mongoose.Types.ObjectId(), outboxKey: 'evt-early-later-seqs#2', eventId: 'evt-early-later-seqs', seq: 2, fingerprint: snapFpEarly(earlyEvs[1]), emitTs: nowMs - 4000, event: earlyEvs[1], payloadBytes: 64, status: 'committed', attemptCount: 0, nextAttemptAt: new Date(nowMs + 300_000), createdAt: new Date(nowMs - 4000) },
-        { _id: new mongoose.Types.ObjectId(), outboxKey: 'evt-early-later-seqs#3', eventId: 'evt-early-later-seqs', seq: 3, fingerprint: snapFpEarly(earlyEvs[2]), emitTs: nowMs - 3000, event: earlyEvs[2], payloadBytes: 64, status: 'committed', attemptCount: 0, nextAttemptAt: new Date(nowMs - 5_000), createdAt: new Date(nowMs - 3000) },
-        { _id: new mongoose.Types.ObjectId(), outboxKey: 'evt-early-later-seqs#4', eventId: 'evt-early-later-seqs', seq: 4, fingerprint: snapFpEarly(earlyEvs[3]), emitTs: nowMs - 2000, event: earlyEvs[3], payloadBytes: 64, status: 'committed', attemptCount: 0, nextAttemptAt: new Date(nowMs - 5_000), createdAt: new Date(nowMs - 2000) },
-        { _id: new mongoose.Types.ObjectId(), outboxKey: 'evt-early-later-seqs#5', eventId: 'evt-early-later-seqs', seq: 5, fingerprint: snapFpEarly(earlyEvs[4]), emitTs: nowMs - 1000, event: earlyEvs[4], payloadBytes: 64, status: 'committed', attemptCount: 0, nextAttemptAt: new Date(nowMs - 5_000), createdAt: new Date(nowMs - 1000) },
+        {
+          _id: new mongoose.Types.ObjectId(),
+          outboxKey: 'evt-early-later-seqs#1',
+          eventId: 'evt-early-later-seqs',
+          seq: 1,
+          fingerprint: snapFpEarly(earlyEvs[0]),
+          emitTs: nowMs - 5000,
+          event: earlyEvs[0],
+          payloadBytes: 64,
+          status: 'committed',
+          attemptCount: 0,
+          nextAttemptAt: new Date(nowMs - 1_000),
+          createdAt: new Date(nowMs - 5000),
+        },
+        {
+          _id: new mongoose.Types.ObjectId(),
+          outboxKey: 'evt-early-later-seqs#2',
+          eventId: 'evt-early-later-seqs',
+          seq: 2,
+          fingerprint: snapFpEarly(earlyEvs[1]),
+          emitTs: nowMs - 4000,
+          event: earlyEvs[1],
+          payloadBytes: 64,
+          status: 'committed',
+          attemptCount: 0,
+          nextAttemptAt: new Date(nowMs + 300_000),
+          createdAt: new Date(nowMs - 4000),
+        },
+        {
+          _id: new mongoose.Types.ObjectId(),
+          outboxKey: 'evt-early-later-seqs#3',
+          eventId: 'evt-early-later-seqs',
+          seq: 3,
+          fingerprint: snapFpEarly(earlyEvs[2]),
+          emitTs: nowMs - 3000,
+          event: earlyEvs[2],
+          payloadBytes: 64,
+          status: 'committed',
+          attemptCount: 0,
+          nextAttemptAt: new Date(nowMs - 5_000),
+          createdAt: new Date(nowMs - 3000),
+        },
+        {
+          _id: new mongoose.Types.ObjectId(),
+          outboxKey: 'evt-early-later-seqs#4',
+          eventId: 'evt-early-later-seqs',
+          seq: 4,
+          fingerprint: snapFpEarly(earlyEvs[3]),
+          emitTs: nowMs - 2000,
+          event: earlyEvs[3],
+          payloadBytes: 64,
+          status: 'committed',
+          attemptCount: 0,
+          nextAttemptAt: new Date(nowMs - 5_000),
+          createdAt: new Date(nowMs - 2000),
+        },
+        {
+          _id: new mongoose.Types.ObjectId(),
+          outboxKey: 'evt-early-later-seqs#5',
+          eventId: 'evt-early-later-seqs',
+          seq: 5,
+          fingerprint: snapFpEarly(earlyEvs[4]),
+          emitTs: nowMs - 1000,
+          event: earlyEvs[4],
+          payloadBytes: 64,
+          status: 'committed',
+          attemptCount: 0,
+          nextAttemptAt: new Date(nowMs - 5_000),
+          createdAt: new Date(nowMs - 1000),
+        },
       );
       expect(await repo.listPendingFoldOutboxEventIds(1, nowMs)).toEqual(['evt-early-later-seqs']);
       const drainedPrefix = await agg.drainPendingFoldOutbox(1);
@@ -28000,8 +33134,34 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         const eid = `blk-${String(i).padStart(4, '0')}`;
         closures.push(mkClosure(eid, 2));
         outboxRows.push(
-          { _id: new mongoose.Types.ObjectId(), outboxKey: `${eid}#1`, eventId: eid, seq: 1, fingerprint: 'a'.repeat(64), emitTs: nowMs - 5000, event: mkObsEvent(eid, 'B1'), payloadBytes: 64, status: 'committed', attemptCount: 0, nextAttemptAt: new Date(nowMs + 300_000), createdAt: new Date(nowMs - 5000) },
-          { _id: new mongoose.Types.ObjectId(), outboxKey: `${eid}#2`, eventId: eid, seq: 2, fingerprint: 'b'.repeat(64), emitTs: nowMs - 4000, event: mkObsEvent(eid, 'B2'), payloadBytes: 64, status: 'committed', attemptCount: 0, nextAttemptAt: new Date(nowMs - 10_000 + i), createdAt: new Date(nowMs - 4000) },
+          {
+            _id: new mongoose.Types.ObjectId(),
+            outboxKey: `${eid}#1`,
+            eventId: eid,
+            seq: 1,
+            fingerprint: 'a'.repeat(64),
+            emitTs: nowMs - 5000,
+            event: mkObsEvent(eid, 'B1'),
+            payloadBytes: 64,
+            status: 'committed',
+            attemptCount: 0,
+            nextAttemptAt: new Date(nowMs + 300_000),
+            createdAt: new Date(nowMs - 5000),
+          },
+          {
+            _id: new mongoose.Types.ObjectId(),
+            outboxKey: `${eid}#2`,
+            eventId: eid,
+            seq: 2,
+            fingerprint: 'b'.repeat(64),
+            emitTs: nowMs - 4000,
+            event: mkObsEvent(eid, 'B2'),
+            payloadBytes: 64,
+            status: 'committed',
+            attemptCount: 0,
+            nextAttemptAt: new Date(nowMs - 10_000 + i),
+            createdAt: new Date(nowMs - 4000),
+          },
         );
       }
       closures.push(mkClosure('ready-after-260', 1));
@@ -28034,8 +33194,16 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
       const sixHourMs = 6 * 60 * 60 * 1000;
 
       // 1. Compression invariance: 480 half-hour obs repeating pairs vs 240 hourly spans.
-      const expanded480: Array<{ timeline: Array<{ starttime: string; endtime: string }>; v4_prefixes_ris: number; asns_ris: number }> = [];
-      const compressed240: Array<{ timeline: Array<{ starttime: string; endtime: string }>; v4_prefixes_ris: number; asns_ris: number }> = [];
+      const expanded480: Array<{
+        timeline: Array<{ starttime: string; endtime: string }>;
+        v4_prefixes_ris: number;
+        asns_ris: number;
+      }> = [];
+      const compressed240: Array<{
+        timeline: Array<{ starttime: string; endtime: string }>;
+        v4_prefixes_ris: number;
+        asns_ris: number;
+      }> = [];
       const preCycle = [100, 99, 98, 97, 96];
       const outCycle = [70, 69, 68, 67, 66];
       for (let p = 0; p < 240; p += 1) {
@@ -28044,17 +33212,33 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         const s0 = startMs + p * 2 * halfHourMs;
         const s1 = s0 + halfHourMs;
         expanded480.push(
-          { timeline: [{ starttime: new Date(s0).toISOString(), endtime: new Date(s0).toISOString() }], v4_prefixes_ris: val, asns_ris: 100 },
-          { timeline: [{ starttime: new Date(s1).toISOString(), endtime: new Date(s1).toISOString() }], v4_prefixes_ris: val, asns_ris: 100 },
+          {
+            timeline: [
+              { starttime: new Date(s0).toISOString(), endtime: new Date(s0).toISOString() },
+            ],
+            v4_prefixes_ris: val,
+            asns_ris: 100,
+          },
+          {
+            timeline: [
+              { starttime: new Date(s1).toISOString(), endtime: new Date(s1).toISOString() },
+            ],
+            v4_prefixes_ris: val,
+            asns_ris: 100,
+          },
         );
         compressed240.push({
-          timeline: [{ starttime: new Date(s0).toISOString(), endtime: new Date(s1).toISOString() }],
+          timeline: [
+            { starttime: new Date(s0).toISOString(), endtime: new Date(s1).toISOString() },
+          ],
           v4_prefixes_ris: val,
           asns_ris: 100,
         });
       }
       const expH = analyzeCountryRoutingHealth('IR', expanded480, { detectProlongedOutage: true })!;
-      const cmpH = analyzeCountryRoutingHealth('IR', compressed240, { detectProlongedOutage: true })!;
+      const cmpH = analyzeCountryRoutingHealth('IR', compressed240, {
+        detectProlongedOutage: true,
+      })!;
       expect(expH.isAnomaly).toBe(true);
       expect(cmpH.isAnomaly).toBe(true);
       expect(expH.baselineV4Prefixes).toBe(98);
@@ -28063,22 +33247,40 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
       // 2. Sustained upward spike: 4x 5000, 12x 9000, 12x 5000 must NOT report an outage.
       const sustainedSpike = [
         ...Array.from({ length: 4 }, (_, i) => ({
-          timeline: [{ starttime: new Date(startMs + i * sixHourMs).toISOString(), endtime: new Date(startMs + (i + 1) * sixHourMs).toISOString() }],
+          timeline: [
+            {
+              starttime: new Date(startMs + i * sixHourMs).toISOString(),
+              endtime: new Date(startMs + (i + 1) * sixHourMs).toISOString(),
+            },
+          ],
           v4_prefixes_ris: 5000,
           asns_ris: 350,
         })),
         ...Array.from({ length: 12 }, (_, i) => ({
-          timeline: [{ starttime: new Date(startMs + (4 + i) * sixHourMs).toISOString(), endtime: new Date(startMs + (5 + i) * sixHourMs).toISOString() }],
+          timeline: [
+            {
+              starttime: new Date(startMs + (4 + i) * sixHourMs).toISOString(),
+              endtime: new Date(startMs + (5 + i) * sixHourMs).toISOString(),
+            },
+          ],
           v4_prefixes_ris: 9000,
           asns_ris: 350,
         })),
         ...Array.from({ length: 12 }, (_, i) => ({
-          timeline: [{ starttime: new Date(startMs + (16 + i) * sixHourMs).toISOString(), endtime: new Date(startMs + (17 + i) * sixHourMs).toISOString() }],
+          timeline: [
+            {
+              starttime: new Date(startMs + (16 + i) * sixHourMs).toISOString(),
+              endtime: new Date(startMs + (17 + i) * sixHourMs).toISOString(),
+            },
+          ],
           v4_prefixes_ris: 5000,
           asns_ris: 350,
         })),
       ];
-      expect(analyzeCountryRoutingHealth('IR', sustainedSpike, { detectProlongedOutage: true })?.isAnomaly).toBe(false);
+      expect(
+        analyzeCountryRoutingHealth('IR', sustainedSpike, { detectProlongedOutage: true })
+          ?.isAnomaly,
+      ).toBe(false);
 
       // 3. Permanent 10% routing change caps priorAnomaly pinning at 21 days.
       const anchorMs = startMs + 15 * 24 * 60 * 60 * 1000;
@@ -28086,13 +33288,33 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
       const day40 = anchorMs + 25 * 24 * 60 * 60 * 1000;
       const mkFlat = (endMs: number) =>
         Array.from({ length: 10 }, (_, i) => ({
-          timeline: [{ starttime: new Date(endMs - (10 - i) * sixHourMs).toISOString(), endtime: new Date(endMs - (9 - i) * sixHourMs).toISOString() }],
+          timeline: [
+            {
+              starttime: new Date(endMs - (10 - i) * sixHourMs).toISOString(),
+              endtime: new Date(endMs - (9 - i) * sixHourMs).toISOString(),
+            },
+          ],
           v4_prefixes_ris: 4500,
           asns_ris: 350,
         }));
-      const priorAtAnchor = { anchorMs, lastObservedMs: day35 - sixHourMs, baselineV4: 5000, baselineAsns: 350 };
-      expect(analyzeCountryRoutingHealth('IR', mkFlat(day35), { priorAnomaly: priorAtAnchor, detectProlongedOutage: true })?.isAnomaly).toBe(true);
-      expect(analyzeCountryRoutingHealth('IR', mkFlat(day40), { priorAnomaly: { ...priorAtAnchor, lastObservedMs: day40 - sixHourMs }, detectProlongedOutage: true })?.isAnomaly).toBe(false);
+      const priorAtAnchor = {
+        anchorMs,
+        lastObservedMs: day35 - sixHourMs,
+        baselineV4: 5000,
+        baselineAsns: 350,
+      };
+      expect(
+        analyzeCountryRoutingHealth('IR', mkFlat(day35), {
+          priorAnomaly: priorAtAnchor,
+          detectProlongedOutage: true,
+        })?.isAnomaly,
+      ).toBe(true);
+      expect(
+        analyzeCountryRoutingHealth('IR', mkFlat(day40), {
+          priorAnomaly: { ...priorAtAnchor, lastObservedMs: day40 - sixHourMs },
+          detectProlongedOutage: true,
+        })?.isAnomaly,
+      ).toBe(false);
     });
 
     it('enforces hard entry cap on MicroCache while fencing stale writes and rejects invalid since timestamps', async () => {
@@ -28111,16 +33333,27 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
       ctrl.onModuleInit();
 
       // Invalid since must reject with 400 in controller and throw in repo.
-      await expect(ctrl.getRecent('50', undefined, undefined, undefined, 'garbage')).rejects.toBeInstanceOf(BadRequestException);
-      await expect(repo.getRecentEvents({ limit: 50, since: 'garbage' })).rejects.toThrow(/Invalid 'since'/);
+      await expect(
+        ctrl.getRecent('50', undefined, undefined, undefined, 'garbage'),
+      ).rejects.toBeInstanceOf(BadRequestException);
+      await expect(repo.getRecentEvents({ limit: 50, since: 'garbage' })).rejects.toThrow(
+        /Invalid 'since'/,
+      );
 
       // Insert 1,201 distinct unexpired keys and confirm hard cap retains <= 100 entries.
       const spy = jest.spyOn(repo, 'getRecentEvents').mockResolvedValue([]);
       const base = Date.parse('2026-12-01T00:00:00.000Z');
       for (let i = 0; i < 1201; i += 1) {
-        await ctrl.getRecent('5', undefined, undefined, undefined, new Date(base + i * 1000).toISOString());
+        await ctrl.getRecent(
+          '5',
+          undefined,
+          undefined,
+          undefined,
+          new Date(base + i * 1000).toISOString(),
+        );
       }
-      const cacheMap = (ctrl as unknown as { cache: { entries: Map<string, unknown> } }).cache.entries;
+      const cacheMap = (ctrl as unknown as { cache: { entries: Map<string, unknown> } }).cache
+        .entries;
       expect(cacheMap.size).toBeLessThanOrEqual(100);
 
       // Active older request resolving after fresh=1 still fails the committed-token fence even after 200+ intervening keys.
@@ -28135,7 +33368,13 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
       await new Promise((r) => setImmediate(r));
       spy.mockResolvedValue([]);
       for (let i = 0; i < 210; i += 1) {
-        await ctrl.getRecent('5', undefined, undefined, undefined, new Date(base + 10_000_000 + i * 1000).toISOString());
+        await ctrl.getRecent(
+          '5',
+          undefined,
+          undefined,
+          undefined,
+          new Date(base + 10_000_000 + i * 1000).toISOString(),
+        );
       }
       spy.mockResolvedValueOnce([newEv] as never);
       const fresh = await ctrl.getRecent('10', 'network', undefined, undefined, undefined, '1');
@@ -28248,8 +33487,12 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
       expect(res.results[1]?.ok).toBe(false);
       expect(res.results[2]?.ok).toBe(true);
       expect(foldRows.some((r) => r['eventId'] === 'r78-batch-fail-1')).toBe(false);
-      expect(foldRows.some((r) => r['eventId'] === 'r78-batch-ok-0' && r['published'] === true)).toBe(true);
-      expect(foldRows.some((r) => r['eventId'] === 'r78-batch-next-2' && r['published'] === true)).toBe(true);
+      expect(
+        foldRows.some((r) => r['eventId'] === 'r78-batch-ok-0' && r['published'] === true),
+      ).toBe(true);
+      expect(
+        foldRows.some((r) => r['eventId'] === 'r78-batch-next-2' && r['published'] === true),
+      ).toBe(true);
       const cursorRow = await foldCursorCol.findOne({ key: 'tail' });
       expect(cursorRow?.['stagedEventId'] ?? null).toBeNull();
     });
@@ -28447,7 +33690,10 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
       outboxCol.find = jest.fn(
         async (filter: Record<string, unknown>, opts?: { limit?: number; lean?: boolean }) => {
           expect(opts?.lean).toBe(true);
-          const matchCond = (doc: Record<string, unknown>, cond: Record<string, unknown>): boolean => {
+          const matchCond = (
+            doc: Record<string, unknown>,
+            cond: Record<string, unknown>,
+          ): boolean => {
             for (const [k, v] of Object.entries(cond)) {
               if (k === '$or' && Array.isArray(v)) {
                 if (!v.some((sub) => matchCond(doc, sub as Record<string, unknown>))) return false;
@@ -28459,8 +33705,10 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
                 if (dv !== null && dv !== undefined) return false;
               } else if (v && typeof v === 'object' && !(v instanceof Date)) {
                 const ops = v as Record<string, unknown>;
-                if ('$in' in ops && Array.isArray(ops['$in']) && !ops['$in'].includes(dv)) return false;
-                if ('$nin' in ops && Array.isArray(ops['$nin']) && ops['$nin'].includes(dv)) return false;
+                if ('$in' in ops && Array.isArray(ops['$in']) && !ops['$in'].includes(dv))
+                  return false;
+                if ('$nin' in ops && Array.isArray(ops['$nin']) && ops['$nin'].includes(dv))
+                  return false;
                 if ('$gt' in ops) {
                   const gtVal = ops['$gt'];
                   if (typeof dv === 'string' && typeof gtVal === 'string') {
@@ -28489,8 +33737,10 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
           };
           const matched = rawDocs.filter((d) => matchCond(d, filter));
           matched.sort((x, y) => {
-            const tx = x['nextAttemptAt'] instanceof Date ? (x['nextAttemptAt'] as Date).getTime() : -1;
-            const ty = y['nextAttemptAt'] instanceof Date ? (y['nextAttemptAt'] as Date).getTime() : -1;
+            const tx =
+              x['nextAttemptAt'] instanceof Date ? (x['nextAttemptAt'] as Date).getTime() : -1;
+            const ty =
+              y['nextAttemptAt'] instanceof Date ? (y['nextAttemptAt'] as Date).getTime() : -1;
             if (tx !== ty) return tx - ty;
             if ((x['seq'] as number) !== (y['seq'] as number)) {
               return (x['seq'] as number) - (y['seq'] as number);
@@ -28551,17 +33801,23 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         outboxRows.push(...makeRows());
         (outboxCol as unknown as { aggregate: jest.Mock }).aggregate = jest.fn(
           async (pipeline: Array<Record<string, unknown>>) => {
-            const match = (pipeline[0]?.['$match'] as { $or: Array<{ eventId: string; seq: { $lt: number } }> }) ?? { $or: [] };
+            const match = (pipeline[0]?.['$match'] as {
+              $or: Array<{ eventId: string; seq: { $lt: number } }>;
+            }) ?? { $or: [] };
             const allowed = new Map(match.$or.map((c) => [c.eventId, c.seq.$lt]));
             const filtered = outboxRows.filter((r) => {
               const lim = allowed.get(String(r['eventId']));
               return lim !== undefined && (r['seq'] as number) < lim;
             });
-            filtered.sort((a, b) =>
-              String(a['eventId']).localeCompare(String(b['eventId'])) ||
-              (a['seq'] as number) - (b['seq'] as number),
+            filtered.sort(
+              (a, b) =>
+                String(a['eventId']).localeCompare(String(b['eventId'])) ||
+                (a['seq'] as number) - (b['seq'] as number),
             );
-            const grouped = new Map<string, { _id: string; minSeq: number; nextAttemptAt: unknown }>();
+            const grouped = new Map<
+              string,
+              { _id: string; minSeq: number; nextAttemptAt: unknown }
+            >();
             for (const r of filtered) {
               const eid = String(r['eventId']);
               if (!grouped.has(eid)) {
@@ -28727,7 +33983,12 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         source: 'Cloudflare Radar',
       });
 
-      for (const mode of ['committed_false', 'committed_throw', 'abandoned_false', 'gap_abandoned_throw'] as const) {
+      for (const mode of [
+        'committed_false',
+        'committed_throw',
+        'abandoned_false',
+        'gap_abandoned_throw',
+      ] as const) {
         const { closures, outboxRows, dbService } = makeR72HydratedDb();
         const repo = new GlobalEventRepository(dbService as never);
         await repo.onModuleInit();
@@ -28752,9 +34013,15 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
           jest.spyOn(repo, 'reconcileOutboxGap').mockResolvedValue('repaired_abandoned');
           outboxRows.push(mkCommittedRow(eid, 2, 'committed', fpFn));
         } else if (mode === 'abandoned_false') {
-          outboxRows.push(mkCommittedRow(eid, 1, 'abandoned', fpFn), mkCommittedRow(eid, 2, 'committed', fpFn));
+          outboxRows.push(
+            mkCommittedRow(eid, 1, 'abandoned', fpFn),
+            mkCommittedRow(eid, 2, 'committed', fpFn),
+          );
         } else {
-          outboxRows.push(mkCommittedRow(eid, 1, 'committed', fpFn), mkCommittedRow(eid, 2, 'committed', fpFn));
+          outboxRows.push(
+            mkCommittedRow(eid, 1, 'committed', fpFn),
+            mkCommittedRow(eid, 2, 'committed', fpFn),
+          );
         }
 
         const markSpy = jest.spyOn(repo, 'markFoldPublished');
@@ -28930,7 +34197,9 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
       const closureFind = jest.fn(
         async (filter: Record<string, unknown>, opts?: { lean?: boolean }) => {
           const ids = (filter['eventId'] as { $in?: string[] } | undefined)?.$in;
-          const hits = ids ? rawClosures.filter((c) => ids.includes(String(c['eventId']))) : rawClosures;
+          const hits = ids
+            ? rawClosures.filter((c) => ids.includes(String(c['eventId'])))
+            : rawClosures;
           return hits.map((h) => (opts?.lean ? { ...h } : ClosureModel.hydrate({ ...h })));
         },
       );
@@ -28943,9 +34212,14 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
       expect(await repo.getEventById('cf-malformed-snap-lean')).toBeNull();
       const recent = await repo.getRecentEvents({ limit: 10 });
       expect(recent.map((e) => e.id)).not.toContain('cf-malformed-snap-lean');
-      const lc = await repo.getLifecycleState('cf-malformed-snap-lean', { includeSnapshots: false });
+      const lc = await repo.getLifecycleState('cf-malformed-snap-lean', {
+        includeSnapshots: false,
+      });
       expect(lc?.liveMatchesLedger).toBe(false);
-      expect(closureFindOne).toHaveBeenCalledWith({ eventId: 'cf-malformed-snap-lean' }, { lean: true });
+      expect(closureFindOne).toHaveBeenCalledWith(
+        { eventId: 'cf-malformed-snap-lean' },
+        { lean: true },
+      );
       expect(closureFind).toHaveBeenCalledWith(
         expect.any(Object),
         expect.objectContaining({ lean: true }),
@@ -29148,7 +34422,9 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
       );
       const closureUpdateMany = jest.fn(
         async (filter: Record<string, unknown>, update: Record<string, unknown>) => {
-          const hit = rawClosures.find((c) => c['eventId'] === filter['eventId'] || String(c['_id']) === String(filter['_id']));
+          const hit = rawClosures.find(
+            (c) => c['eventId'] === filter['eventId'] || String(c['_id']) === String(filter['_id']),
+          );
           if (!hit) return 0;
           Object.assign(hit, update);
           return 1;
@@ -29161,7 +34437,9 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
       await repo.onModuleInit();
 
       expect(await repo.reconcileOutboxGap('rec-obj-snap', 2, undefined, nowMs)).toBe('in_flight');
-      expect(await repo.reconcileOutboxGap('rec-incomplete-snap', 2, undefined, nowMs)).toBe('in_flight');
+      expect(await repo.reconcileOutboxGap('rec-incomplete-snap', 2, undefined, nowMs)).toBe(
+        'in_flight',
+      );
       expect(outboxRows).toEqual([]);
 
       const claimFn = (
@@ -29239,8 +34517,12 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
       );
 
       // Confirm Mongoose hydration would coerce NaN/object revisionSeq into undefined if lean were omitted.
-      expect(EventModel.hydrate({ ...mkRawEvent('probe-nan', Number.NaN) }).get('revisionSeq')).toBeUndefined();
-      expect(EventModel.hydrate({ ...mkRawEvent('probe-obj', { bad: 1 }) }).get('revisionSeq')).toBeUndefined();
+      expect(
+        EventModel.hydrate({ ...mkRawEvent('probe-nan', Number.NaN) }).get('revisionSeq'),
+      ).toBeUndefined();
+      expect(
+        EventModel.hydrate({ ...mkRawEvent('probe-obj', { bad: 1 }) }).get('revisionSeq'),
+      ).toBeUndefined();
 
       const eventFindOne = jest.fn(
         async (filter: Record<string, unknown>, opts?: { lean?: boolean }) => {
@@ -29290,7 +34572,10 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         { eventId: 'cnt-str-committed-0', patch: { liveCommittedSeq: '0' } },
         { eventId: 'cnt-str-committed-99', patch: { liveCommittedSeq: '99' } },
         { eventId: 'cnt-str-published-5', patch: { foldPublishedSeq: '5', liveCommittedSeq: 1 } },
-        { eventId: 'cnt-str-compacted-bad', patch: { foldPublishedSeq: 2, outboxCompactedThroughSeq: 'bad', liveCommittedSeq: 1 } },
+        {
+          eventId: 'cnt-str-compacted-bad',
+          patch: { foldPublishedSeq: 2, outboxCompactedThroughSeq: 'bad', liveCommittedSeq: 1 },
+        },
       ];
       for (const { eventId, patch } of badLedgers) {
         docs.push({
@@ -29432,7 +34717,10 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
               .slice(1)
               .split('.')
               .reduce<unknown>(
-                (acc, key) => (acc && typeof acc === 'object' ? (acc as Record<string, unknown>)[key] : undefined),
+                (acc, key) =>
+                  acc && typeof acc === 'object'
+                    ? (acc as Record<string, unknown>)[key]
+                    : undefined,
                 doc,
               );
           }
@@ -29473,7 +34761,9 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         if ('$strLenCP' in op) {
           const v = strictEval(op['$strLenCP'], doc);
           if (typeof v !== 'string') {
-            throw new Error(`MongoDB $strLenCP requires a string, got ${v === null ? 'null' : typeof v}`);
+            throw new Error(
+              `MongoDB $strLenCP requires a string, got ${v === null ? 'null' : typeof v}`,
+            );
           }
           return Array.from(v).length;
         }
@@ -29481,7 +34771,12 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
           const [s, start, len] = op['$substrCP'] as [unknown, unknown, unknown];
           const str = strictEval(s, doc);
           if (typeof str !== 'string') throw new Error('MongoDB $substrCP requires a string');
-          return Array.from(str).slice(strictEval(start, doc) as number, (strictEval(start, doc) as number) + (strictEval(len, doc) as number)).join('');
+          return Array.from(str)
+            .slice(
+              strictEval(start, doc) as number,
+              (strictEval(start, doc) as number) + (strictEval(len, doc) as number),
+            )
+            .join('');
         }
         if ('$switch' in op) {
           const spec = op['$switch'] as {
@@ -29496,7 +34791,9 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         if ('$toLower' in op) return String(strictEval(op['$toLower'], doc) ?? '').toLowerCase();
         if ('$regexMatch' in op) {
           const spec = op['$regexMatch'] as { input: unknown; regex: string; options?: string };
-          return new RegExp(spec.regex, spec.options ?? '').test(String(strictEval(spec.input, doc) ?? ''));
+          return new RegExp(spec.regex, spec.options ?? '').test(
+            String(strictEval(spec.input, doc) ?? ''),
+          );
         }
         if ('$cond' in op) {
           const [c, t, f] = op['$cond'] as [unknown, unknown, unknown];
@@ -29510,13 +34807,21 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         if ('$floor' in op) return Math.floor(strictEval(op['$floor'], doc) as number);
         if ('$bsonSize' in op) return 256;
         if ('$convert' in op) {
-          const spec = op['$convert'] as { input: unknown; to: string; onError?: unknown; onNull?: unknown };
+          const spec = op['$convert'] as {
+            input: unknown;
+            to: string;
+            onError?: unknown;
+            onNull?: unknown;
+          };
           const v = strictEval(spec.input, doc);
-          if (v === null || v === undefined) return 'onNull' in spec ? strictEval(spec.onNull, doc) : null;
-          if (spec.to === 'string') return typeof v === 'object' ? strictEval(spec.onError, doc) : String(v);
+          if (v === null || v === undefined)
+            return 'onNull' in spec ? strictEval(spec.onNull, doc) : null;
+          if (spec.to === 'string')
+            return typeof v === 'object' ? strictEval(spec.onError, doc) : String(v);
           return 'onError' in spec ? strictEval(spec.onError, doc) : v;
         }
-        if ('$concat' in op) return (op['$concat'] as unknown[]).map((p) => String(strictEval(p, doc) ?? '')).join('');
+        if ('$concat' in op)
+          return (op['$concat'] as unknown[]).map((p) => String(strictEval(p, doc) ?? '')).join('');
         if ('$ifNull' in op) {
           const [a, b] = op['$ifNull'] as [unknown, unknown];
           const av = strictEval(a, doc);
@@ -29542,7 +34847,8 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
               ? undefined
               : rawProjectStage;
           if (!projectStage) {
-            const idIn = (pipeline[0]?.['$match'] as { eventId?: { $in?: string[] } } | undefined)?.eventId?.$in;
+            const idIn = (pipeline[0]?.['$match'] as { eventId?: { $in?: string[] } } | undefined)
+              ?.eventId?.$in;
             return idIn ? docs.filter((d) => idIn.includes(String(d['eventId']))) : [...docs];
           }
           return docs.map((d) => strictEval(projectStage, d) as Record<string, unknown>);
@@ -29775,7 +35081,13 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
           eventId: 'corrupt-A',
           upToSeq: 1,
           createdFresh: true,
-          fallback: { event: evB, seq: 1, fingerprint: 'b'.repeat(64), emitTs: nowMs, isRevision: false },
+          fallback: {
+            event: evB,
+            seq: 1,
+            fingerprint: 'b'.repeat(64),
+            emitTs: nowMs,
+            isRevision: false,
+          },
           entry: { foldPublishedSeq: 0 },
         },
       ]);
@@ -29824,7 +35136,11 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
       const caseStr99 = makeRawCase('cas-str-99', '99', 0);
       const repoStr99 = new GlobalEventRepository(caseStr99.dbService as never);
       await repoStr99.onModuleInit();
-      const claim99 = (repoStr99 as unknown as { claimDurableAbandonment: (e: string, s: number) => Promise<string> }).claimDurableAbandonment.bind(repoStr99);
+      const claim99 = (
+        repoStr99 as unknown as {
+          claimDurableAbandonment: (e: string, s: number) => Promise<string>;
+        }
+      ).claimDurableAbandonment.bind(repoStr99);
       expect(await claim99('cas-str-99', 2)).toBe('claimed');
       expect(caseStr99.getCapturedFilter()?.['$expr']).toBeDefined();
       expect(caseStr99.getCapturedFilter()?.['liveCommittedSeq']).toBeUndefined();
@@ -29832,7 +35148,9 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
       const caseBad = makeRawCase('cas-str-bad', 'bad', 'bad');
       const repoBad = new GlobalEventRepository(caseBad.dbService as never);
       await repoBad.onModuleInit();
-      const claimBad = (repoBad as unknown as { claimDurableAbandonment: (e: string, s: number) => Promise<string> }).claimDurableAbandonment.bind(repoBad);
+      const claimBad = (
+        repoBad as unknown as { claimDurableAbandonment: (e: string, s: number) => Promise<string> }
+      ).claimDurableAbandonment.bind(repoBad);
       expect(await claimBad('cas-str-bad', 2)).toBe('claimed');
 
       // CAS must reject if the stored field changes from string "99" to numeric 2 before updateMany executes.
@@ -29852,20 +35170,26 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
       };
       let firstCall = true;
       closureCol.findOne = jest.fn(async () => ({ ...concurrentRow })) as never;
-      closureCol.updateMany = jest.fn(async (filter: Record<string, unknown>, update: Record<string, unknown>) => {
-        const q = ClosureModel.updateMany(filter, update);
-        q.cast(ClosureModel);
-        if (firstCall) {
-          firstCall = false;
-          concurrentRow['liveCommittedSeq'] = 2;
-        }
-        const fakeCol = makeR72HydratedDb();
-        fakeCol.closures.push(concurrentRow);
-        return fakeCol.closureCol.updateMany(q.getFilter() as Record<string, unknown>, update);
-      }) as never;
+      closureCol.updateMany = jest.fn(
+        async (filter: Record<string, unknown>, update: Record<string, unknown>) => {
+          const q = ClosureModel.updateMany(filter, update);
+          q.cast(ClosureModel);
+          if (firstCall) {
+            firstCall = false;
+            concurrentRow['liveCommittedSeq'] = 2;
+          }
+          const fakeCol = makeR72HydratedDb();
+          fakeCol.closures.push(concurrentRow);
+          return fakeCol.closureCol.updateMany(q.getFilter() as Record<string, unknown>, update);
+        },
+      ) as never;
       const repoRace = new GlobalEventRepository(dbService as never);
       await repoRace.onModuleInit();
-      const claimRace = (repoRace as unknown as { claimDurableAbandonment: (e: string, s: number) => Promise<string> }).claimDurableAbandonment.bind(repoRace);
+      const claimRace = (
+        repoRace as unknown as {
+          claimDurableAbandonment: (e: string, s: number) => Promise<string>;
+        }
+      ).claimDurableAbandonment.bind(repoRace);
       expect(await claimRace('cas-race', 2)).toBe('committed');
     });
 
@@ -29900,11 +35224,17 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
       const repo = new GlobalEventRepository(dbService as never);
       await repo.onModuleInit();
       // Empty batch hides it.
-      expect((await repo.getRecentEvents({ limit: 10 })).map((e) => e.id)).not.toContain('missing-outbox-fb');
+      expect((await repo.getRecentEvents({ limit: 10 })).map((e) => e.id)).not.toContain(
+        'missing-outbox-fb',
+      );
       // Failed batch with findOne() === null must also hide it (matching getEventById).
-      outboxCol.find.mockImplementation(async () => undefined as unknown as Record<string, unknown>[]);
+      outboxCol.find.mockImplementation(
+        async () => undefined as unknown as Record<string, unknown>[],
+      );
       outboxCol.findOne.mockImplementation(async () => null);
-      expect((await repo.getRecentEvents({ limit: 10 })).map((e) => e.id)).not.toContain('missing-outbox-fb');
+      expect((await repo.getRecentEvents({ limit: 10 })).map((e) => e.id)).not.toContain(
+        'missing-outbox-fb',
+      );
       expect(await repo.getEventById('missing-outbox-fb')).toBeNull();
     });
 
@@ -29998,7 +35328,9 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         });
         const repo = new GlobalEventRepository(dbService as never);
         await repo.onModuleInit();
-        const claimFn = (repo as unknown as { claimDurableAbandonment: (e: string, s: number) => Promise<string> }).claimDurableAbandonment.bind(repo);
+        const claimFn = (
+          repo as unknown as { claimDurableAbandonment: (e: string, s: number) => Promise<string> }
+        ).claimDurableAbandonment.bind(repo);
         expect((await repo.getLifecycleState(eventId))?.revisionSnapshots).toEqual([]);
         expect(outboxRows).toEqual([]);
         const scalarLive = docs.pop()!;
@@ -30111,14 +35443,18 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         expect(await repo.getEventById(eventId)).toBeNull();
         expect((await repo.getRecentEvents({ limit: 10 })).map((e) => e.id)).not.toContain(eventId);
         // Simulate failed batch outbox read so fallback path runs.
-        const outboxRepo = (repo as unknown as { outboxRepo: { find: (...args: unknown[]) => Promise<unknown> } }).outboxRepo;
+        const outboxRepo = (
+          repo as unknown as { outboxRepo: { find: (...args: unknown[]) => Promise<unknown> } }
+        ).outboxRepo;
         const origFind = outboxRepo.find;
         outboxRepo.find = async () => {
           throw new Error('batch down');
         };
         expect((await repo.getRecentEvents({ limit: 10 })).map((e) => e.id)).not.toContain(eventId);
         outboxRepo.find = origFind;
-        const claimFn = (repo as unknown as { claimDurableAbandonment: (e: string, s: number) => Promise<string> }).claimDurableAbandonment.bind(repo);
+        const claimFn = (
+          repo as unknown as { claimDurableAbandonment: (e: string, s: number) => Promise<string> }
+        ).claimDurableAbandonment.bind(repo);
         expect(await claimFn(eventId, 2)).toBe('claimed');
       }
       // Verify aggregateZoneActivity uses fast localField/foreignField lookup with maxTimeMS, outer _bsontype checks, and runtime outbox validation.
@@ -30142,7 +35478,11 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         capturedOpts = opts;
         return [];
       };
-      await repo.aggregateZoneActivity({ cellDeg: 5, sinceMs: 24 * 3_600_000, recentMs: 6 * 3_600_000 });
+      await repo.aggregateZoneActivity({
+        cellDeg: 5,
+        sinceMs: 24 * 3_600_000,
+        recentMs: 6 * 3_600_000,
+      });
       expect(capturedOpts?.maxTimeMS).toBe(15_000);
       const lookupStage = capturedPipeline.find((s) => '$lookup' in s) as
         | {
@@ -30187,7 +35527,14 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         ];
         liveRepo.aggregate = async () => [
           {
-            _id: { kind: 'pending', row: 10, col: 20, eventId: 'A', liveSeq: 2, hasFallback: false },
+            _id: {
+              kind: 'pending',
+              row: 10,
+              col: 20,
+              eventId: 'A',
+              liveSeq: 2,
+              hasFallback: false,
+            },
             recent: 1,
             prior: 0,
             recentSources: ['Cloudflare Radar'],
@@ -30255,7 +35602,8 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         const repo = new GlobalEventRepository(dbService as never);
         await repo.onModuleInit();
         if (rows === null) {
-          const outboxRepo = (repo as unknown as { outboxRepo: { find: () => Promise<unknown> } }).outboxRepo;
+          const outboxRepo = (repo as unknown as { outboxRepo: { find: () => Promise<unknown> } })
+            .outboxRepo;
           outboxRepo.find = async () => ({ bad: true });
         }
         expect(await repo.repairOrDeferMissingLedgerOutbox('boot-ev', nowMs)).toBe('deferred');
@@ -30281,7 +35629,12 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
           ),
           deferFoldOutboxRetry: jest.fn(async () => undefined),
         };
-        const foldJournal = { enabled: true, tryInitialize: jest.fn(async () => true), appendChecked, append };
+        const foldJournal = {
+          enabled: true,
+          tryInitialize: jest.fn(async () => true),
+          appendChecked,
+          append,
+        };
         const agg = new GlobalEventAggregationService(
           { get: jest.fn() } as unknown as ModuleRef,
           eventRepo as never,
@@ -30377,13 +35730,29 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
               status: 'committed',
               fingerprint: 'a'.repeat(64),
               emitTs: nowMs,
-              event: { id: 'A', timestamp: new Date(nowMs).toISOString(), expiresAt: new Date(nowMs + 60_000).toISOString(), source: 's', category: 'network', severity: 'low', title: 't', description: 'd', location: { lat: 0, lng: 0, label: 'l' }, magnitude: 0.1, metadata: {} },
+              event: {
+                id: 'A',
+                timestamp: new Date(nowMs).toISOString(),
+                expiresAt: new Date(nowMs + 60_000).toISOString(),
+                source: 's',
+                category: 'network',
+                severity: 'low',
+                title: 't',
+                description: 'd',
+                location: { lat: 0, lng: 0, label: 'l' },
+                magnitude: 0.1,
+                metadata: {},
+              },
             },
           ]),
           markFoldPublished,
           getLifecycleState: jest.fn(async () => null),
         };
-        const foldJournal = { enabled: true, tryInitialize: jest.fn(async () => true), appendBatchChecked };
+        const foldJournal = {
+          enabled: true,
+          tryInitialize: jest.fn(async () => true),
+          appendBatchChecked,
+        };
         const agg = new GlobalEventAggregationService(
           { get: jest.fn() } as unknown as ModuleRef,
           eventRepo as never,
@@ -30463,12 +35832,28 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
               status: badStatus,
               fingerprint: 'a'.repeat(64),
               emitTs: nowMs,
-              event: { id: 'A', timestamp: new Date(nowMs).toISOString(), expiresAt: new Date(nowMs + 60_000).toISOString(), source: 's', category: 'network', severity: 'low', title: 't', description: 'd', location: { lat: 0, lng: 0, label: 'l' }, magnitude: 0.1, metadata: {} },
+              event: {
+                id: 'A',
+                timestamp: new Date(nowMs).toISOString(),
+                expiresAt: new Date(nowMs + 60_000).toISOString(),
+                source: 's',
+                category: 'network',
+                severity: 'low',
+                title: 't',
+                description: 'd',
+                location: { lat: 0, lng: 0, label: 'l' },
+                magnitude: 0.1,
+                metadata: {},
+              },
             },
           ]),
           deferFoldOutboxRetry,
         };
-        const foldJournal = { enabled: true, tryInitialize: jest.fn(async () => true), appendChecked };
+        const foldJournal = {
+          enabled: true,
+          tryInitialize: jest.fn(async () => true),
+          appendChecked,
+        };
         const agg = new GlobalEventAggregationService(
           { get: jest.fn() } as unknown as ModuleRef,
           eventRepo as never,
@@ -30479,7 +35864,10 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         );
         const drainFn = (
           agg as unknown as {
-            drainPendingFoldRevisionsDetailed: (id: string, upTo: number) => Promise<{ highestSeq: number; publishedCount: number }>;
+            drainPendingFoldRevisionsDetailed: (
+              id: string,
+              upTo: number,
+            ) => Promise<{ highestSeq: number; publishedCount: number }>;
           }
         ).drainPendingFoldRevisionsDetailed.bind(agg);
         const res = await drainFn('A', 1);
@@ -30492,19 +35880,23 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
     it('uses Mongoose-cast-safe scalar CAS filters across upsertLifecycleLedger and valid-counter fast paths', async () => {
       const { BSON } = mongoose.mongo;
       const nowMs = Date.now();
-      const ClosureCastModel = mongoose.models['R84ClosureCast']
-        ?? mongoose.model('R84ClosureCast', new mongoose.Schema({
-          eventId: String,
-          revisionSeq: Number,
-          liveCommittedSeq: Number,
-          foldPublishedSeq: Number,
-          outboxCompactedThroughSeq: Number,
-          lastAbandonedSeq: Number,
-          abandonedCount: Number,
-          drainLeaseOwner: String,
-          drainLeaseExpiresAt: Number,
-          drainLeaseEpoch: Number,
-        }));
+      const ClosureCastModel =
+        mongoose.models['R84ClosureCast'] ??
+        mongoose.model(
+          'R84ClosureCast',
+          new mongoose.Schema({
+            eventId: String,
+            revisionSeq: Number,
+            liveCommittedSeq: Number,
+            foldPublishedSeq: Number,
+            outboxCompactedThroughSeq: Number,
+            lastAbandonedSeq: Number,
+            abandonedCount: Number,
+            drainLeaseOwner: String,
+            drainLeaseExpiresAt: Number,
+            drainLeaseEpoch: Number,
+          }),
+        );
 
       for (const badCount of ['bad', '99']) {
         const { closures, dbService } = makeR72HydratedDb();
@@ -30522,20 +35914,31 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         });
         const repo = new GlobalEventRepository(dbService as never);
         await repo.onModuleInit();
-        const closureRepo = (repo as unknown as { closureRepo: { updateMany: (f: Record<string, unknown>, u: Record<string, unknown>) => Promise<number> } }).closureRepo;
+        const closureRepo = (
+          repo as unknown as {
+            closureRepo: {
+              updateMany: (
+                f: Record<string, unknown>,
+                u: Record<string, unknown>,
+              ) => Promise<number>;
+            };
+          }
+        ).closureRepo;
         const origUpdateMany = closureRepo.updateMany;
         closureRepo.updateMany = async (f, u) => {
           const q = ClosureCastModel.updateMany(f, u);
           q.cast(ClosureCastModel);
           return origUpdateMany(q.getFilter() as Record<string, unknown>, u);
         };
-        const upsertLedger = (repo as unknown as {
-          upsertLifecycleLedger: (
-            ev: Record<string, unknown>,
-            doc: Record<string, unknown>,
-            state: Record<string, unknown>,
-          ) => Promise<{ accepted: boolean; allocatedSeq: number }>;
-        }).upsertLifecycleLedger.bind(repo);
+        const upsertLedger = (
+          repo as unknown as {
+            upsertLifecycleLedger: (
+              ev: Record<string, unknown>,
+              doc: Record<string, unknown>,
+              state: Record<string, unknown>,
+            ) => Promise<{ accepted: boolean; allocatedSeq: number }>;
+          }
+        ).upsertLifecycleLedger.bind(repo);
         const res = await upsertLedger(
           { id: `upsert-bad-${badCount}`, source: 'Cloudflare Radar', metadata: {} },
           { endTimestamp: null, metadata: {} },
@@ -30563,7 +35966,16 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         });
         const repo = new GlobalEventRepository(dbService as never);
         await repo.onModuleInit();
-        const closureRepo = (repo as unknown as { closureRepo: { updateMany: (f: Record<string, unknown>, u: Record<string, unknown>) => Promise<number> } }).closureRepo;
+        const closureRepo = (
+          repo as unknown as {
+            closureRepo: {
+              updateMany: (
+                f: Record<string, unknown>,
+                u: Record<string, unknown>,
+              ) => Promise<number>;
+            };
+          }
+        ).closureRepo;
         const seenFilters: Array<Record<string, unknown>> = [];
         const origUpdateMany = closureRepo.updateMany;
         closureRepo.updateMany = async (f, u) => {
@@ -30632,10 +36044,17 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
           outboxCompactedThroughSeq: 0,
           source: 'Cloudflare Radar',
           revisionSnapshots: [
-            { seq: seqWrap, fingerprint: wrapFp, emitTs: new BSON.Long(nowMs - 60_000), event: wrapEv },
+            {
+              seq: seqWrap,
+              fingerprint: wrapFp,
+              emitTs: new BSON.Long(nowMs - 60_000),
+              event: wrapEv,
+            },
           ],
         });
-        const claimFn = (repo as unknown as { claimDurableAbandonment: (e: string, s: number) => Promise<string> }).claimDurableAbandonment.bind(repo);
+        const claimFn = (
+          repo as unknown as { claimDurableAbandonment: (e: string, s: number) => Promise<string> }
+        ).claimDurableAbandonment.bind(repo);
         expect(await repo.getEventById(eventId)).not.toBeNull();
         expect(await claimFn(eventId, 2)).toBe('committed');
         expect((await repo.getLifecycleState(eventId))?.revisionSnapshots[0]?.seq).toBe(2);
@@ -30657,7 +36076,14 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
           revisionSeq: 1,
           foldPublishedSeq: 0,
           outboxCompactedThroughSeq: 0,
-          revisionSnapshots: [{ seq: 1, fingerprint: 'x'.repeat(64), emitTs: nowMs - 60_000, event: { id: String(i + 1) } }],
+          revisionSnapshots: [
+            {
+              seq: 1,
+              fingerprint: 'x'.repeat(64),
+              emitTs: nowMs - 60_000,
+              event: { id: String(i + 1) },
+            },
+          ],
         });
       }
       closures.push({
@@ -30666,7 +36092,9 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         revisionSeq: 1,
         foldPublishedSeq: 0,
         outboxCompactedThroughSeq: 0,
-        revisionSnapshots: [{ seq: 1, fingerprint: 'x'.repeat(64), emitTs: nowMs - 60_000, event: { id: 'arr-1' } }],
+        revisionSnapshots: [
+          { seq: 1, fingerprint: 'x'.repeat(64), emitTs: nowMs - 60_000, event: { id: 'arr-1' } },
+        ],
       });
       closures.push({
         _id: new mongoose.Types.ObjectId(),
@@ -30674,7 +36102,14 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         revisionSeq: 1,
         foldPublishedSeq: 0,
         outboxCompactedThroughSeq: 0,
-        revisionSnapshots: [{ seq: 1, fingerprint: 'y'.repeat(64), emitTs: nowMs - 60_000, event: { id: 'valid-legacy' } }],
+        revisionSnapshots: [
+          {
+            seq: 1,
+            fingerprint: 'y'.repeat(64),
+            emitTs: nowMs - 60_000,
+            event: { id: 'valid-legacy' },
+          },
+        ],
       });
       closures.push({
         _id: new mongoose.Types.ObjectId(),
@@ -30682,7 +36117,14 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         revisionSeq: 1,
         foldPublishedSeq: 0,
         outboxCompactedThroughSeq: 0,
-        revisionSnapshots: [{ seq: 1, fingerprint: 'z'.repeat(64), emitTs: nowMs - 60_000, event: { id: 'spoof-bson-snap', _bsontype: 'ObjectId' } }],
+        revisionSnapshots: [
+          {
+            seq: 1,
+            fingerprint: 'z'.repeat(64),
+            emitTs: nowMs - 60_000,
+            event: { id: 'spoof-bson-snap', _bsontype: 'ObjectId' },
+          },
+        ],
       });
       const repo = new GlobalEventRepository(dbService as never);
       await repo.onModuleInit();
@@ -30812,7 +36254,9 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         const repo = new GlobalEventRepository(dbService as never);
         await repo.onModuleInit();
         const bootFpFn = (
-          repo as unknown as { computeSubstantiveFingerprint: (d: Record<string, unknown>) => string }
+          repo as unknown as {
+            computeSubstantiveFingerprint: (d: Record<string, unknown>) => string;
+          }
         ).computeSubstantiveFingerprint.bind(repo);
         for (const seq of [1, 2, 3]) {
           outboxRows.push({
@@ -30830,7 +36274,9 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         expect(up.accepted).toBe(true);
         expect(up.revisionSeq).toBe(4);
         expect(closures[0]?.['foldPublishedSeq']).toBe(0);
-        expect(outboxRows.map((r) => r['seq']).sort((a, b) => Number(a) - Number(b))).toEqual([1, 2, 3, 4]);
+        expect(outboxRows.map((r) => r['seq']).sort((a, b) => Number(a) - Number(b))).toEqual([
+          1, 2, 3, 4,
+        ]);
 
         // Malformed outbox row blocks bootstrap ledger creation.
         const bad = makeR72HydratedDb();
@@ -31024,7 +36470,11 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         const appendChecked = jest.fn(async () => ({ written: 1, duplicate: 0, failed: 0 }));
         const verifyFoldDrainLease = jest.fn(async () => false);
         const eventRepo = {
-          acquireFoldDrainLease: jest.fn(async () => ({ owner: 'o1', epoch: 1, expiresAt: nowMs + 5_000 })),
+          acquireFoldDrainLease: jest.fn(async () => ({
+            owner: 'o1',
+            epoch: 1,
+            expiresAt: nowMs + 5_000,
+          })),
           getLifecycleState: jest.fn(async () => null),
           verifyFoldDrainLease,
           releaseFoldDrainLease: jest.fn(async () => undefined),
@@ -31032,7 +36482,12 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         const agg = new GlobalEventAggregationService(
           { get: jest.fn() } as unknown as ModuleRef,
           eventRepo as never,
-          { enabled: true, tryInitialize: jest.fn(async () => true), appendChecked, append: jest.fn() } as never,
+          {
+            enabled: true,
+            tryInitialize: jest.fn(async () => true),
+            appendChecked,
+            append: jest.fn(),
+          } as never,
           [],
           undefined,
           [],
@@ -31100,29 +36555,29 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         const repo = new GlobalEventRepository(dbService as never);
         await repo.onModuleInit();
         const EventProbe = (mongoose.models['GlobalEventCasProbe'] ??
-          mongoose.model(
-            'GlobalEventCasProbe',
-            GlobalEventModel,
-          )) as mongoose.Model<Record<string, unknown>>;
-        const buildFn = (
-          repo as unknown as {
-            buildWrittenConcurrencyFilter: (
-              base: Record<string, unknown>,
-              written: Record<string, unknown>,
-              existing: Record<string, unknown> | undefined,
-              seq: number,
-            ) => Record<string, unknown>;
-            applyCasCounterCondition: (
-              f: Record<string, unknown>,
-              exprs: Array<Record<string, unknown>>,
-              field: string,
-              raw: unknown,
-              parsed: number | null,
-              def?: number,
-            ) => void;
-            attachCasExprs: (f: Record<string, unknown>, exprs: Array<Record<string, unknown>>) => void;
-          }
-        );
+          mongoose.model('GlobalEventCasProbe', GlobalEventModel)) as mongoose.Model<
+          Record<string, unknown>
+        >;
+        const buildFn = repo as unknown as {
+          buildWrittenConcurrencyFilter: (
+            base: Record<string, unknown>,
+            written: Record<string, unknown>,
+            existing: Record<string, unknown> | undefined,
+            seq: number,
+          ) => Record<string, unknown>;
+          applyCasCounterCondition: (
+            f: Record<string, unknown>,
+            exprs: Array<Record<string, unknown>>,
+            field: string,
+            raw: unknown,
+            parsed: number | null,
+            def?: number,
+          ) => void;
+          attachCasExprs: (
+            f: Record<string, unknown>,
+            exprs: Array<Record<string, unknown>>,
+          ) => void;
+        };
         const wf = buildFn.buildWrittenConcurrencyFilter.call(
           repo,
           { eventId: 'cas-ev' },
@@ -31135,7 +36590,15 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         for (const rawSeq of [[2], mongoose.Types.Decimal128.fromString('2'), ['bad']]) {
           const liveFilter: Record<string, unknown> = { eventId: 'cas-ev' };
           const exprs: Array<Record<string, unknown>> = [];
-          buildFn.applyCasCounterCondition.call(repo, liveFilter, exprs, 'revisionSeq', rawSeq, null, 1);
+          buildFn.applyCasCounterCondition.call(
+            repo,
+            liveFilter,
+            exprs,
+            'revisionSeq',
+            rawSeq,
+            null,
+            1,
+          );
           buildFn.attachCasExprs.call(repo, liveFilter, exprs);
           expect(liveFilter['revisionSeq']).toBeUndefined();
           expect(() => EventProbe.find(liveFilter).cast(EventProbe)).not.toThrow();
@@ -31200,7 +36663,12 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
           const agg = new GlobalEventAggregationService(
             { get: jest.fn() } as unknown as ModuleRef,
             eventRepo as never,
-            { enabled: true, tryInitialize: jest.fn(async () => true), appendChecked, append: jest.fn() } as never,
+            {
+              enabled: true,
+              tryInitialize: jest.fn(async () => true),
+              appendChecked,
+              append: jest.fn(),
+            } as never,
             [],
             undefined,
             [],
@@ -31228,17 +36696,21 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
           revisionSeq: 1,
           foldPublishedSeq: 0,
           outboxCompactedThroughSeq: 0,
-          revisionSnapshots: [{ seq: 1, fingerprint: 'a'.repeat(64), emitTs: nowMs - 60_000, event: { id: '$$bad' } }],
+          revisionSnapshots: [
+            { seq: 1, fingerprint: 'a'.repeat(64), emitTs: nowMs - 60_000, event: { id: '$$bad' } },
+          ],
         });
         const closureCol = dbService.getRepository('GlobalEventClosure') as unknown as {
           find: jest.Mock;
         };
         const capturedFilters: Array<Record<string, unknown>> = [];
         const origFind = closureCol.find;
-        closureCol.find = jest.fn(async (f: Record<string, unknown>, opts?: Record<string, unknown>) => {
-          capturedFilters.push(f);
-          return origFind(f, opts);
-        });
+        closureCol.find = jest.fn(
+          async (f: Record<string, unknown>, opts?: Record<string, unknown>) => {
+            capturedFilters.push(f);
+            return origFind(f, opts);
+          },
+        );
         const ClosureProbe = (mongoose.models['GlobalEventClosureCursorProbe'] ??
           mongoose.model(
             'GlobalEventClosureCursorProbe',
@@ -31274,9 +36746,12 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         });
         const repo = new GlobalEventRepository(dbService as never);
         await repo.onModuleInit();
-        const outboxRepo = (repo as unknown as { outboxRepo: { find: () => Promise<unknown> } }).outboxRepo;
+        const outboxRepo = (repo as unknown as { outboxRepo: { find: () => Promise<unknown> } })
+          .outboxRepo;
         outboxRepo.find = async () => null;
-        await expect(repo.repairOrDeferMissingLedgerOutbox('null-ev', nowMs)).resolves.toBe('deferred');
+        await expect(repo.repairOrDeferMissingLedgerOutbox('null-ev', nowMs)).resolves.toBe(
+          'deferred',
+        );
         expect(closures).toEqual([]);
       }
     });
@@ -31320,7 +36795,9 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         const repo = new GlobalEventRepository(dbService as never);
         await repo.onModuleInit();
         const fpFn = (
-          repo as unknown as { computeSubstantiveFingerprint: (d: Record<string, unknown>) => string }
+          repo as unknown as {
+            computeSubstantiveFingerprint: (d: Record<string, unknown>) => string;
+          }
         ).computeSubstantiveFingerprint.bind(repo);
         outboxRows.push({
           _id: new mongoose.Types.ObjectId(),
@@ -31378,7 +36855,9 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         const repo = new GlobalEventRepository(dbService as never);
         await repo.onModuleInit();
         const fpFn = (
-          repo as unknown as { computeSubstantiveFingerprint: (d: Record<string, unknown>) => string }
+          repo as unknown as {
+            computeSubstantiveFingerprint: (d: Record<string, unknown>) => string;
+          }
         ).computeSubstantiveFingerprint.bind(repo);
         outboxRows.push({
           _id: new mongoose.Types.ObjectId(),
@@ -31595,7 +37074,9 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         const repo = new GlobalEventRepository(dbService as never);
         await repo.onModuleInit();
         const fpFn = (
-          repo as unknown as { computeSubstantiveFingerprint: (d: Record<string, unknown>) => string }
+          repo as unknown as {
+            computeSubstantiveFingerprint: (d: Record<string, unknown>) => string;
+          }
         ).computeSubstantiveFingerprint.bind(repo);
         outboxRows.push(
           {
@@ -31646,7 +37127,9 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         const repo = new GlobalEventRepository(dbService as never);
         await repo.onModuleInit();
         const fpFn = (
-          repo as unknown as { computeSubstantiveFingerprint: (d: Record<string, unknown>) => string }
+          repo as unknown as {
+            computeSubstantiveFingerprint: (d: Record<string, unknown>) => string;
+          }
         ).computeSubstantiveFingerprint.bind(repo);
         outboxRows.push({
           _id: new mongoose.Types.ObjectId(),
@@ -31692,7 +37175,9 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         const repo = new GlobalEventRepository(dbService as never);
         await repo.onModuleInit();
         const fpFn = (
-          repo as unknown as { computeSubstantiveFingerprint: (d: Record<string, unknown>) => string }
+          repo as unknown as {
+            computeSubstantiveFingerprint: (d: Record<string, unknown>) => string;
+          }
         ).computeSubstantiveFingerprint.bind(repo);
         const open3Fp = fpFn(live3);
         closures.push({
@@ -31786,7 +37271,9 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         const repo = new GlobalEventRepository(dbService as never);
         await repo.onModuleInit();
         const fpFn = (
-          repo as unknown as { computeSubstantiveFingerprint: (d: Record<string, unknown>) => string }
+          repo as unknown as {
+            computeSubstantiveFingerprint: (d: Record<string, unknown>) => string;
+          }
         ).computeSubstantiveFingerprint.bind(repo);
         const oldFp = fpFn(live3);
         const staleEv = makeEvent('unowned-comm', 'stale', 1_000, { ongoing: true });
@@ -31841,8 +37328,20 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
 
         // drainPendingFoldRevisionsDetailed refuses persisted committed rows above liveCommittedSeq or with mismatched tip fingerprint.
         for (const scenario of [
-          { liveCommittedSeq: 3, revisionSeq: 4, rowSeq: 4, tipFp: 'x'.repeat(64), rowFp: 'x'.repeat(64) },
-          { liveCommittedSeq: 4, revisionSeq: 4, rowSeq: 4, tipFp: 't'.repeat(64), rowFp: 'w'.repeat(64) },
+          {
+            liveCommittedSeq: 3,
+            revisionSeq: 4,
+            rowSeq: 4,
+            tipFp: 'x'.repeat(64),
+            rowFp: 'x'.repeat(64),
+          },
+          {
+            liveCommittedSeq: 4,
+            revisionSeq: 4,
+            rowSeq: 4,
+            tipFp: 't'.repeat(64),
+            rowFp: 'w'.repeat(64),
+          },
         ]) {
           const appendChecked = jest.fn(async () => ({ written: 1, duplicate: 0, failed: 0 }));
           const deferFoldOutboxRetry = jest.fn(async () => undefined);
@@ -31903,7 +37402,9 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         const repo = new GlobalEventRepository(dbService as never);
         await repo.onModuleInit();
         const fpFn = (
-          repo as unknown as { computeSubstantiveFingerprint: (d: Record<string, unknown>) => string }
+          repo as unknown as {
+            computeSubstantiveFingerprint: (d: Record<string, unknown>) => string;
+          }
         ).computeSubstantiveFingerprint.bind(repo);
         const toDocFn = (
           repo as unknown as { toDocument: (e: Record<string, unknown>) => Record<string, unknown> }
@@ -31981,7 +37482,9 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         const repo = new GlobalEventRepository(dbService as never);
         await repo.onModuleInit();
         const fpFn = (
-          repo as unknown as { computeSubstantiveFingerprint: (d: Record<string, unknown>) => string }
+          repo as unknown as {
+            computeSubstantiveFingerprint: (d: Record<string, unknown>) => string;
+          }
         ).computeSubstantiveFingerprint.bind(repo);
         const rev3Fp = fpFn(live3);
         closures.push({
@@ -32103,7 +37606,9 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         const repo = new GlobalEventRepository(dbService as never);
         await repo.onModuleInit();
         const fpFn = (
-          repo as unknown as { computeSubstantiveFingerprint: (d: Record<string, unknown>) => string }
+          repo as unknown as {
+            computeSubstantiveFingerprint: (d: Record<string, unknown>) => string;
+          }
         ).computeSubstantiveFingerprint.bind(repo);
         const open3Fp = fpFn(live3);
         outboxRows.push({
@@ -32188,9 +37693,7 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         // After collision cleared, subsequent open update succeeds.
         const collIdx = outboxRows.findIndex((r) => r['outboxKey'] === `${eid}#4`);
         outboxRows.splice(collIdx, 1);
-        const openNext = await repo.upsertEvent(
-          makeEvent(eid, 'open-4', 6_000, { ongoing: true }),
-        );
+        const openNext = await repo.upsertEvent(makeEvent(eid, 'open-4', 6_000, { ongoing: true }));
         expect(openNext.accepted).toBe(true);
         expect(openNext.revisionSeq).toBe(4);
       }
@@ -32219,7 +37722,9 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         const r2 = await repo.upsertEvent(makeEvent('ambig-ev', 'rev-2', 5_000, { ongoing: true }));
         expect(r2.accepted).toBe(true);
         expect(r2.revisionSeq).toBe(2);
-        const r3 = await repo.upsertEvent(makeEvent('ambig-ev', 'rev-3', 10_000, { ongoing: true }));
+        const r3 = await repo.upsertEvent(
+          makeEvent('ambig-ev', 'rev-3', 10_000, { ongoing: true }),
+        );
         expect(r3.accepted).toBe(true);
         expect(r3.revisionSeq).toBe(3);
         const rClose = await repo.upsertEvent(
@@ -32415,9 +37920,9 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
             createdAt: new Date(nowMs - 10_000),
           },
         );
-        expect((await repo.getLifecycleState('ab-skip'))?.revisionSnapshots.map((s) => s.seq)).toEqual([
-          5,
-        ]);
+        expect(
+          (await repo.getLifecycleState('ab-skip'))?.revisionSnapshots.map((s) => s.seq),
+        ).toEqual([5]);
         await agg.drainPendingFoldOutbox(5);
         const foldTitles = (await foldRepo.read({ limit: 10 }))
           .filter((r) => r.eventId.includes('ab-skip'))
@@ -32460,9 +37965,7 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
           abandonedCount: 0,
           contentFingerprint: fp4,
           source: 'Cloudflare Radar',
-          revisionSnapshots: [
-            { seq: 4, fingerprint: fp4, emitTs: nowMs - 10_000, event: ev4 },
-          ],
+          revisionSnapshots: [{ seq: 4, fingerprint: fp4, emitTs: nowMs - 10_000, event: ev4 }],
         });
         outboxRows.push({
           _id: new mongoose.Types.ObjectId(),
@@ -32570,9 +38073,7 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
           abandonedCount: 0,
           contentFingerprint: fp5,
           source: 'Cloudflare Radar',
-          revisionSnapshots: [
-            { seq: 4, fingerprint: fpA, emitTs: nowMs - 30_000, event: evA },
-          ],
+          revisionSnapshots: [{ seq: 4, fingerprint: fpA, emitTs: nowMs - 30_000, event: evA }],
         });
         const rowB = {
           _id: new mongoose.Types.ObjectId(),
@@ -32594,15 +38095,15 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         };
         expect(await repo.validateOutboxRowForPublish(eid, rowB as never)).toBe('reject');
         expect(
-          (await repo.validateOutboxRowsForPublishBatch([{ eventId: eid, row: rowB as never }])).get(
-            `${eid}#4`,
-          ),
+          (
+            await repo.validateOutboxRowsForPublishBatch([{ eventId: eid, row: rowB as never }])
+          ).get(`${eid}#4`),
         ).toBe('reject');
         expect(await repo.validateOutboxRowForPublish(eid, rowA as never)).toBe('ok');
         expect(
-          (await repo.validateOutboxRowsForPublishBatch([{ eventId: eid, row: rowA as never }])).get(
-            `${eid}#4`,
-          ),
+          (
+            await repo.validateOutboxRowsForPublishBatch([{ eventId: eid, row: rowA as never }])
+          ).get(`${eid}#4`),
         ).toBe('ok');
         outboxRows.push(rowB);
         const drainRes = await agg.drainPendingFoldOutbox(5);
@@ -32640,7 +38141,10 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
           magnitude: 0.8,
           metadata:
             variant === 'ongoing'
-              ? { ongoing: true, provenance: { ingestedAt: new Date(nowMs - 50_000).toISOString() } }
+              ? {
+                  ongoing: true,
+                  provenance: { ingestedAt: new Date(nowMs - 50_000).toISOString() },
+                }
               : {
                   endDate: pastEndIso,
                   provenance: { ingestedAt: new Date(nowMs - 50_000).toISOString() },
@@ -32659,7 +38163,9 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         const drainRes = await agg.drainPendingFoldOutbox(5);
         expect(drainRes.publishedRevisions).toBe(2);
         expect(closures[0]?.['foldPublishedSeq']).toBe(2);
-        expect(outboxRows.filter((r) => r['eventId'] === eid && r['status'] === 'committed')).toHaveLength(0);
+        expect(
+          outboxRows.filter((r) => r['eventId'] === eid && r['status'] === 'committed'),
+        ).toHaveLength(0);
         await agg.onModuleDestroy();
       }
       {
@@ -32736,7 +38242,9 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         const repo = new GlobalEventRepository(dbService as never);
         await repo.onModuleInit();
         const fpFn = (
-          repo as unknown as { computeSubstantiveFingerprint: (d: Record<string, unknown>) => string }
+          repo as unknown as {
+            computeSubstantiveFingerprint: (d: Record<string, unknown>) => string;
+          }
         ).computeSubstantiveFingerprint.bind(repo);
         outboxRows.push({
           _id: new mongoose.Types.ObjectId(),
@@ -32838,7 +38346,9 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
           const repo = new GlobalEventRepository(dbService as never);
           await repo.onModuleInit();
           const fpFn = (
-            repo as unknown as { computeSubstantiveFingerprint: (d: Record<string, unknown>) => string }
+            repo as unknown as {
+              computeSubstantiveFingerprint: (d: Record<string, unknown>) => string;
+            }
           ).computeSubstantiveFingerprint.bind(repo);
           const baseFp = fpFn(live3);
           outboxRows.push({
@@ -32962,7 +38472,9 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         };
         docs.push(live4);
         const fpFn = (
-          repo as unknown as { computeSubstantiveFingerprint: (d: Record<string, unknown>) => string }
+          repo as unknown as {
+            computeSubstantiveFingerprint: (d: Record<string, unknown>) => string;
+          }
         ).computeSubstantiveFingerprint.bind(repo);
         const validFp = fpFn(live4);
         closures.push({
@@ -33020,7 +38532,12 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
           const ev = makeEvent(eid, `rev-${s}`, s * 100, { ongoing: true });
           const fp = snapFp(ev);
           lastFp = fp;
-          inlineSnaps.push({ seq: s, fingerprint: fp, emitTs: nowMs - 40_000 + s * 100, event: ev });
+          inlineSnaps.push({
+            seq: s,
+            fingerprint: fp,
+            emitTs: nowMs - 40_000 + s * 100,
+            event: ev,
+          });
           outboxRows.push({
             _id: new mongoose.Types.ObjectId(),
             outboxKey: `${eid}#${s}`,
@@ -33055,7 +38572,11 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
           repo as unknown as { computeSnapshotEventFingerprint: (e: unknown) => string },
           'computeSnapshotEventFingerprint',
         );
-        for (let pass = 0; pass < 10 && (closures[0]?.['foldPublishedSeq'] as number) < 100; pass++) {
+        for (
+          let pass = 0;
+          pass < 10 && (closures[0]?.['foldPublishedSeq'] as number) < 100;
+          pass++
+        ) {
           await agg.drainPendingFoldOutbox(5);
         }
         expect(closures[0]?.['foldPublishedSeq']).toBe(100);
@@ -33167,15 +38688,15 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         const rowA = { ...rowB, fingerprint: fpA, event: evA };
         expect(await repo.validateOutboxRowForPublish(eid, rowB as never)).toBe('reject');
         expect(
-          (await repo.validateOutboxRowsForPublishBatch([{ eventId: eid, row: rowB as never }])).get(
-            `${eid}#4`,
-          ),
+          (
+            await repo.validateOutboxRowsForPublishBatch([{ eventId: eid, row: rowB as never }])
+          ).get(`${eid}#4`),
         ).toBe('reject');
         expect(await repo.validateOutboxRowForPublish(eid, rowA as never)).toBe('ok');
         expect(
-          (await repo.validateOutboxRowsForPublishBatch([{ eventId: eid, row: rowA as never }])).get(
-            `${eid}#4`,
-          ),
+          (
+            await repo.validateOutboxRowsForPublishBatch([{ eventId: eid, row: rowA as never }])
+          ).get(`${eid}#4`),
         ).toBe('ok');
         outboxRows.push(rowB);
         const drainRes = await agg.drainPendingFoldOutbox(5);
@@ -33222,7 +38743,9 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         };
         docs.push(live4);
         const fpFn = (
-          repo as unknown as { computeSubstantiveFingerprint: (d: Record<string, unknown>) => string }
+          repo as unknown as {
+            computeSubstantiveFingerprint: (d: Record<string, unknown>) => string;
+          }
         ).computeSubstantiveFingerprint.bind(repo);
         const validFp = fpFn(live4);
         closures.push({
@@ -33372,7 +38895,12 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
           const ev = makeEvent(eid, `rev-${s}`, s * 100, { ongoing: true });
           const fp = snapFp(ev);
           lastFp = fp;
-          inlineSnaps.push({ seq: s, fingerprint: fp, emitTs: nowMs - 40_000 + s * 100, event: ev });
+          inlineSnaps.push({
+            seq: s,
+            fingerprint: fp,
+            emitTs: nowMs - 40_000 + s * 100,
+            event: ev,
+          });
           batchItems.push({
             eventId: eid,
             row: {
@@ -33407,7 +38935,9 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         };
         const findOneSpy = jest.spyOn(closureCol, 'findOne');
         const parseSpy = jest.spyOn(
-          repo as unknown as { parseValidLegacyRevisionSnapshot: (v: unknown, id: string) => unknown },
+          repo as unknown as {
+            parseValidLegacyRevisionSnapshot: (v: unknown, id: string) => unknown;
+          },
           'parseValidLegacyRevisionSnapshot',
         );
         const verdicts = await repo.validateOutboxRowsForPublishBatch(batchItems as never);
@@ -33537,9 +39067,7 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
           abandonedCount: 0,
           contentFingerprint: fpA,
           source: 'Cloudflare Radar',
-          revisionSnapshots: [
-            { seq: 4, fingerprint: fpA, emitTs: nowMs - 40_000, event: evA },
-          ],
+          revisionSnapshots: [{ seq: 4, fingerprint: fpA, emitTs: nowMs - 40_000, event: evA }],
         });
         const rowA = {
           _id: new mongoose.Types.ObjectId(),
@@ -33562,15 +39090,15 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         outboxRows.push(rowB);
         expect(await repo.validateOutboxRowForPublish(eid, rowB as never)).toBe('reject');
         expect(
-          (await repo.validateOutboxRowsForPublishBatch([{ eventId: eid, row: rowB as never }])).get(
-            `${eid}#4`,
-          ),
+          (
+            await repo.validateOutboxRowsForPublishBatch([{ eventId: eid, row: rowB as never }])
+          ).get(`${eid}#4`),
         ).toBe('reject');
         expect(await repo.validateOutboxRowForPublish(eid, rowA as never)).toBe('ok');
         expect(
-          (await repo.validateOutboxRowsForPublishBatch([{ eventId: eid, row: rowA as never }])).get(
-            `${eid}#4`,
-          ),
+          (
+            await repo.validateOutboxRowsForPublishBatch([{ eventId: eid, row: rowA as never }])
+          ).get(`${eid}#4`),
         ).toBe('ok');
         const drainRes = await agg.drainPendingFoldOutbox(5);
         expect(drainRes.publishedRevisions).toBe(0);
@@ -33617,7 +39145,9 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         };
         docs.push(live4);
         const fpFn = (
-          repo as unknown as { computeSubstantiveFingerprint: (d: Record<string, unknown>) => string }
+          repo as unknown as {
+            computeSubstantiveFingerprint: (d: Record<string, unknown>) => string;
+          }
         ).computeSubstantiveFingerprint.bind(repo);
         const validFp = fpFn(live4);
         const badSnap =
@@ -33724,14 +39254,14 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         ]);
         expect(batchVerdicts.get(`${eid}#4`)).toBe('reject');
         expect(
-          (await repo.validateOutboxRowsForPublishBatch([{ eventId: eid, row: rowA as never }])).get(
-            `${eid}#4`,
-          ),
+          (
+            await repo.validateOutboxRowsForPublishBatch([{ eventId: eid, row: rowA as never }])
+          ).get(`${eid}#4`),
         ).toBe('ok');
         expect(
-          (await repo.validateOutboxRowsForPublishBatch([{ eventId: eid, row: rowB as never }])).get(
-            `${eid}#4`,
-          ),
+          (
+            await repo.validateOutboxRowsForPublishBatch([{ eventId: eid, row: rowB as never }])
+          ).get(`${eid}#4`),
         ).toBe('reject');
         expect(await repo.reconcileOutboxGap(eid, 4, undefined, nowMs)).toBe('repaired_committed');
         expect(outboxRows).toHaveLength(1);
@@ -34053,7 +39583,9 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         };
         docs.push(live4);
         const fpFn = (
-          repo as unknown as { computeSubstantiveFingerprint: (d: Record<string, unknown>) => string }
+          repo as unknown as {
+            computeSubstantiveFingerprint: (d: Record<string, unknown>) => string;
+          }
         ).computeSubstantiveFingerprint.bind(repo);
         const validFp = fpFn(live4);
         const badSnap =
@@ -34222,7 +39754,9 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         };
         docs.push(live2);
         const fpFn = (
-          repo as unknown as { computeSubstantiveFingerprint: (d: Record<string, unknown>) => string }
+          repo as unknown as {
+            computeSubstantiveFingerprint: (d: Record<string, unknown>) => string;
+          }
         ).computeSubstantiveFingerprint.bind(repo);
         closures.push({
           _id: new mongoose.Types.ObjectId(),
@@ -34263,7 +39797,9 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         const repo = new GlobalEventRepository(dbService as never);
         await repo.onModuleInit();
         const fpFn = (
-          repo as unknown as { computeSubstantiveFingerprint: (d: Record<string, unknown>) => string }
+          repo as unknown as {
+            computeSubstantiveFingerprint: (d: Record<string, unknown>) => string;
+          }
         ).computeSubstantiveFingerprint.bind(repo);
         for (let i = 0; i < 50; i += 1) {
           const eid = `a-legacy-pos-${String(i).padStart(2, '0')}`;
@@ -34460,7 +39996,9 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         };
         docs.push(live2);
         const fpFn = (
-          repo as unknown as { computeSubstantiveFingerprint: (d: Record<string, unknown>) => string }
+          repo as unknown as {
+            computeSubstantiveFingerprint: (d: Record<string, unknown>) => string;
+          }
         ).computeSubstantiveFingerprint.bind(repo);
         const fp2 = fpFn(live2);
         closures.push({
@@ -34678,7 +40216,10 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         await repo.onModuleInit();
         const capturedOpts: Array<{ maxTimeMS?: number } | undefined> = [];
         const liveAgg = jest.fn(
-          async (_p: Array<Record<string, unknown>>, opts?: { maxTimeMS?: number }): Promise<Array<Record<string, unknown>>> => {
+          async (
+            _p: Array<Record<string, unknown>>,
+            opts?: { maxTimeMS?: number },
+          ): Promise<Array<Record<string, unknown>>> => {
             capturedOpts.push(opts);
             return [
               {
@@ -34851,19 +40392,34 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         );
         const phase1Call = eventFindSpy.mock.calls[0];
         if (phase1Call?.[1]?.projection) {
-          expect((phase1Call[1].projection as Record<string, unknown>)['lastCommittedSnapshot']).toBeUndefined();
-          expect((phase1Call[1].projection as Record<string, unknown>)['lastCommittedSnapshot.revisionSeq']).toBe(1);
+          expect(
+            (phase1Call[1].projection as Record<string, unknown>)['lastCommittedSnapshot'],
+          ).toBeUndefined();
+          expect(
+            (phase1Call[1].projection as Record<string, unknown>)[
+              'lastCommittedSnapshot.revisionSeq'
+            ],
+          ).toBe(1);
         }
         expect(
-          eventFindSpy.mock.calls.some(
-            (call) =>
-              Boolean(
-                call[1]?.projection &&
-                  (call[1].projection as Record<string, unknown>)['lastCommittedSnapshot.title'] === 1 &&
-                  !('lastCommittedSnapshot.description' in (call[1].projection as Record<string, unknown>)) &&
-                  !('lastCommittedSnapshot.metadata' in (call[1].projection as Record<string, unknown>)) &&
-                  !('lastCommittedSnapshot.provenance.rawRef' in (call[1].projection as Record<string, unknown>)),
-              ),
+          eventFindSpy.mock.calls.some((call) =>
+            Boolean(
+              call[1]?.projection &&
+                (call[1].projection as Record<string, unknown>)['lastCommittedSnapshot.title'] ===
+                  1 &&
+                !(
+                  'lastCommittedSnapshot.description' in
+                  (call[1].projection as Record<string, unknown>)
+                ) &&
+                !(
+                  'lastCommittedSnapshot.metadata' in
+                  (call[1].projection as Record<string, unknown>)
+                ) &&
+                !(
+                  'lastCommittedSnapshot.provenance.rawRef' in
+                  (call[1].projection as Record<string, unknown>)
+                ),
+            ),
           ),
         ).toBe(true);
         const lc = await repo.getLifecycleState(eid, { includeSnapshots: false });
@@ -34907,7 +40463,9 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         };
         docs.push(live2);
         const fpFn = (
-          repo as unknown as { computeSubstantiveFingerprint: (d: Record<string, unknown>) => string }
+          repo as unknown as {
+            computeSubstantiveFingerprint: (d: Record<string, unknown>) => string;
+          }
         ).computeSubstantiveFingerprint.bind(repo);
         closures.push({
           _id: new mongoose.Types.ObjectId(),
@@ -34995,7 +40553,9 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         };
         docs.push(live2);
         const fpFn = (
-          repo as unknown as { computeSubstantiveFingerprint: (d: Record<string, unknown>) => string }
+          repo as unknown as {
+            computeSubstantiveFingerprint: (d: Record<string, unknown>) => string;
+          }
         ).computeSubstantiveFingerprint.bind(repo);
         closures.push({
           _id: new mongoose.Types.ObjectId(),
@@ -35029,7 +40589,9 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
           nextAttemptAt: new Date(nowMs - 20_000),
         };
         outboxRows.push(staged2);
-        expect(await repo.reconcileStagingOutboxRow(eid, staged2 as never, nowMs)).toBe('in_flight');
+        expect(await repo.reconcileStagingOutboxRow(eid, staged2 as never, nowMs)).toBe(
+          'in_flight',
+        );
         outboxRows.splice(0, outboxRows.length);
         expect(await repo.reconcileOutboxGap(eid, 2, undefined, nowMs)).toBe('in_flight');
         expect(closures[0]?.['closed']).toBe(true);
@@ -35037,7 +40599,9 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         // Once > 60s old, closing rev 3 rolls back and rev 2 commits and stays visible.
         outboxRows.push(staged2);
         const laterMs = nowMs + 65_000;
-        expect(await repo.reconcileStagingOutboxRow(eid, staged2 as never, laterMs)).toBe('committed');
+        expect(await repo.reconcileStagingOutboxRow(eid, staged2 as never, laterMs)).toBe(
+          'committed',
+        );
         expect(closures[0]?.['closed']).toBe(false);
         expect(closures[0]?.['liveCommittedSeq']).toBe(2);
         expect(closures[0]?.['abandonedSeqs']).toContain(3);
@@ -35089,16 +40653,17 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
             q: Record<string, unknown>,
             opts?: { lean?: boolean; projection?: Record<string, 0 | 1> },
           ) => {
-          if (!advanced && q['eventId'] === eid) {
-            advanced = true;
-            docs[0]!['revisionSeq'] = 3;
-            docs[0]!['title'] = 'Closed Rev 3';
-            docs[0]!['ongoing'] = false;
-            docs[0]!['endTimestamp'] = new Date(endIso);
-            docs[0]!['metadata'] = { ongoing: false, endDate: endIso };
-          }
-          return origFindOne(q, opts);
-        });
+            if (!advanced && q['eventId'] === eid) {
+              advanced = true;
+              docs[0]!['revisionSeq'] = 3;
+              docs[0]!['title'] = 'Closed Rev 3';
+              docs[0]!['ongoing'] = false;
+              docs[0]!['endTimestamp'] = new Date(endIso);
+              docs[0]!['metadata'] = { ongoing: false, endDate: endIso };
+            }
+            return origFindOne(q, opts);
+          },
+        );
         const claimFn = (
           repo as unknown as { claimDurableAbandonment: (e: string, s: number) => Promise<string> }
         ).claimDurableAbandonment.bind(repo);
@@ -35180,7 +40745,9 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
           abandonedSeqs: abandoned4to67,
           abandonedSeqsOverflowThroughSeq: 3,
           abandonedCount: 67,
-          revisionSnapshots: [{ seq: 0, fingerprint: 'legacy-0', emitTs: nowMs - 10_000, event: { id: eid } }],
+          revisionSnapshots: [
+            { seq: 0, fingerprint: 'legacy-0', emitTs: nowMs - 10_000, event: { id: eid } },
+          ],
           source: 'Cloudflare Radar',
         });
         const ok = await repo.markFoldPublished(eid, 1, { abandoned: true });
@@ -35201,18 +40768,26 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
           abandonedSeqs: [],
           abandonedSeqsOverflowThroughSeq: 0,
           abandonedCount: 0,
-          revisionSnapshots: [{ seq: 0, fingerprint: 'legacy-0', emitTs: nowMs - 10_000, event: { id: eid2 } }],
+          revisionSnapshots: [
+            { seq: 0, fingerprint: 'legacy-0', emitTs: nowMs - 10_000, event: { id: eid2 } },
+          ],
           source: 'Cloudflare Radar',
         });
         const capturedFilters: Array<Record<string, unknown>> = [];
         const origClosureUpdate = closureCol.updateMany.getMockImplementation()!;
-        closureCol.updateMany.mockImplementation(async (f: Record<string, unknown>, u: Record<string, unknown>) => {
-          if (f['eventId'] === eid2 || f['_id'] === eid2Id) capturedFilters.push(f);
-          return origClosureUpdate(f, u);
-        });
+        closureCol.updateMany.mockImplementation(
+          async (f: Record<string, unknown>, u: Record<string, unknown>) => {
+            if (f['eventId'] === eid2 || f['_id'] === eid2Id) capturedFilters.push(f);
+            return origClosureUpdate(f, u);
+          },
+        );
         expect(await repo.markFoldPublished(eid2, 2)).toBe(true);
         expect(closures[1]?.['revisionSnapshots']).toBeUndefined();
-        expect(capturedFilters.some((f) => 'liveCommittedSeq' in f || JSON.stringify(f).includes('liveCommittedSeq'))).toBe(true);
+        expect(
+          capturedFilters.some(
+            (f) => 'liveCommittedSeq' in f || JSON.stringify(f).includes('liveCommittedSeq'),
+          ),
+        ).toBe(true);
       }
 
       // 8. Fallback rejects conflicting contentFingerprint when liveEvent is null and index-only repo without leases cannot bypass fallback guard.
@@ -35326,11 +40901,7 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
     it('enforces substantive outbox parity, byte-bounded zone batching, fold-off cursor recovery, snapshot freshness, tombstone repair, and live payload sizing', async () => {
       const nowMs = Date.now();
       const startIso = new Date(nowMs - 120_000).toISOString();
-      const mkEv = (
-        id: string,
-        title: string,
-        overrides: Record<string, unknown> = {},
-      ) => ({
+      const mkEv = (id: string, title: string, overrides: Record<string, unknown> = {}) => ({
         id,
         source: 'Cloudflare Radar',
         category: 'network' as const,
@@ -35413,12 +40984,20 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
           fingerprint: 'f'.repeat(64),
           emitTs: nowMs - 60_000,
           payloadBytes: 128,
-          event: { id: eid, source: 'Cloudflare Radar', title: 'Tampered', timestamp: startIso, metadata: {} },
+          event: {
+            id: eid,
+            source: 'Cloudflare Radar',
+            title: 'Tampered',
+            timestamp: startIso,
+            metadata: {},
+          },
           attemptCount: 0,
           nextAttemptAt: new Date(nowMs - 1000),
         });
         expect((await repo.getEventById(eid))?.title).toBe('Rev 1 Valid');
-        expect((await repo.getRecentEvents({ limit: 10 })).find((e) => e.id === eid)?.title).toBe('Rev 1 Valid');
+        expect((await repo.getRecentEvents({ limit: 10 })).find((e) => e.id === eid)?.title).toBe(
+          'Rev 1 Valid',
+        );
         (eventCol as unknown as { aggregate: jest.Mock }).aggregate = jest.fn(async () => [
           {
             _id: {
@@ -35436,7 +41015,11 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
             oldest: new Date(startIso),
           },
         ]);
-        const zones = await repo.aggregateZoneActivity({ cellDeg: 6, sinceMs: 24 * 3_600_000, recentMs: 6 * 3_600_000 });
+        const zones = await repo.aggregateZoneActivity({
+          cellDeg: 6,
+          sinceMs: 24 * 3_600_000,
+          recentMs: 6 * 3_600_000,
+        });
         expect(zones).toHaveLength(1);
         expect(zones[0]?.row).toBe(Math.floor((90 - 10) / 6));
         expect(zones[0]?.col).toBe(Math.floor((20 + 180) / 6));
@@ -35481,13 +41064,15 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
             liveEvent: null,
             revisionSnapshots: [],
           })),
-          getPendingFoldOutboxRows: jest.fn(async (_id: string, afterSeq: number, opts?: { limit?: number }) => {
-            fetchedAfterSeqs.push(afterSeq);
-            return Array.from(rowsMap.values())
-              .filter((r) => (r['seq'] as number) > afterSeq)
-              .sort((a, b) => (a['seq'] as number) - (b['seq'] as number))
-              .slice(0, opts?.limit ?? 25);
-          }),
+          getPendingFoldOutboxRows: jest.fn(
+            async (_id: string, afterSeq: number, opts?: { limit?: number }) => {
+              fetchedAfterSeqs.push(afterSeq);
+              return Array.from(rowsMap.values())
+                .filter((r) => (r['seq'] as number) > afterSeq)
+                .sort((a, b) => (a['seq'] as number) - (b['seq'] as number))
+                .slice(0, opts?.limit ?? 25);
+            },
+          ),
           getFoldOutboxRowsByKeys: jest.fn(async (keys: string[]) =>
             keys
               .map((k) => {
@@ -35521,8 +41106,30 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         const eidTip = 'fold-off-direct-tip';
         const tipReconciled: string[] = [];
         const tipRows = new Map<number, Record<string, unknown>>([
-          [1, { outboxKey: `${eidTip}#1`, eventId: eidTip, seq: 1, fingerprint: 'fp-1', emitTs: nowMs - 60_000, event: { id: eidTip }, status: 'staging' }],
-          [130, { outboxKey: `${eidTip}#130`, eventId: eidTip, seq: 130, fingerprint: 'fp-130', emitTs: nowMs - 5_000, event: { id: eidTip }, status: 'staging' }],
+          [
+            1,
+            {
+              outboxKey: `${eidTip}#1`,
+              eventId: eidTip,
+              seq: 1,
+              fingerprint: 'fp-1',
+              emitTs: nowMs - 60_000,
+              event: { id: eidTip },
+              status: 'staging',
+            },
+          ],
+          [
+            130,
+            {
+              outboxKey: `${eidTip}#130`,
+              eventId: eidTip,
+              seq: 130,
+              fingerprint: 'fp-130',
+              emitTs: nowMs - 5_000,
+              event: { id: eidTip },
+              status: 'staging',
+            },
+          ],
         ]);
         const tipRepo: Record<string, unknown> = {
           listPendingFoldOutboxEventIds: jest.fn(async () => [eidTip]),
@@ -35537,10 +41144,11 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
             liveEvent: null,
             revisionSnapshots: [],
           })),
-          getPendingFoldOutboxRows: jest.fn(async (_id: string, afterSeq: number, opts?: { limit?: number }) =>
-            Array.from(tipRows.values())
-              .filter((r) => (r['seq'] as number) > afterSeq)
-              .slice(0, opts?.limit ?? 25),
+          getPendingFoldOutboxRows: jest.fn(
+            async (_id: string, afterSeq: number, opts?: { limit?: number }) =>
+              Array.from(tipRows.values())
+                .filter((r) => (r['seq'] as number) > afterSeq)
+                .slice(0, opts?.limit ?? 25),
           ),
           getFoldOutboxRowsByKeys: jest.fn(async (keys: string[]) =>
             keys.map((k) => tipRows.get(Number(k.split('#')[1]))).filter(Boolean),
@@ -35570,7 +41178,9 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         const repo = new GlobalEventRepository(dbService as never);
         await repo.onModuleInit();
         const fpFn = (
-          repo as unknown as { computeSubstantiveFingerprint: (d: Record<string, unknown>) => string }
+          repo as unknown as {
+            computeSubstantiveFingerprint: (d: Record<string, unknown>) => string;
+          }
         ).computeSubstantiveFingerprint.bind(repo);
         const pendingAggRows: Array<Record<string, unknown>> = [];
         for (let i = 0; i < 3; i += 1) {
@@ -35635,24 +41245,40 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
             nextAttemptAt: new Date(nowMs - 1000),
           });
           pendingAggRows.push({
-            _id: { kind: 'pending', row: 9, col: 38, eventId: eid, liveSeq: 2, liveEligible: true, hasFallback: true },
+            _id: {
+              kind: 'pending',
+              row: 9,
+              col: 38,
+              eventId: eid,
+              liveSeq: 2,
+              liveEligible: true,
+              hasFallback: true,
+            },
             recent: 1,
             prior: 0,
             recentSources: ['Cloudflare Radar'],
             oldest: new Date(startIso),
           });
         }
-        (eventCol as unknown as { aggregate: jest.Mock }).aggregate = jest.fn(async () => pendingAggRows);
+        (eventCol as unknown as { aggregate: jest.Mock }).aggregate = jest.fn(
+          async () => pendingAggRows,
+        );
         const outboxFindSpy = outboxCol.find;
         outboxFindSpy.mockClear();
         const eventFindSpy = eventCol.find;
         eventFindSpy.mockClear();
-        const zones = await repo.aggregateZoneActivity({ cellDeg: 6, sinceMs: 24 * 3_600_000, recentMs: 6 * 3_600_000 });
+        const zones = await repo.aggregateZoneActivity({
+          cellDeg: 6,
+          sinceMs: 24 * 3_600_000,
+          recentMs: 6 * 3_600_000,
+        });
         expect(zones).toHaveLength(2);
         const metaCall = outboxFindSpy.mock.calls[0]!;
         expect((metaCall[1]?.projection as Record<string, unknown>)?.['event']).toBeUndefined();
         expect((metaCall[1]?.projection as Record<string, unknown>)?.['payloadBytes']).toBe(1);
-        const payloadCalls = outboxFindSpy.mock.calls.filter((c) => Boolean((c[1]?.projection as Record<string, unknown>)?.['event']));
+        const payloadCalls = outboxFindSpy.mock.calls.filter((c) =>
+          Boolean((c[1]?.projection as Record<string, unknown>)?.['event']),
+        );
         // Three 2.5 MiB rows must be split across 3 micro-batches (<= 4 MiB each), rejecting the tampered payload substantively.
         expect(payloadCalls.length).toBe(3);
         expect(eventFindSpy).toHaveBeenCalledTimes(1);
@@ -35667,10 +41293,12 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         const eid = 'promote-rev2-snap';
         expect((await repo.upsertEvent(mkEv(eid, 'Rev 1'))).accepted).toBe(true);
         const origUpdate = eventCol.updateMany.getMockImplementation()!;
-        eventCol.updateMany.mockImplementationOnce(async (f: Record<string, unknown>, u: Record<string, unknown>) => {
-          await origUpdate(f, u);
-          throw new Error('crash before rev 2 commit');
-        });
+        eventCol.updateMany.mockImplementationOnce(
+          async (f: Record<string, unknown>, u: Record<string, unknown>) => {
+            await origUpdate(f, u);
+            throw new Error('crash before rev 2 commit');
+          },
+        );
         await expect(
           repo.upsertEvent(
             mkEv(eid, 'Rev 2 Crashed', {
@@ -35688,10 +41316,12 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         expect(closures[0]?.['liveCommittedSeq']).toBe(1);
         expect(outboxRows.find((r) => r['outboxKey'] === `${eid}#2`)?.['status']).toBe('staging');
 
-        eventCol.updateMany.mockImplementationOnce(async (f: Record<string, unknown>, u: Record<string, unknown>) => {
-          await origUpdate(f, u);
-          throw new Error('crash before rev 3 commit');
-        });
+        eventCol.updateMany.mockImplementationOnce(
+          async (f: Record<string, unknown>, u: Record<string, unknown>) => {
+            await origUpdate(f, u);
+            throw new Error('crash before rev 3 commit');
+          },
+        );
         await expect(
           repo.upsertEvent(
             mkEv(eid, 'Rev 3 Crashed', {
@@ -35706,9 +41336,13 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
           ),
         ).rejects.toThrow(/crash before rev 3 commit/);
         expect(closures[0]?.['liveCommittedSeq']).toBe(2);
-        expect((docs[0]?.['lastCommittedSnapshot'] as Record<string, unknown>)?.['revisionSeq']).toBe(2);
+        expect(
+          (docs[0]?.['lastCommittedSnapshot'] as Record<string, unknown>)?.['revisionSeq'],
+        ).toBe(2);
         expect((await repo.getEventById(eid))?.title).toBe('Rev 2 Crashed');
-        expect((await repo.getRecentEvents({ limit: 10 })).find((e) => e.id === eid)?.title).toBe('Rev 2 Crashed');
+        expect((await repo.getRecentEvents({ limit: 10 })).find((e) => e.id === eid)?.title).toBe(
+          'Rev 2 Crashed',
+        );
       }
 
       // 5. Mutable-filter discovery serves high-severity rev 1 under uncommitted medium rev 2; RSS fallback obeys geocoding rule.
@@ -35717,12 +41351,16 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         const repo = new GlobalEventRepository(dbService as never);
         await repo.onModuleInit();
         const eid = 'mutable-filter-zero-flicker';
-        expect((await repo.upsertEvent(mkEv(eid, 'High Rev 1', { severity: 'high' }))).accepted).toBe(true);
+        expect(
+          (await repo.upsertEvent(mkEv(eid, 'High Rev 1', { severity: 'high' }))).accepted,
+        ).toBe(true);
         const origUpdate = eventCol.updateMany.getMockImplementation()!;
-        eventCol.updateMany.mockImplementationOnce(async (f: Record<string, unknown>, u: Record<string, unknown>) => {
-          await origUpdate(f, u);
-          throw new Error('pause uncommitted medium rev 2');
-        });
+        eventCol.updateMany.mockImplementationOnce(
+          async (f: Record<string, unknown>, u: Record<string, unknown>) => {
+            await origUpdate(f, u);
+            throw new Error('pause uncommitted medium rev 2');
+          },
+        );
         await expect(
           repo.upsertEvent(
             mkEv(eid, 'Medium Rev 2', {
@@ -35737,7 +41375,11 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
             }),
           ),
         ).rejects.toThrow(/pause uncommitted medium rev 2/);
-        const projHigh = await repo.getRecentEvents({ limit: 10, severity: 'high', projectedOnly: true });
+        const projHigh = await repo.getRecentEvents({
+          limit: 10,
+          severity: 'high',
+          projectedOnly: true,
+        });
         expect(projHigh.find((e) => e.id === eid)?.title).toBe('High Rev 1');
         const fullHigh = await repo.getRecentEvents({ limit: 10, severity: 'high' });
         expect(fullHigh.find((e) => e.id === eid)?.title).toBe('High Rev 1');
@@ -35788,7 +41430,15 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         });
         (eventCol as unknown as { aggregate: jest.Mock }).aggregate = jest.fn(async () => [
           {
-            _id: { kind: 'pending', row: 9, col: 38, eventId: rssEid, liveSeq: 2, liveEligible: true, hasFallback: true },
+            _id: {
+              kind: 'pending',
+              row: 9,
+              col: 38,
+              eventId: rssEid,
+              liveSeq: 2,
+              liveEligible: true,
+              hasFallback: true,
+            },
             recent: 1,
             prior: 0,
             recentSources: ['RSS:TestFeed'],
@@ -35796,7 +41446,11 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
           },
         ]);
         expect(
-          await repo.aggregateZoneActivity({ cellDeg: 6, sinceMs: 24 * 3_600_000, recentMs: 6 * 3_600_000 }),
+          await repo.aggregateZoneActivity({
+            cellDeg: 6,
+            sinceMs: 24 * 3_600_000,
+            recentMs: 6 * 3_600_000,
+          }),
         ).toEqual([]);
       }
 
@@ -35823,15 +41477,15 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
           ).accepted,
         ).toBe(true);
         expect(closures[0]?.['hasUncommittedTip']).toBe(false);
-        expect(
-          await repo.markFoldPublished(eid, 1, { expectedPrevPublished: 0 }),
-        ).toBe(true);
+        expect(await repo.markFoldPublished(eid, 1, { expectedPrevPublished: 0 })).toBe(true);
         expect(closures[0]?.['hasUncommittedTip']).toBe(false);
 
         // Stale closing rev 3 rolled back with no #3 outbox row creates #3 abandoned tombstone and clears hasUncommittedTip.
         const eidTomb = 'closing-tip-tombstone';
         const fpFn = (
-          repo as unknown as { computeSubstantiveFingerprint: (d: Record<string, unknown>) => string }
+          repo as unknown as {
+            computeSubstantiveFingerprint: (d: Record<string, unknown>) => string;
+          }
         ).computeSubstantiveFingerprint.bind(repo);
         const live2 = {
           _id: `live-${eidTomb}`,
@@ -35883,8 +41537,12 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
           nextAttemptAt: new Date(nowMs - 90_000),
         };
         outboxRows.push(staged2);
-        expect(await repo.reconcileStagingOutboxRow(eidTomb, staged2 as never, nowMs)).toBe('committed');
-        expect(outboxRows.find((r) => r['outboxKey'] === `${eidTomb}#3`)?.['status']).toBe('abandoned');
+        expect(await repo.reconcileStagingOutboxRow(eidTomb, staged2 as never, nowMs)).toBe(
+          'committed',
+        );
+        expect(outboxRows.find((r) => r['outboxKey'] === `${eidTomb}#3`)?.['status']).toBe(
+          'abandoned',
+        );
         expect(closures[1]?.['hasUncommittedTip']).toBe(false);
 
         // Simulate crash after ledger abandonment before tombstone creation: scanner discovers it and reconcileOutboxGap creates tombstone.
@@ -35895,8 +41553,12 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         closures[1]!['hasUncommittedTip'] = true;
         closures[1]!['foldPublishedSeq'] = 2;
         expect(await repo.listPendingFoldOutboxEventIds(10, nowMs)).toContain(eidTomb);
-        expect(await repo.reconcileOutboxGap(eidTomb, 3, undefined, nowMs)).toBe('repaired_abandoned');
-        expect(outboxRows.find((r) => r['outboxKey'] === `${eidTomb}#3`)?.['status']).toBe('abandoned');
+        expect(await repo.reconcileOutboxGap(eidTomb, 3, undefined, nowMs)).toBe(
+          'repaired_abandoned',
+        );
+        expect(outboxRows.find((r) => r['outboxKey'] === `${eidTomb}#3`)?.['status']).toBe(
+          'abandoned',
+        );
         expect(closures[1]?.['hasUncommittedTip']).toBe(false);
       }
 
@@ -35949,7 +41611,9 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
           source: 'Cloudflare Radar',
         });
         expect(await repo.getEventById(eid)).toBeNull();
-        expect((await repo.getRecentEvents({ limit: 10, projectedOnly: true })).map((e) => e.id)).not.toContain(eid);
+        expect(
+          (await repo.getRecentEvents({ limit: 10, projectedOnly: true })).map((e) => e.id),
+        ).not.toContain(eid);
         expect((await repo.getRecentEvents({ limit: 10 })).map((e) => e.id)).not.toContain(eid);
       }
 
@@ -35993,13 +41657,18 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         ).toBe(true);
         const origUpdate = eventCol.updateMany.getMockImplementation()!;
         let cleanupFailed = false;
-        eventCol.updateMany.mockImplementation(async (f: Record<string, unknown>, u: Record<string, unknown>) => {
-          if (!cleanupFailed && (u['$unset'] as Record<string, unknown> | undefined)?.['lastCommittedSnapshot']) {
-            cleanupFailed = true;
-            throw new Error('simulated post-commit cleanup failure');
-          }
-          return origUpdate(f, u);
-        });
+        eventCol.updateMany.mockImplementation(
+          async (f: Record<string, unknown>, u: Record<string, unknown>) => {
+            if (
+              !cleanupFailed &&
+              (u['$unset'] as Record<string, unknown> | undefined)?.['lastCommittedSnapshot']
+            ) {
+              cleanupFailed = true;
+              throw new Error('simulated post-commit cleanup failure');
+            }
+            return origUpdate(f, u);
+          },
+        );
         expect(
           (
             await repo.upsertEvent(
@@ -36060,7 +41729,10 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
       // 1. Static invariant: zero dotted-prefix projection path collisions across global-event.repository.ts.
       {
         const repoSrc = fs.readFileSync(
-          path.resolve(__dirname, '../../../../libs/ingestion/src/lib/repositories/global-event.repository.ts'),
+          path.resolve(
+            __dirname,
+            '../../../../libs/ingestion/src/lib/repositories/global-event.repository.ts',
+          ),
           'utf8',
         );
         const lines = repoSrc.split('\n');
@@ -36082,7 +41754,11 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
               }
               if (started && depth <= 0) break;
             }
-            const keys = [...buf.matchAll(/["']([A-Za-z0-9_$.]+)["']\s*:\s*[01]|\b([A-Za-z0-9_$]+)\s*:\s*[01]\b/g)]
+            const keys = [
+              ...buf.matchAll(
+                /["']([A-Za-z0-9_$.]+)["']\s*:\s*[01]|\b([A-Za-z0-9_$]+)\s*:\s*[01]\b/g,
+              ),
+            ]
               .map((m) => m[1] || m[2])
               .filter((k): k is string => Boolean(k) && k !== '$project');
             for (let a = 0; a < keys.length; a += 1) {
@@ -36168,7 +41844,10 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         }
         const origFindOne = eventCol.findOne.getMockImplementation()!;
         eventCol.findOne.mockImplementation(
-          async (f: Record<string, unknown>, opts?: { lean?: boolean; projection?: Record<string, 0 | 1> }) => {
+          async (
+            f: Record<string, unknown>,
+            opts?: { lean?: boolean; projection?: Record<string, 0 | 1> },
+          ) => {
             if (opts?.projection?.['lastCommittedSnapshot']) {
               snapFetchedIds.push(String(f['eventId']));
             }
@@ -36275,9 +41954,16 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         });
         const repo = new GlobalEventRepository(dbService as never);
         await repo.onModuleInit();
-        const proj = await repo.getRecentEvents({ limit: 10, projectedOnly: true, maxHydratedBytes: 8 * 1024 * 1024 });
+        const proj = await repo.getRecentEvents({
+          limit: 10,
+          projectedOnly: true,
+          maxHydratedBytes: 8 * 1024 * 1024,
+        });
         expect(proj.find((e) => e.id === eid)?.title).toBe('Small Committed Rev 1');
-        const hydrated = await repo.getRecentEvents({ limit: 10, maxHydratedBytes: 8 * 1024 * 1024 });
+        const hydrated = await repo.getRecentEvents({
+          limit: 10,
+          maxHydratedBytes: 8 * 1024 * 1024,
+        });
         expect(hydrated.find((e) => e.id === eid)?.title).toBe('Small Committed Rev 1');
         expect(eventCol.findOne).toHaveBeenCalled();
       }
@@ -36333,7 +42019,15 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         closureCol.findOne.mockRejectedValueOnce(new Error('ledger single read down'));
         (eventCol as unknown as { aggregate: jest.Mock }).aggregate = jest.fn(async () => [
           {
-            _id: { kind: 'pending', row: 9, col: 38, eventId: eid, liveSeq: 2, liveEligible: true, hasFallback: true },
+            _id: {
+              kind: 'pending',
+              row: 9,
+              col: 38,
+              eventId: eid,
+              liveSeq: 2,
+              liveEligible: true,
+              hasFallback: true,
+            },
             recent: 1,
             prior: 0,
             recentSources: ['Cloudflare Radar'],
@@ -36343,7 +42037,11 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         const repo = new GlobalEventRepository(dbService as never);
         await repo.onModuleInit();
         expect(
-          await repo.aggregateZoneActivity({ cellDeg: 6, sinceMs: 24 * 3_600_000, recentMs: 6 * 3_600_000 }),
+          await repo.aggregateZoneActivity({
+            cellDeg: 6,
+            sinceMs: 24 * 3_600_000,
+            recentMs: 6 * 3_600_000,
+          }),
         ).toEqual([]);
       }
 
@@ -36419,7 +42117,11 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         const repo = new GlobalEventRepository(dbService as never);
         await repo.onModuleInit();
         expect(
-          await repo.aggregateZoneActivity({ cellDeg: 6, sinceMs: 24 * 3_600_000, recentMs: 6 * 3_600_000 }),
+          await repo.aggregateZoneActivity({
+            cellDeg: 6,
+            sinceMs: 24 * 3_600_000,
+            recentMs: 6 * 3_600_000,
+          }),
         ).toEqual([]);
       }
 
@@ -36469,24 +42171,40 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
             nextAttemptAt: new Date(nowMs - 1000),
           });
           pendingRows.push({
-            _id: { kind: 'pending', row: 9, col: 38, eventId: eid, liveSeq: 2, liveEligible: true, hasFallback: false },
+            _id: {
+              kind: 'pending',
+              row: 9,
+              col: 38,
+              eventId: eid,
+              liveSeq: 2,
+              liveEligible: true,
+              hasFallback: false,
+            },
             recent: 1,
             prior: 0,
             recentSources: ['Cloudflare Radar'],
             oldest: new Date(startIso),
           });
         }
-        (eventCol as unknown as { aggregate: jest.Mock }).aggregate = jest.fn(async () => pendingRows);
+        (eventCol as unknown as { aggregate: jest.Mock }).aggregate = jest.fn(
+          async () => pendingRows,
+        );
         outboxCol.find.mockClear();
         const repo = new GlobalEventRepository(dbService as never);
         await repo.onModuleInit();
-        const zones = await repo.aggregateZoneActivity({ cellDeg: 6, sinceMs: 24 * 3_600_000, recentMs: 6 * 3_600_000 });
+        const zones = await repo.aggregateZoneActivity({
+          cellDeg: 6,
+          sinceMs: 24 * 3_600_000,
+          recentMs: 6 * 3_600_000,
+        });
         expect(zones[0]?.recent).toBe(3);
         const metaCall = outboxCol.find.mock.calls[0]!;
         const metaOpts = metaCall[1] as { maxTimeMS?: number } | undefined;
         expect(typeof metaOpts?.maxTimeMS).toBe('number');
         expect(metaOpts?.maxTimeMS).toBeGreaterThan(0);
-        const payloadCalls = outboxCol.find.mock.calls.filter((c) => Boolean((c[1]?.projection as Record<string, unknown>)?.['event']));
+        const payloadCalls = outboxCol.find.mock.calls.filter((c) =>
+          Boolean((c[1]?.projection as Record<string, unknown>)?.['event']),
+        );
         expect(payloadCalls.length).toBe(3);
         for (const call of payloadCalls) {
           const callOpts = call[1] as { limit?: number; maxTimeMS?: number } | undefined;
@@ -36498,7 +42216,10 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
       // 7. aggregateZoneActivity uses streaming $group + $topN (no $facet), warns when pendingTotal exceeds cap, and handles initial MaxTimeMSExpired cleanly.
       {
         const { eventCol, closureCol, outboxCol, dbService } = makeR72HydratedDb();
-        const aggCalls: Array<{ pipeline: Array<Record<string, unknown>>; opts?: { maxTimeMS?: number } }> = [];
+        const aggCalls: Array<{
+          pipeline: Array<Record<string, unknown>>;
+          opts?: { maxTimeMS?: number };
+        }> = [];
         (eventCol as unknown as { aggregate: jest.Mock }).aggregate = jest.fn(
           async (pipeline: Array<Record<string, unknown>>, opts?: { maxTimeMS?: number }) => {
             aggCalls.push({ pipeline, opts });
@@ -36519,8 +42240,14 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         );
         const repo = new GlobalEventRepository(dbService as never);
         await repo.onModuleInit();
-        const warnSpy = jest.spyOn((repo as unknown as { logger: { warn: (m: string) => void } }).logger, 'warn').mockImplementation(() => undefined);
-        const zones = await repo.aggregateZoneActivity({ cellDeg: 6, sinceMs: 24 * 3_600_000, recentMs: 6 * 3_600_000 });
+        const warnSpy = jest
+          .spyOn((repo as unknown as { logger: { warn: (m: string) => void } }).logger, 'warn')
+          .mockImplementation(() => undefined);
+        const zones = await repo.aggregateZoneActivity({
+          cellDeg: 6,
+          sinceMs: 24 * 3_600_000,
+          recentMs: 6 * 3_600_000,
+        });
         expect(zones).toEqual([]);
         expect(aggCalls.length).toBe(1);
         const aggJson = JSON.stringify(aggCalls[0]!.pipeline);
@@ -36532,7 +42259,11 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         expect(warnSpy).toHaveBeenCalledWith(expect.stringContaining('capped pending validation'));
 
         warnSpy.mockClear();
-        const timedOutZones = await repo.aggregateZoneActivity({ cellDeg: 6, sinceMs: 24 * 3_600_000, recentMs: 6 * 3_600_000 });
+        const timedOutZones = await repo.aggregateZoneActivity({
+          cellDeg: 6,
+          sinceMs: 24 * 3_600_000,
+          recentMs: 6 * 3_600_000,
+        });
         expect(timedOutZones).toEqual([]);
         expect(warnSpy).toHaveBeenCalledWith(expect.stringContaining('deadline'));
         warnSpy.mockRestore();
@@ -36603,7 +42334,9 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         expect(proj.filter((e) => e.id === eid).map((e) => e.title)).toEqual(['Committed Rev 1']);
         findCall = 0;
         const hydrated = await repo.getRecentEvents({ limit: 10 });
-        expect(hydrated.filter((e) => e.id === eid).map((e) => e.title)).toEqual(['Committed Rev 1']);
+        expect(hydrated.filter((e) => e.id === eid).map((e) => e.title)).toEqual([
+          'Committed Rev 1',
+        ]);
       }
 
       // 9. Fold-disabled recovery promotes a committed-but-staging tip (liveCommittedSeq === revisionSeq === 2).
@@ -36642,11 +42375,15 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
           undefined,
           [],
         );
-        await (svc as unknown as { reconcilePendingLiveCommitsWithoutFold: (n: number) => Promise<void> }).reconcilePendingLiveCommitsWithoutFold(10);
+        await (
+          svc as unknown as { reconcilePendingLiveCommitsWithoutFold: (n: number) => Promise<void> }
+        ).reconcilePendingLiveCommitsWithoutFold(10);
         expect(reconcileStaging).toHaveBeenCalledTimes(1);
         expect(tipStatus).toBe('committed');
         getRows.mockClear();
-        await (svc as unknown as { reconcilePendingLiveCommitsWithoutFold: (n: number) => Promise<void> }).reconcilePendingLiveCommitsWithoutFold(10);
+        await (
+          svc as unknown as { reconcilePendingLiveCommitsWithoutFold: (n: number) => Promise<void> }
+        ).reconcilePendingLiveCommitsWithoutFold(10);
         expect(getRows).not.toHaveBeenCalled();
       }
     });
@@ -36740,7 +42477,10 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         let p2SnapCalls = 0;
         const origFindOne = eventCol.findOne.getMockImplementation()!;
         eventCol.findOne.mockImplementation(
-          async (f: Record<string, unknown>, opts?: { lean?: boolean; projection?: Record<string, 0 | 1> }) => {
+          async (
+            f: Record<string, unknown>,
+            opts?: { lean?: boolean; projection?: Record<string, 0 | 1> },
+          ) => {
             if (f['eventId'] === 'batch-fb-0' && opts?.projection?.['lastCommittedSnapshot']) {
               p2SnapCalls += 1;
             }
@@ -36761,7 +42501,11 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
           ) => {
             const res = await origFind(f, opts);
             // In Phase 1 (projected candidate reads), report batch-fb-0 as rev 1 so all 4 pack into one live chunk.
-            if (opts?.projection?.['eventId'] === 1 && !opts.projection['lastCommittedSnapshot'] && Array.isArray(res)) {
+            if (
+              opts?.projection?.['eventId'] === 1 &&
+              !opts.projection['lastCommittedSnapshot'] &&
+              Array.isArray(res)
+            ) {
               return res.map((r) => (r['eventId'] === 'batch-fb-0' ? { ...r, revisionSeq: 1 } : r));
             }
             return res;
@@ -36821,35 +42565,53 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
             nextAttemptAt: new Date(nowMs - 1000),
           });
           pendingRows.push({
-            _id: { kind: 'pending', row: 9, col: 38, eventId: eid, liveSeq: 2, liveEligible: true, hasFallback: false },
+            _id: {
+              kind: 'pending',
+              row: 9,
+              col: 38,
+              eventId: eid,
+              liveSeq: 2,
+              liveEligible: true,
+              hasFallback: false,
+            },
             recent: 1,
             prior: 0,
             recentSources: ['Cloudflare Radar'],
             oldest: new Date(startIso),
           });
         }
-        (eventCol as unknown as { aggregate: jest.Mock }).aggregate = jest.fn(async () => pendingRows);
+        (eventCol as unknown as { aggregate: jest.Mock }).aggregate = jest.fn(
+          async () => pendingRows,
+        );
         outboxCol.find.mockClear();
         const repo = new GlobalEventRepository(dbService as never);
         await repo.onModuleInit();
-        const zones = await repo.aggregateZoneActivity({ cellDeg: 6, sinceMs: 24 * 3_600_000, recentMs: 6 * 3_600_000 });
+        const zones = await repo.aggregateZoneActivity({
+          cellDeg: 6,
+          sinceMs: 24 * 3_600_000,
+          recentMs: 6 * 3_600_000,
+        });
         expect(zones[0]?.recent).toBe(2);
-        const payloadCalls = outboxCol.find.mock.calls.filter((c) => Boolean((c[1]?.projection as Record<string, unknown>)?.['event']));
+        const payloadCalls = outboxCol.find.mock.calls.filter((c) =>
+          Boolean((c[1]?.projection as Record<string, unknown>)?.['event']),
+        );
         expect(payloadCalls).toHaveLength(2);
         for (const call of payloadCalls) {
           expect(call[1]?.limit).toBe(1);
         }
         // stageOutboxRow records payloadBytes >= actual BSON size.
         outboxCol.create.mockClear();
-        const stageFn = (repo as unknown as {
-          stageOutboxRow: (
-            ev: Record<string, unknown>,
-            doc: Record<string, unknown>,
-            seq: number,
-            fp: string,
-            ingMs: number | null,
-          ) => Promise<void>;
-        }).stageOutboxRow.bind(repo);
+        const stageFn = (
+          repo as unknown as {
+            stageOutboxRow: (
+              ev: Record<string, unknown>,
+              doc: Record<string, unknown>,
+              seq: number,
+              fp: string,
+              ingMs: number | null,
+            ) => Promise<void>;
+          }
+        ).stageOutboxRow.bind(repo);
         const smallJsonEv = {
           id: 'stage-bson-ev',
           source: 'Cloudflare Radar',
@@ -36906,7 +42668,11 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         ]);
         const repo = new GlobalEventRepository(dbService as never);
         await repo.onModuleInit();
-        const zones = await repo.aggregateZoneActivity({ cellDeg: 6, sinceMs: 24 * 3_600_000, recentMs: 6 * 3_600_000 });
+        const zones = await repo.aggregateZoneActivity({
+          cellDeg: 6,
+          sinceMs: 24 * 3_600_000,
+          recentMs: 6 * 3_600_000,
+        });
         expect(zones).toHaveLength(1);
         expect(zones[0]!.recent).toBe(1);
       }
@@ -36991,7 +42757,11 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         ]);
         const repo = new GlobalEventRepository(dbService as never);
         await repo.onModuleInit();
-        const zones = await repo.aggregateZoneActivity({ cellDeg: 6, sinceMs: 24 * 3_600_000, recentMs: 6 * 3_600_000 });
+        const zones = await repo.aggregateZoneActivity({
+          cellDeg: 6,
+          sinceMs: 24 * 3_600_000,
+          recentMs: 6 * 3_600_000,
+        });
         expect(zones).toHaveLength(1);
         expect(zones[0]!.recent).toBe(1);
       }
@@ -37027,7 +42797,9 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
           abandonedSeqsOverflowThroughSeq: 0,
           source: 'Cloudflare Radar',
         });
-        outboxCol.findOne.mockRejectedValue(Object.assign(new Error('MaxTimeMSExpired'), { code: 50 }));
+        outboxCol.findOne.mockRejectedValue(
+          Object.assign(new Error('MaxTimeMSExpired'), { code: 50 }),
+        );
         (eventCol as unknown as { aggregate: jest.Mock }).aggregate = jest.fn(async () => [
           {
             zones: [
@@ -37058,8 +42830,14 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         ]);
         const repo = new GlobalEventRepository(dbService as never);
         await repo.onModuleInit();
-        const warnSpy = jest.spyOn((repo as unknown as { logger: { warn: (m: string) => void } }).logger, 'warn').mockImplementation(() => undefined);
-        const zones = await repo.aggregateZoneActivity({ cellDeg: 6, sinceMs: 24 * 3_600_000, recentMs: 6 * 3_600_000 });
+        const warnSpy = jest
+          .spyOn((repo as unknown as { logger: { warn: (m: string) => void } }).logger, 'warn')
+          .mockImplementation(() => undefined);
+        const zones = await repo.aggregateZoneActivity({
+          cellDeg: 6,
+          sinceMs: 24 * 3_600_000,
+          recentMs: 6 * 3_600_000,
+        });
         expect(zones).toHaveLength(1);
         expect(zones[0]!.recent).toBe(2);
         expect(warnSpy).toHaveBeenCalledWith(expect.stringContaining('deadline'));
@@ -37136,14 +42914,26 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
             },
           ) => {
             callIdx += 1;
-            if (callIdx === 1) return [{ ...rev1Snap, _id: `d-${eid}`, payloadBytes: 700, livePayloadBytes: 700, payloadBytesVersion: 2 }];
+            if (callIdx === 1)
+              return [
+                {
+                  ...rev1Snap,
+                  _id: `d-${eid}`,
+                  payloadBytes: 700,
+                  livePayloadBytes: 700,
+                  payloadBytesVersion: 2,
+                },
+              ];
             if (callIdx === 2) return [rev2Live];
             return origFind(f, opts);
           },
         );
         const repo = new GlobalEventRepository(dbService as never);
         await repo.onModuleInit();
-        const hydrated = await repo.getRecentEvents({ limit: 10, maxHydratedBytes: 8 * 1024 * 1024 });
+        const hydrated = await repo.getRecentEvents({
+          limit: 10,
+          maxHydratedBytes: 8 * 1024 * 1024,
+        });
         expect(hydrated.find((e) => e.id === eid)?.title).toBe('Committed Rev 1');
       }
 
@@ -37246,7 +43036,13 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
           ...validFb,
           _id: `d-${eid}`,
           revisionSeq: 2,
-          location: { lat: 'not-a-number', lng: 53, label: 'Iran', countryCode: 'IR', region: 'me' },
+          location: {
+            lat: 'not-a-number',
+            lng: 53,
+            label: 'Iran',
+            countryCode: 'IR',
+            region: 'me',
+          },
           lastCommittedSnapshot: validFb,
         });
         closures.push({
@@ -37261,34 +43057,40 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
           abandonedSeqsOverflowThroughSeq: 0,
           source: 'Cloudflare Radar',
         });
-        (eventCol as unknown as { aggregate: jest.Mock }).aggregate = jest.fn(async (pipeline: Array<Record<string, unknown>>) => {
-          const pipelineJson = JSON.stringify(pipeline);
-          expect(pipelineJson).toContain('"$isNumber":"$_effLat"');
-          expect(pipelineJson).toContain('"$isNumber":"$_effLng"');
-          return [
-            {
-              zones: [],
-              pending: [
-                {
-                  eventId: eid,
-                  liveSeq: 2,
-                  liveEligible: false,
-                  hasLegacySnap: false,
-                  hasFallback: true,
-                  row: null,
-                  col: 38,
-                  isRecent: true,
-                  source: 'Cloudflare Radar',
-                  timestamp: new Date(startIso),
-                },
-              ],
-              pendingStats: [{ total: 1 }],
-            },
-          ];
-        });
+        (eventCol as unknown as { aggregate: jest.Mock }).aggregate = jest.fn(
+          async (pipeline: Array<Record<string, unknown>>) => {
+            const pipelineJson = JSON.stringify(pipeline);
+            expect(pipelineJson).toContain('"$isNumber":"$_effLat"');
+            expect(pipelineJson).toContain('"$isNumber":"$_effLng"');
+            return [
+              {
+                zones: [],
+                pending: [
+                  {
+                    eventId: eid,
+                    liveSeq: 2,
+                    liveEligible: false,
+                    hasLegacySnap: false,
+                    hasFallback: true,
+                    row: null,
+                    col: 38,
+                    isRecent: true,
+                    source: 'Cloudflare Radar',
+                    timestamp: new Date(startIso),
+                  },
+                ],
+                pendingStats: [{ total: 1 }],
+              },
+            ];
+          },
+        );
         const repo = new GlobalEventRepository(dbService as never);
         await repo.onModuleInit();
-        const zones = await repo.aggregateZoneActivity({ cellDeg: 6, sinceMs: 24 * 3_600_000, recentMs: 6 * 3_600_000 });
+        const zones = await repo.aggregateZoneActivity({
+          cellDeg: 6,
+          sinceMs: 24 * 3_600_000,
+          recentMs: 6 * 3_600_000,
+        });
         expect(zones).toHaveLength(1);
         expect(zones[0]!.recent).toBe(1);
       }
@@ -37446,13 +43248,21 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         const origClosureFind = closureCol.find.getMockImplementation()!;
         let closureFindCalls = 0;
         closureCol.find.mockImplementation(
-          async (f?: Record<string, unknown>, opts?: { limit?: number; lean?: boolean; projection?: Record<string, 0 | 1> }) => {
+          async (
+            f?: Record<string, unknown>,
+            opts?: { limit?: number; lean?: boolean; projection?: Record<string, 0 | 1> },
+          ) => {
             closureFindCalls += 1;
             if (closureFindCalls === 1) {
               return origClosureFind(f, opts);
             }
             if (closureFindCalls === 2) {
-              return closures.map((c) => ({ ...c, liveCommittedSeq: 2, abandonedSeqs: [], lastAbandonedSeq: 0 }));
+              return closures.map((c) => ({
+                ...c,
+                liveCommittedSeq: 2,
+                abandonedSeqs: [],
+                lastAbandonedSeq: 0,
+              }));
             }
             throw new Error('transient batch ledger error');
           },
@@ -37533,7 +43343,12 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
           fingerprint: fpFn(fbAbandonedRev1),
           emitTs: nowMs - 10_000,
           payloadBytes: 256,
-          event: { ...fbAbandonedRev1, id: fbAbandonedId, timestamp: fbAbandonedRev1.timestamp.toISOString(), expiresAt: fbAbandonedRev1.expiresAt.toISOString() },
+          event: {
+            ...fbAbandonedRev1,
+            id: fbAbandonedId,
+            timestamp: fbAbandonedRev1.timestamp.toISOString(),
+            expiresAt: fbAbandonedRev1.expiresAt.toISOString(),
+          },
           attemptCount: 0,
           nextAttemptAt: new Date(nowMs - 1000),
         });
@@ -37582,7 +43397,12 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
           fingerprint: fpFn(fbInvalidRev1),
           emitTs: nowMs - 10_000,
           payloadBytes: 256,
-          event: { ...fbInvalidRev1, id: fbInvalidId, timestamp: fbInvalidRev1.timestamp.toISOString(), expiresAt: fbInvalidRev1.expiresAt.toISOString() },
+          event: {
+            ...fbInvalidRev1,
+            id: fbInvalidId,
+            timestamp: fbInvalidRev1.timestamp.toISOString(),
+            expiresAt: fbInvalidRev1.expiresAt.toISOString(),
+          },
           attemptCount: 0,
           nextAttemptAt: new Date(nowMs - 1000),
         });
@@ -37601,7 +43421,10 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
                 recent: 25,
                 prior: 0,
                 oldest: new Date(nowMs - 25 * 60_000),
-                recentSources: Array.from({ length: 16 }, (_, k) => `Source-${String(k).padStart(2, '0')}`),
+                recentSources: Array.from(
+                  { length: 16 },
+                  (_, k) => `Source-${String(k).padStart(2, '0')}`,
+                ),
               },
               {
                 _id: { kind: 'pending_bucket' },
@@ -37641,7 +43464,11 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         );
         const repo = new GlobalEventRepository(dbService as never);
         await repo.onModuleInit();
-        const zones = await repo.aggregateZoneActivity({ cellDeg: 6, sinceMs: 24 * 3_600_000, recentMs: 6 * 3_600_000 });
+        const zones = await repo.aggregateZoneActivity({
+          cellDeg: 6,
+          sinceMs: 24 * 3_600_000,
+          recentMs: 6 * 3_600_000,
+        });
         expect(zones).toHaveLength(1);
         expect(zones[0]!.recent).toBe(27);
         expect(zones[0]!.recentSources.length).toBe(16);
@@ -37651,9 +43478,15 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         const preLookupProj = capturedPipeline[1]!['$project'] as Record<string, unknown>;
         expect(preLookupProj['description']).toBeUndefined();
         expect(preLookupProj['metadata']).toBeUndefined();
-        const lookupPipe = (capturedPipeline[lookupIdx]!['$lookup'] as { pipeline: Array<Record<string, unknown>> }).pipeline;
-        expect((lookupPipe[0]!['$project'] as Record<string, unknown>)['revisionSnapshots']).toBeUndefined();
-        expect((lookupPipe[0]!['$project'] as Record<string, unknown>)['revisionSnapshots.seq']).toBe(1);
+        const lookupPipe = (
+          capturedPipeline[lookupIdx]!['$lookup'] as { pipeline: Array<Record<string, unknown>> }
+        ).pipeline;
+        expect(
+          (lookupPipe[0]!['$project'] as Record<string, unknown>)['revisionSnapshots'],
+        ).toBeUndefined();
+        expect(
+          (lookupPipe[0]!['$project'] as Record<string, unknown>)['revisionSnapshots.seq'],
+        ).toBe(1);
       }
 
       // 3. getRecentEvents propagates maxTimeMS into findNonVisibleRevisionKeys and executeSizeFencedQuery, failing closed on code 50.
@@ -37692,7 +43525,15 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         });
         const origClosureFind = closureCol.find.getMockImplementation()!;
         closureCol.find.mockImplementationOnce(
-          async (f?: Record<string, unknown>, opts?: { maxTimeMS?: number; limit?: number; lean?: boolean; projection?: Record<string, 0 | 1> }) => {
+          async (
+            f?: Record<string, unknown>,
+            opts?: {
+              maxTimeMS?: number;
+              limit?: number;
+              lean?: boolean;
+              projection?: Record<string, 0 | 1>;
+            },
+          ) => {
             expect(typeof opts?.maxTimeMS).toBe('number');
             expect(opts!.maxTimeMS).toBeGreaterThan(0);
             throw Object.assign(new Error('MaxTimeMSExpired'), { code: 50 });
@@ -37700,7 +43541,9 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         );
         const repo = new GlobalEventRepository(dbService as never);
         await repo.onModuleInit();
-        const warnSpy = jest.spyOn((repo as unknown as { logger: { warn: (m: string) => void } }).logger, 'warn').mockImplementation(() => undefined);
+        const warnSpy = jest
+          .spyOn((repo as unknown as { logger: { warn: (m: string) => void } }).logger, 'warn')
+          .mockImplementation(() => undefined);
         const timedOutRes = await repo.getRecentEvents({ limit: 10 });
         expect(timedOutRes).toEqual([]);
         expect(warnSpy).toHaveBeenCalledWith(expect.stringContaining('deadline'));
@@ -37711,8 +43554,12 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         const okRes = await repo.getRecentEvents({ limit: 10 });
         expect(okRes).toHaveLength(1);
         const p2FindCall = eventCol.find.mock.calls.find((c) => {
-          const opts = c[1] as { projection?: Record<string, 0 | 1>; maxTimeMS?: number } | undefined;
-          return opts?.projection?.['lastCommittedSnapshot'] === 0 && typeof opts?.maxTimeMS === 'number';
+          const opts = c[1] as
+            | { projection?: Record<string, 0 | 1>; maxTimeMS?: number }
+            | undefined;
+          return (
+            opts?.projection?.['lastCommittedSnapshot'] === 0 && typeof opts?.maxTimeMS === 'number'
+          );
         });
         expect(p2FindCall).toBeDefined();
         warnSpy.mockRestore();
@@ -37721,7 +43568,11 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
       // 4. Find-only live hydration charges full wire bytes if a backend ignores projection: { lastCommittedSnapshot: 0 }.
       {
         const { docs, closures, eventCol, dbService } = makeR72HydratedDb();
-        const hugeSnap = { eventId: 'ignore-proj-ev', revisionSeq: 1, description: 'w'.repeat(2_000_000) };
+        const hugeSnap = {
+          eventId: 'ignore-proj-ev',
+          revisionSeq: 1,
+          description: 'w'.repeat(2_000_000),
+        };
         docs.push(
           {
             _id: 'd-ip-1',
@@ -37764,15 +43615,33 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
           },
         );
         closures.push(
-          { _id: new mongoose.Types.ObjectId(), eventId: 'ignore-proj-ev', revisionSeq: 2, liveCommittedSeq: 2, source: 'Cloudflare Radar' },
-          { _id: new mongoose.Types.ObjectId(), eventId: 'ignore-proj-ev-2', revisionSeq: 1, liveCommittedSeq: 1, source: 'Cloudflare Radar' },
+          {
+            _id: new mongoose.Types.ObjectId(),
+            eventId: 'ignore-proj-ev',
+            revisionSeq: 2,
+            liveCommittedSeq: 2,
+            source: 'Cloudflare Radar',
+          },
+          {
+            _id: new mongoose.Types.ObjectId(),
+            eventId: 'ignore-proj-ev-2',
+            revisionSeq: 1,
+            liveCommittedSeq: 1,
+            source: 'Cloudflare Radar',
+          },
         );
         const origFind = eventCol.find.getMockImplementation()!;
         let p2Calls = 0;
         eventCol.find.mockImplementation(
           async (
             f?: Record<string, unknown>,
-            opts?: { sort?: Record<string, 1 | -1>; limit?: number; skip?: number; lean?: boolean; projection?: Record<string, 0 | 1> },
+            opts?: {
+              sort?: Record<string, 1 | -1>;
+              limit?: number;
+              skip?: number;
+              lean?: boolean;
+              projection?: Record<string, 0 | 1>;
+            },
           ) => {
             if (opts?.projection?.['lastCommittedSnapshot'] === 0) {
               p2Calls += 1;
@@ -37962,7 +43831,9 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         outboxRows.push(stagingRow);
         const repo = new GlobalEventRepository(dbService as never);
         await repo.onModuleInit();
-        expect(await repo.reconcileOutboxGap('rec-bson-gap', 1, undefined, nowMs)).toBe('repaired_committed');
+        expect(await repo.reconcileOutboxGap('rec-bson-gap', 1, undefined, nowMs)).toBe(
+          'repaired_committed',
+        );
         const gapRow = outboxRows.find((r) => r['outboxKey'] === 'rec-bson-gap#1')!;
         expect(gapRow['payloadBytes'] as number).toBeGreaterThan(jsonOnly);
 
@@ -37973,7 +43844,9 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         const migrated = outboxCol.create.mock.calls[0]?.[0] as { payloadBytes?: number };
         expect(migrated.payloadBytes ?? 0).toBeGreaterThan(jsonOnly);
 
-        expect(await repo.reconcileStagingOutboxRow('rec-bson-stage', stagingRow as never, nowMs)).toBe('committed');
+        expect(
+          await repo.reconcileStagingOutboxRow('rec-bson-stage', stagingRow as never, nowMs),
+        ).toBe('committed');
         expect(stagingRow.payloadBytes).toBeGreaterThan(jsonOnly);
       }
     });
@@ -38148,12 +44021,14 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
           nextAttemptAt: new Date(nowMs - 180_000),
         });
         const origOutboxFindOne = outboxCol.findOne.getMockImplementation()!;
-        outboxCol.findOne.mockImplementation(async (f: Record<string, unknown>, opts?: { lean?: boolean }) => {
-          if (f['outboxKey'] === `${eid}#1`) {
-            throw new Error('transient outbox read failure');
-          }
-          return origOutboxFindOne(f, opts);
-        });
+        outboxCol.findOne.mockImplementation(
+          async (f: Record<string, unknown>, opts?: { lean?: boolean }) => {
+            if (f['outboxKey'] === `${eid}#1`) {
+              throw new Error('transient outbox read failure');
+            }
+            return origOutboxFindOne(f, opts);
+          },
+        );
         const repo = new GlobalEventRepository(dbService as never);
         await repo.onModuleInit();
         const claimFn = (
@@ -38238,75 +44113,97 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
           fingerprint: fpFn(fbDoc),
           emitTs: nowMs - 10_000,
           payloadBytes: 256,
-          event: { ...fbDoc, id: longEid, timestamp: startIso, expiresAt: fbDoc.expiresAt.toISOString() },
+          event: {
+            ...fbDoc,
+            id: longEid,
+            timestamp: startIso,
+            expiresAt: fbDoc.expiresAt.toISOString(),
+          },
           attemptCount: 0,
           nextAttemptAt: new Date(nowMs - 1000),
         });
         let capturedLedgerPipe = '';
-        (eventCol as unknown as { aggregate: jest.Mock }).aggregate = jest.fn(async (pipeline: Array<Record<string, unknown>>) => {
-          const match = (pipeline[0]?.['$match'] ?? {}) as Record<string, unknown>;
-          if (match['_id'] && typeof match['_id'] === 'object' && '$in' in (match['_id'] as Record<string, unknown>)) {
-            const ids = (match['_id'] as { $in: unknown[] }).$in;
-            return docs
-              .filter((d) => ids.includes(d['_id']))
-              .map((d) => ({ _id: d['_id'], eventId: d['eventId'] }));
-          }
-          if (!capturedLedgerPipe) {
-            capturedLedgerPipe = JSON.stringify(pipeline);
-          }
-          return [
-            {
-              _id: { kind: 'zone', row: 9, col: 38 },
-              recent: 2,
-              prior: 0,
-              oldest: new Date(startIso),
-              recentSources: [srcA, srcB],
-            },
-            {
-              _id: { kind: 'pending_bucket' },
-              recent: 0,
-              prior: 0,
-              oldest: new Date(startIso),
-              pendingTotal: 1,
-              pendingItems: [
-                {
-                  docId: 'doc-oversized-pend',
-                  eventId: null,
-                  liveSeq: 2,
-                  liveEligible: false,
-                  hasLegacySnap: false,
-                  hasFallback: true,
-                  row: 9,
-                  col: 38,
-                  isRecent: true,
-                  source: srcA,
-                  timestamp: null,
-                },
-              ],
-            },
-          ];
-        });
+        (eventCol as unknown as { aggregate: jest.Mock }).aggregate = jest.fn(
+          async (pipeline: Array<Record<string, unknown>>) => {
+            const match = (pipeline[0]?.['$match'] ?? {}) as Record<string, unknown>;
+            if (
+              match['_id'] &&
+              typeof match['_id'] === 'object' &&
+              '$in' in (match['_id'] as Record<string, unknown>)
+            ) {
+              const ids = (match['_id'] as { $in: unknown[] }).$in;
+              return docs
+                .filter((d) => ids.includes(d['_id']))
+                .map((d) => ({ _id: d['_id'], eventId: d['eventId'] }));
+            }
+            if (!capturedLedgerPipe) {
+              capturedLedgerPipe = JSON.stringify(pipeline);
+            }
+            return [
+              {
+                _id: { kind: 'zone', row: 9, col: 38 },
+                recent: 2,
+                prior: 0,
+                oldest: new Date(startIso),
+                recentSources: [srcA, srcB],
+              },
+              {
+                _id: { kind: 'pending_bucket' },
+                recent: 0,
+                prior: 0,
+                oldest: new Date(startIso),
+                pendingTotal: 1,
+                pendingItems: [
+                  {
+                    docId: 'doc-oversized-pend',
+                    eventId: null,
+                    liveSeq: 2,
+                    liveEligible: false,
+                    hasLegacySnap: false,
+                    hasFallback: true,
+                    row: 9,
+                    col: 38,
+                    isRecent: true,
+                    source: srcA,
+                    timestamp: null,
+                  },
+                ],
+              },
+            ];
+          },
+        );
         const repo = new GlobalEventRepository(dbService as never);
         await repo.onModuleInit();
-        const zones = await repo.aggregateZoneActivity({ cellDeg: 6, sinceMs: 24 * 3_600_000, recentMs: 6 * 3_600_000 });
+        const zones = await repo.aggregateZoneActivity({
+          cellDeg: 6,
+          sinceMs: 24 * 3_600_000,
+          recentMs: 6 * 3_600_000,
+        });
         expect(capturedLedgerPipe).toContain('"$strLenBytes"');
         expect(zones).toHaveLength(1);
         expect(zones[0]!.recent).toBe(3);
         expect(zones[0]!.recentSources).toEqual([srcA, srcB]);
 
         // Non-timeout fallback find error logs warning.
-        const warnSpy = jest.spyOn((repo as unknown as { logger: { warn: (m: string) => void } }).logger, 'warn').mockImplementation(() => undefined);
+        const warnSpy = jest
+          .spyOn((repo as unknown as { logger: { warn: (m: string) => void } }).logger, 'warn')
+          .mockImplementation(() => undefined);
         const origFind = eventCol.find.getMockImplementation()!;
-        eventCol.find.mockImplementation(async (f?: Record<string, unknown>, opts?: { projection?: Record<string, 0 | 1>; limit?: number; lean?: boolean }) => {
-          if (
-            f &&
-            'eventId' in f &&
-            Object.keys(opts?.projection ?? {}).some((k) => k.startsWith('lastCommittedSnapshot'))
-          ) {
-            throw new Error('non-timeout fallback error');
-          }
-          return origFind(f, opts);
-        });
+        eventCol.find.mockImplementation(
+          async (
+            f?: Record<string, unknown>,
+            opts?: { projection?: Record<string, 0 | 1>; limit?: number; lean?: boolean },
+          ) => {
+            if (
+              f &&
+              'eventId' in f &&
+              Object.keys(opts?.projection ?? {}).some((k) => k.startsWith('lastCommittedSnapshot'))
+            ) {
+              throw new Error('non-timeout fallback error');
+            }
+            return origFind(f, opts);
+          },
+        );
         (eventCol as unknown as { aggregate: jest.Mock }).aggregate = jest.fn(async () => [
           {
             _id: { kind: 'pending_bucket' },
@@ -38331,23 +44228,36 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
             ],
           },
         ]);
-        await repo.aggregateZoneActivity({ cellDeg: 6, sinceMs: 24 * 3_600_000, recentMs: 6 * 3_600_000 });
-        expect(warnSpy).toHaveBeenCalledWith(expect.stringContaining('fallback batch lookup failed'));
+        await repo.aggregateZoneActivity({
+          cellDeg: 6,
+          sinceMs: 24 * 3_600_000,
+          recentMs: 6 * 3_600_000,
+        });
+        expect(warnSpy).toHaveBeenCalledWith(
+          expect.stringContaining('fallback batch lookup failed'),
+        );
         warnSpy.mockRestore();
 
         // No-ledger path guards scalar timestamp date and string eventId.
         const noLedgerDb = makeR72HydratedDb();
         let noLedgerPipe = '';
-        (noLedgerDb.eventCol as unknown as { aggregate: jest.Mock }).aggregate = jest.fn(async (p: Array<Record<string, unknown>>) => {
-          noLedgerPipe = JSON.stringify(p);
-          return [];
-        });
+        (noLedgerDb.eventCol as unknown as { aggregate: jest.Mock }).aggregate = jest.fn(
+          async (p: Array<Record<string, unknown>>) => {
+            noLedgerPipe = JSON.stringify(p);
+            return [];
+          },
+        );
         const noLedgerRepo = new GlobalEventRepository({
           registerModel: jest.fn(),
-          getRepository: (name: string) => (name === 'GlobalEvent' ? noLedgerDb.eventCol : undefined),
+          getRepository: (name: string) =>
+            name === 'GlobalEvent' ? noLedgerDb.eventCol : undefined,
         } as never);
         await noLedgerRepo.onModuleInit();
-        await noLedgerRepo.aggregateZoneActivity({ cellDeg: 6, sinceMs: 24 * 3_600_000, recentMs: 6 * 3_600_000 });
+        await noLedgerRepo.aggregateZoneActivity({
+          cellDeg: 6,
+          sinceMs: 24 * 3_600_000,
+          recentMs: 6 * 3_600_000,
+        });
         expect(noLedgerPipe).toContain('{"$eq":[{"$type":"$timestamp"},"date"]}');
         expect(noLedgerPipe).toContain('{"$eq":[{"$type":"$eventId"},"string"]}');
       }
@@ -38461,47 +44371,95 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         }
         const origClosureFind = closureCol.find.getMockImplementation()!;
         let callNo = 0;
-        closureCol.find.mockImplementation(async (f?: Record<string, unknown>, opts?: { limit?: number; lean?: boolean; projection?: Record<string, 0 | 1> }) => {
-          callNo += 1;
-          if (callNo === 1) return origClosureFind(f, opts);
-          if (callNo === 2) return closures.map((c) => ({ ...c, liveCommittedSeq: 2, abandonedSeqs: [], lastAbandonedSeq: 0 }));
-          return [null, {}] as unknown as Array<Record<string, unknown>>;
-        });
-        closureCol.findOne.mockImplementation(async () => ({ eventId: 'wrong-id', liveCommittedSeq: 2 }));
+        closureCol.find.mockImplementation(
+          async (
+            f?: Record<string, unknown>,
+            opts?: { limit?: number; lean?: boolean; projection?: Record<string, 0 | 1> },
+          ) => {
+            callNo += 1;
+            if (callNo === 1) return origClosureFind(f, opts);
+            if (callNo === 2)
+              return closures.map((c) => ({
+                ...c,
+                liveCommittedSeq: 2,
+                abandonedSeqs: [],
+                lastAbandonedSeq: 0,
+              }));
+            return [null, {}] as unknown as Array<Record<string, unknown>>;
+          },
+        );
+        closureCol.findOne.mockImplementation(async () => ({
+          eventId: 'wrong-id',
+          liveCommittedSeq: 2,
+        }));
         const repo = new GlobalEventRepository(dbService as never);
         await repo.onModuleInit();
-        expect(await repo.getRecentEvents({ limit: 10, maxHydratedBytes: 8 * 1024 * 1024 })).toEqual([]);
+        expect(
+          await repo.getRecentEvents({ limit: 10, maxHydratedBytes: 8 * 1024 * 1024 }),
+        ).toEqual([]);
 
         // Code 50 on first per-id fallback lookup stops before second findOne call.
         callNo = 0;
-        closureCol.find.mockImplementation(async (f?: Record<string, unknown>, opts?: { limit?: number; lean?: boolean; projection?: Record<string, 0 | 1> }) => {
-          callNo += 1;
-          if (callNo === 1) return origClosureFind(f, opts);
-          if (callNo === 2) return closures.map((c) => ({ ...c, liveCommittedSeq: 2, abandonedSeqs: [], lastAbandonedSeq: 0 }));
-          return [null] as unknown as Array<Record<string, unknown>>;
-        });
+        closureCol.find.mockImplementation(
+          async (
+            f?: Record<string, unknown>,
+            opts?: { limit?: number; lean?: boolean; projection?: Record<string, 0 | 1> },
+          ) => {
+            callNo += 1;
+            if (callNo === 1) return origClosureFind(f, opts);
+            if (callNo === 2)
+              return closures.map((c) => ({
+                ...c,
+                liveCommittedSeq: 2,
+                abandonedSeqs: [],
+                lastAbandonedSeq: 0,
+              }));
+            return [null] as unknown as Array<Record<string, unknown>>;
+          },
+        );
         closureCol.findOne.mockClear();
-        closureCol.findOne.mockRejectedValue(Object.assign(new Error('MaxTimeMSExpired'), { code: 50 }));
-        expect(await repo.getRecentEvents({ limit: 10, maxHydratedBytes: 8 * 1024 * 1024 })).toEqual([]);
+        closureCol.findOne.mockRejectedValue(
+          Object.assign(new Error('MaxTimeMSExpired'), { code: 50 }),
+        );
+        expect(
+          await repo.getRecentEvents({ limit: 10, maxHydratedBytes: 8 * 1024 * 1024 }),
+        ).toEqual([]);
         expect(closureCol.findOne).toHaveBeenCalledTimes(1);
 
         // Code 50 inside singleton hydrateFallbackEntry visibility check issues zero fallback ledger/snapshot reads.
         docs.length = 1;
         closures.length = 1;
         callNo = 0;
-        closureCol.find.mockImplementation(async (f?: Record<string, unknown>, opts?: { limit?: number; lean?: boolean; projection?: Record<string, 0 | 1> }) => {
-          callNo += 1;
-          if (callNo === 1) return origClosureFind(f, opts);
-          if (callNo === 2) return [{ ...closures[0]!, liveCommittedSeq: 2, abandonedSeqs: [], lastAbandonedSeq: 0 }];
-          throw Object.assign(new Error('MaxTimeMSExpired'), { code: 50 });
-        });
+        closureCol.find.mockImplementation(
+          async (
+            f?: Record<string, unknown>,
+            opts?: { limit?: number; lean?: boolean; projection?: Record<string, 0 | 1> },
+          ) => {
+            callNo += 1;
+            if (callNo === 1) return origClosureFind(f, opts);
+            if (callNo === 2)
+              return [
+                { ...closures[0]!, liveCommittedSeq: 2, abandonedSeqs: [], lastAbandonedSeq: 0 },
+              ];
+            throw Object.assign(new Error('MaxTimeMSExpired'), { code: 50 });
+          },
+        );
         closureCol.findOne.mockClear();
         eventCol.findOne.mockClear();
-        expect(await repo.getRecentEvents({ limit: 10, maxHydratedBytes: 8 * 1024 * 1024 })).toEqual([]);
+        expect(
+          await repo.getRecentEvents({ limit: 10, maxHydratedBytes: 8 * 1024 * 1024 }),
+        ).toEqual([]);
         expect(closureCol.findOne).not.toHaveBeenCalled();
         expect(eventCol.findOne).toHaveBeenCalledTimes(1);
-        const metaProj = (eventCol.findOne.mock.calls[0]?.[1] as { projection?: Record<string, unknown> } | undefined)?.projection ?? {};
-        expect(Object.keys(metaProj).some((k) => k.startsWith('lastCommittedSnapshot'))).toBe(false);
+        const metaProj =
+          (
+            eventCol.findOne.mock.calls[0]?.[1] as
+              | { projection?: Record<string, unknown> }
+              | undefined
+          )?.projection ?? {};
+        expect(Object.keys(metaProj).some((k) => k.startsWith('lastCommittedSnapshot'))).toBe(
+          false,
+        );
       }
 
       // 7. One malformed live doc is skipped with warning while healthy events still return from getRecentEvents.
@@ -38541,7 +44499,9 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         );
         const repo = new GlobalEventRepository(dbService as never);
         await repo.onModuleInit();
-        const warnSpy = jest.spyOn((repo as unknown as { logger: { warn: (m: string) => void } }).logger, 'warn').mockImplementation(() => undefined);
+        const warnSpy = jest
+          .spyOn((repo as unknown as { logger: { warn: (m: string) => void } }).logger, 'warn')
+          .mockImplementation(() => undefined);
         const res = await repo.getRecentEvents({ limit: 10 });
         expect(res.map((e) => e.id)).toEqual(['healthy-ev']);
         expect(warnSpy).toHaveBeenCalledWith(expect.stringContaining('skipped'));
@@ -38645,9 +44605,27 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         docs.push(fastDoc, uncommittedDoc, legacyDoc);
         closures.push(
           // Even if a contradictory abandoned closure existed, committedSeq === revisionSeq skips $lookup (invariant enforced on write).
-          { eventId: 'fast-ev', revisionSeq: 1, liveCommittedSeq: 0, lastAbandonedSeq: 1, abandonedSeqs: [1] },
-          { eventId: 'uncomm-ev', revisionSeq: 2, liveCommittedSeq: 1, lastAbandonedSeq: 2, abandonedSeqs: [2] },
-          { eventId: 'legacy-ev', revisionSeq: 1, liveCommittedSeq: 1, lastAbandonedSeq: 0, abandonedSeqs: [] },
+          {
+            eventId: 'fast-ev',
+            revisionSeq: 1,
+            liveCommittedSeq: 0,
+            lastAbandonedSeq: 1,
+            abandonedSeqs: [1],
+          },
+          {
+            eventId: 'uncomm-ev',
+            revisionSeq: 2,
+            liveCommittedSeq: 1,
+            lastAbandonedSeq: 2,
+            abandonedSeqs: [2],
+          },
+          {
+            eventId: 'legacy-ev',
+            revisionSeq: 1,
+            liveCommittedSeq: 1,
+            lastAbandonedSeq: 0,
+            abandonedSeqs: [],
+          },
         );
         const evalStagesCheck = (p: Array<Record<string, unknown>>) => {
           const idx = p.findIndex((s) => '$lookup' in s);
@@ -38736,7 +44714,13 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         };
         docs.push(
           goodDoc,
-          { ...goodDoc, _id: 'b-desc', eventId: 'bad-desc', category: 'environmental', description: {} },
+          {
+            ...goodDoc,
+            _id: 'b-desc',
+            eventId: 'bad-desc',
+            category: 'environmental',
+            description: {},
+          },
           { ...goodDoc, _id: 'b-cat', eventId: 'bad-cat', category: { toString: 0 } },
           {
             ...goodDoc,
@@ -38787,7 +44771,9 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         expect(await claimFn(eid, 2)).toBe('claimed');
         expect(ledger['closed']).toBe(true);
         expect(ledger['committedClosed']).toBe(true);
-        expect(outboxRows.some((r) => r['outboxKey'] === `${eid}#1` && r['status'] === 'committed')).toBe(true);
+        expect(
+          outboxRows.some((r) => r['outboxKey'] === `${eid}#1` && r['status'] === 'committed'),
+        ).toBe(true);
         const reopen = await repo.upsertEvent(
           mkR72Event(eid, nowMs, {
             title: 'Reopen Attempt',
@@ -38884,7 +44870,11 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         let bumpedOnce = false;
         closureCol.updateMany.mockImplementation(
           async (filter: Record<string, unknown>, update: Record<string, unknown>) => {
-            if (!bumpedOnce && filter['eventId'] === undefined && update['liveCommittedSeq'] === 1) {
+            if (
+              !bumpedOnce &&
+              filter['eventId'] === undefined &&
+              update['liveCommittedSeq'] === 1
+            ) {
               bumpedOnce = true;
               closures[0]!['revisionSeq'] = 2;
               closures[0]!['hasUncommittedTip'] = true;
@@ -38928,8 +44918,20 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         });
         docs.push(mkDoc('ab-r100', 2), mkDoc('ok-r100', 1));
         closures.push(
-          { eventId: 'ab-r100', revisionSeq: 2, liveCommittedSeq: 1, lastAbandonedSeq: 2, abandonedSeqs: [2] },
-          { eventId: 'ok-r100', revisionSeq: 1, liveCommittedSeq: 1, lastAbandonedSeq: 0, abandonedSeqs: [] },
+          {
+            eventId: 'ab-r100',
+            revisionSeq: 2,
+            liveCommittedSeq: 1,
+            lastAbandonedSeq: 2,
+            abandonedSeqs: [2],
+          },
+          {
+            eventId: 'ok-r100',
+            revisionSeq: 1,
+            liveCommittedSeq: 1,
+            lastAbandonedSeq: 0,
+            abandonedSeqs: [],
+          },
         );
         const origFind = closureCol.find.getMockImplementation()!;
         const origFindOne = closureCol.findOne.getMockImplementation()!;
@@ -38981,7 +44983,11 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
             ) {
               throw Object.assign(new Error('MaxTimeMSExpired'), { code: 50 });
             }
-            if (match['ongoing'] || match['endTimestamp'] || match['lastCommittedSnapshot.revisionSeq']) {
+            if (
+              match['ongoing'] ||
+              match['endTimestamp'] ||
+              match['lastCommittedSnapshot.revisionSeq']
+            ) {
               return [];
             }
             return [
@@ -39024,7 +45030,10 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
               oldest: new Date(nowMs - 5 * 86_400_000),
             },
           ]);
-        const surgeCtrl = new EventsController({} as never, { aggregateZoneActivity: surgeSpy } as never);
+        const surgeCtrl = new EventsController(
+          {} as never,
+          { aggregateZoneActivity: surgeSpy } as never,
+        );
         await expect(surgeCtrl.getSurgeZones()).rejects.toMatchObject({ status: 503 });
         expect(await surgeCtrl.getSurgeZones()).toHaveLength(1);
         expect(surgeSpy).toHaveBeenCalledTimes(2);
@@ -39044,7 +45053,10 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
             return [goodEv];
           })
           .mockResolvedValueOnce([goodEv]);
-        const recentCtrl = new EventsController({} as never, { getRecentEvents: recentSpy } as never);
+        const recentCtrl = new EventsController(
+          {} as never,
+          { getRecentEvents: recentSpy } as never,
+        );
         await expect(recentCtrl.getRecent('10')).rejects.toMatchObject({ status: 503 });
         expect(await recentCtrl.getRecent('10')).toHaveLength(1);
         expect(await recentCtrl.getRecent('10')).toHaveLength(1);
@@ -39072,7 +45084,13 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         const repo = new GlobalEventRepository(dbService as never);
         await repo.onModuleInit();
         const eid = `contradict-${outboxStatus}`;
-        const up = await repo.upsertEvent(mkR72Event(eid, nowMs - 10_000, { title: 'Committed 1', timestamp: startIso, metadata: { ongoing: true, endDate: null } }));
+        const up = await repo.upsertEvent(
+          mkR72Event(eid, nowMs - 10_000, {
+            title: 'Committed 1',
+            timestamp: startIso,
+            metadata: { ongoing: true, endDate: null },
+          }),
+        );
         expect(up.accepted).toBe(true);
         expect(docs).toHaveLength(1);
         closures[0]!['abandonedSeqs'] = [1];
@@ -39086,12 +45104,28 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
 
       // 2. Transient closure/outbox MongoNetworkError yields uncached 503 (or uncached partial 200) on /events/recent and /events/divergence; readable malformed closure stays isolated.
       {
-        const { docs, closures, outboxRows, eventCol, closureCol, outboxCol, dbService } = makeR72HydratedDb();
+        const { docs, closures, outboxRows, eventCol, closureCol, outboxCol, dbService } =
+          makeR72HydratedDb();
         const repo = new GlobalEventRepository(dbService as never);
         await repo.onModuleInit();
-        await repo.upsertEvent(mkR72Event('net-a', nowMs - 5_000, { source: 'RSS:BBC', title: 'Summit Talks Open', timestamp: startIso, metadata: { perspective: 'public-broadcaster' } }));
-        await repo.upsertEvent(mkR72Event('net-b', nowMs - 4_000, { source: 'RSS:AlJazeera', title: 'Trade Accord Signed', timestamp: startIso, metadata: { perspective: 'state-international' } }));
-        const netErr = () => Object.assign(new Error('connection reset'), { name: 'MongoNetworkError' });
+        await repo.upsertEvent(
+          mkR72Event('net-a', nowMs - 5_000, {
+            source: 'RSS:BBC',
+            title: 'Summit Talks Open',
+            timestamp: startIso,
+            metadata: { perspective: 'public-broadcaster' },
+          }),
+        );
+        await repo.upsertEvent(
+          mkR72Event('net-b', nowMs - 4_000, {
+            source: 'RSS:AlJazeera',
+            title: 'Trade Accord Signed',
+            timestamp: startIso,
+            metadata: { perspective: 'state-international' },
+          }),
+        );
+        const netErr = () =>
+          Object.assign(new Error('connection reset'), { name: 'MongoNetworkError' });
         const origClosureFind = closureCol.find.getMockImplementation()!;
         const origClosureFindOne = closureCol.findOne.getMockImplementation()!;
         const origOutboxFind = outboxCol.find.getMockImplementation()!;
@@ -39162,8 +45196,12 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         await repo.onModuleInit();
         const aggMock = jest
           .fn()
-          .mockRejectedValueOnce(Object.assign(new Error('connection reset'), { name: 'MongoNetworkError' }))
-          .mockRejectedValueOnce(Object.assign(new Error('connection reset'), { name: 'MongoNetworkError' }))
+          .mockRejectedValueOnce(
+            Object.assign(new Error('connection reset'), { name: 'MongoNetworkError' }),
+          )
+          .mockRejectedValueOnce(
+            Object.assign(new Error('connection reset'), { name: 'MongoNetworkError' }),
+          )
           .mockResolvedValueOnce([
             {
               _id: { kind: 'zone', row: 9, col: 38 },
@@ -39193,10 +45231,12 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         const repo = new GlobalEventRepository(dbService as never);
         await repo.onModuleInit();
         let capturedPipeline: Array<Record<string, unknown>> = [];
-        (eventCol as unknown as { aggregate: jest.Mock }).aggregate = jest.fn(async (p: Array<Record<string, unknown>>) => {
-          capturedPipeline = p;
-          return [];
-        });
+        (eventCol as unknown as { aggregate: jest.Mock }).aggregate = jest.fn(
+          async (p: Array<Record<string, unknown>>) => {
+            capturedPipeline = p;
+            return [];
+          },
+        );
         await repo.aggregateZoneActivity({ cellDeg: 6, sinceMs: 86_400_000, recentMs: 3_600_000 });
         const visStage = capturedPipeline.find((s) => {
           const af = s['$addFields'] as Record<string, unknown> | undefined;
@@ -39238,24 +45278,46 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         const { docs, closures, eventCol, dbService } = makeR72HydratedDb();
         docs.push(mkHealthy(), mkBad());
         closures.push(
-          { eventId: 'healthy-ev', revisionSeq: 1, liveCommittedSeq: 1, lastAbandonedSeq: 0, abandonedSeqs: [] },
-          { eventId: truncId, revisionSeq: 1, liveCommittedSeq: 1, lastAbandonedSeq: 0, abandonedSeqs: [] },
+          {
+            eventId: 'healthy-ev',
+            revisionSeq: 1,
+            liveCommittedSeq: 1,
+            lastAbandonedSeq: 0,
+            abandonedSeqs: [],
+          },
+          {
+            eventId: truncId,
+            revisionSeq: 1,
+            liveCommittedSeq: 1,
+            lastAbandonedSeq: 0,
+            abandonedSeqs: [],
+          },
         );
-        (eventCol as unknown as { aggregate: jest.Mock }).aggregate = jest.fn(async (p: Array<Record<string, unknown>>) => {
-          const match = (p[0]?.['$match'] ?? {}) as Record<string, unknown>;
-          if (match['eventId'] && typeof match['eventId'] === 'object' && '$in' in (match['eventId'] as Record<string, unknown>)) {
-            return docs.filter((d) =>
-              ((match['eventId'] as { $in: unknown[] }).$in).includes(d['eventId']),
-            );
-          }
-          if (match['ongoing'] || match['endTimestamp'] || match['lastCommittedSnapshot.revisionSeq']) {
-            return [];
-          }
-          return [
-            { ...mkHealthy(), eventIdTruncated: false },
-            { ...mkBad(), eventId: `${truncId.slice(0, 984)}#`, eventIdTruncated: true },
-          ];
-        });
+        (eventCol as unknown as { aggregate: jest.Mock }).aggregate = jest.fn(
+          async (p: Array<Record<string, unknown>>) => {
+            const match = (p[0]?.['$match'] ?? {}) as Record<string, unknown>;
+            if (
+              match['eventId'] &&
+              typeof match['eventId'] === 'object' &&
+              '$in' in (match['eventId'] as Record<string, unknown>)
+            ) {
+              return docs.filter((d) =>
+                (match['eventId'] as { $in: unknown[] }).$in.includes(d['eventId']),
+              );
+            }
+            if (
+              match['ongoing'] ||
+              match['endTimestamp'] ||
+              match['lastCommittedSnapshot.revisionSeq']
+            ) {
+              return [];
+            }
+            return [
+              { ...mkHealthy(), eventIdTruncated: false },
+              { ...mkBad(), eventId: `${truncId.slice(0, 984)}#`, eventIdTruncated: true },
+            ];
+          },
+        );
         const repoAgg = new GlobalEventRepository(dbService as never);
         await repoAgg.onModuleInit();
         const ctrlAgg = new EventsController({} as never, repoAgg as never);
@@ -39264,17 +45326,28 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         // 5b. Find-only mode with and without closure ledger.
         const findOnlyDb = makeR72HydratedDb();
         findOnlyDb.docs.push(mkHealthy(), mkBad());
-        findOnlyDb.closures.push({ eventId: 'healthy-ev', revisionSeq: 1, liveCommittedSeq: 1, lastAbandonedSeq: 0, abandonedSeqs: [] });
+        findOnlyDb.closures.push({
+          eventId: 'healthy-ev',
+          revisionSeq: 1,
+          liveCommittedSeq: 1,
+          lastAbandonedSeq: 0,
+          abandonedSeqs: [],
+        });
         const repoFind = new GlobalEventRepository(findOnlyDb.dbService as never);
         await repoFind.onModuleInit();
-        expect((await repoFind.getRecentEvents({ limit: 10 })).map((e) => e.id)).toEqual(['healthy-ev']);
+        expect((await repoFind.getRecentEvents({ limit: 10 })).map((e) => e.id)).toEqual([
+          'healthy-ev',
+        ]);
 
         const repoNoLedger = new GlobalEventRepository({
           registerModel: jest.fn(),
-          getRepository: (name: string) => (name === 'GlobalEvent' ? findOnlyDb.eventCol : undefined),
+          getRepository: (name: string) =>
+            name === 'GlobalEvent' ? findOnlyDb.eventCol : undefined,
         } as never);
         await repoNoLedger.onModuleInit();
-        expect((await repoNoLedger.getRecentEvents({ limit: 10 })).map((e) => e.id)).toEqual(['healthy-ev']);
+        expect((await repoNoLedger.getRecentEvents({ limit: 10 })).map((e) => e.id)).toEqual([
+          'healthy-ev',
+        ]);
 
         // 5c. aggregateZoneActivity pending oversized eventId with docId: { toString: 7 } does not throw.
         const zoneDb = makeR72HydratedDb();
@@ -39303,7 +45376,11 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         const repoZone = new GlobalEventRepository(zoneDb.dbService as never);
         await repoZone.onModuleInit();
         expect(
-          await repoZone.aggregateZoneActivity({ cellDeg: 6, sinceMs: 86_400_000, recentMs: 3_600_000 }),
+          await repoZone.aggregateZoneActivity({
+            cellDeg: 6,
+            sinceMs: 86_400_000,
+            recentMs: 3_600_000,
+          }),
         ).toEqual([]);
       }
 
@@ -39324,7 +45401,11 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         );
         const eid = 'overflow-keep-rev1';
         const up1 = await repo.upsertEvent(
-          mkR72Event(eid, nowMs - 80_000, { title: 'Committed Rev 1', timestamp: startIso, metadata: { ongoing: true, endDate: null } }),
+          mkR72Event(eid, nowMs - 80_000, {
+            title: 'Committed Rev 1',
+            timestamp: startIso,
+            metadata: { ongoing: true, endDate: null },
+          }),
         );
         expect(up1.accepted).toBe(true);
         expect(up1.revisionSeq).toBe(1);
@@ -39353,7 +45434,9 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         );
         expect(upFinal.accepted).toBe(true);
         expect(upFinal.revisionSeq).toBe(72);
-        expect(Number(closures[0]?.['abandonedSeqsOverflowThroughSeq'] ?? 0)).toBeGreaterThanOrEqual(1);
+        expect(
+          Number(closures[0]?.['abandonedSeqsOverflowThroughSeq'] ?? 0),
+        ).toBeGreaterThanOrEqual(1);
 
         let totalPublished = 0;
         for (let pass = 0; pass < 5; pass += 1) {
@@ -39374,14 +45457,16 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         // Explicit abandonedSeqs membership still wins over a stray committed outbox row.
         const expId = 'explicit-ab-wins';
         await repo.upsertEvent(
-          mkR72Event(expId, nowMs - 10_000, { title: 'Explicit Ab', timestamp: startIso, metadata: { ongoing: true, endDate: null } }),
+          mkR72Event(expId, nowMs - 10_000, {
+            title: 'Explicit Ab',
+            timestamp: startIso,
+            metadata: { ongoing: true, endDate: null },
+          }),
         );
         const expClosure = closures.find((c) => c['eventId'] === expId)!;
         expClosure['abandonedSeqs'] = [1];
         const expRow = outboxRows.find((r) => r['outboxKey'] === `${expId}#1`)!;
-        expect(
-          await repo.validateOutboxRowForPublish(expId, expRow as never),
-        ).toBe('abandoned');
+        expect(await repo.validateOutboxRowForPublish(expId, expRow as never)).toBe('abandoned');
         expect(RecentEventsReadError).toBeDefined();
         await agg.onModuleDestroy();
       }
@@ -39446,9 +45531,7 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         const lc = await repo.getLifecycleState(eid, { includeSnapshots: true });
         expect(lc?.legacySnapshotFingerprints?.[1]).toBe(origRow1['fingerprint']);
         expect(lc?.abandonedSeqs).not.toContain(1);
-        expect(
-          await repo.validateOutboxRowForPublish(eid, outboxRows[0] as never),
-        ).toBe('reject');
+        expect(await repo.validateOutboxRowForPublish(eid, outboxRows[0] as never)).toBe('reject');
         expect(await repo.listPendingFoldOutboxEventIds(10, nowMs)).toContain(eid);
 
         // Removing conflicting outbox row lets reconcileOutboxGap materialize authoritative snapshot as committed.
@@ -39480,19 +45563,39 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
           metadata: {},
           expiresAt: new Date(nowMs + 86_400_000),
         });
-        docs.push(mkDoc(oid, goodTruncId, 'Good OID Trunc'), mkDoc('alpha', badStrTruncId, 'Bad String'));
+        docs.push(
+          mkDoc(oid, goodTruncId, 'Good OID Trunc'),
+          mkDoc('alpha', badStrTruncId, 'Bad String'),
+        );
         closures.push(
-          { eventId: goodTruncId, revisionSeq: 1, liveCommittedSeq: 1, lastAbandonedSeq: 0, abandonedSeqs: [] },
-          { eventId: badStrTruncId, revisionSeq: 1, liveCommittedSeq: 1, lastAbandonedSeq: 0, abandonedSeqs: [] },
+          {
+            eventId: goodTruncId,
+            revisionSeq: 1,
+            liveCommittedSeq: 1,
+            lastAbandonedSeq: 0,
+            abandonedSeqs: [],
+          },
+          {
+            eventId: badStrTruncId,
+            revisionSeq: 1,
+            liveCommittedSeq: 1,
+            lastAbandonedSeq: 0,
+            abandonedSeqs: [],
+          },
         );
         const origFind = eventCol.find.getMockImplementation()!;
         const origFindOne = eventCol.findOne.getMockImplementation()!;
-        const castErr = () => Object.assign(new Error('Cast to ObjectId failed for value "alpha"'), { name: 'CastError' });
-        eventCol.find.mockImplementation(async (q: Record<string, unknown> = {}, opts?: unknown) => {
-          const idQ = q['_id'] as { $in?: unknown[] } | undefined;
-          if (idQ?.$in?.includes('alpha')) throw castErr();
-          return origFind(q, opts as never);
-        });
+        const castErr = () =>
+          Object.assign(new Error('Cast to ObjectId failed for value "alpha"'), {
+            name: 'CastError',
+          });
+        eventCol.find.mockImplementation(
+          async (q: Record<string, unknown> = {}, opts?: unknown) => {
+            const idQ = q['_id'] as { $in?: unknown[] } | undefined;
+            if (idQ?.$in?.includes('alpha')) throw castErr();
+            return origFind(q, opts as never);
+          },
+        );
         eventCol.findOne.mockImplementation(async (q: Record<string, unknown>, opts?: unknown) => {
           if (q['_id'] === 'alpha') throw castErr();
           return origFindOne(q, opts as never);
@@ -39533,43 +45636,76 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         const d0 = mkDoc(b0, truncId0, 'Binary Subtype Zero', 10);
         const d128 = mkDoc(b128, truncId128, 'Binary Subtype 128', 20);
         const dA = mkDoc(oidA, truncIdA, 'ObjectId Truncated Alpha', 30);
-        const dColl = mkDoc(new mongoose.Types.ObjectId(), synthCollisionId, 'Real Event Named Like Truncated Key', 40);
+        const dColl = mkDoc(
+          new mongoose.Types.ObjectId(),
+          synthCollisionId,
+          'Real Event Named Like Truncated Key',
+          40,
+        );
         docs.push(d0, d128, dA, dColl);
         for (const d of docs) {
-          closures.push({ eventId: d['eventId'], revisionSeq: 1, liveCommittedSeq: 1, lastAbandonedSeq: 0, abandonedSeqs: [] });
+          closures.push({
+            eventId: d['eventId'],
+            revisionSeq: 1,
+            liveCommittedSeq: 1,
+            lastAbandonedSeq: 0,
+            abandonedSeqs: [],
+          });
         }
-        (eventCol as unknown as { aggregate: jest.Mock }).aggregate = jest.fn(async (p: Array<Record<string, unknown>>) => {
-          const match = (p[0]?.['$match'] ?? {}) as Record<string, unknown>;
-          if (match['_id'] && typeof match['_id'] === 'object' && '$in' in (match['_id'] as Record<string, unknown>)) {
-            const ids = (match['_id'] as { $in: unknown[] }).$in;
-            return docs.filter((d) =>
-              ids.some((id) => {
-                if (id === d['_id']) return true;
-                const a = id as { _bsontype?: string; sub_type?: number; toString?: (e?: string) => string };
-                const b = d['_id'] as { _bsontype?: string; sub_type?: number; toString?: (e?: string) => string };
-                return (
-                  a?._bsontype === 'Binary' &&
-                  b?._bsontype === 'Binary' &&
-                  a.sub_type === b.sub_type &&
-                  a.toString?.('base64') === b.toString?.('base64')
-                );
-              }),
-            );
-          }
-          if (match['eventId'] && typeof match['eventId'] === 'object' && '$in' in (match['eventId'] as Record<string, unknown>)) {
-            const eids = (match['eventId'] as { $in: string[] }).$in;
-            return docs.filter((d) => eids.includes(d['eventId'] as string));
-          }
-          if (match['ongoing'] || match['endTimestamp'] || match['lastCommittedSnapshot.revisionSeq']) {
-            return [];
-          }
-          return [
-            { ...d0, eventId: `${sharedPrefix.slice(0, 984)}#`, eventIdTruncated: true },
-            { ...d128, eventId: `${sharedPrefix.slice(0, 984)}#`, eventIdTruncated: true },
-            { ...dA, eventId: synthCollisionId, eventIdTruncated: true },
-            { ...dColl, eventIdTruncated: false },
-          ];
-        });
+        (eventCol as unknown as { aggregate: jest.Mock }).aggregate = jest.fn(
+          async (p: Array<Record<string, unknown>>) => {
+            const match = (p[0]?.['$match'] ?? {}) as Record<string, unknown>;
+            if (
+              match['_id'] &&
+              typeof match['_id'] === 'object' &&
+              '$in' in (match['_id'] as Record<string, unknown>)
+            ) {
+              const ids = (match['_id'] as { $in: unknown[] }).$in;
+              return docs.filter((d) =>
+                ids.some((id) => {
+                  if (id === d['_id']) return true;
+                  const a = id as {
+                    _bsontype?: string;
+                    sub_type?: number;
+                    toString?: (e?: string) => string;
+                  };
+                  const b = d['_id'] as {
+                    _bsontype?: string;
+                    sub_type?: number;
+                    toString?: (e?: string) => string;
+                  };
+                  return (
+                    a?._bsontype === 'Binary' &&
+                    b?._bsontype === 'Binary' &&
+                    a.sub_type === b.sub_type &&
+                    a.toString?.('base64') === b.toString?.('base64')
+                  );
+                }),
+              );
+            }
+            if (
+              match['eventId'] &&
+              typeof match['eventId'] === 'object' &&
+              '$in' in (match['eventId'] as Record<string, unknown>)
+            ) {
+              const eids = (match['eventId'] as { $in: string[] }).$in;
+              return docs.filter((d) => eids.includes(d['eventId'] as string));
+            }
+            if (
+              match['ongoing'] ||
+              match['endTimestamp'] ||
+              match['lastCommittedSnapshot.revisionSeq']
+            ) {
+              return [];
+            }
+            return [
+              { ...d0, eventId: `${sharedPrefix.slice(0, 984)}#`, eventIdTruncated: true },
+              { ...d128, eventId: `${sharedPrefix.slice(0, 984)}#`, eventIdTruncated: true },
+              { ...dA, eventId: synthCollisionId, eventIdTruncated: true },
+              { ...dColl, eventIdTruncated: false },
+            ];
+          },
+        );
         const repo = new GlobalEventRepository(dbService as never);
         await repo.onModuleInit();
         const ctrl = new EventsController({} as never, repo as never);
@@ -39599,25 +45735,45 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
             metadata: {},
             expiresAt: new Date(nowMs + 86_400_000),
           });
-          closures.push({ eventId: eid, revisionSeq: 1, liveCommittedSeq: 1, lastAbandonedSeq: 0, abandonedSeqs: [] });
+          closures.push({
+            eventId: eid,
+            revisionSeq: 1,
+            liveCommittedSeq: 1,
+            lastAbandonedSeq: 0,
+            abandonedSeqs: [],
+          });
         }
         let hydrationCalls = 0;
         let failAtCall = 2;
-        (eventCol as unknown as { aggregate: jest.Mock }).aggregate = jest.fn(async (p: Array<Record<string, unknown>>) => {
-          const match = (p[0]?.['$match'] ?? {}) as Record<string, unknown>;
-          if (match['eventId'] && typeof match['eventId'] === 'object' && '$in' in (match['eventId'] as Record<string, unknown>)) {
-            hydrationCalls += 1;
-            if (hydrationCalls === failAtCall) {
-              throw Object.assign(new Error('connection reset'), { name: 'MongoNetworkError' });
+        (eventCol as unknown as { aggregate: jest.Mock }).aggregate = jest.fn(
+          async (p: Array<Record<string, unknown>>) => {
+            const match = (p[0]?.['$match'] ?? {}) as Record<string, unknown>;
+            if (
+              match['eventId'] &&
+              typeof match['eventId'] === 'object' &&
+              '$in' in (match['eventId'] as Record<string, unknown>)
+            ) {
+              hydrationCalls += 1;
+              if (hydrationCalls === failAtCall) {
+                throw Object.assign(new Error('connection reset'), { name: 'MongoNetworkError' });
+              }
+              const eids = (match['eventId'] as { $in: string[] }).$in;
+              return docs.filter((d) => eids.includes(d['eventId'] as string));
             }
-            const eids = (match['eventId'] as { $in: string[] }).$in;
-            return docs.filter((d) => eids.includes(d['eventId'] as string));
-          }
-          if (match['ongoing'] || match['endTimestamp'] || match['lastCommittedSnapshot.revisionSeq']) {
-            return [];
-          }
-          return docs.map((d) => ({ ...d, eventIdTruncated: false, hasStoredPayloadBytes: true }));
-        });
+            if (
+              match['ongoing'] ||
+              match['endTimestamp'] ||
+              match['lastCommittedSnapshot.revisionSeq']
+            ) {
+              return [];
+            }
+            return docs.map((d) => ({
+              ...d,
+              eventIdTruncated: false,
+              hasStoredPayloadBytes: true,
+            }));
+          },
+        );
         const repo = new GlobalEventRepository(dbService as never);
         await repo.onModuleInit();
         const ctrl = new EventsController({} as never, repo as never);
@@ -39667,10 +45823,232 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
             expiresAt: new Date(nowMs + 86_400_000),
           },
         });
-        closures.push({ eventId: eid, revisionSeq: 2, liveCommittedSeq: 1, lastAbandonedSeq: 0, abandonedSeqs: [] });
+        closures.push({
+          eventId: eid,
+          revisionSeq: 2,
+          liveCommittedSeq: 1,
+          lastAbandonedSeq: 0,
+          abandonedSeqs: [],
+        });
         const repo = new GlobalEventRepository(dbService as never);
         await repo.onModuleInit();
         expect(await repo.getEventById(eid)).toBeNull();
+      }
+    });
+
+    it('preserves authoritative legacy snapshots in staging reconciliation, retains exact legacy abandoned seq during migration, keeps coarse visibility consistent, avoids projectedOnly collisions, and rolls back abandoned open tips', async () => {
+      const nowMs = Date.now();
+      const recentIso = new Date(nowMs - 60_000).toISOString();
+      const expiresIso = new Date(nowMs + 86_400_000).toISOString();
+      const mkEv = (id: string, title: string, tsIso = recentIso, provIngestedIso = tsIso) => ({
+        id,
+        source: 'Cloudflare Radar',
+        category: 'network' as const,
+        severity: 'high' as const,
+        title,
+        description: `desc-${title}`,
+        timestamp: tsIso,
+        location: { lat: 32, lng: 53, label: `Loc-${title}`, region: 'me' },
+        magnitude: 0.7,
+        metadata: { ongoing: true, endDate: null },
+        expiresAt: expiresIso,
+        provenance: {
+          sourceTier: 'tier-1' as const,
+          observationType: 'sensor' as const,
+          observedAt: tsIso,
+          ingestedAt: provIngestedIso,
+          degradedMode: false,
+        },
+      });
+
+      // 1. Staging reconciliation promotes matching legacy snapshot and defers conflicting row under coarse watermark.
+      for (const mode of ['overflow', 'legacy'] as const) {
+        const { docs, closures, outboxRows: outbox, dbService } = makeR72HydratedDb();
+        const repo = new GlobalEventRepository(dbService as never);
+        await repo.onModuleInit();
+        const eid = `stage-leg-${mode}`;
+        await repo.upsertEvent(mkEv(eid, 'Rev 1'));
+        const row1 = outbox.find((o) => o['outboxKey'] === `${eid}#1`)!;
+        const snap1 = {
+          seq: 1,
+          fingerprint: row1['fingerprint'],
+          emitTs: row1['emitTs'],
+          event: row1['event'],
+        };
+        row1['status'] = 'staging';
+        docs.length = 0;
+        const c = closures.find((x) => x['eventId'] === eid)!;
+        c['liveCommittedSeq'] = 4;
+        c['revisionSeq'] = 4;
+        c['foldPublishedSeq'] = 0;
+        c['revisionSnapshots'] = [snap1];
+        if (mode === 'overflow') {
+          c['abandonedSeqsOverflowThroughSeq'] = 2;
+          c['abandonedSeqs'] = [3];
+          c['lastAbandonedSeq'] = 3;
+        } else {
+          delete c['abandonedSeqs'];
+          delete c['abandonedSeqsOverflowThroughSeq'];
+          c['lastAbandonedSeq'] = 3;
+        }
+        expect(await repo.markFoldPublished(eid, 1, { abandoned: true })).toBe(false);
+        expect(await repo.reconcileStagingOutboxRow(eid, { ...row1 } as never)).toBe('committed');
+        expect(row1['status']).toBe('committed');
+
+        row1['status'] = 'staging';
+        const badRow = {
+          ...row1,
+          fingerprint: 'bad-fp',
+          event: { ...(row1['event'] as Record<string, unknown>), title: 'Bad' },
+        };
+        expect(await repo.reconcileStagingOutboxRow(eid, badRow as never)).toBe('in_flight');
+      }
+
+      // 2. Legacy watermark migration preserves exact abandoned seq=3 in abandonedSeqs (overflowThrough=2).
+      {
+        const { closures, dbService } = makeR72HydratedDb();
+        const repo = new GlobalEventRepository(dbService as never);
+        await repo.onModuleInit();
+        const buildPatch = (
+          repo as unknown as {
+            buildAbandonedLedgerPatch: (
+              l: Record<string, unknown>,
+              seq: number,
+            ) => { patch: Record<string, unknown>; changed: boolean };
+          }
+        ).buildAbandonedLedgerPatch.bind(repo);
+        const res = buildPatch(
+          {
+            eventId: 'mig-3',
+            liveCommittedSeq: 4,
+            lastAbandonedSeq: 3,
+            abandonedCount: 1,
+          },
+          1,
+        );
+        expect(res.patch['abandonedSeqs']).toEqual([1, 3]);
+        expect(res.patch['abandonedSeqsOverflowThroughSeq']).toBe(2);
+        void closures;
+      }
+
+      // 3. Coarse visibility consistency honors matching authoritative legacy snapshot and hides tampered/explicit.
+      {
+        const { docs, closures, outboxRows: outbox, dbService } = makeR72HydratedDb();
+        const repo = new GlobalEventRepository(dbService as never);
+        await repo.onModuleInit();
+        const eid = 'coarse-vis-unit';
+        await repo.upsertEvent(mkEv(eid, 'Coarse OK'));
+        const row1 = outbox.find((o) => o['outboxKey'] === `${eid}#1`)!;
+        const snap1 = {
+          seq: 1,
+          fingerprint: row1['fingerprint'],
+          emitTs: row1['emitTs'],
+          event: row1['event'],
+        };
+        outbox.length = 0;
+        const c = closures.find((x) => x['eventId'] === eid)!;
+        delete c['liveCommittedSeq'];
+        c['lastAbandonedSeq'] = 3;
+        c['abandonedSeqs'] = [3];
+        c['abandonedSeqsOverflowThroughSeq'] = 2;
+        c['revisionSnapshots'] = [snap1];
+        expect((await repo.getLifecycleState(eid))?.liveEvent?.id).toBe(eid);
+        expect((await repo.getEventById(eid))?.id).toBe(eid);
+        expect((await repo.getRecentEvents({ limit: 10 })).map((e) => e.id)).toEqual([eid]);
+        docs[0]!['title'] = 'Tampered Title';
+        expect((await repo.getLifecycleState(eid))?.liveEvent).toBeNull();
+        expect(await repo.getEventById(eid)).toBeNull();
+        expect(await repo.getRecentEvents({ limit: 10 })).toEqual([]);
+      }
+
+      // 4. projectedOnly without closure ledger produces deterministic non-colliding bounded BSON-tagged IDs.
+      {
+        const { docs, eventCol, dbService } = makeR72HydratedDb();
+        const sharedPrefix = `ov-${'q'.repeat(1050)}`;
+        const oid = new mongoose.Types.ObjectId();
+        const synthCollisionId = `${sharedPrefix.slice(0, 984)}#${oid.toHexString()}`;
+        const b0 = new mongoose.mongo.Binary(Buffer.from('abc'), 0);
+        const b128 = new mongoose.mongo.Binary(Buffer.from('abc'), 128);
+        const mkDoc = (rawId: unknown, eid: string, idx: number) => ({
+          _id: rawId,
+          eventId: eid,
+          revisionSeq: 1,
+          source: 'Cloudflare Radar',
+          category: 'network',
+          severity: 'high',
+          title: `PO Unit ${idx} City${idx}`,
+          description: 'd',
+          timestamp: new Date(nowMs - idx * 1_000),
+          location: { lat: 15 + idx, lng: 10 + idx * 2, label: `L${idx}`, region: 'me' },
+          magnitude: 0.5,
+          metadata: {},
+          expiresAt: new Date(expiresIso),
+        });
+        docs.push(
+          mkDoc(b0, `${sharedPrefix}-b0`, 0),
+          mkDoc(b128, `${sharedPrefix}-b128`, 1),
+          mkDoc(oid, `${sharedPrefix}-oid`, 2),
+          mkDoc(oid.toHexString(), synthCollisionId, 3),
+        );
+        (eventCol as unknown as { aggregate: jest.Mock }).aggregate = jest.fn(
+          async (p: Array<Record<string, unknown>>) => {
+            const match = (p[0]?.['$match'] ?? {}) as Record<string, unknown>;
+            if (
+              match['ongoing'] ||
+              match['endTimestamp'] ||
+              match['lastCommittedSnapshot.revisionSeq']
+            ) {
+              return [];
+            }
+            return [
+              { ...docs[0]!, eventId: `${sharedPrefix.slice(0, 984)}#`, eventIdTruncated: true },
+              { ...docs[1]!, eventId: `${sharedPrefix.slice(0, 984)}#`, eventIdTruncated: true },
+              { ...docs[2]!, eventId: synthCollisionId, eventIdTruncated: true },
+              { ...docs[3]!, eventIdTruncated: false },
+            ];
+          },
+        );
+        const dbNoClosure = {
+          registerModel: () => undefined,
+          getRepository: (name: string) =>
+            name === 'GlobalEventClosure' ? undefined : dbService.getRepository(name),
+        };
+        const repo = new GlobalEventRepository(dbNoClosure as never);
+        await repo.onModuleInit();
+        const proj = await repo.getRecentEvents({
+          limit: 10,
+          projectedOnly: true,
+          selectCandidates: (cands) => cands.map((c) => ({ ...c })),
+        });
+        expect(proj).toHaveLength(4);
+        expect(new Set(proj.map((e) => e.id)).size).toBe(4);
+        expect(proj.map((e) => e.id)).toContain(synthCollisionId);
+      }
+
+      // 5. Abandoned open tip rolls back watermarks so older T3 (> T1, < T5) is accepted.
+      {
+        const { closures, outboxRows: outbox, eventCol, dbService } = makeR72HydratedDb();
+        const repo = new GlobalEventRepository(dbService as never);
+        await repo.onModuleInit();
+        const eid = 'open-tip-rb-unit';
+        const t1 = new Date(nowMs - 100_000).toISOString();
+        const t3 = new Date(nowMs - 50_000).toISOString();
+        const t5 = new Date(nowMs - 10_000).toISOString();
+        await repo.upsertEvent(mkEv(eid, 'T1', t1));
+        const origUpd = eventCol.updateMany.getMockImplementation()!;
+        eventCol.updateMany.mockRejectedValueOnce(new Error('boom before live write'));
+        await expect(repo.upsertEvent(mkEv(eid, 'T5', t5))).rejects.toThrow(
+          'boom before live write',
+        );
+        eventCol.updateMany.mockImplementation(origUpd);
+        const oldDate = new Date(nowMs - 120_000);
+        outbox.find((o) => o['outboxKey'] === `${eid}#2`)!['createdAt'] = oldDate;
+        closures.find((x) => x['eventId'] === eid)!['contentPersistedAt'] = oldDate;
+        const row2 = outbox.find((o) => o['outboxKey'] === `${eid}#2`)!;
+        expect(await repo.reconcileStagingOutboxRow(eid, { ...row2 } as never)).toBe('abandoned');
+        const resT3 = await repo.upsertEvent(mkEv(eid, 'T3', t3));
+        expect(resT3.accepted).toBe(true);
+        expect((await repo.getEventById(eid))?.title).toBe('T3');
       }
     });
   });

@@ -44,7 +44,11 @@ class MockEventSource {
   }
 }
 
-function makeOngoingEvent(id: string, overrides: Partial<GlobalEvent> = {}, region = 'eu'): GlobalEvent {
+function makeOngoingEvent(
+  id: string,
+  overrides: Partial<GlobalEvent> = {},
+  region = 'eu',
+): GlobalEvent {
   const nowMs = Date.now();
   const baseTs = new Date(nowMs - 48 * 60 * 60 * 1000).toISOString();
   return {
@@ -447,7 +451,9 @@ describe('useEventStream reconnect & missed-closure reconciliation', () => {
     });
     await waitFor(() => {
       expect(captured?.events.map((e) => e.id).sort()).toEqual(['overlap-new-b', 'overlap-rev-1']);
-      expect(captured?.events.find((e) => e.id === 'overlap-rev-1')?.metadata?.['ongoing']).toBe(true);
+      expect(captured?.events.find((e) => e.id === 'overlap-rev-1')?.metadata?.['ongoing']).toBe(
+        true,
+      );
     });
 
     // Earlier-started initial request returns closed rev 2 (missing overlap-new-b) afterward.
@@ -474,7 +480,9 @@ describe('useEventStream reconnect & missed-closure reconciliation', () => {
     render(<RemountHarness />);
     await waitFor(() => {
       expect(remounted?.events.map((e) => e.id).sort()).toEqual(['overlap-new-b', 'overlap-rev-1']);
-      expect(remounted?.events.find((e) => e.id === 'overlap-rev-1')?.metadata?.['ongoing']).toBe(false);
+      expect(remounted?.events.find((e) => e.id === 'overlap-rev-1')?.metadata?.['ongoing']).toBe(
+        false,
+      );
       expect(remounted?.events.find((e) => e.id === 'overlap-rev-1')?.revisionSeq).toBe(2);
     });
     expect(recentSpy).toHaveBeenCalledTimes(2);
@@ -617,9 +625,9 @@ describe('useEventStream reconnect & missed-closure reconciliation', () => {
     await waitFor(() => {
       expect(captured?.events.map((e) => e.id)).toEqual(['scope-stay-sse']);
       expect(captured?.events[0]?.revisionSeq).toBe(3);
-      expect(captured?.knownRevisions.find((e) => e.id === 'scope-move-region')?.location.region).toBe(
-        'asia',
-      );
+      expect(
+        captured?.knownRevisions.find((e) => e.id === 'scope-move-region')?.location.region,
+      ).toBe('asia');
       expect(captured?.knownRevisions.find((e) => e.id === 'scope-move-cat')?.category).toBe(
         'environmental',
       );
@@ -737,19 +745,9 @@ describe('useEventStream reconnect & missed-closure reconciliation', () => {
       },
     });
 
-    const saturated = recordKnownEventRevisions(
-      new Map(),
-      [...closures, activeOutage],
-      4,
-      nowMs,
-    );
+    const saturated = recordKnownEventRevisions(new Map(), [...closures, activeOutage], 4, nowMs);
     expect(saturated.size).toBe(4);
-    const afterOrdinary = recordKnownEventRevisions(
-      saturated,
-      [ordinaryNetworkPoint],
-      4,
-      nowMs,
-    );
+    const afterOrdinary = recordKnownEventRevisions(saturated, [ordinaryNetworkPoint], 4, nowMs);
     expect(afterOrdinary.size).toBe(4);
     expect(afterOrdinary.has('net-point')).toBe(false);
     expect(afterOrdinary.has('active-outage')).toBe(true);
@@ -823,12 +821,7 @@ describe('useEventStream reconnect & missed-closure reconciliation', () => {
     );
     expect(saturated.size).toBe(3);
 
-    const afterExtraClosed = recordKnownEventRevisions(
-      saturated,
-      [extraClosed],
-      3,
-      nowMs,
-    );
+    const afterExtraClosed = recordKnownEventRevisions(saturated, [extraClosed], 3, nowMs);
     expect(afterExtraClosed.size).toBe(3);
     expect(afterExtraClosed.has('stale-proj')).toBe(false);
     expect(afterExtraClosed.has('closed-real')).toBe(true);
@@ -870,7 +863,9 @@ describe('useEventStream reconnect & missed-closure reconciliation', () => {
     const staleARev2 = mkEnv('a-evt', 'ACLED', 2, 20_000);
     const mergedNoOverwrite = mergeEvents([aRev3, bLowerQuality], [staleARev2]);
     expect(mergedNoOverwrite.find((e) => e.id === 'a-evt')?.revisionSeq).toBe(3);
-    expect(mergedNoOverwrite.find((e) => e.id === 'a-evt')?.title).toBe('Distinct updated headline');
+    expect(mergedNoOverwrite.find((e) => e.id === 'a-evt')?.title).toBe(
+      'Distinct updated headline',
+    );
     expect(mergedNoOverwrite.some((e) => e.id === 'b-evt')).toBe(true);
 
     // Case 2: Holding A rev1 (distinct title) and B (same source, preferred over A rev2 on signature collision).
@@ -945,9 +940,9 @@ describe('useEventStream reconnect & missed-closure reconciliation', () => {
 
     await waitFor(() => {
       expect(captured?.events).toEqual([]);
-      expect(captured?.knownRevisions.find((e) => e.id === 'delayed-sse-move')?.location.region).toBe(
-        'asia',
-      );
+      expect(
+        captured?.knownRevisions.find((e) => e.id === 'delayed-sse-move')?.location.region,
+      ).toBe('asia');
     });
 
     // Delayed SSE delivers stale in-scope rev 1; reconciliation must not restore out-of-scope rev 2.

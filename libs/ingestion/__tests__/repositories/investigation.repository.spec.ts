@@ -372,7 +372,10 @@ describe('InvestigationRepository', () => {
             store['evidenceSeeds'] = [...(set['evidenceSeeds'] as unknown[])];
           }
           if ('evidenceSeeds' in push) {
-            store['evidenceSeeds'] = [...(store['evidenceSeeds'] as unknown[]), push['evidenceSeeds']];
+            store['evidenceSeeds'] = [
+              ...(store['evidenceSeeds'] as unknown[]),
+              push['evidenceSeeds'],
+            ];
           }
           if ('updatedAt' in set) {
             store['updatedAt'] = set['updatedAt'];

@@ -9,7 +9,10 @@ import type { GlobeLayerDefinition, GlobeObjectSelection } from '@veritas/shared
 import WorldMapPage from '../app/worldmap/page';
 import type { SystemCapabilities } from '../lib/api';
 import type { GlobalEvent } from '../lib/global-event.types';
-import { derivePluginUnavailableLayers, GLOBAL_MAX_OVERLAY_OBJECTS } from '../lib/globe-layer-registry';
+import {
+  derivePluginUnavailableLayers,
+  GLOBAL_MAX_OVERLAY_OBJECTS,
+} from '../lib/globe-layer-registry';
 import {
   applyFiltersToEventBackedLayer,
   collectRenderedOverlayObjectIds,
@@ -83,7 +86,11 @@ jest.mock('../lib/use-event-stream', () => ({
 jest.mock('../components/nerv/event-filter-panel', () => ({
   EventFilterPanel: (props: {
     filters: { categories: Set<string>; severities: Set<string>; timeRange: string };
-    onFilterChange: (next: { categories: Set<string>; severities: Set<string>; timeRange: string }) => void;
+    onFilterChange: (next: {
+      categories: Set<string>;
+      severities: Set<string>;
+      timeRange: string;
+    }) => void;
   }) => (
     <div data-testid="filter-panel">
       <button
@@ -346,15 +353,22 @@ describe('VF-07 NetOpsGlobeLayer', () => {
       kind: 'points',
       accentColor: '#B388FF',
       enabled: true,
-      capability: { status: 'available', source: 'IODA + RIPEstat', pluginId: 'veritas.plugin.netops' },
+      capability: {
+        status: 'available',
+        source: 'IODA + RIPEstat',
+        pluginId: 'veritas.plugin.netops',
+      },
       points: mapNetworkEventsToGlobePoints([freshNetEvent]),
       itemCount: 1,
     };
 
     // Pure helper checks.
-    expect(excludeOverlayOwnedEvents([mockNetworkStreamEvent, mockNonNetworkStreamEvent], [layerDef]).map((e) => e.id)).toEqual([
-      'ev-env-1',
-    ]);
+    expect(
+      excludeOverlayOwnedEvents(
+        [mockNetworkStreamEvent, mockNonNetworkStreamEvent],
+        [layerDef],
+      ).map((e) => e.id),
+    ).toEqual(['ev-env-1']);
     const netOffLayer = applyFiltersToEventBackedLayer(layerDef, {
       categories: new Set(['environmental']),
       severities: new Set(['critical', 'high', 'medium', 'low']),
@@ -380,7 +394,8 @@ describe('VF-07 NetOpsGlobeLayer', () => {
           ok: true,
           status: 200,
           headers: new Headers({ 'content-type': 'application/json' }),
-          text: async () => JSON.stringify({ maritime: { available: false, source: 'AISStream' }, plugins: {} }),
+          text: async () =>
+            JSON.stringify({ maritime: { available: false, source: 'AISStream' }, plugins: {} }),
           json: async () => ({ maritime: { available: false, source: 'AISStream' }, plugins: {} }),
         };
       }
@@ -416,7 +431,9 @@ describe('VF-07 NetOpsGlobeLayer', () => {
     // Open LAYERS drawer and enable netops-outages.
     fireEvent.click(screen.getByRole('button', { name: /LAYERS/i }));
     const drawer = screen.getByTestId('globe-layer-drawer');
-    const netopsRow = drawer.querySelector('div') ? screen.getByText('Network Outages (24h)').closest('div.p-2\\.5') : null;
+    const netopsRow = drawer.querySelector('div')
+      ? screen.getByText('Network Outages (24h)').closest('div.p-2\\.5')
+      : null;
     expect(netopsRow).not.toBeNull();
     const toggleBtn = netopsRow!.querySelector('button')!;
     fireEvent.click(toggleBtn);
@@ -504,7 +521,11 @@ describe('VF-07 NetOpsGlobeLayer', () => {
     };
     expect(excludeOverlayOwnedEvents(manyEvents, [manyLayer], 1)).toHaveLength(700);
     expect(
-      excludeOverlayOwnedEvents(manyEvents.slice(0, 200), [{ ...manyLayer, budget: { maxObjects: 300, minFps: 30 } }], 0.3),
+      excludeOverlayOwnedEvents(
+        manyEvents.slice(0, 200),
+        [{ ...manyLayer, budget: { maxObjects: 300, minFps: 30 } }],
+        0.3,
+      ),
     ).toHaveLength(110);
 
     const reservedCount = GLOBAL_MAX_OVERLAY_OBJECTS - 10;
@@ -532,7 +553,9 @@ describe('VF-07 NetOpsGlobeLayer', () => {
       points: mapNetworkEventsToGlobePoints(netBatch20),
       itemCount: netBatch20.length,
     };
-    expect(excludeOverlayOwnedEvents(netBatch20, [fillerPointsLayer, netBatch20Layer], 1)).toHaveLength(10);
+    expect(
+      excludeOverlayOwnedEvents(netBatch20, [fillerPointsLayer, netBatch20Layer], 1),
+    ).toHaveLength(10);
 
     const fillerPolylinesLayer: GlobeLayerDefinition = {
       id: 'filler-polylines',
@@ -542,7 +565,11 @@ describe('VF-07 NetOpsGlobeLayer', () => {
       accentColor: '#00E5FF',
       enabled: true,
       capability: { status: 'available', source: 'Test', pluginId: 'test.filler' },
-      budget: { maxObjects: GLOBAL_MAX_OVERLAY_OBJECTS, maxVertices: GLOBAL_MAX_OVERLAY_OBJECTS * 2, minFps: 15 },
+      budget: {
+        maxObjects: GLOBAL_MAX_OVERLAY_OBJECTS,
+        maxVertices: GLOBAL_MAX_OVERLAY_OBJECTS * 2,
+        minFps: 15,
+      },
       polylines: Array.from({ length: reservedCount }, (_, i) => ({
         id: `pl-${i}`,
         coordinates: [
@@ -553,7 +580,9 @@ describe('VF-07 NetOpsGlobeLayer', () => {
       })),
       itemCount: reservedCount,
     };
-    expect(excludeOverlayOwnedEvents(netBatch20, [fillerPolylinesLayer, netBatch20Layer], 1)).toHaveLength(10);
+    expect(
+      excludeOverlayOwnedEvents(netBatch20, [fillerPolylinesLayer, netBatch20Layer], 1),
+    ).toHaveLength(10);
 
     // 3. Periodic clock expires a 59m59s-old event under 1h window in BOTH base events and overlay within 30s (no overlay refetch).
     jest.useFakeTimers();
@@ -579,7 +608,8 @@ describe('VF-07 NetOpsGlobeLayer', () => {
           ok: true,
           status: 200,
           headers: new Headers({ 'content-type': 'application/json' }),
-          text: async () => JSON.stringify({ maritime: { available: false, source: 'AISStream' }, plugins: {} }),
+          text: async () =>
+            JSON.stringify({ maritime: { available: false, source: 'AISStream' }, plugins: {} }),
           json: async () => ({ maritime: { available: false, source: 'AISStream' }, plugins: {} }),
         };
       }
@@ -645,7 +675,8 @@ describe('VF-07 NetOpsGlobeLayer', () => {
           ok: true,
           status: 200,
           headers: new Headers({ 'content-type': 'application/json' }),
-          text: async () => JSON.stringify({ maritime: { available: false, source: 'AISStream' }, plugins: {} }),
+          text: async () =>
+            JSON.stringify({ maritime: { available: false, source: 'AISStream' }, plugins: {} }),
           json: async () => ({ maritime: { available: false, source: 'AISStream' }, plugins: {} }),
         };
       }
@@ -752,7 +783,8 @@ describe('VF-07 NetOpsGlobeLayer', () => {
           ok: true,
           status: 200,
           headers: new Headers({ 'content-type': 'application/json' }),
-          text: async () => JSON.stringify({ maritime: { available: false, source: 'AISStream' }, plugins: {} }),
+          text: async () =>
+            JSON.stringify({ maritime: { available: false, source: 'AISStream' }, plugins: {} }),
           json: async () => ({ maritime: { available: false, source: 'AISStream' }, plugins: {} }),
         };
       }
@@ -893,7 +925,14 @@ describe('VF-07 NetOpsGlobeLayer', () => {
       itemCount: 2,
       points: [
         null as unknown as NonNullable<GlobeLayerDefinition['points']>[number],
-        { id: 'pt-1', lat: 48.8, lng: 2.3, color: '#00FF00', label: 'Moved', data: { updated: true } },
+        {
+          id: 'pt-1',
+          lat: 48.8,
+          lng: 2.3,
+          color: '#00FF00',
+          label: 'Moved',
+          data: { updated: true },
+        },
       ],
     });
     expect(refreshedPoint.lat).toBe(48.8);
@@ -925,13 +964,7 @@ describe('VF-07 NetOpsGlobeLayer', () => {
           id: 'poly-1',
           label: 'Zone Updated',
           fillColor: '#224466',
-          ring: [
-            null as unknown as [number, number],
-            [999, 3],
-            [10, 20],
-            [10, 30],
-            [20, 40],
-          ],
+          ring: [null as unknown as [number, number], [999, 3], [10, 20], [10, 30], [20, 40]],
           data: {},
         },
       ],
@@ -1036,9 +1069,9 @@ describe('VF-07 NetOpsGlobeLayer', () => {
     });
     expect(filteredMissing.points?.map((p) => p.id)).toEqual(['valid-pt']);
     expect(filteredMissing.itemCount).toBe(1);
-    expect([...(collectRenderedOverlayObjectIds([filteredMissing]).get('netops-outages') ?? [])]).toEqual([
-      'valid-pt',
-    ]);
+    expect([
+      ...(collectRenderedOverlayObjectIds([filteredMissing]).get('netops-outages') ?? []),
+    ]).toEqual(['valid-pt']);
   });
 
   it('retains ongoing and overlapping closed outages past the 24h cutoff while dropping expired and unknown-end events', () => {
@@ -1077,7 +1110,11 @@ describe('VF-07 NetOpsGlobeLayer', () => {
       enabled: true,
       itemCount: points.length,
       accentColor: '#FF9100',
-      capability: { status: 'available', source: 'Cloudflare Radar', pluginId: 'veritas.plugin.netops' },
+      capability: {
+        status: 'available',
+        source: 'Cloudflare Radar',
+        pluginId: 'veritas.plugin.netops',
+      },
       points,
     };
     const filtered = applyFiltersToEventBackedLayer(layerDef, {
@@ -1099,7 +1136,10 @@ describe('VF-07 NetOpsGlobeLayer', () => {
       data: events[0]!,
     };
     const inspection = formatNetOpsObjectInspection(ongoingSelection);
-    expect(inspection.fields).toContainEqual({ label: 'Observed', value: '2026-12-26T00:00:00.000Z' });
+    expect(inspection.fields).toContainEqual({
+      label: 'Observed',
+      value: '2026-12-26T00:00:00.000Z',
+    });
     expect(inspection.fields).toContainEqual({ label: 'Status', value: 'Ongoing' });
   });
 

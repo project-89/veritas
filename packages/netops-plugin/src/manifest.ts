@@ -6,12 +6,7 @@ export const netopsPluginManifest: VeritasPluginManifest = {
   version: '0.1.0',
   kind: 'public-plugin',
   status: 'installed',
-  capabilities: [
-    'netops-ioda',
-    'netops-cloudflare-radar',
-    'netops-ripestat',
-    'netops-infra-pivot',
-  ],
+  capabilities: ['netops-ioda', 'netops-cloudflare-radar', 'netops-ripestat', 'netops-infra-pivot'],
   description:
     'Open network, outage, and BGP routing telemetry from IODA, Cloudflare Radar (optional token), RIPEstat, crt.sh, and RDAP.',
   ui: {

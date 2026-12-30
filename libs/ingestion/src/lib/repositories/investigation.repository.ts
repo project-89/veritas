@@ -63,7 +63,10 @@ export class InvestigationPayloadTooLargeError extends Error {
 export class InvestigationConcurrentModificationError extends Error {
   readonly isRetryableConflict = true;
 
-  constructor(readonly investigationId: string, action = 'updating') {
+  constructor(
+    readonly investigationId: string,
+    action = 'updating',
+  ) {
     super(
       `Concurrent modification conflict ${action} investigation ${investigationId}; retry required`,
     );
@@ -348,11 +351,7 @@ export class InvestigationRepository implements OnModuleInit {
             isBoundedSmallMetadataPatch(cleanPatch) &&
             candidateBytes <= HARD_MAX_PERSISTED_INVESTIGATION_BYTES;
           if (!isNonGrowing && !isAllowedSmallMetadata) {
-            throw new InvestigationPayloadTooLargeError(
-              id,
-              candidateBytes,
-              maxPersistedBsonBytes,
-            );
+            throw new InvestigationPayloadTooLargeError(id, candidateBytes, maxPersistedBsonBytes);
           }
         }
       }
@@ -508,9 +507,7 @@ export class InvestigationRepository implements OnModuleInit {
         ? (baseDoc['evidenceSeeds'] as unknown[])
         : [];
       if (
-        prevSeeds.some(
-          (s) => s && typeof s === 'object' && (s as { id?: unknown }).id === seed.id,
-        )
+        prevSeeds.some((s) => s && typeof s === 'object' && (s as { id?: unknown }).id === seed.id)
       ) {
         options?.onAlreadyPresent?.();
         return investigation;

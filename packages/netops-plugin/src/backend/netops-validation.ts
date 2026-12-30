@@ -1,18 +1,12 @@
-import {
-  scanUrlSpans,
-  safeDecodePercent,
-  trimTrailingChars,
-} from '@veritas/shared/utils';
+import { scanUrlSpans, safeDecodePercent, trimTrailingChars } from '@veritas/shared/utils';
 import { parse as parseDomain } from 'tldts';
-import {
-  extractMentionedCountryCodes,
-  resolveCountryCentroid,
-} from './country-centroids';
+import { extractMentionedCountryCodes, resolveCountryCentroid } from './country-centroids';
 
 const MAX_ASN = 4_294_967_295;
 const DOMAIN_LABEL_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
 const IPV4_RE = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/;
-const ASN_EXPLICIT_RE = /(?<![A-Za-z0-9])(?:[Aa][Ss][Nn][\s:#=-]*|[Aa][Ss](?=\d)|AS-)(\d{1,10})\b(?!\.\d)/g;
+const ASN_EXPLICIT_RE =
+  /(?<![A-Za-z0-9])(?:[Aa][Ss][Nn][\s:#=-]*|[Aa][Ss](?=\d)|AS-)(\d{1,10})\b(?!\.\d)/g;
 const ASN_SPACED_RE = /(?<![A-Za-z0-9])AS\s+(\d{1,10})\b(?!\.\d)/g;
 const ASN_FALSE_AFTER_QUANTITY_RE =
   /^\s*(?:%|percent\b|million\b|billion\b|thousand\b|hundred\b|k\b|m\b|people\b|users\b|customers\b|citizens\b|subscribers\b|residents\b|victims\b|dead\b|died\b|killed\b|injured\b|hurt\b|arrested\b|homes\b|flights\b|sites\b|countries\b|states\b|cities\b|companies\b|firms\b|banks\b|stocks\b|workers\b|troops\b|soldiers\b|ships\b|planes\b|vessels\b|protesters\b|voters\b|members\b|delegates\b|nations\b|officials\b|hours\b|days\b|weeks\b|months\b|years\b|minutes\b|seconds\b|points\b|shares\b|tons\b|miles\b|km\b|gb\b|tb\b|mb\b)/i;
@@ -52,11 +46,19 @@ function extractAsnsFromText(text: string, asns: Set<string>): void {
     // Isolate the match's local clause so unrelated lowercase text (e.g. " - Reuters" or URL handles)
     // cannot disable the all-caps headline guard.
     let clauseStart = matchStart;
-    while (clauseStart > 0 && matchStart - clauseStart < 32 && !/[\n.!?;|\-\u2013\u2014]/.test(text[clauseStart - 1]!)) {
+    while (
+      clauseStart > 0 &&
+      matchStart - clauseStart < 32 &&
+      !/[\n.!?;|\-\u2013\u2014]/.test(text[clauseStart - 1]!)
+    ) {
       clauseStart--;
     }
     let clauseEnd = matchEnd;
-    while (clauseEnd < text.length && clauseEnd - matchEnd < 32 && !/[\n.!?;|\-\u2013\u2014]/.test(text[clauseEnd]!)) {
+    while (
+      clauseEnd < text.length &&
+      clauseEnd - matchEnd < 32 &&
+      !/[\n.!?;|\-\u2013\u2014]/.test(text[clauseEnd]!)
+    ) {
       clauseEnd++;
     }
     const clauseBefore = text.slice(clauseStart, matchStart);
@@ -86,7 +88,10 @@ const SCRIPT_SPLIT_RUN_RE =
 function hasMixedLatinNonLatinLabel(domainCandidate: string): boolean {
   for (const label of domainCandidate.split('.')) {
     if (!label) continue;
-    if (/\p{Script=Latin}/u.test(label) && /\p{L}/u.test(label.replace(/\p{Script=Latin}+/gu, ''))) {
+    if (
+      /\p{Script=Latin}/u.test(label) &&
+      /\p{L}/u.test(label.replace(/\p{Script=Latin}+/gu, ''))
+    ) {
       return true;
     }
   }
@@ -95,7 +100,12 @@ function hasMixedLatinNonLatinLabel(domainCandidate: string): boolean {
 
 function tryNormalizeFreeTextDomain(rawRun: string): string | null {
   const trimmedRun = trimEdgeChars(rawRun, '.');
-  if (!trimmedRun || trimmedRun.length > 253 || !trimmedRun.includes('.') || trimmedRun.includes('_')) {
+  if (
+    !trimmedRun ||
+    trimmedRun.length > 253 ||
+    !trimmedRun.includes('.') ||
+    trimmedRun.includes('_')
+  ) {
     return null;
   }
   const lastDot = trimmedRun.lastIndexOf('.');
@@ -104,7 +114,10 @@ function tryNormalizeFreeTextDomain(rawRun: string): string | null {
   const isAsciiAlphaTld = /^[a-z]+$/i.test(rawTld);
   if (
     !rawTld ||
-    (isAsciiAlphaTld && !isPunycodeTld && rawTld !== rawTld.toLowerCase() && rawTld !== rawTld.toUpperCase())
+    (isAsciiAlphaTld &&
+      !isPunycodeTld &&
+      rawTld !== rawTld.toLowerCase() &&
+      rawTld !== rawTld.toUpperCase())
   ) {
     return null;
   }
@@ -278,7 +291,11 @@ const BARE_TEXT_FILE_EXTENSIONS = new Set([
   'env',
 ]);
 
-const RESERVED_HOSTNAMES = new Set(['localhost', 'localhost.localdomain', 'metadata.google.internal']);
+const RESERVED_HOSTNAMES = new Set([
+  'localhost',
+  'localhost.localdomain',
+  'metadata.google.internal',
+]);
 
 const BLOCKED_HOST_SUFFIXES = [
   '.local',
@@ -391,7 +408,10 @@ export function isPublicIpv4(raw: string): boolean {
 }
 
 function expandIpv6(raw: string): number[] | null {
-  const cleaned = raw.trim().toLowerCase().replace(/^\[|\]$/g, '');
+  const cleaned = raw
+    .trim()
+    .toLowerCase()
+    .replace(/^\[|\]$/g, '');
   if (!cleaned || !cleaned.includes(':') || cleaned.includes('%')) return null;
 
   let working = cleaned;
@@ -472,8 +492,14 @@ function canonicalizeIpv6(g: number[]): string {
   if (bestLen < 2) {
     return g.map((v) => v.toString(16)).join(':');
   }
-  const left = g.slice(0, bestStart).map((v) => v.toString(16)).join(':');
-  const right = g.slice(bestStart + bestLen).map((v) => v.toString(16)).join(':');
+  const left = g
+    .slice(0, bestStart)
+    .map((v) => v.toString(16))
+    .join(':');
+  const right = g
+    .slice(bestStart + bestLen)
+    .map((v) => v.toString(16))
+    .join(':');
   return `${left}::${right}`;
 }
 
@@ -541,7 +567,7 @@ export function ipInCidr(ip: string, cidr: string): boolean {
   if (!Number.isInteger(prefixLen) || prefixLen < 0 || prefixLen > maxBits) return false;
   if (prefixLen === 0) return true;
   const shift = BigInt(maxBits - prefixLen);
-  return (target.value >> shift) === (net.value >> shift);
+  return target.value >> shift === net.value >> shift;
 }
 
 export function ipInRange(ip: string, startAddress: string, endAddress: string): boolean {
@@ -561,10 +587,7 @@ function hasNonAscii(value: string): boolean {
   return false;
 }
 
-export function normalizeDomain(
-  raw: string,
-  options: { fromUrl?: boolean } = {},
-): string | null {
+export function normalizeDomain(raw: string, options: { fromUrl?: boolean } = {}): string | null {
   if (typeof raw !== 'string' || raw.length > MAX_URL_TOKEN_CHARS) return null;
   const trimmed = raw.trim();
   if (!trimmed) return null;
@@ -767,8 +790,7 @@ function maskAndExtractIpv6(text: string, ips: Set<string>): string {
           out.push(seg);
           continue;
         }
-        const isCidrFollowedByAnotherSlash =
-          i + 3 < parts.length && parts[i + 3] === '/';
+        const isCidrFollowedByAnotherSlash = i + 3 < parts.length && parts[i + 3] === '/';
         if (
           i + 2 < parts.length &&
           parts[i + 1] === '/' &&
@@ -910,7 +932,9 @@ export function extractNetOpsTargets(
         }
         continue;
       }
-      const bareAsn = /^(?:ASN[\s:#-]*|AS[\s-]?)\d{1,10}$/i.test(trimmed) ? normalizeAsn(trimmed) : null;
+      const bareAsn = /^(?:ASN[\s:#-]*|AS[\s-]?)\d{1,10}$/i.test(trimmed)
+        ? normalizeAsn(trimmed)
+        : null;
       if (bareAsn) {
         asns.add(bareAsn);
         continue;

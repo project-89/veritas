@@ -200,7 +200,11 @@ export function reconcileEventBackedLayerWithEvents<
     }
     const currentData =
       pt.data && typeof pt.data === 'object' ? (pt.data as EventLikeData) : undefined;
-    if (!currentData || currentData === liveEv || !shouldAcceptEventRevision(currentData, liveEv, true)) {
+    if (
+      !currentData ||
+      currentData === liveEv ||
+      !shouldAcceptEventRevision(currentData, liveEv, true)
+    ) {
       nextPoints.push(pt);
       continue;
     }
@@ -219,8 +223,7 @@ export function reconcileEventBackedLayerWithEvents<
               ? '#00E5FF'
               : '#B388FF'
           : pt.color;
-    const nextSize =
-      liveEv.severity === 'critical' ? 1.4 : liveEv.severity === 'high' ? 1.1 : 0.85;
+    const nextSize = liveEv.severity === 'critical' ? 1.4 : liveEv.severity === 'high' ? 1.1 : 0.85;
     nextPoints.push({
       ...pt,
       lat:
@@ -247,9 +250,10 @@ export function reconcileEventBackedLayerWithEvents<
  * so filtering out a newer low-severity revision in an overlay never resurrects
  * a superseded stale base marker.
  */
-export function reconcileEventsWithPluginLayers<
-  T extends EventRevisionLike & { id: string },
->(events: ReadonlyArray<T>, layers: ReadonlyArray<GlobeLayerDefinition>): T[] {
+export function reconcileEventsWithPluginLayers<T extends EventRevisionLike & { id: string }>(
+  events: ReadonlyArray<T>,
+  layers: ReadonlyArray<GlobeLayerDefinition>,
+): T[] {
   if (events.length === 0 || layers.length === 0) return events as T[];
   const overlayById = new Map<string, EventLikeData>();
   for (const layer of layers) {
@@ -291,7 +295,13 @@ export function collectRenderedOverlayObjectIds(
   let globalRemaining = GLOBAL_MAX_OVERLAY_OBJECTS;
 
   for (const layer of layers) {
-    if (!layer || typeof layer !== 'object' || !layer.enabled || layer.capability?.status !== 'available' || globalRemaining <= 0) {
+    if (
+      !layer ||
+      typeof layer !== 'object' ||
+      !layer.enabled ||
+      layer.capability?.status !== 'available' ||
+      globalRemaining <= 0
+    ) {
       continue;
     }
     const budget = resolveLayerBudget(layer.kind, layer.budget, fpsScale);
@@ -364,7 +374,12 @@ export function resolveLiveObjectSelection(
   }
   if (layer.kind === 'polylines') {
     const rawLines = Array.isArray(layer.polylines) ? layer.polylines : [];
-    const { items } = normalizePolylineLayerObjects(rawLines, rawLines.length, 0, layer.accentColor);
+    const { items } = normalizePolylineLayerObjects(
+      rawLines,
+      rawLines.length,
+      0,
+      layer.accentColor,
+    );
     const line = items.find((p) => p.id === selection.objectId);
     if (!line) return selection;
     return {

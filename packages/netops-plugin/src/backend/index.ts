@@ -1,5 +1,8 @@
 import type { EvidenceAdapter, PluginSignalAdapterRegistration } from '@veritas/analysis';
-import type { VeritasPluginCapabilityEntry, VeritasPluginCapabilityProvider } from '@veritas/shared/types';
+import type {
+  VeritasPluginCapabilityEntry,
+  VeritasPluginCapabilityProvider,
+} from '@veritas/shared/types';
 import { CloudflareRadarSignalAdapter } from './cloudflare-radar.adapter';
 import { InfraPivotEvidenceAdapter } from './infra-pivot.adapter';
 import { IodaSignalAdapter } from './ioda.adapter';
@@ -60,10 +63,7 @@ export const NETOPS_EVIDENCE_ADAPTERS: EvidenceAdapter[] = [
   infraPivotEvidenceAdapter,
 ];
 
-function sanitizeCapabilityError(
-  rawError: string | null | undefined,
-  fallback: string,
-): string {
+function sanitizeCapabilityError(rawError: string | null | undefined, fallback: string): string {
   if (!rawError) return fallback;
   const lower = rawError.toLowerCase();
   if (lower.includes('cooldown') || lower.includes('429') || lower.includes('rate limit')) {
@@ -88,7 +88,12 @@ function sanitizeCapabilityError(
   ) {
     return 'upstream response validation error';
   }
-  if (lower.includes('fetch') || lower.includes('network') || lower.includes('econn') || lower.includes('enotfound')) {
+  if (
+    lower.includes('fetch') ||
+    lower.includes('network') ||
+    lower.includes('econn') ||
+    lower.includes('enotfound')
+  ) {
     return 'upstream network error';
   }
   return fallback;

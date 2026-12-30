@@ -101,8 +101,7 @@ export class FoldJournalRepository implements OnModuleInit {
     } catch {
       this.logger.debug('FoldJournalCursor model already registered');
     }
-    this.cursorRepo =
-      this.databaseService.getRepository<FoldJournalCursorDoc>('FoldJournalCursor');
+    this.cursorRepo = this.databaseService.getRepository<FoldJournalCursorDoc>('FoldJournalCursor');
     if (
       !this.supportsCursorLease() ||
       typeof this.repo.updateMany !== 'function' ||
@@ -173,10 +172,10 @@ export class FoldJournalRepository implements OnModuleInit {
 
   /** Throws on storage failure so callers never confuse a read error with an empty journal. */
   private async readDurableTailT(): Promise<number | null> {
-    const rows = await this.repo.find(
-      { published: { $ne: false } } as Record<string, unknown>,
-      { limit: 1, sort: { t: -1, eventId: -1 } },
-    );
+    const rows = await this.repo.find({ published: { $ne: false } } as Record<string, unknown>, {
+      limit: 1,
+      sort: { t: -1, eventId: -1 },
+    });
     const last = rows[0];
     return last ? last.t : null;
   }
@@ -284,8 +283,7 @@ export class FoldJournalRepository implements OnModuleInit {
             lastT: cursorDoc.lastT ?? null,
             expiresAt,
             prevStagedEventId,
-            prevStagedEpoch:
-              cursorDoc.stagedEpoch ?? (prevStagedEventId ? prevEpoch : null),
+            prevStagedEpoch: cursorDoc.stagedEpoch ?? (prevStagedEventId ? prevEpoch : null),
           };
         }
         continue;
@@ -499,9 +497,7 @@ export class FoldJournalRepository implements OnModuleInit {
 
           const observedTail = await this.readDurableTailT();
           let baseT =
-            lease.lastT != null
-              ? Math.max(lease.lastT, observedTail ?? lease.lastT)
-              : observedTail;
+            lease.lastT != null ? Math.max(lease.lastT, observedTail ?? lease.lastT) : observedTail;
 
           for (let idx = cursor; idx < chunkEnd; idx++) {
             const item = items[idx]!;
@@ -681,7 +677,9 @@ export class FoldJournalRepository implements OnModuleInit {
         } catch (error: unknown) {
           const err = error as Error;
           for (let idx = cursor; idx < chunkEnd; idx++) {
-            this.logger.warn(`Fold journal append failed for ${items[idx]!.event.id}: ${err.message}`);
+            this.logger.warn(
+              `Fold journal append failed for ${items[idx]!.event.id}: ${err.message}`,
+            );
             failed++;
           }
         } finally {
@@ -760,10 +758,10 @@ export class FoldJournalRepository implements OnModuleInit {
     }
     if (!this.initialized || !this.indexesReady) return null;
     try {
-      const rows = await this.repo.find(
-        { published: { $ne: false } } as Record<string, unknown>,
-        { limit: 1, sort: { t: -1, eventId: -1 } },
-      );
+      const rows = await this.repo.find({ published: { $ne: false } } as Record<string, unknown>, {
+        limit: 1,
+        sort: { t: -1, eventId: -1 },
+      });
       const last = rows[0];
       return last ? { t: last.t, eventId: last.eventId } : null;
     } catch {

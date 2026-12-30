@@ -98,9 +98,9 @@ function normalizeDateIso(raw: unknown): string | null {
 
 function extractSelfLinkUrl(record: RdapRecord): URL | null {
   const rawSelf = Array.isArray(record.links)
-    ? record.links.find(
+    ? (record.links.find(
         (l) => l && typeof l === 'object' && l.rel === 'self' && typeof l.href === 'string',
-      )?.href ?? null
+      )?.href ?? null)
     : null;
   const safe = safeHttpsSelfUrl(rawSelf);
   if (!safe) return null;
@@ -187,7 +187,10 @@ function validateRdapDomainRecord(payload: unknown, expectedDomain: string): voi
   validateRdapRecord(payload);
   const r = payload as RdapRecord;
   const expectedLower = expectedDomain.toLowerCase();
-  if (typeof r.objectClassName === 'string' && r.objectClassName.trim().toLowerCase() !== 'domain') {
+  if (
+    typeof r.objectClassName === 'string' &&
+    r.objectClassName.trim().toLowerCase() !== 'domain'
+  ) {
     throw new NetOpsHttpError(
       `RDAP objectClassName mismatch for domain ${expectedDomain}: got ${r.objectClassName}`,
       200,
@@ -195,7 +198,8 @@ function validateRdapDomainRecord(payload: unknown, expectedDomain: string): voi
     );
   }
   if (r.ldhName !== undefined && r.ldhName !== null) {
-    const got = typeof r.ldhName === 'string' ? trimTrailingDots(r.ldhName.trim().toLowerCase()) : '';
+    const got =
+      typeof r.ldhName === 'string' ? trimTrailingDots(r.ldhName.trim().toLowerCase()) : '';
     if (!got || got !== expectedLower) {
       throw new NetOpsHttpError(
         `RDAP ldhName mismatch for ${expectedDomain}: got ${String(r.ldhName)}`,
@@ -229,7 +233,10 @@ function validateRdapDomainRecord(payload: unknown, expectedDomain: string): voi
 function validateRdapIpRecord(payload: unknown, expectedIp: string): void {
   validateRdapRecord(payload);
   const r = payload as RdapRecord;
-  if (typeof r.objectClassName === 'string' && r.objectClassName.trim().toLowerCase() !== 'ip network') {
+  if (
+    typeof r.objectClassName === 'string' &&
+    r.objectClassName.trim().toLowerCase() !== 'ip network'
+  ) {
     throw new NetOpsHttpError(
       `RDAP objectClassName mismatch for IP ${expectedIp}: got ${r.objectClassName}`,
       200,
@@ -257,7 +264,12 @@ function validateRdapIpRecord(payload: unknown, expectedIp: string): void {
   if (Array.isArray(r.cidr0_cidrs) && r.cidr0_cidrs.length > 0) {
     for (const c of r.cidr0_cidrs) {
       if (!c || typeof c !== 'object' || typeof c.length !== 'number') continue;
-      const prefix = typeof c.v4prefix === 'string' ? c.v4prefix : typeof c.v6prefix === 'string' ? c.v6prefix : '';
+      const prefix =
+        typeof c.v4prefix === 'string'
+          ? c.v4prefix
+          : typeof c.v6prefix === 'string'
+            ? c.v6prefix
+            : '';
       if (prefix) validatedCidrs.push(`${prefix}/${c.length}`);
     }
     if (validatedCidrs.length > 0 && !validatedCidrs.some((cidr) => ipInCidr(expectedIp, cidr))) {
@@ -268,7 +280,11 @@ function validateRdapIpRecord(payload: unknown, expectedIp: string): void {
       );
     }
   }
-  if (typeof r.handle === 'string' && r.handle.includes('/') && !ipInCidr(expectedIp, r.handle.trim())) {
+  if (
+    typeof r.handle === 'string' &&
+    r.handle.includes('/') &&
+    !ipInCidr(expectedIp, r.handle.trim())
+  ) {
     throw new NetOpsHttpError(
       `RDAP handle CIDR mismatch for ${expectedIp}: ${r.handle}`,
       200,
@@ -322,7 +338,10 @@ function validateRdapIpRecord(payload: unknown, expectedIp: string): void {
 function validateRdapAutnumRecord(payload: unknown, expectedAsn: string): void {
   validateRdapRecord(payload);
   const r = payload as RdapRecord;
-  if (typeof r.objectClassName === 'string' && r.objectClassName.trim().toLowerCase() !== 'autnum') {
+  if (
+    typeof r.objectClassName === 'string' &&
+    r.objectClassName.trim().toLowerCase() !== 'autnum'
+  ) {
     throw new NetOpsHttpError(
       `RDAP objectClassName mismatch for AS${expectedAsn}: got ${r.objectClassName}`,
       200,
@@ -349,7 +368,12 @@ function validateRdapAutnumRecord(payload: unknown, expectedAsn: string): void {
     validatedRange = { start: r.startAutnum, end: r.endAutnum };
   }
   const isRangeStartAsn = (asn: string | null): boolean =>
-    Boolean(asn && validatedRange !== null && validatedRange.start < validatedRange.end && asn === String(validatedRange.start));
+    Boolean(
+      asn &&
+        validatedRange !== null &&
+        validatedRange.start < validatedRange.end &&
+        asn === String(validatedRange.start),
+    );
   if (typeof r.handle === 'string' && /^AS\d+$/i.test(r.handle.trim())) {
     const handleAsn = normalizeAsn(r.handle);
     if (handleAsn !== expectedAsn && !isRangeStartAsn(handleAsn)) {
@@ -522,9 +546,9 @@ export function summarizeRdapRecord(record: RdapRecord): RdapSummary {
   }
 
   const rawSelf = Array.isArray(record.links)
-    ? record.links.find(
+    ? (record.links.find(
         (l) => l && typeof l === 'object' && l.rel === 'self' && typeof l.href === 'string',
-      )?.href ?? null
+      )?.href ?? null)
     : null;
 
   return {
@@ -532,8 +556,7 @@ export function summarizeRdapRecord(record: RdapRecord): RdapSummary {
       typeof record.objectClassName === 'string' && record.objectClassName.trim()
         ? record.objectClassName.trim()
         : null,
-    handle:
-      typeof record.handle === 'string' && record.handle.trim() ? record.handle.trim() : null,
+    handle: typeof record.handle === 'string' && record.handle.trim() ? record.handle.trim() : null,
     name:
       (typeof record.ldhName === 'string' && record.ldhName.trim()) ||
       (typeof record.name === 'string' && record.name.trim()) ||
@@ -543,7 +566,11 @@ export function summarizeRdapRecord(record: RdapRecord): RdapSummary {
         ? record.country.trim().toUpperCase()
         : null,
     range,
-    registrarOrOrg: findEntityNameByRole(record.entities, ['registrar', 'registrant', 'administrative']),
+    registrarOrOrg: findEntityNameByRole(record.entities, [
+      'registrar',
+      'registrant',
+      'administrative',
+    ]),
     status: Array.isArray(record.status)
       ? record.status
           .filter((s): s is string => typeof s === 'string' && s.trim().length > 0)
@@ -577,15 +604,17 @@ interface PivotOutcome {
   isCooldown?: boolean;
 }
 
-function selectPrimaryError(
-  entries: ReadonlyArray<{ failed: boolean; reason: unknown }>,
-): { error: string | null; isCooldown: boolean } {
+function selectPrimaryError(entries: ReadonlyArray<{ failed: boolean; reason: unknown }>): {
+  error: string | null;
+  isCooldown: boolean;
+} {
   let error: string | null = null;
   let isCooldown = false;
   for (const entry of entries) {
     if (!entry.failed) continue;
     const msg = entry.reason instanceof Error ? entry.reason.message : String(entry.reason);
-    const cooldown = entry.reason instanceof Error && entry.reason.name === 'RateLimitCooldownError';
+    const cooldown =
+      entry.reason instanceof Error && entry.reason.name === 'RateLimitCooldownError';
     if (!error || (isCooldown && !cooldown)) {
       error = msg;
       isCooldown = cooldown;
@@ -597,7 +626,15 @@ function selectPrimaryError(
 export class InfraPivotEvidenceAdapter implements EvidenceAdapter {
   readonly name = 'NetOps Infrastructure Pivot';
   readonly sourceType = 'network' as const;
-  readonly claimDomains = ['domain', 'ip', 'asn', 'infrastructure', 'hosting', 'certificate', 'rdap'];
+  readonly claimDomains = [
+    'domain',
+    'ip',
+    'asn',
+    'infrastructure',
+    'hosting',
+    'certificate',
+    'rdap',
+  ];
 
   private readonly logger = new Logger(InfraPivotEvidenceAdapter.name);
   private readonly http: NetOpsHttpClient;
@@ -777,10 +814,14 @@ export class InfraPivotEvidenceAdapter implements EvidenceAdapter {
     ]);
 
     if (crtFailed && !isAbortError(crtRes.reason)) {
-      this.logger.warn(`crt.sh pivot failed for ${domain}: ${crtRes.reason instanceof Error ? crtRes.reason.message : String(crtRes.reason)}`);
+      this.logger.warn(
+        `crt.sh pivot failed for ${domain}: ${crtRes.reason instanceof Error ? crtRes.reason.message : String(crtRes.reason)}`,
+      );
     }
     if (rdapFailed && !isAbortError(rdapRes.reason)) {
-      this.logger.warn(`RDAP domain pivot failed for ${registrableDomain}: ${rdapRes.reason instanceof Error ? rdapRes.reason.message : String(rdapRes.reason)}`);
+      this.logger.warn(
+        `RDAP domain pivot failed for ${registrableDomain}: ${rdapRes.reason instanceof Error ? rdapRes.reason.message : String(rdapRes.reason)}`,
+      );
     }
 
     if (!crtSummary && !rdapSummary) {
@@ -814,7 +855,9 @@ export class InfraPivotEvidenceAdapter implements EvidenceAdapter {
         },
         excerpt:
           `RDAP ${registrableDomain}: registrar/org=${rdapSummary.registrarOrOrg ?? 'unknown'}` +
-          (rdapSummary.registeredAt ? `, registered=${rdapSummary.registeredAt.slice(0, 10)}` : '') +
+          (rdapSummary.registeredAt
+            ? `, registered=${rdapSummary.registeredAt.slice(0, 10)}`
+            : '') +
           (rdapSummary.expiresAt ? `, expires=${rdapSummary.expiresAt.slice(0, 10)}` : ''),
         relevance: 0.85,
         freshness: 0.9,
@@ -933,10 +976,14 @@ export class InfraPivotEvidenceAdapter implements EvidenceAdapter {
     ]);
 
     if (ripeFailed && !isAbortError(ripeRes.reason)) {
-      this.logger.warn(`RIPEstat IP pivot failed for ${ip}: ${ripeRes.reason instanceof Error ? ripeRes.reason.message : String(ripeRes.reason)}`);
+      this.logger.warn(
+        `RIPEstat IP pivot failed for ${ip}: ${ripeRes.reason instanceof Error ? ripeRes.reason.message : String(ripeRes.reason)}`,
+      );
     }
     if (rdapFailed && !isAbortError(rdapRes.reason)) {
-      this.logger.warn(`RDAP IP pivot failed for ${ip}: ${rdapRes.reason instanceof Error ? rdapRes.reason.message : String(rdapRes.reason)}`);
+      this.logger.warn(
+        `RDAP IP pivot failed for ${ip}: ${rdapRes.reason instanceof Error ? rdapRes.reason.message : String(rdapRes.reason)}`,
+      );
     }
 
     if (!ripeData && !rdapSummary) {
@@ -1077,10 +1124,14 @@ export class InfraPivotEvidenceAdapter implements EvidenceAdapter {
     ]);
 
     if (ripeFailed && !isAbortError(ripeRes.reason)) {
-      this.logger.warn(`RIPEstat ASN pivot failed for AS${asn}: ${ripeRes.reason instanceof Error ? ripeRes.reason.message : String(ripeRes.reason)}`);
+      this.logger.warn(
+        `RIPEstat ASN pivot failed for AS${asn}: ${ripeRes.reason instanceof Error ? ripeRes.reason.message : String(ripeRes.reason)}`,
+      );
     }
     if (rdapFailed && !isAbortError(rdapRes.reason)) {
-      this.logger.warn(`RDAP ASN pivot failed for AS${asn}: ${rdapRes.reason instanceof Error ? rdapRes.reason.message : String(rdapRes.reason)}`);
+      this.logger.warn(
+        `RDAP ASN pivot failed for AS${asn}: ${rdapRes.reason instanceof Error ? rdapRes.reason.message : String(rdapRes.reason)}`,
+      );
     }
 
     if (!ripeData && !rdapSummary) {

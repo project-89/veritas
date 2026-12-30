@@ -207,7 +207,9 @@ function parseRipeStatResolutionMs(raw: unknown): number | null {
     return raw <= 30 * 86_400 ? raw * 1000 : raw;
   }
   if (typeof raw !== 'string') return null;
-  const match = /^(\d+)\s*(s|sec|secs|m|min|mins|h|hr|hrs|hour|hours|d|day|days)?$/i.exec(raw.trim());
+  const match = /^(\d+)\s*(s|sec|secs|m|min|mins|h|hr|hrs|hour|hours|d|day|days)?$/i.exec(
+    raw.trim(),
+  );
   if (!match || !match[1]) return null;
   const qty = Number(match[1]);
   if (!Number.isFinite(qty) || qty <= 0) return null;
@@ -466,7 +468,8 @@ export function analyzeCountryRoutingHealth(
       const allRawDursAtLeast30m =
         snappedRawDurs.length > 0 && snappedRawDurs.every((d) => d >= 30 * 60_000);
       const hasCoarseRawDur =
-        snappedRawDurs.some((d) => d >= 30 * 60_000) && snappedRawDurs.every((d) => d >= 15 * 60_000);
+        snappedRawDurs.some((d) => d >= 30 * 60_000) &&
+        snappedRawDurs.every((d) => d >= 15 * 60_000);
       const rawDurGcd = gcdMinutes(rawDurs);
       const coarseGridCandidates = new Set<number>(snappedCoarseGaps);
       const coarseGapsGcd = gcdMinutes(coarseGaps);
@@ -475,12 +478,17 @@ export function analyzeCountryRoutingHealth(
       }
       if (
         snappedCoarseGaps.some(
-          (g) => g >= 50 * 60_000 && Math.abs(g - Math.round(g / 3_600_000) * 3_600_000) <= 10 * 60_000,
+          (g) =>
+            g >= 50 * 60_000 && Math.abs(g - Math.round(g / 3_600_000) * 3_600_000) <= 10 * 60_000,
         )
       ) {
         coarseGridCandidates.add(3_600_000);
       }
-      const landsOnCoarseGrid = (info: { gap: number; prevDur: number; currDur: number }): boolean => {
+      const landsOnCoarseGrid = (info: {
+        gap: number;
+        prevDur: number;
+        currDur: number;
+      }): boolean => {
         const g = snapSubMinuteJitter(info.gap);
         const p = snapSubMinuteJitter(info.prevDur);
         const c = snapSubMinuteJitter(info.currDur);
@@ -577,9 +585,7 @@ export function analyzeCountryRoutingHealth(
         return ok;
       };
       const isSupportedCollapseStep = (ms: number): boolean =>
-        ms === 15 * 60_000 ||
-        ms === 30 * 60_000 ||
-        (ms >= 60 * 60_000 && ms % 3_600_000 === 0);
+        ms === 15 * 60_000 || ms === 30 * 60_000 || (ms >= 60 * 60_000 && ms % 3_600_000 === 0);
       const isSupportedMergedGap = (ms: number): boolean =>
         ms === 15 * 60_000 || (ms >= 30 * 60_000 && ms % (15 * 60_000) === 0);
       const rawInterGapCounts = new Map<number, number>();
@@ -633,12 +639,7 @@ export function analyzeCountryRoutingHealth(
         }
         if (g1 !== g2) {
           for (const step of rawMultiStepCandidates) {
-            if (
-              step < merged &&
-              merged % step === 0 &&
-              g1 % step !== 0 &&
-              g1 % step !== step / 2
-            ) {
+            if (step < merged && merged % step === 0 && g1 % step !== 0 && g1 % step !== step / 2) {
               return true;
             }
           }
@@ -715,7 +716,9 @@ export function analyzeCountryRoutingHealth(
         }
         return false;
       };
-      const keptInterGapInfos = interGapInfos.filter((info, idx) => !isBoundaryOffsetGap(info, idx));
+      const keptInterGapInfos = interGapInfos.filter(
+        (info, idx) => !isBoundaryOffsetGap(info, idx),
+      );
       const keptSnappedGaps = keptInterGapInfos.map((info) => snapSubMinuteJitter(info.gap));
       const totalKeptGaps = keptSnappedGaps.length;
       const gapCounts = new Map<number, number>();
@@ -777,7 +780,10 @@ export function analyzeCountryRoutingHealth(
               const mayBeSpanCorroborated =
                 exactMergedInOther === 0 && (rawDurSet.has(mergedGap) || rawDurGcd === mergedGap);
               let singleStepValid = false;
-              if (isSupportedCollapseStep(mergedGap) && (exactMergedInOther >= 1 || mayBeSpanCorroborated)) {
+              if (
+                isSupportedCollapseStep(mergedGap) &&
+                (exactMergedInOther >= 1 || mayBeSpanCorroborated)
+              ) {
                 const divisibleOtherCount = countOtherDivisible(mergedGap, g1, g2);
                 const stepCorroborated =
                   exactMergedInOther >= 1 ||
@@ -865,9 +871,7 @@ export function analyzeCountryRoutingHealth(
         const exactHits = exactHitInfos.length;
         const corroboratedByExactHits =
           exactHits >= 2 ||
-          (exactHits === 1 &&
-            allGcdMs >= 15 * 60_000 &&
-            !landsOnCoarseGrid(exactHitInfos[0]!));
+          (exactHits === 1 && allGcdMs >= 15 * 60_000 && !landsOnCoarseGrid(exactHitInfos[0]!));
         if (
           corroboratedByExactHits &&
           snappedRawDurs.every((d) => d % allGcdMs === 0) &&
@@ -1202,7 +1206,10 @@ export function analyzeCountryRoutingHealth(
   const bubbleBlockRight = (startIdx: number): void => {
     let pos = startIdx;
     let moved = false;
-    while (pos + 1 < spanBlocks.length && spanBlocks[pos]!.minStart > spanBlocks[pos + 1]!.minStart) {
+    while (
+      pos + 1 < spanBlocks.length &&
+      spanBlocks[pos]!.minStart > spanBlocks[pos + 1]!.minStart
+    ) {
       const tmp = spanBlocks[pos]!;
       spanBlocks[pos] = spanBlocks[pos + 1]!;
       spanBlocks[pos + 1] = tmp;
@@ -1553,15 +1560,16 @@ export function analyzeCountryRoutingHealth(
     if (overlapsPrior) {
       const refV4 = Math.max(rollingBaselineV4, prior.baselineV4);
       const refAsns = Math.max(rollingBaselineAsns, prior.baselineAsns);
-      const hasInterveningHealthy = activeSegments.slice(0, -1).some(
-        (seg) =>
-          seg.observedEndMs >= prior.anchorMs &&
-          pctDrop(seg.v4, refV4) < prefixExit &&
-          pctDrop(seg.asns, refAsns) < asnExit,
-      );
+      const hasInterveningHealthy = activeSegments
+        .slice(0, -1)
+        .some(
+          (seg) =>
+            seg.observedEndMs >= prior.anchorMs &&
+            pctDrop(seg.v4, refV4) < prefixExit &&
+            pctDrop(seg.asns, refAsns) < asnExit,
+        );
       const latestStillDepressed =
-        pctDrop(latestV4Prefixes, refV4) >= prefixExit ||
-        pctDrop(latestAsns, refAsns) >= asnExit;
+        pctDrop(latestV4Prefixes, refV4) >= prefixExit || pctDrop(latestAsns, refAsns) >= asnExit;
       if (!hasInterveningHealthy && latestStillDepressed) {
         baselineV4Prefixes = refV4;
         baselineAsns = refAsns;
@@ -2118,13 +2126,18 @@ export class RipeStatSignalAdapter implements SignalAdapter {
 
     if (succeeded === 0 && failed > 0) {
       const errorMsg = lastError instanceof Error ? lastError.message : String(lastError);
-      this.health = { degraded: true, lastError: errorMsg, lastSuccessAt: this.health.lastSuccessAt };
+      this.health = {
+        degraded: true,
+        lastError: errorMsg,
+        lastSuccessAt: this.health.lastSuccessAt,
+      };
       throw lastError instanceof Error ? lastError : new Error(errorMsg);
     }
 
     this.health = {
       degraded: failed > 0,
-      lastError: failed > 0 ? (lastError instanceof Error ? lastError.message : String(lastError)) : null,
+      lastError:
+        failed > 0 ? (lastError instanceof Error ? lastError.message : String(lastError)) : null,
       lastSuccessAt: ingestedAt,
     };
 
@@ -2202,13 +2215,7 @@ export class RipeStatEvidenceAdapter implements EvidenceAdapter {
         if (params.signal?.aborted) break;
         attempted += 1;
         record(
-          await this.fetchCountryEvidence(
-            cc,
-            params.timeRange,
-            nowMs,
-            retrievedAt,
-            params.signal,
-          ),
+          await this.fetchCountryEvidence(cc, params.timeRange, nowMs, retrievedAt, params.signal),
         );
       }
     }
@@ -2268,8 +2275,10 @@ export class RipeStatEvidenceAdapter implements EvidenceAdapter {
       let firstIsCooldown = false;
       for (const settled of [overviewRes, countsRes]) {
         if (settled.status !== 'rejected') continue;
-        const msg = settled.reason instanceof Error ? settled.reason.message : String(settled.reason);
-        const isCooldown = settled.reason instanceof Error && settled.reason.name === 'RateLimitCooldownError';
+        const msg =
+          settled.reason instanceof Error ? settled.reason.message : String(settled.reason);
+        const isCooldown =
+          settled.reason instanceof Error && settled.reason.name === 'RateLimitCooldownError';
         if (!firstError || (firstIsCooldown && !isCooldown)) {
           firstError = msg;
           firstIsCooldown = isCooldown;
@@ -2301,14 +2310,17 @@ export class RipeStatEvidenceAdapter implements EvidenceAdapter {
         ? parseNonNegSafeInt(countsRes.value.data?.counts?.v6?.originating)
         : null;
       const countsIncomplete = hasCountsObj && (v4Count === null || v6Count === null);
-      const totalPrefixCount =
-        v4Count !== null && v6Count !== null ? v4Count + v6Count : null;
+      const totalPrefixCount = v4Count !== null && v6Count !== null ? v4Count + v6Count : null;
 
       if (!overview && v4Count === null && v6Count === null) {
         return {
           evidence: null,
           degraded: overviewFailed || countsFailed || countsIncomplete,
-          error: firstError ?? (countsIncomplete ? `RIPEstat ris-prefixes returned incomplete/invalid counts for AS${asn}` : null),
+          error:
+            firstError ??
+            (countsIncomplete
+              ? `RIPEstat ris-prefixes returned incomplete/invalid counts for AS${asn}`
+              : null),
           isCooldown: firstIsCooldown,
         };
       }
@@ -2365,7 +2377,9 @@ export class RipeStatEvidenceAdapter implements EvidenceAdapter {
         degraded: degradedMode,
         error:
           firstError ??
-          (countsIncomplete ? `RIPEstat ris-prefixes returned incomplete/invalid counts for AS${asn}` : null),
+          (countsIncomplete
+            ? `RIPEstat ris-prefixes returned incomplete/invalid counts for AS${asn}`
+            : null),
         isCooldown: firstIsCooldown,
       };
     } catch (err) {
@@ -2500,10 +2514,7 @@ export class RipeStatEvidenceAdapter implements EvidenceAdapter {
             countryCode,
             `country-routing-stats:${countryCode}`,
           );
-          assertRipeStatCountryStatsArray(
-            p.data?.stats,
-            `country-routing-stats:${countryCode}`,
-          );
+          assertRipeStatCountryStatsArray(p.data?.stats, `country-routing-stats:${countryCode}`);
         },
       });
       const stats = payload.data?.stats;
