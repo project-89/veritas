@@ -207,6 +207,10 @@ export class GlobalEventClosureSchema {
   @Prop({ type: Number })
   liveCommittedSeq?: number;
 
+  /** Whether the highest durably committed live revision (`liveCommittedSeq`) is closed. */
+  @Prop({ type: Boolean, required: false })
+  committedClosed?: boolean;
+
   /** Indexed marker for durable unpublished Fold outbox snapshots awaiting drain. */
   @Prop({ type: Boolean, default: false, index: true })
   hasPendingFoldSnapshots?: boolean;
@@ -313,6 +317,7 @@ export interface GlobalEventClosureDoc {
   abandonedSeqsOverflowThroughSeq?: number;
   abandonedCount?: number;
   liveCommittedSeq?: number;
+  committedClosed?: boolean;
   hasPendingFoldSnapshots?: boolean;
   hasUncommittedTip?: boolean;
   outboxCompactedThroughSeq?: number;

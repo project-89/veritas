@@ -13200,6 +13200,24 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
               if (typeof opts?.limit === 'number') res = res.slice(0, opts.limit);
               return res.map((r) => {
                 if (!opts?.projection) return { ...r };
+                const projEntries = Object.entries(opts.projection);
+                if (projEntries.length > 0 && projEntries.every(([, v]) => v === 0)) {
+                  const excluded: Record<string, unknown> = { ...r };
+                  for (const [pk] of projEntries) {
+                    if (!pk.includes('.')) {
+                      delete excluded[pk];
+                    } else {
+                      const parts = pk.split('.');
+                      let cur: unknown = excluded;
+                      for (let pi = 0; pi < parts.length - 1; pi += 1) {
+                        if (cur && typeof cur === 'object') cur = (cur as Record<string, unknown>)[parts[pi]!];
+                        else { cur = undefined; break; }
+                      }
+                      if (cur && typeof cur === 'object') delete (cur as Record<string, unknown>)[parts[parts.length - 1]!];
+                    }
+                  }
+                  return excluded;
+                }
                 const projected: Record<string, unknown> = { _id: r['_id'] };
                 for (const [pk, flag] of Object.entries(opts.projection)) {
                   if (flag !== 1) continue;
@@ -13744,6 +13762,24 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
               if (typeof opts?.limit === 'number') res = res.slice(0, opts.limit);
               return res.map((r) => {
                 if (!opts?.projection) return { ...r };
+                const projEntries = Object.entries(opts.projection);
+                if (projEntries.length > 0 && projEntries.every(([, v]) => v === 0)) {
+                  const excluded: Record<string, unknown> = { ...r };
+                  for (const [pk] of projEntries) {
+                    if (!pk.includes('.')) {
+                      delete excluded[pk];
+                    } else {
+                      const parts = pk.split('.');
+                      let cur: unknown = excluded;
+                      for (let pi = 0; pi < parts.length - 1; pi += 1) {
+                        if (cur && typeof cur === 'object') cur = (cur as Record<string, unknown>)[parts[pi]!];
+                        else { cur = undefined; break; }
+                      }
+                      if (cur && typeof cur === 'object') delete (cur as Record<string, unknown>)[parts[parts.length - 1]!];
+                    }
+                  }
+                  return excluded;
+                }
                 const projected: Record<string, unknown> = { _id: r['_id'] };
                 for (const [pk, flag] of Object.entries(opts.projection)) {
                   if (flag !== 1) continue;
@@ -14262,6 +14298,24 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
               if (typeof opts?.limit === 'number') res = res.slice(0, opts.limit);
               return res.map((r) => {
                 if (!opts?.projection) return { ...r };
+                const projEntries = Object.entries(opts.projection);
+                if (projEntries.length > 0 && projEntries.every(([, v]) => v === 0)) {
+                  const excluded: Record<string, unknown> = { ...r };
+                  for (const [pk] of projEntries) {
+                    if (!pk.includes('.')) {
+                      delete excluded[pk];
+                    } else {
+                      const parts = pk.split('.');
+                      let cur: unknown = excluded;
+                      for (let pi = 0; pi < parts.length - 1; pi += 1) {
+                        if (cur && typeof cur === 'object') cur = (cur as Record<string, unknown>)[parts[pi]!];
+                        else { cur = undefined; break; }
+                      }
+                      if (cur && typeof cur === 'object') delete (cur as Record<string, unknown>)[parts[parts.length - 1]!];
+                    }
+                  }
+                  return excluded;
+                }
                 const projected: Record<string, unknown> = { _id: r['_id'] };
                 for (const [pk, flag] of Object.entries(opts.projection)) {
                   if (flag !== 1) continue;
@@ -14873,7 +14927,7 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         find: jest.fn(
           async (
             filter: Record<string, unknown> = {},
-            opts?: { sort?: Record<string, 1 | -1>; limit?: number; projection?: Record<string, 1> },
+            opts?: { sort?: Record<string, 1 | -1>; limit?: number; projection?: Record<string, 0 | 1> },
           ) => {
             let res = rows.filter((r) => matchFilter(r, filter));
             if (opts?.sort) {
@@ -14894,6 +14948,12 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
             if (typeof opts?.limit === 'number') res = res.slice(0, opts.limit);
             return res.map((r) => {
               if (!opts?.projection) return { ...r };
+              const projEntries = Object.entries(opts.projection);
+              if (projEntries.length > 0 && projEntries.every(([, v]) => v === 0)) {
+                const excluded: Record<string, unknown> = { ...r };
+                for (const [k] of projEntries) delete excluded[k];
+                return excluded;
+              }
               const proj: Record<string, unknown> = {};
               for (const k of Object.keys(opts.projection)) {
                 if (k in r) proj[k] = r[k];
@@ -15762,7 +15822,7 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         find: jest.fn(
           async (
             filter: Record<string, unknown> = {},
-            findOpts?: { sort?: Record<string, 1 | -1>; limit?: number; projection?: Record<string, 1> },
+            findOpts?: { sort?: Record<string, 1 | -1>; limit?: number; projection?: Record<string, 0 | 1> },
           ) => {
             let res = rows.filter((r) => matchFilter(r, filter));
             if (findOpts?.sort) {
@@ -15783,6 +15843,12 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
             if (typeof findOpts?.limit === 'number') res = res.slice(0, findOpts.limit);
             return res.map((r) => {
               if (!findOpts?.projection) return { ...r };
+              const projEntries = Object.entries(findOpts.projection);
+              if (projEntries.length > 0 && projEntries.every(([, v]) => v === 0)) {
+                const excluded: Record<string, unknown> = { ...r };
+                for (const [k] of projEntries) delete excluded[k];
+                return excluded;
+              }
               const proj: Record<string, unknown> = {};
               for (const k of Object.keys(findOpts.projection)) {
                 if (k in r) proj[k] = r[k];
@@ -16069,7 +16135,7 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
       outboxCol.find.mockImplementationOnce(
         async (
           filter?: Record<string, unknown>,
-          findOpts?: { sort?: Record<string, 1 | -1>; limit?: number; projection?: Record<string, 1> },
+          findOpts?: { sort?: Record<string, 1 | -1>; limit?: number; projection?: Record<string, 0 | 1> },
         ) => {
           const res = await origFind(filter, findOpts);
         closures.push({
@@ -16443,10 +16509,28 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
 
       const applyProjection = (
         row: Record<string, unknown>,
-        projection: Record<string, 1>,
+        projection: Record<string, 0 | 1>,
       ): Record<string, unknown> => {
+        const entries = Object.entries(projection);
+        if (entries.length > 0 && entries.every(([, v]) => v === 0)) {
+          const excluded: Record<string, unknown> = { ...row };
+          for (const [path] of entries) {
+            if (!path.includes('.')) {
+              delete excluded[path];
+            } else {
+              const parts = path.split('.');
+              let cur: unknown = excluded;
+              for (let pi = 0; pi < parts.length - 1; pi += 1) {
+                if (cur && typeof cur === 'object') cur = (cur as Record<string, unknown>)[parts[pi]!];
+                else { cur = undefined; break; }
+              }
+              if (cur && typeof cur === 'object') delete (cur as Record<string, unknown>)[parts[parts.length - 1]!];
+            }
+          }
+          return excluded;
+        }
         const out: Record<string, unknown> = {};
-        for (const [path, include] of Object.entries(projection)) {
+        for (const [path, include] of entries) {
           if (include !== 1) continue;
           const val = path.includes('.') ? readDotPath(row, path) : row[path];
           if (val !== undefined) {
@@ -16611,7 +16695,7 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         find: jest.fn(
           async (
             filter: Record<string, unknown> = {},
-            findOpts?: { sort?: Record<string, 1 | -1>; limit?: number; projection?: Record<string, 1> },
+            findOpts?: { sort?: Record<string, 1 | -1>; limit?: number; projection?: Record<string, 0 | 1> },
           ) => {
             let res = rows.filter((r) => matchFilter(r, filter));
             if (findOpts?.sort) {
@@ -16830,7 +16914,7 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
       });
 
       const phase1Calls = eventCol.find.mock.calls.filter(
-        (c) => Boolean((c[1] as { projection?: unknown } | undefined)?.projection),
+        (c) => (c[1] as { projection?: Record<string, 0 | 1> } | undefined)?.projection?.['eventId'] === 1,
       );
       const phase2Calls = eventCol.find.mock.calls.filter(
         (c) => Boolean((c[0] as { eventId?: { $in?: unknown } } | undefined)?.eventId?.$in),
@@ -17400,10 +17484,28 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
 
       const applyProjection = (
         row: Record<string, unknown>,
-        projection: Record<string, 1>,
+        projection: Record<string, 0 | 1>,
       ): Record<string, unknown> => {
+        const entries = Object.entries(projection);
+        if (entries.length > 0 && entries.every(([, v]) => v === 0)) {
+          const excluded: Record<string, unknown> = { ...row };
+          for (const [path] of entries) {
+            if (!path.includes('.')) {
+              delete excluded[path];
+            } else {
+              const parts = path.split('.');
+              let cur: unknown = excluded;
+              for (let pi = 0; pi < parts.length - 1; pi += 1) {
+                if (cur && typeof cur === 'object') cur = (cur as Record<string, unknown>)[parts[pi]!];
+                else { cur = undefined; break; }
+              }
+              if (cur && typeof cur === 'object') delete (cur as Record<string, unknown>)[parts[parts.length - 1]!];
+            }
+          }
+          return excluded;
+        }
         const out: Record<string, unknown> = {};
-        for (const [path, include] of Object.entries(projection)) {
+        for (const [path, include] of entries) {
           if (include !== 1) continue;
           const val = path.includes('.') ? readDotPath(row, path) : row[path];
           if (val !== undefined) {
@@ -17688,7 +17790,7 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         find: jest.fn(
           async (
             filter: Record<string, unknown> = {},
-            findOpts?: { sort?: Record<string, 1 | -1>; limit?: number; projection?: Record<string, 1> },
+            findOpts?: { sort?: Record<string, 1 | -1>; limit?: number; projection?: Record<string, 0 | 1> },
           ) => {
             let res = rows.filter((r) => matchFilter(r, filter));
             if (findOpts?.sort) {
@@ -17906,7 +18008,7 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
       const results = await repo.getRecentEvents({ limit: 4, maxHydratedBytes: budget });
 
       const phase1Calls = eventCol.find.mock.calls.filter(
-        (c) => Boolean((c[1] as { projection?: unknown } | undefined)?.projection),
+        (c) => (c[1] as { projection?: Record<string, 0 | 1> } | undefined)?.projection?.['eventId'] === 1,
       );
       expect(phase1Calls.length).toBeGreaterThanOrEqual(1);
       for (const call of phase1Calls) {
@@ -17948,7 +18050,7 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
 
       const origFind = eventCol.find.getMockImplementation()!;
       let mutatedSev = false;
-      eventCol.find.mockImplementation(async (filter: Record<string, unknown> = {}, opts?: { sort?: Record<string, 1 | -1>; limit?: number; projection?: Record<string, 1> }) => {
+      eventCol.find.mockImplementation(async (filter: Record<string, unknown> = {}, opts?: { sort?: Record<string, 1 | -1>; limit?: number; projection?: Record<string, 0 | 1> }) => {
         if (!mutatedSev && (filter['eventId'] as { $in?: string[] } | undefined)?.$in) {
           mutatedSev = true;
           const sevDoc = docs.find((d) => d['eventId'] === 'cf-r65-sev-drift');
@@ -17963,7 +18065,7 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
       expect(sevResults.map((e) => e.id)).toEqual(['cf-r65-src-drift']);
 
       let mutatedSrc = false;
-      eventCol.find.mockImplementation(async (filter: Record<string, unknown> = {}, opts?: { sort?: Record<string, 1 | -1>; limit?: number; projection?: Record<string, 1> }) => {
+      eventCol.find.mockImplementation(async (filter: Record<string, unknown> = {}, opts?: { sort?: Record<string, 1 | -1>; limit?: number; projection?: Record<string, 0 | 1> }) => {
         if (!mutatedSrc && (filter['eventId'] as { $in?: string[] } | undefined)?.$in) {
           mutatedSrc = true;
           const srcDoc = docs.find((d) => d['eventId'] === 'cf-r65-src-drift');
@@ -18346,10 +18448,28 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
 
       const applyProjection = (
         row: Record<string, unknown>,
-        projection: Record<string, 1>,
+        projection: Record<string, 0 | 1>,
       ): Record<string, unknown> => {
+        const entries = Object.entries(projection);
+        if (entries.length > 0 && entries.every(([, v]) => v === 0)) {
+          const excluded: Record<string, unknown> = { ...row };
+          for (const [path] of entries) {
+            if (!path.includes('.')) {
+              delete excluded[path];
+            } else {
+              const parts = path.split('.');
+              let cur: unknown = excluded;
+              for (let pi = 0; pi < parts.length - 1; pi += 1) {
+                if (cur && typeof cur === 'object') cur = (cur as Record<string, unknown>)[parts[pi]!];
+                else { cur = undefined; break; }
+              }
+              if (cur && typeof cur === 'object') delete (cur as Record<string, unknown>)[parts[parts.length - 1]!];
+            }
+          }
+          return excluded;
+        }
         const out: Record<string, unknown> = {};
-        for (const [path, include] of Object.entries(projection)) {
+        for (const [path, include] of entries) {
           if (include !== 1) continue;
           const val = path.includes('.') ? readDotPath(row, path) : row[path];
           if (val !== undefined) {
@@ -18454,7 +18574,7 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         find: jest.fn(
           async (
             filter: Record<string, unknown> = {},
-            findOpts?: { sort?: Record<string, 1 | -1>; limit?: number; projection?: Record<string, 1> },
+            findOpts?: { sort?: Record<string, 1 | -1>; limit?: number; projection?: Record<string, 0 | 1> },
           ) => {
             let res = rows.filter((r) => matchFilter(r, filter));
             if (findOpts?.sort) {
@@ -18953,7 +19073,7 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
       eventCol.find.mockImplementation(
         async (
           filter: Record<string, unknown> = {},
-          opts?: { sort?: Record<string, 1 | -1>; limit?: number; projection?: Record<string, 1> },
+          opts?: { sort?: Record<string, 1 | -1>; limit?: number; projection?: Record<string, 0 | 1> },
         ) => {
           if (!mutated && (filter['eventId'] as { $in?: string[] } | undefined)?.$in) {
             mutated = true;
@@ -19046,10 +19166,28 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
 
       const applyProjection = (
         row: Record<string, unknown>,
-        projection: Record<string, 1>,
+        projection: Record<string, 0 | 1>,
       ): Record<string, unknown> => {
+        const entries = Object.entries(projection);
+        if (entries.length > 0 && entries.every(([, v]) => v === 0)) {
+          const excluded: Record<string, unknown> = { ...row };
+          for (const [path] of entries) {
+            if (!path.includes('.')) {
+              delete excluded[path];
+            } else {
+              const parts = path.split('.');
+              let cur: unknown = excluded;
+              for (let pi = 0; pi < parts.length - 1; pi += 1) {
+                if (cur && typeof cur === 'object') cur = (cur as Record<string, unknown>)[parts[pi]!];
+                else { cur = undefined; break; }
+              }
+              if (cur && typeof cur === 'object') delete (cur as Record<string, unknown>)[parts[parts.length - 1]!];
+            }
+          }
+          return excluded;
+        }
         const out: Record<string, unknown> = {};
-        for (const [path, include] of Object.entries(projection)) {
+        for (const [path, include] of entries) {
           if (include !== 1) continue;
           const val = path.includes('.') ? readDotPath(row, path) : row[path];
           if (val !== undefined) {
@@ -19872,10 +20010,28 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
 
       const applyProjection = (
         row: Record<string, unknown>,
-        projection: Record<string, 1>,
+        projection: Record<string, 0 | 1>,
       ): Record<string, unknown> => {
+        const entries = Object.entries(projection);
+        if (entries.length > 0 && entries.every(([, v]) => v === 0)) {
+          const excluded: Record<string, unknown> = { ...row };
+          for (const [path] of entries) {
+            if (!path.includes('.')) {
+              delete excluded[path];
+            } else {
+              const parts = path.split('.');
+              let cur: unknown = excluded;
+              for (let pi = 0; pi < parts.length - 1; pi += 1) {
+                if (cur && typeof cur === 'object') cur = (cur as Record<string, unknown>)[parts[pi]!];
+                else { cur = undefined; break; }
+              }
+              if (cur && typeof cur === 'object') delete (cur as Record<string, unknown>)[parts[parts.length - 1]!];
+            }
+          }
+          return excluded;
+        }
         const out: Record<string, unknown> = {};
-        for (const [path, include] of Object.entries(projection)) {
+        for (const [path, include] of entries) {
           if (include !== 1) continue;
           const val = path.includes('.') ? readDotPath(row, path) : row[path];
           if (val !== undefined) {
@@ -20508,10 +20664,28 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
 
       const applyProjection = (
         row: Record<string, unknown>,
-        projection: Record<string, 1>,
+        projection: Record<string, 0 | 1>,
       ): Record<string, unknown> => {
+        const entries = Object.entries(projection);
+        if (entries.length > 0 && entries.every(([, v]) => v === 0)) {
+          const excluded: Record<string, unknown> = { ...row };
+          for (const [path] of entries) {
+            if (!path.includes('.')) {
+              delete excluded[path];
+            } else {
+              const parts = path.split('.');
+              let cur: unknown = excluded;
+              for (let pi = 0; pi < parts.length - 1; pi += 1) {
+                if (cur && typeof cur === 'object') cur = (cur as Record<string, unknown>)[parts[pi]!];
+                else { cur = undefined; break; }
+              }
+              if (cur && typeof cur === 'object') delete (cur as Record<string, unknown>)[parts[parts.length - 1]!];
+            }
+          }
+          return excluded;
+        }
         const out: Record<string, unknown> = {};
-        for (const [path, include] of Object.entries(projection)) {
+        for (const [path, include] of entries) {
           if (include !== 1) continue;
           const val = path.includes('.') ? readDotPath(row, path) : row[path];
           if (val !== undefined) {
@@ -21176,11 +21350,29 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
 
       const applyProjection = (
         row: Record<string, unknown>,
-        projection: Record<string, 1>,
+        projection: Record<string, 0 | 1>,
       ): Record<string, unknown> => {
         const plain = unwrapDoc(row);
+        const entries = Object.entries(projection);
+        if (entries.length > 0 && entries.every(([, v]) => v === 0)) {
+          const excluded: Record<string, unknown> = { ...plain };
+          for (const [path] of entries) {
+            if (!path.includes('.')) {
+              delete excluded[path];
+            } else {
+              const parts = path.split('.');
+              let cur: unknown = excluded;
+              for (let pi = 0; pi < parts.length - 1; pi += 1) {
+                if (cur && typeof cur === 'object') cur = (cur as Record<string, unknown>)[parts[pi]!];
+                else { cur = undefined; break; }
+              }
+              if (cur && typeof cur === 'object') delete (cur as Record<string, unknown>)[parts[parts.length - 1]!];
+            }
+          }
+          return excluded;
+        }
         const out: Record<string, unknown> = {};
-        for (const [path, include] of Object.entries(projection)) {
+        for (const [path, include] of entries) {
           if (include !== 1) continue;
           const val = path.includes('.') ? readDotPath(plain, path) : plain[path];
           if (val !== undefined) {
@@ -23316,7 +23508,19 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
             ): Record<string, unknown> => {
               const plain = unwrapDoc(rawRow);
               if (!projection) return plain;
-              const includeKeys = Object.entries(projection)
+              const projEntries = Object.entries(projection);
+              if (projEntries.length > 0 && projEntries.every(([, v]) => v === 0)) {
+                const excluded: Record<string, unknown> = { ...plain };
+                for (const [key] of projEntries) {
+                  if (!key.includes('.')) {
+                    delete excluded[key];
+                  } else {
+                    deleteDotPath(excluded, key);
+                  }
+                }
+                return excluded;
+              }
+              const includeKeys = projEntries
                 .filter(([, v]) => v === 1)
                 .map(([k]) => k);
               if (includeKeys.length === 0) return plain;
@@ -26127,6 +26331,15 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
           const [a, b] = opObj['$add'] as [unknown, unknown];
           return (toNumericForAgg(evalExpr(a, doc, vars)) ?? Number.NaN) + (toNumericForAgg(evalExpr(b, doc, vars)) ?? Number.NaN);
         }
+        const opKeys = Object.keys(opObj);
+        if (opKeys.length > 0 && opKeys.every((k) => !k.startsWith('$'))) {
+          const litOut: Record<string, unknown> = {};
+          for (const [lk, lv] of Object.entries(opObj)) {
+            const evaluated = evalExpr(lv, doc, vars);
+            if (evaluated !== REMOVE_SENTINEL) litOut[lk] = evaluated;
+          }
+          return litOut;
+        }
         return undefined;
       };
 
@@ -26313,10 +26526,47 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
                     });
                   } else if ('$project' in subStage) {
                     const proj = subStage['$project'] as Record<string, number>;
+                    const projectNested = (
+                      src: Record<string, unknown>,
+                      parts: string[],
+                      dst: Record<string, unknown>,
+                    ): void => {
+                      const [head, ...rest] = parts;
+                      if (!head || !(head in src)) return;
+                      if (rest.length === 0) {
+                        dst[head] = src[head];
+                        return;
+                      }
+                      const cur = src[head];
+                      if (Array.isArray(cur)) {
+                        const existingArr = Array.isArray(dst[head])
+                          ? (dst[head] as unknown[])
+                          : cur.map((item) => (item && typeof item === 'object' ? {} : item));
+                        dst[head] = cur.map((item, idx) => {
+                          if (!item || typeof item !== 'object') return item;
+                          const elemDst =
+                            existingArr[idx] && typeof existingArr[idx] === 'object'
+                              ? (existingArr[idx] as Record<string, unknown>)
+                              : {};
+                          projectNested(item as Record<string, unknown>, rest, elemDst);
+                          return elemDst;
+                        });
+                      } else if (cur && typeof cur === 'object') {
+                        if (!dst[head] || typeof dst[head] !== 'object' || Array.isArray(dst[head])) {
+                          dst[head] = {};
+                        }
+                        projectNested(cur as Record<string, unknown>, rest, dst[head] as Record<string, unknown>);
+                      }
+                    };
                     subCur = subCur.map((row) => {
                       const out: Record<string, unknown> = {};
                       for (const [pk, pv] of Object.entries(proj)) {
-                        if (pv === 1 && pk in row) out[pk] = row[pk];
+                        if (pv !== 1) continue;
+                        if (!pk.includes('.')) {
+                          if (pk in row) out[pk] = row[pk];
+                        } else {
+                          projectNested(row, pk.split('.'), out);
+                        }
                       }
                       return out;
                     });
@@ -26373,12 +26623,52 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
               current = current.slice(0, stage['$limit'] as number);
             } else if ('$project' in stage) {
               const proj = stage['$project'] as Record<string, unknown>;
+              const projectNested = (
+                src: Record<string, unknown>,
+                parts: string[],
+                dst: Record<string, unknown>,
+              ): void => {
+                const [head, ...rest] = parts;
+                if (!head || !(head in src)) return;
+                if (rest.length === 0) {
+                  dst[head] = src[head];
+                  return;
+                }
+                const cur = src[head];
+                if (Array.isArray(cur)) {
+                  const existingArr = Array.isArray(dst[head])
+                    ? (dst[head] as unknown[])
+                    : cur.map((item) => (item && typeof item === 'object' ? {} : item));
+                  dst[head] = cur.map((item, idx) => {
+                    if (!item || typeof item === 'object') {
+                      const elemDst =
+                        existingArr[idx] && typeof existingArr[idx] === 'object'
+                          ? (existingArr[idx] as Record<string, unknown>)
+                          : {};
+                      if (item && typeof item === 'object') {
+                        projectNested(item as Record<string, unknown>, rest, elemDst);
+                      }
+                      return elemDst;
+                    }
+                    return item;
+                  });
+                } else if (cur && typeof cur === 'object') {
+                  if (!dst[head] || typeof dst[head] !== 'object' || Array.isArray(dst[head])) {
+                    dst[head] = {};
+                  }
+                  projectNested(cur as Record<string, unknown>, rest, dst[head] as Record<string, unknown>);
+                }
+              };
               current = current.map((d) => {
                 const out: Record<string, unknown> = {};
                 for (const [pk, pv] of Object.entries(proj)) {
                   if (pv === 0) continue;
                   if (pv === 1) {
-                    if (pk in d) out[pk] = d[pk];
+                    if (!pk.includes('.')) {
+                      if (pk in d) out[pk] = d[pk];
+                    } else {
+                      projectNested(d, pk.split('.'), out);
+                    }
                   } else {
                     const val = evalExpr(pv, d, {});
                     if (val !== REMOVE_SENTINEL && val !== undefined) out[pk] = val;
@@ -26388,50 +26678,85 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
               });
             } else if ('$group' in stage) {
               const spec = stage['$group'] as Record<string, unknown>;
-              const groups = new Map<
-                string,
-                {
-                  _id: Record<string, unknown>;
-                  recent: number;
-                  prior: number;
-                  pendingCount: number;
-                  recentSources: Set<string>;
-                  oldest: Date;
-                }
-              >();
+              const cmpAggVal = (av: unknown, bv: unknown): number => {
+                if (av === bv) return 0;
+                if (av === null || av === undefined) return -1;
+                if (bv === null || bv === undefined) return 1;
+                if (av instanceof Date && bv instanceof Date) return av.getTime() - bv.getTime();
+                if (typeof av === 'number' && typeof bv === 'number') return av - bv;
+                return String(av) < String(bv) ? -1 : String(av) > String(bv) ? 1 : 0;
+              };
+              const groups = new Map<string, { _id: unknown; docs: Array<Record<string, unknown>> }>();
               for (const d of current) {
-                const gid = evalGroupExpr(spec['_id'], d) as Record<string, unknown>;
+                const gid = evalGroupExpr(spec['_id'], d);
                 const key = JSON.stringify(gid);
-                const ts = (d['_effTimestamp'] ?? d['timestamp']) as Date;
-                const src = (d['_effSource'] ?? d['source']) as string;
                 let g = groups.get(key);
                 if (!g) {
-                  g = { _id: gid, recent: 0, prior: 0, pendingCount: 0, recentSources: new Set(), oldest: ts };
+                  g = { _id: gid, docs: [] };
                   groups.set(key, g);
                 }
-                if ('pendingCount' in spec) {
-                  const pcSpec = spec['pendingCount'] as { $sum?: unknown };
-                  if (pcSpec && '$sum' in pcSpec) {
-                    const inc = Number(evalExpr(pcSpec['$sum'], d, {}));
-                    if (Number.isFinite(inc)) g.pendingCount += inc;
-                  }
-                }
-                if (d['isRecent']) {
-                  g.recent += 1;
-                  if (src !== undefined && (src as unknown) !== REMOVE_SENTINEL) {
-                    g.recentSources.add(src);
-                  }
-                } else {
-                  g.prior += 1;
-                }
-                if (ts.getTime() < g.oldest.getTime()) {
-                  g.oldest = ts;
-                }
+                g.docs.push(d);
               }
-              current = Array.from(groups.values()).map((g) => ({
-                ...g,
-                recentSources: Array.from(g.recentSources),
-              }));
+              current = Array.from(groups.values()).map((g) => {
+                const out: Record<string, unknown> = { _id: g._id };
+                for (const [ak, av] of Object.entries(spec)) {
+                  if (ak === '_id') continue;
+                  const acc = av as Record<string, unknown>;
+                  if ('$sum' in acc) {
+                    let total = 0;
+                    for (const d of g.docs) {
+                      const v = evalExpr(acc['$sum'], d, {});
+                      const n = typeof v === 'number' ? v : toNumericForAgg(v);
+                      if (n !== null && Number.isFinite(n)) total += n;
+                    }
+                    out[ak] = total;
+                  } else if ('$min' in acc) {
+                    let minVal: unknown = undefined;
+                    for (const d of g.docs) {
+                      const v = evalExpr(acc['$min'], d, {});
+                      if (v === null || v === undefined || v === REMOVE_SENTINEL) continue;
+                      if (minVal === undefined || cmpAggVal(v, minVal) < 0) minVal = v;
+                    }
+                    out[ak] = minVal ?? null;
+                  } else if ('$max' in acc) {
+                    let maxVal: unknown = undefined;
+                    for (const d of g.docs) {
+                      const v = evalExpr(acc['$max'], d, {});
+                      if (v === null || v === undefined || v === REMOVE_SENTINEL) continue;
+                      if (maxVal === undefined || cmpAggVal(v, maxVal) > 0) maxVal = v;
+                    }
+                    out[ak] = maxVal ?? null;
+                  } else if ('$first' in acc) {
+                    const v = g.docs.length > 0 ? evalExpr(acc['$first'], g.docs[0]!, {}) : null;
+                    out[ak] = v === REMOVE_SENTINEL ? null : (v ?? null);
+                  } else if ('$addToSet' in acc) {
+                    const set = new Set<unknown>();
+                    for (const d of g.docs) {
+                      const v = evalExpr(acc['$addToSet'], d, {});
+                      if (v !== REMOVE_SENTINEL && v !== undefined) set.add(v);
+                    }
+                    out[ak] = Array.from(set);
+                  } else if ('$topN' in acc) {
+                    const topSpec = acc['$topN'] as {
+                      n: number;
+                      sortBy: Record<string, 1 | -1>;
+                      output: unknown;
+                    };
+                    const sortEntries = Object.entries(topSpec.sortBy);
+                    const sorted = [...g.docs].sort((a, b) => {
+                      for (const [sk, dir] of sortEntries) {
+                        const diff = cmpAggVal(a[sk], b[sk]);
+                        if (diff !== 0) return diff * dir;
+                      }
+                      return 0;
+                    });
+                    out[ak] = sorted
+                      .slice(0, topSpec.n)
+                      .map((d) => evalExpr(topSpec.output, d, {}));
+                  }
+                }
+                return out;
+              });
             } else if ('$count' in stage) {
               const field = stage['$count'] as string;
               current = current.length > 0 ? [{ [field]: current.length }] : [];
@@ -29791,13 +30116,7 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
       liveRepo.aggregate = async (p, opts) => {
         capturedPipeline = p;
         capturedOpts = opts;
-        return [
-          {
-            zones: [],
-            pending: [],
-            pendingStats: [],
-          },
-        ];
+        return [];
       };
       await repo.aggregateZoneActivity({ cellDeg: 5, sinceMs: 24 * 3_600_000, recentMs: 6 * 3_600_000 });
       expect(capturedOpts?.maxTimeMS).toBe(15_000);
@@ -29818,7 +30137,8 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
       expect(lookupStage?.$lookup.let).toBeUndefined();
       expect(lookupStage?.$lookup.pipeline.some((s) => '$match' in s)).toBe(false);
       const pipelineJson = JSON.stringify(capturedPipeline);
-      expect(pipelineJson).toContain('"$facet"');
+      expect(pipelineJson).toContain('"$topN"');
+      expect(pipelineJson).not.toContain('"$facet"');
       expect(pipelineJson).toContain('"$$snap._bsontype"');
       expect(pipelineJson).toContain('"$$snap.event._bsontype"');
       expect(pipelineJson).toContain('"$lastCommittedSnapshot._bsontype"');
@@ -36151,7 +36471,7 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         }
       }
 
-      // 7. aggregateZoneActivity uses a single $facet pass, warns when pendingStats exceeds cap, and handles initial MaxTimeMSExpired cleanly.
+      // 7. aggregateZoneActivity uses streaming $group + $topN (no $facet), warns when pendingTotal exceeds cap, and handles initial MaxTimeMSExpired cleanly.
       {
         const { eventCol, closureCol, outboxCol, dbService } = makeR72HydratedDb();
         const aggCalls: Array<{ pipeline: Array<Record<string, unknown>>; opts?: { maxTimeMS?: number } }> = [];
@@ -36161,9 +36481,12 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
             if (aggCalls.length === 1) {
               return [
                 {
-                  zones: [],
-                  pending: [],
-                  pendingStats: [{ total: 2050 }],
+                  _id: { kind: 'pending_bucket' },
+                  recent: 0,
+                  prior: 0,
+                  oldest: new Date(startIso),
+                  pendingItems: [],
+                  pendingTotal: 2050,
                 },
               ];
             }
@@ -36176,7 +36499,9 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         const zones = await repo.aggregateZoneActivity({ cellDeg: 6, sinceMs: 24 * 3_600_000, recentMs: 6 * 3_600_000 });
         expect(zones).toEqual([]);
         expect(aggCalls.length).toBe(1);
-        expect(JSON.stringify(aggCalls[0]!.pipeline)).toContain('"$facet"');
+        const aggJson = JSON.stringify(aggCalls[0]!.pipeline);
+        expect(aggJson).toContain('"$topN"');
+        expect(aggJson).not.toContain('"$facet"');
         expect(aggCalls[0]!.opts?.maxTimeMS).toBe(15_000);
         expect(closureCol.find).not.toHaveBeenCalled();
         expect(outboxCol.find).not.toHaveBeenCalled();
@@ -36412,7 +36737,7 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
           ) => {
             const res = await origFind(f, opts);
             // In Phase 1 (projected candidate reads), report batch-fb-0 as rev 1 so all 4 pack into one live chunk.
-            if (opts?.projection && !opts.projection['lastCommittedSnapshot'] && Array.isArray(res)) {
+            if (opts?.projection?.['eventId'] === 1 && !opts.projection['lastCommittedSnapshot'] && Array.isArray(res)) {
               return res.map((r) => (r['eventId'] === 'batch-fb-0' ? { ...r, revisionSeq: 1 } : r));
             }
             return res;
@@ -36798,10 +37123,11 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         expect(hydrated.find((e) => e.id === eid)?.title).toBe('Committed Rev 1');
       }
 
-      // 7. Projected-only reads reject uncommitted truncated legacy eventIds via _id resolution.
+      // 7. Projected-only reads reject uncommitted or abandoned truncated legacy eventIds (> 1024 B) using projected revisionSeq.
       {
-        const { docs, closures, outboxRows, dbService } = makeR72HydratedDb();
-        const longEid = `legacy-${'a'.repeat(600)}`;
+        const { docs, closures, outboxRows, eventCol, dbService } = makeR72HydratedDb();
+        const longEid = `legacy-${'a'.repeat(1200)}`;
+        expect(Buffer.byteLength(longEid, 'utf8')).toBeGreaterThan(1024);
         docs.push({
           _id: 'trunc-obj-id',
           eventId: longEid,
@@ -36846,6 +37172,32 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         await repo.onModuleInit();
         const proj = await repo.getRecentEvents({ limit: 10, projectedOnly: true });
         expect(proj).toEqual([]);
+
+        // Race: Phase 1 saw abandoned rev 2, while _id lookup sees committed rev 3; projected rev 2 must still be rejected.
+        closures[0]!['revisionSeq'] = 3;
+        closures[0]!['liveCommittedSeq'] = 3;
+        closures[0]!['lastAbandonedSeq'] = 2;
+        closures[0]!['abandonedSeqs'] = [2];
+        const origFind = eventCol.find.getMockImplementation()!;
+        eventCol.find.mockImplementation(
+          async (
+            f?: Record<string, unknown>,
+            opts?: {
+              sort?: Record<string, 1 | -1>;
+              limit?: number;
+              skip?: number;
+              lean?: boolean;
+              projection?: Record<string, 0 | 1>;
+            },
+          ) => {
+            if (f && '_id' in f) {
+              return [{ _id: 'trunc-obj-id', eventId: longEid, revisionSeq: 3 }];
+            }
+            return origFind(f, opts);
+          },
+        );
+        const raceProj = await repo.getRecentEvents({ limit: 10, projectedOnly: true });
+        expect(raceProj).toEqual([]);
       }
 
       // 8. Corrupt check_outbox row with string location.lat does not fail zone aggregation and still resolves numeric fallback.
@@ -36997,6 +37349,610 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
           return Boolean(opts?.projection?.['lastCommittedSnapshot'] && opts?.maxTimeMS);
         });
         expect(snapBatchCall).toBeDefined();
+      }
+    });
+
+    it('fails closed on batch fallback ledger errors, caps zone recentSources via $topN without $facet, routes outbox-only fallbacks, propagates read deadlines, excludes snapshots in find hydration, recovers invalid liveSeq fallbacks, rolls back expired unapplied closing tips, and records BSON-inclusive recovery payloadBytes', async () => {
+      const nowMs = Date.now();
+      const startIso = new Date(nowMs - 60_000).toISOString();
+      const fpFn = (doc: Record<string, unknown>) =>
+        (
+          GlobalEventRepository.prototype as unknown as {
+            computeSubstantiveFingerprint: (d: Record<string, unknown>) => string;
+          }
+        ).computeSubstantiveFingerprint(doc);
+
+      // 1. Failed batch closureRepo.find (and findOne) in hydrateFallbackBatch fails closed and never exposes abandoned rev-2 snapshots.
+      {
+        const { docs, closures, outboxRows, closureCol, dbService } = makeR72HydratedDb();
+        for (let i = 0; i < 2; i += 1) {
+          const eid = `fb-ledger-fail-${i}`;
+          const abandonedRev2 = {
+            eventId: eid,
+            revisionSeq: 2,
+            source: 'Cloudflare Radar',
+            category: 'network',
+            severity: 'high',
+            title: `Abandoned Rev 2 (${i})`,
+            description: 'bad',
+            timestamp: new Date(startIso),
+            location: { lat: 32, lng: 53, label: 'Iran', countryCode: 'IR', region: 'me' },
+            magnitude: 0.8,
+            metadata: { ongoing: true },
+            expiresAt: new Date(nowMs + 86_400_000),
+          };
+          docs.push({
+            ...abandonedRev2,
+            _id: `d-${eid}`,
+            revisionSeq: 3,
+            title: `Uncommitted Rev 3 (${i})`,
+            candidateMeta: { hasExactCoordinates: true },
+            payloadBytes: 2048,
+            livePayloadBytes: 1024,
+            fallbackPayloadBytes: 900,
+            payloadBytesVersion: 2,
+            lastCommittedSnapshot: abandonedRev2,
+          });
+          closures.push({
+            _id: new mongoose.Types.ObjectId(),
+            eventId: eid,
+            revisionSeq: 3,
+            liveCommittedSeq: 1,
+            foldPublishedSeq: 0,
+            outboxCompactedThroughSeq: 0,
+            lastAbandonedSeq: 2,
+            abandonedSeqs: [2],
+            abandonedSeqsOverflowThroughSeq: 0,
+            source: 'Cloudflare Radar',
+          });
+          outboxRows.push({
+            _id: new mongoose.Types.ObjectId(),
+            outboxKey: `${eid}#3`,
+            eventId: eid,
+            seq: 3,
+            status: 'staging',
+            fingerprint: 's'.repeat(64),
+            emitTs: nowMs - 5_000,
+            payloadBytes: 128,
+            event: { id: eid },
+            attemptCount: 0,
+            nextAttemptAt: new Date(nowMs),
+          });
+        }
+        const origClosureFind = closureCol.find.getMockImplementation()!;
+        let closureFindCalls = 0;
+        closureCol.find.mockImplementation(
+          async (f?: Record<string, unknown>, opts?: { limit?: number; lean?: boolean; projection?: Record<string, 0 | 1> }) => {
+            closureFindCalls += 1;
+            if (closureFindCalls === 1) {
+              return origClosureFind(f, opts);
+            }
+            if (closureFindCalls === 2) {
+              return closures.map((c) => ({ ...c, liveCommittedSeq: 2, abandonedSeqs: [], lastAbandonedSeq: 0 }));
+            }
+            throw new Error('transient batch ledger error');
+          },
+        );
+        closureCol.findOne.mockImplementation(async () => {
+          throw new Error('transient single ledger error');
+        });
+        const repo = new GlobalEventRepository(dbService as never);
+        await repo.onModuleInit();
+        const res = await repo.getRecentEvents({ limit: 10, maxHydratedBytes: 8 * 1024 * 1024 });
+        expect(res).toEqual([]);
+      }
+
+      // 2. aggregateZoneActivity streaming pipeline (no $facet): caps recentSources at 16, orders pending by most recent, and routes outbox-only fallbacks for abandoned & invalid liveSeq.
+      {
+        const { docs, closures, outboxRows, eventCol, dbService } = makeR72HydratedDb();
+        const aggStubDocs: Array<Record<string, unknown>> = [];
+        for (let i = 0; i < 25; i += 1) {
+          aggStubDocs.push({
+            _id: `src-${i}`,
+            eventId: `src-${i}`,
+            revisionSeq: 1,
+            source: `Source-${String(i).padStart(2, '0')}`,
+            category: 'network',
+            severity: 'high',
+            title: `S ${i}`,
+            description: 'x'.repeat(1024),
+            timestamp: new Date(nowMs - (i + 1) * 60_000),
+            location: { lat: 32, lng: 53, label: 'Iran', countryCode: 'IR', region: 'me' },
+            magnitude: 0.8,
+            metadata: {},
+            expiresAt: new Date(nowMs + 86_400_000),
+          });
+        }
+        // Outbox-only committed rev 1 behind abandoned rev 2.
+        const fbAbandonedId = 'ob-only-abandoned';
+        const fbAbandonedRev1 = {
+          eventId: fbAbandonedId,
+          revisionSeq: 1,
+          source: 'Cloudflare Radar',
+          category: 'network',
+          severity: 'high',
+          title: 'Committed Rev 1',
+          description: 'desc',
+          timestamp: new Date(nowMs - 5 * 60_000),
+          location: { lat: 32, lng: 53, label: 'Iran', countryCode: 'IR', region: 'me' },
+          magnitude: 0.8,
+          metadata: {},
+          expiresAt: new Date(nowMs + 86_400_000),
+        };
+        const fbAbandonedLive = {
+          ...fbAbandonedRev1,
+          _id: `d-${fbAbandonedId}`,
+          revisionSeq: 2,
+          title: 'Abandoned Rev 2',
+          lastCommittedSnapshot: fbAbandonedRev1,
+        };
+        docs.push(fbAbandonedLive);
+        aggStubDocs.push(fbAbandonedLive);
+        closures.push({
+          _id: new mongoose.Types.ObjectId(),
+          eventId: fbAbandonedId,
+          revisionSeq: 2,
+          liveCommittedSeq: 0,
+          foldPublishedSeq: 0,
+          outboxCompactedThroughSeq: 0,
+          lastAbandonedSeq: 2,
+          abandonedSeqs: [2],
+          abandonedSeqsOverflowThroughSeq: 0,
+          source: 'Cloudflare Radar',
+        });
+        outboxRows.push({
+          _id: new mongoose.Types.ObjectId(),
+          outboxKey: `${fbAbandonedId}#1`,
+          eventId: fbAbandonedId,
+          seq: 1,
+          status: 'committed',
+          fingerprint: fpFn(fbAbandonedRev1),
+          emitTs: nowMs - 10_000,
+          payloadBytes: 256,
+          event: { ...fbAbandonedRev1, id: fbAbandonedId, timestamp: fbAbandonedRev1.timestamp.toISOString(), expiresAt: fbAbandonedRev1.expiresAt.toISOString() },
+          attemptCount: 0,
+          nextAttemptAt: new Date(nowMs - 1000),
+        });
+        // Outbox-only committed rev 1 behind malformed revisionSeq: 0.
+        const fbInvalidId = 'ob-only-invalid';
+        const fbInvalidRev1 = {
+          eventId: fbInvalidId,
+          revisionSeq: 1,
+          source: 'IODA',
+          category: 'network',
+          severity: 'high',
+          title: 'Committed Rev 1 Invalid Live',
+          description: 'desc',
+          timestamp: new Date(nowMs - 4 * 60_000),
+          location: { lat: 32, lng: 53, label: 'Iran', countryCode: 'IR', region: 'me' },
+          magnitude: 0.8,
+          metadata: {},
+          expiresAt: new Date(nowMs + 86_400_000),
+        };
+        const fbInvalidLive = {
+          ...fbInvalidRev1,
+          _id: `d-${fbInvalidId}`,
+          revisionSeq: 0,
+          lastCommittedSnapshot: fbInvalidRev1,
+        };
+        docs.push(fbInvalidLive);
+        aggStubDocs.push(fbInvalidLive);
+        closures.push({
+          _id: new mongoose.Types.ObjectId(),
+          eventId: fbInvalidId,
+          revisionSeq: 1,
+          liveCommittedSeq: 0,
+          foldPublishedSeq: 0,
+          outboxCompactedThroughSeq: 0,
+          lastAbandonedSeq: 0,
+          abandonedSeqs: [],
+          abandonedSeqsOverflowThroughSeq: 0,
+          source: 'IODA',
+        });
+        outboxRows.push({
+          _id: new mongoose.Types.ObjectId(),
+          outboxKey: `${fbInvalidId}#1`,
+          eventId: fbInvalidId,
+          seq: 1,
+          status: 'committed',
+          fingerprint: fpFn(fbInvalidRev1),
+          emitTs: nowMs - 10_000,
+          payloadBytes: 256,
+          event: { ...fbInvalidRev1, id: fbInvalidId, timestamp: fbInvalidRev1.timestamp.toISOString(), expiresAt: fbInvalidRev1.expiresAt.toISOString() },
+          attemptCount: 0,
+          nextAttemptAt: new Date(nowMs - 1000),
+        });
+        let capturedPipeline: Array<Record<string, unknown>> = [];
+        (eventCol as unknown as { aggregate: jest.Mock }).aggregate = jest.fn(
+          async (pipeline: Array<Record<string, unknown>>) => {
+            capturedPipeline = pipeline;
+            const projJson = JSON.stringify(pipeline);
+            expect(projJson).not.toContain('"$facet"');
+            expect(projJson).toContain('"$topN"');
+            expect(projJson).toContain('"pendingSortTs":-1');
+            // Return 25 distinct recentSources capped by $topN + both outbox-only fallback pending items.
+            return [
+              {
+                _id: { kind: 'zone', row: 9, col: 38 },
+                recent: 25,
+                prior: 0,
+                oldest: new Date(nowMs - 25 * 60_000),
+                recentSources: Array.from({ length: 16 }, (_, k) => `Source-${String(k).padStart(2, '0')}`),
+              },
+              {
+                _id: { kind: 'pending_bucket' },
+                recent: 0,
+                prior: 0,
+                oldest: new Date(nowMs - 5 * 60_000),
+                pendingTotal: 2,
+                pendingItems: [
+                  {
+                    eventId: fbInvalidId,
+                    liveSeq: -1,
+                    liveEligible: false,
+                    hasLegacySnap: false,
+                    hasFallback: true,
+                    row: 9,
+                    col: 38,
+                    isRecent: true,
+                    source: 'IODA',
+                    timestamp: fbInvalidRev1.timestamp,
+                  },
+                  {
+                    eventId: fbAbandonedId,
+                    liveSeq: 2,
+                    liveEligible: false,
+                    hasLegacySnap: false,
+                    hasFallback: true,
+                    row: 9,
+                    col: 38,
+                    isRecent: true,
+                    source: 'Cloudflare Radar',
+                    timestamp: fbAbandonedRev1.timestamp,
+                  },
+                ],
+              },
+            ];
+          },
+        );
+        const repo = new GlobalEventRepository(dbService as never);
+        await repo.onModuleInit();
+        const zones = await repo.aggregateZoneActivity({ cellDeg: 6, sinceMs: 24 * 3_600_000, recentMs: 6 * 3_600_000 });
+        expect(zones).toHaveLength(1);
+        expect(zones[0]!.recent).toBe(27);
+        expect(zones[0]!.recentSources).toContain('Cloudflare Radar');
+        expect(zones[0]!.recentSources).toContain('IODA');
+        expect(zones[0]!.recentSources.length).toBe(18);
+        const lookupIdx = capturedPipeline.findIndex((s) => '$lookup' in s);
+        expect(lookupIdx).toBeGreaterThan(1);
+        expect('$project' in capturedPipeline[lookupIdx - 1]!).toBe(true);
+        const preLookupProj = capturedPipeline[lookupIdx - 1]!['$project'] as Record<string, unknown>;
+        expect(preLookupProj['description']).toBeUndefined();
+        expect(preLookupProj['metadata']).toBeUndefined();
+        const lookupPipe = (capturedPipeline[lookupIdx]!['$lookup'] as { pipeline: Array<Record<string, unknown>> }).pipeline;
+        expect((lookupPipe[0]!['$project'] as Record<string, unknown>)['revisionSnapshots']).toBeUndefined();
+        expect((lookupPipe[0]!['$project'] as Record<string, unknown>)['revisionSnapshots.seq']).toBe(1);
+      }
+
+      // 3. getRecentEvents propagates maxTimeMS into findNonVisibleRevisionKeys and executeSizeFencedQuery, failing closed on code 50.
+      {
+        const { docs, closures, eventCol, closureCol, dbService } = makeR72HydratedDb();
+        docs.push({
+          _id: 'd-deadline',
+          eventId: 'deadline-ev',
+          revisionSeq: 1,
+          source: 'Cloudflare Radar',
+          category: 'network',
+          severity: 'high',
+          title: 'Deadline Ev',
+          description: 'desc',
+          timestamp: new Date(startIso),
+          location: { lat: 32, lng: 53, label: 'Iran', countryCode: 'IR', region: 'me' },
+          magnitude: 0.8,
+          metadata: {},
+          candidateMeta: { hasExactCoordinates: true },
+          payloadBytes: 512,
+          livePayloadBytes: 512,
+          payloadBytesVersion: 2,
+          expiresAt: new Date(nowMs + 86_400_000),
+        });
+        closures.push({
+          _id: new mongoose.Types.ObjectId(),
+          eventId: 'deadline-ev',
+          revisionSeq: 1,
+          liveCommittedSeq: 1,
+          foldPublishedSeq: 0,
+          outboxCompactedThroughSeq: 0,
+          lastAbandonedSeq: 0,
+          abandonedSeqs: [],
+          abandonedSeqsOverflowThroughSeq: 0,
+          source: 'Cloudflare Radar',
+        });
+        const origClosureFind = closureCol.find.getMockImplementation()!;
+        closureCol.find.mockImplementationOnce(
+          async (f?: Record<string, unknown>, opts?: { maxTimeMS?: number; limit?: number; lean?: boolean; projection?: Record<string, 0 | 1> }) => {
+            expect(typeof opts?.maxTimeMS).toBe('number');
+            expect(opts!.maxTimeMS).toBeGreaterThan(0);
+            throw Object.assign(new Error('MaxTimeMSExpired'), { code: 50 });
+          },
+        );
+        const repo = new GlobalEventRepository(dbService as never);
+        await repo.onModuleInit();
+        const warnSpy = jest.spyOn((repo as unknown as { logger: { warn: (m: string) => void } }).logger, 'warn').mockImplementation(() => undefined);
+        const timedOutRes = await repo.getRecentEvents({ limit: 10 });
+        expect(timedOutRes).toEqual([]);
+        expect(warnSpy).toHaveBeenCalledWith(expect.stringContaining('deadline'));
+
+        // Verify find-only live hydration passes projection: { lastCommittedSnapshot: 0 } and maxTimeMS.
+        closureCol.find.mockImplementation(origClosureFind);
+        eventCol.find.mockClear();
+        const okRes = await repo.getRecentEvents({ limit: 10 });
+        expect(okRes).toHaveLength(1);
+        const p2FindCall = eventCol.find.mock.calls.find((c) => {
+          const opts = c[1] as { projection?: Record<string, 0 | 1>; maxTimeMS?: number } | undefined;
+          return opts?.projection?.['lastCommittedSnapshot'] === 0 && typeof opts?.maxTimeMS === 'number';
+        });
+        expect(p2FindCall).toBeDefined();
+        warnSpy.mockRestore();
+      }
+
+      // 4. Find-only live hydration charges full wire bytes if a backend ignores projection: { lastCommittedSnapshot: 0 }.
+      {
+        const { docs, closures, eventCol, dbService } = makeR72HydratedDb();
+        const hugeSnap = { eventId: 'ignore-proj-ev', revisionSeq: 1, description: 'w'.repeat(2_000_000) };
+        docs.push(
+          {
+            _id: 'd-ip-1',
+            eventId: 'ignore-proj-ev',
+            revisionSeq: 2,
+            source: 'Cloudflare Radar',
+            category: 'network',
+            severity: 'high',
+            title: 'Ignore Proj 1',
+            description: 'tiny',
+            timestamp: new Date(nowMs - 1_000),
+            location: { lat: 32, lng: 53, label: 'Iran', countryCode: 'IR', region: 'me' },
+            magnitude: 0.8,
+            metadata: {},
+            candidateMeta: { hasExactCoordinates: true },
+            payloadBytes: 1_000,
+            livePayloadBytes: 1_000,
+            payloadBytesVersion: 2,
+            lastCommittedSnapshot: hugeSnap,
+            expiresAt: new Date(nowMs + 86_400_000),
+          },
+          {
+            _id: 'd-ip-2',
+            eventId: 'ignore-proj-ev-2',
+            revisionSeq: 1,
+            source: 'Cloudflare Radar',
+            category: 'network',
+            severity: 'high',
+            title: 'Ignore Proj 2',
+            description: 'tiny',
+            timestamp: new Date(nowMs - 2_000),
+            location: { lat: 32, lng: 53, label: 'Iran', countryCode: 'IR', region: 'me' },
+            magnitude: 0.8,
+            metadata: {},
+            candidateMeta: { hasExactCoordinates: true },
+            payloadBytes: 1_000,
+            livePayloadBytes: 1_000,
+            payloadBytesVersion: 2,
+            expiresAt: new Date(nowMs + 86_400_000),
+          },
+        );
+        closures.push(
+          { _id: new mongoose.Types.ObjectId(), eventId: 'ignore-proj-ev', revisionSeq: 2, liveCommittedSeq: 2, source: 'Cloudflare Radar' },
+          { _id: new mongoose.Types.ObjectId(), eventId: 'ignore-proj-ev-2', revisionSeq: 1, liveCommittedSeq: 1, source: 'Cloudflare Radar' },
+        );
+        const origFind = eventCol.find.getMockImplementation()!;
+        let p2Calls = 0;
+        eventCol.find.mockImplementation(
+          async (
+            f?: Record<string, unknown>,
+            opts?: { sort?: Record<string, 1 | -1>; limit?: number; skip?: number; lean?: boolean; projection?: Record<string, 0 | 1> },
+          ) => {
+            if (opts?.projection?.['lastCommittedSnapshot'] === 0) {
+              p2Calls += 1;
+              // Simulate a backend that ignores exclusion projection and returns the 2 MiB snapshot on the wire.
+              return [docs[0]!];
+            }
+            return origFind(f, opts);
+          },
+        );
+        const repo = new GlobalEventRepository(dbService as never);
+        await repo.onModuleInit();
+        const res = await repo.getRecentEvents({ limit: 2, maxHydratedBytes: 1_000_000 });
+        expect(p2Calls).toBe(1);
+        expect(res.map((e) => e.id)).toEqual(['ignore-proj-ev']);
+      }
+
+      // 5. getRecentEvents recovers valid rev 1 fallback for malformed liveSeq < 1 and drops when no fallback exists.
+      {
+        const { docs, closures, dbService } = makeR72HydratedDb();
+        const validRev1 = {
+          eventId: 'bad-seq-with-fb',
+          revisionSeq: 1,
+          source: 'Cloudflare Radar',
+          category: 'network',
+          severity: 'high',
+          title: 'Recovered Rev 1',
+          description: 'good',
+          timestamp: new Date(startIso),
+          location: { lat: 32, lng: 53, label: 'Iran', countryCode: 'IR', region: 'me' },
+          magnitude: 0.8,
+          metadata: {},
+          expiresAt: new Date(nowMs + 86_400_000),
+        };
+        docs.push(
+          {
+            ...validRev1,
+            _id: 'd-bad-fb',
+            revisionSeq: 0,
+            title: 'Malformed Rev 0',
+            lastCommittedSnapshot: validRev1,
+          },
+          {
+            ...validRev1,
+            _id: 'd-bad-nofb',
+            eventId: 'bad-seq-no-fb',
+            revisionSeq: 0,
+            title: 'Malformed No FB',
+          },
+        );
+        closures.push({
+          _id: new mongoose.Types.ObjectId(),
+          eventId: 'bad-seq-with-fb',
+          revisionSeq: 1,
+          liveCommittedSeq: 1,
+          source: 'Cloudflare Radar',
+        });
+        const repo = new GlobalEventRepository(dbService as never);
+        await repo.onModuleInit();
+        const res = await repo.getRecentEvents({ limit: 10 });
+        expect(res.map((e) => ({ id: e.id, title: e.title }))).toEqual([
+          { id: 'bad-seq-with-fb', title: 'Recovered Rev 1' },
+        ]);
+      }
+
+      // 6. claimDurableAbandonment rolls back closed:false on expired live doc when prior committed rev 1 was open, and keeps closed:true when prior rev 1 was committed closed.
+      {
+        const { closures, dbService } = makeR72HydratedDb();
+        closures.push(
+          {
+            _id: new mongoose.Types.ObjectId(),
+            eventId: 'expired-open-prior',
+            revisionSeq: 2,
+            liveCommittedSeq: 1,
+            committedClosed: false,
+            closed: true,
+            closedAt: new Date(nowMs - 120_000),
+            closedIngestedAt: new Date(nowMs - 120_000),
+            endTimestamp: new Date(nowMs - 120_000),
+            contentFingerprint: 'f'.repeat(64),
+            lastAbandonedSeq: 0,
+            abandonedSeqs: [],
+            abandonedSeqsOverflowThroughSeq: 0,
+            abandonedCount: 0,
+            source: 'Cloudflare Radar',
+          },
+          {
+            _id: new mongoose.Types.ObjectId(),
+            eventId: 'expired-closed-prior',
+            revisionSeq: 2,
+            liveCommittedSeq: 1,
+            committedClosed: true,
+            closed: true,
+            closedAt: new Date(nowMs - 120_000),
+            closedIngestedAt: new Date(nowMs - 120_000),
+            endTimestamp: new Date(nowMs - 120_000),
+            contentFingerprint: 'e'.repeat(64),
+            lastAbandonedSeq: 0,
+            abandonedSeqs: [],
+            abandonedSeqsOverflowThroughSeq: 0,
+            abandonedCount: 0,
+            source: 'Cloudflare Radar',
+          },
+        );
+        const repo = new GlobalEventRepository(dbService as never);
+        await repo.onModuleInit();
+        const claimFn = (
+          repo as unknown as { claimDurableAbandonment: (e: string, s: number) => Promise<string> }
+        ).claimDurableAbandonment.bind(repo);
+        expect(await claimFn('expired-open-prior', 2)).toBe('claimed');
+        expect(closures[0]!['closed']).toBe(false);
+        expect(closures[0]!['endTimestamp']).toBeNull();
+        expect(await claimFn('expired-closed-prior', 2)).toBe('claimed');
+        expect(closures[1]!['closed']).toBe(true);
+      }
+
+      // 7. Recovery paths (reconcileOutboxGap, reconcileStagingOutboxRow, legacy snapshot migration) store BSON-inclusive payloadBytes.
+      {
+        const { docs, closures, outboxRows, outboxCol, dbService } = makeR72HydratedDb();
+        const nums = Array.from({ length: 1000 }, (_, k) => k % 10);
+        const bigNumEvDoc = {
+          eventId: 'rec-bson-gap',
+          revisionSeq: 1,
+          source: 'Cloudflare Radar',
+          category: 'network',
+          severity: 'high',
+          title: 'Num',
+          description: 'd',
+          timestamp: new Date(startIso),
+          location: { lat: 32, lng: 53, label: 'Iran', countryCode: 'IR', region: 'me' },
+          magnitude: 0.8,
+          metadata: { nums },
+          expiresAt: new Date(nowMs + 86_400_000),
+        };
+        const bigNumEv = {
+          ...bigNumEvDoc,
+          id: 'rec-bson-gap',
+          timestamp: startIso,
+          expiresAt: bigNumEvDoc.expiresAt.toISOString(),
+        };
+        const jsonOnly = Buffer.byteLength(JSON.stringify(bigNumEv), 'utf8');
+        closures.push({
+          _id: new mongoose.Types.ObjectId(),
+          eventId: 'rec-bson-gap',
+          revisionSeq: 1,
+          liveCommittedSeq: 1,
+          foldPublishedSeq: 0,
+          outboxCompactedThroughSeq: 0,
+          revisionSnapshots: [
+            {
+              seq: 1,
+              fingerprint: fpFn(bigNumEvDoc),
+              emitTs: nowMs - 10_000,
+              event: bigNumEv,
+            },
+          ],
+          source: 'Cloudflare Radar',
+        });
+        docs.push({
+          ...bigNumEvDoc,
+          _id: 'd-rec-stage',
+          eventId: 'rec-bson-stage',
+        });
+        const stageFp = fpFn({ ...bigNumEvDoc, eventId: 'rec-bson-stage' });
+        closures.push({
+          _id: new mongoose.Types.ObjectId(),
+          eventId: 'rec-bson-stage',
+          revisionSeq: 1,
+          liveCommittedSeq: 1,
+          foldPublishedSeq: 0,
+          outboxCompactedThroughSeq: 0,
+          contentFingerprint: stageFp,
+          source: 'Cloudflare Radar',
+        });
+        const stagingRow = {
+          _id: new mongoose.Types.ObjectId(),
+          outboxKey: 'rec-bson-stage#1',
+          eventId: 'rec-bson-stage',
+          seq: 1,
+          status: 'staging' as const,
+          fingerprint: 'bad'.padEnd(64, '0'),
+          emitTs: nowMs - 10_000,
+          payloadBytes: 2,
+          event: { id: 'rec-bson-stage' },
+          attemptCount: 0,
+          nextAttemptAt: new Date(nowMs),
+        };
+        outboxRows.push(stagingRow);
+        const repo = new GlobalEventRepository(dbService as never);
+        await repo.onModuleInit();
+        expect(await repo.reconcileOutboxGap('rec-bson-gap', 1, undefined, nowMs)).toBe('repaired_committed');
+        const gapRow = outboxRows.find((r) => r['outboxKey'] === 'rec-bson-gap#1')!;
+        expect(gapRow['payloadBytes'] as number).toBeGreaterThan(jsonOnly);
+
+        // Remove gapRow so legacy snapshot migration in getLifecycleState also recreates it with BSON-inclusive size.
+        outboxRows.splice(outboxRows.indexOf(gapRow), 1);
+        outboxCol.create.mockClear();
+        await repo.getLifecycleState('rec-bson-gap');
+        const migrated = outboxCol.create.mock.calls[0]?.[0] as { payloadBytes?: number };
+        expect(migrated.payloadBytes ?? 0).toBeGreaterThan(jsonOnly);
+
+        expect(await repo.reconcileStagingOutboxRow('rec-bson-stage', stagingRow as never, nowMs)).toBe('committed');
+        expect(stagingRow.payloadBytes).toBeGreaterThan(jsonOnly);
       }
     });
   });
