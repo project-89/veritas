@@ -295,23 +295,27 @@ export class EventsController implements OnModuleInit, OnModuleDestroy {
    */
   @Get('recent')
   async getRecent(
-    @Query('limit') limit?: string,
-    @Query('category') category?: string,
-    @Query('region') region?: string,
-    @Query('severity') severity?: string,
-    @Query('since') since?: string,
-    @Query('fresh') fresh?: string,
+    @Query('limit') limit?: string | string[],
+    @Query('category') category?: string | string[],
+    @Query('region') region?: string | string[],
+    @Query('severity') severity?: string | string[],
+    @Query('since') since?: string | string[],
+    @Query('fresh') fresh?: string | string[],
   ): Promise<GlobalEvent[]> {
-    for (const [paramName, paramVal] of [
-      ['limit', limit],
-      ['category', category],
-      ['region', region],
-      ['severity', severity],
-      ['fresh', fresh],
-    ] as const) {
-      if (paramVal !== undefined && typeof paramVal !== 'string') {
-        throw new BadRequestException(`Invalid '${paramName}' query parameter: expected a string`);
-      }
+    if (limit !== undefined && typeof limit !== 'string') {
+      throw new BadRequestException("Invalid 'limit' query parameter: expected a string");
+    }
+    if (category !== undefined && typeof category !== 'string') {
+      throw new BadRequestException("Invalid 'category' query parameter: expected a string");
+    }
+    if (region !== undefined && typeof region !== 'string') {
+      throw new BadRequestException("Invalid 'region' query parameter: expected a string");
+    }
+    if (severity !== undefined && typeof severity !== 'string') {
+      throw new BadRequestException("Invalid 'severity' query parameter: expected a string");
+    }
+    if (fresh !== undefined && typeof fresh !== 'string') {
+      throw new BadRequestException("Invalid 'fresh' query parameter: expected a string");
     }
     if (since !== undefined && typeof since !== 'string') {
       throw new BadRequestException("Invalid 'since' timestamp: expected a single ISO-8601 string");
@@ -402,9 +406,15 @@ export class EventsController implements OnModuleInit, OnModuleDestroy {
    */
   @Get('divergence')
   async getDivergence(
-    @Query('limit') limit?: string,
-    @Query('windowHours') windowHours?: string,
+    @Query('limit') limit?: string | string[],
+    @Query('windowHours') windowHours?: string | string[],
   ): Promise<StoryCluster[]> {
+    if (limit !== undefined && typeof limit !== 'string') {
+      throw new BadRequestException("Invalid 'limit' query parameter: expected a string");
+    }
+    if (windowHours !== undefined && typeof windowHours !== 'string') {
+      throw new BadRequestException("Invalid 'windowHours' query parameter: expected a string");
+    }
     const parsedLimit = Number(limit);
     const requested =
       Number.isFinite(parsedLimit) && parsedLimit > 0

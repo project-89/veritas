@@ -5,6 +5,7 @@ import {
   NotFoundException,
   PayloadTooLargeException,
   ServiceUnavailableException,
+  ValidationPipe,
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import type { ModuleRef } from '@nestjs/core';
@@ -48198,6 +48199,141 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         await expect(
           ctrl.getRecent(undefined, ['network', 'conflict'] as unknown as string),
         ).rejects.toBeInstanceOf(BadRequestException);
+      }
+
+      // HTTP-level ValidationPipe({ transform: true }) preserves repeated query param arrays so EventsController returns 400.
+      {
+        const moduleRef = await Test.createTestingModule({
+          controllers: [EventsController],
+          providers: [
+            {
+              provide: GlobalEventAggregationService,
+              useValue: { events$: { subscribe: jest.fn(() => ({ unsubscribe: jest.fn() })) } },
+            },
+            {
+              provide: GlobalEventRepository,
+              useValue: { getRecentEvents: jest.fn(async () => []) },
+            },
+          ],
+        }).compile();
+        const app = moduleRef.createNestApplication();
+        app.useGlobalPipes(
+          new ValidationPipe({
+            transform: true,
+            whitelist: true,
+            forbidNonWhitelisted: true,
+          }),
+        );
+        await app.listen(0, '127.0.0.1');
+        try {
+          const baseUrl = await app.getUrl();
+          const { get: httpGet } = await import('node:http');
+          const getStatus = (pathAndQuery: string): Promise<number> =>
+            new Promise((resolve, reject) => {
+              const req = httpGet(`${baseUrl}${pathAndQuery}`, (res) => {
+                res.resume();
+                resolve(res.statusCode ?? 0);
+              });
+              req.on('error', reject);
+            });
+          expect(await getStatus('/events/recent?category=network&category=conflict')).toBe(400);
+          expect(await getStatus('/events/recent?limit=1&limit=2')).toBe(400);
+          expect(await getStatus('/events/recent?since=2026&since=1')).toBe(400);
+          expect(await getStatus('/events/recent?limit=10&category=network')).toBe(200);
+          expect(await getStatus('/events/divergence?limit=1&limit=2')).toBe(400);
+          expect(await getStatus('/events/divergence?windowHours=12&windowHours=24')).toBe(400);
+          expect(await getStatus('/events/divergence?limit=5&windowHours=24')).toBe(200);
+        } finally {
+          await app.close();
+        }
+      }
+
+      // Serialized BSON sizing accounts for -0 Doubles and fails closed on null updatePayloadBytes.
+      {
+        const priv = repo as unknown as {
+          buildWrittenConcurrencyFilter: (
+            base: Record<string, unknown>,
+            written: Record<string, unknown>,
+            existing: Record<string, unknown> | undefined,
+            seq: number,
+            updatePayloadBytes?: number | null,
+          ) => Record<string, unknown>;
+        };
+        const baseDoc = {
+          eventId: 'cas-neg-zero',
+          ongoing: false,
+          endTimestamp: null,
+          ongoingUntil: null,
+          revisionSeq: 1,
+          timestamp: new Date(Date.now() - 10_000),
+          metadata: {
+            collectorIngestedAt: {
+              pad: 'x'.repeat(4 * 1024 * 1024),
+              negZeros: Array.from({ length: 20_000 }, () => -0),
+            },
+          },
+        };
+        const negZeroFilter = priv.buildWrittenConcurrencyFilter(
+          { eventId: 'cas-neg-zero' },
+          baseDoc,
+          undefined,
+          1,
+          11_254_609,
+        );
+        expect(negZeroFilter['$expr']).toEqual({ $eq: [1, 0] });
+        const nullBytesFilter = priv.buildWrittenConcurrencyFilter(
+          { eventId: 'cas-null-bytes' },
+          { ...baseDoc, metadata: { collectorIngestedAt: 'ok' } },
+          undefined,
+          1,
+          null,
+        );
+        expect(nullBytesFilter['$expr']).toEqual({ $eq: [1, 0] });
+      }
+
+      // IodaSignalAdapter skips cacheStore.saveSignals when the poll completed in degraded mode.
+      {
+        const iodaNow = () => Date.parse('2026-12-28T01:00:05.000Z');
+        const degradedCache = {
+          findGlobalCache: jest.fn(async () => null),
+          saveSignals: jest.fn(async () => undefined),
+        };
+        const degradedFetch = jest.fn(async (input: string | URL) => {
+          const url = String(input);
+          if (url.includes('entityType=asn')) {
+            return jsonResponse({ error: 'upstream down' }, 500);
+          }
+          return jsonResponse({
+            data: [
+              {
+                entity: { code: 'IQ', name: 'Iraq', type: 'country' },
+                datasource: 'bgp',
+                time: Math.floor(Date.parse('2026-12-28T01:00:00.000Z') / 1000),
+                level: 'critical',
+                condition: '< 0.25',
+                value: 10,
+                historyValue: 100,
+              },
+            ],
+          });
+        }) as unknown as typeof fetch;
+        const degradedAdapter = new IodaSignalAdapter({
+          nowFn: iodaNow,
+          cacheStore: degradedCache as never,
+          http: new NetOpsHttpClient({
+            nowFn: iodaNow,
+            fetchFn: degradedFetch,
+            rateLimiter: fastLimiter(),
+          }),
+        });
+        const degradedSignals = await degradedAdapter.fetchSignals({
+          keywords: [],
+          startDate: '2026-12-28T00:59:00.000Z',
+          endDate: '2026-12-28T01:00:05.000Z',
+        });
+        expect(degradedSignals).toHaveLength(1);
+        expect(degradedAdapter.getHealth().degraded).toBe(true);
+        expect(degradedCache.saveSignals).not.toHaveBeenCalled();
       }
     });
   });

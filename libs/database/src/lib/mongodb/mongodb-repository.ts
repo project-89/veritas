@@ -66,52 +66,88 @@ export class MongoDBRepository<T> implements Repository<T> {
    */
   async find(filter: FilterQuery<T> = {}, options?: FindOptions): Promise<T[]> {
     try {
-      let query = this.model.find(filter);
-      if (typeof query.setOptions === 'function') {
-        query = query.setOptions({ fieldsAsRaw: SAFE_FIELDS_AS_RAW });
-      }
-
       const coerceFiniteNumber = (raw: unknown): number => {
         if (typeof raw === 'number') return raw;
         if (typeof raw === 'string' && raw.trim().length > 0) return Number(raw.trim());
         return Number.NaN;
       };
 
+      let safeSkip: number | undefined;
       if (options?.skip !== undefined) {
         const parsedSkip = coerceFiniteNumber(options.skip);
         if (Number.isFinite(parsedSkip) && parsedSkip > 0) {
-          query = query.skip(Math.floor(parsedSkip));
+          safeSkip = Math.floor(parsedSkip);
         }
       }
 
+      let safeLimit: number | undefined;
       if (options?.limit !== undefined) {
         const parsedLimit = coerceFiniteNumber(options.limit);
         if (!Number.isFinite(parsedLimit)) {
           return [];
         }
-        const safeLimit = Math.floor(parsedLimit);
+        safeLimit = Math.floor(parsedLimit);
         if (safeLimit <= 0) {
           return [];
         }
-        query = query.limit(safeLimit);
       }
 
-      if (options?.sort) {
-        query = query.sort(options.sort);
-      }
-
-      if (options?.projection) {
-        query = query.select(options.projection);
-      }
-
-      if (
+      const safeMaxTimeMS =
         typeof options?.maxTimeMS === 'number' &&
         Number.isFinite(options.maxTimeMS) &&
         options.maxTimeMS > 0
+          ? Math.floor(options.maxTimeMS)
+          : undefined;
+
+      if (
+        options?.lean === true &&
+        this.model.collection &&
+        typeof this.model.collection.find === 'function'
       ) {
-        query = query.maxTimeMS(Math.floor(options.maxTimeMS));
+        const q = this.model.find(filter);
+        if (typeof q.cast === 'function') {
+          q.cast(this.model);
+        }
+        const castFilter = typeof q.getFilter === 'function' ? q.getFilter() : filter;
+        const findOpts: Record<string, unknown> = { fieldsAsRaw: Object.create(null) };
+        if (options.projection) {
+          findOpts['projection'] = options.projection;
+        }
+        if (safeMaxTimeMS !== undefined) {
+          findOpts['maxTimeMS'] = safeMaxTimeMS;
+        }
+        let cursor = this.model.collection.find(castFilter, findOpts);
+        if (safeSkip !== undefined) {
+          cursor = cursor.skip(safeSkip);
+        }
+        if (safeLimit !== undefined) {
+          cursor = cursor.limit(safeLimit);
+        }
+        if (options.sort) {
+          cursor = cursor.sort(options.sort);
+        }
+        return (await cursor.toArray()) as T[];
       }
 
+      let query = this.model.find(filter);
+      if (typeof query.setOptions === 'function') {
+        query = query.setOptions({ fieldsAsRaw: SAFE_FIELDS_AS_RAW });
+      }
+      if (safeSkip !== undefined) {
+        query = query.skip(safeSkip);
+      }
+      if (safeLimit !== undefined) {
+        query = query.limit(safeLimit);
+      }
+      if (options?.sort) {
+        query = query.sort(options.sort);
+      }
+      if (options?.projection) {
+        query = query.select(options.projection);
+      }
+      if (safeMaxTimeMS !== undefined) {
+        query = query.maxTimeMS(safeMaxTimeMS);
+      }
       if (options?.lean) {
         return (await query.lean().exec()) as T[];
       }
@@ -149,6 +185,33 @@ export class MongoDBRepository<T> implements Repository<T> {
     options?: Pick<FindOptions, 'lean' | 'projection' | 'maxTimeMS'>,
   ): Promise<T | null> {
     try {
+      const safeMaxTimeMS =
+        typeof options?.maxTimeMS === 'number' &&
+        Number.isFinite(options.maxTimeMS) &&
+        options.maxTimeMS > 0
+          ? Math.floor(options.maxTimeMS)
+          : undefined;
+
+      if (
+        options?.lean === true &&
+        this.model.collection &&
+        typeof this.model.collection.findOne === 'function'
+      ) {
+        const q = this.model.findOne(filter);
+        if (typeof q.cast === 'function') {
+          q.cast(this.model);
+        }
+        const castFilter = typeof q.getFilter === 'function' ? q.getFilter() : filter;
+        const findOpts: Record<string, unknown> = { fieldsAsRaw: Object.create(null) };
+        if (options.projection) {
+          findOpts['projection'] = options.projection;
+        }
+        if (safeMaxTimeMS !== undefined) {
+          findOpts['maxTimeMS'] = safeMaxTimeMS;
+        }
+        return (await this.model.collection.findOne(castFilter, findOpts)) as T | null;
+      }
+
       let query = this.model.findOne(filter);
       if (typeof query.setOptions === 'function') {
         query = query.setOptions({ fieldsAsRaw: SAFE_FIELDS_AS_RAW });
@@ -156,12 +219,8 @@ export class MongoDBRepository<T> implements Repository<T> {
       if (options?.projection) {
         query = query.select(options.projection);
       }
-      if (
-        typeof options?.maxTimeMS === 'number' &&
-        Number.isFinite(options.maxTimeMS) &&
-        options.maxTimeMS > 0
-      ) {
-        query = query.maxTimeMS(Math.floor(options.maxTimeMS));
+      if (safeMaxTimeMS !== undefined) {
+        query = query.maxTimeMS(safeMaxTimeMS);
       }
       if (options?.lean) {
         return (await query.lean().exec()) as T | null;
@@ -195,18 +254,29 @@ export class MongoDBRepository<T> implements Repository<T> {
     options?: AggregateOptions,
   ): Promise<R[]> {
     try {
+      const safeMaxTimeMS =
+        typeof options?.maxTimeMS === 'number' &&
+        Number.isFinite(options.maxTimeMS) &&
+        options.maxTimeMS > 0
+          ? Math.floor(options.maxTimeMS)
+          : undefined;
+
+      if (this.model.collection && typeof this.model.collection.aggregate === 'function') {
+        const aggOpts: Record<string, unknown> = { fieldsAsRaw: Object.create(null) };
+        if (safeMaxTimeMS !== undefined) {
+          aggOpts['maxTimeMS'] = safeMaxTimeMS;
+        }
+        return (await this.model.collection.aggregate(pipeline, aggOpts).toArray()) as R[];
+      }
+
       const agg = this.model.aggregate<R>(
         pipeline as unknown as Parameters<typeof this.model.aggregate>[0],
       );
       if (typeof agg.option === 'function') {
         agg.option({ fieldsAsRaw: SAFE_FIELDS_AS_RAW });
       }
-      if (
-        typeof options?.maxTimeMS === 'number' &&
-        Number.isFinite(options.maxTimeMS) &&
-        options.maxTimeMS > 0
-      ) {
-        agg.option({ maxTimeMS: Math.floor(options.maxTimeMS) });
+      if (safeMaxTimeMS !== undefined) {
+        agg.option({ maxTimeMS: safeMaxTimeMS });
       }
       return await agg.exec();
     } catch (error: unknown) {

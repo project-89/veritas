@@ -42,22 +42,44 @@ function wrapModel(model: mongoose.Model<Record<string, unknown>>) {
         maxTimeMS?: number;
       } = {},
     ) => {
+      if (opts.lean) {
+        const q = model.find(filter);
+        q.cast(model);
+        const castFilter = q.getFilter();
+        const findOpts: Record<string, unknown> = { fieldsAsRaw: Object.create(null) };
+        if (opts.projection) findOpts['projection'] = opts.projection;
+        if (opts.maxTimeMS) findOpts['maxTimeMS'] = opts.maxTimeMS;
+        let cursor = model.collection.find(castFilter as never, findOpts);
+        if (opts.skip) cursor = cursor.skip(opts.skip);
+        if (opts.limit) cursor = cursor.limit(opts.limit);
+        if (opts.sort) cursor = cursor.sort(opts.sort);
+        return cursor.toArray();
+      }
       let q = model.find(filter).setOptions({ fieldsAsRaw: SAFE_FIELDS_AS_RAW });
       if (opts.projection) q = q.select(opts.projection);
       if (opts.sort) q = q.sort(opts.sort);
       if (opts.skip) q = q.skip(opts.skip);
       if (opts.limit) q = q.limit(opts.limit);
       if (opts.maxTimeMS) q = q.maxTimeMS(opts.maxTimeMS);
-      return opts.lean ? q.lean().exec() : q.exec();
+      return q.exec();
     },
     findOne: async (
       filter: Record<string, unknown> = {},
       opts: { projection?: Record<string, 0 | 1>; lean?: boolean; maxTimeMS?: number } = {},
     ) => {
+      if (opts.lean) {
+        const q = model.findOne(filter);
+        q.cast(model);
+        const castFilter = q.getFilter();
+        const findOpts: Record<string, unknown> = { fieldsAsRaw: Object.create(null) };
+        if (opts.projection) findOpts['projection'] = opts.projection;
+        if (opts.maxTimeMS) findOpts['maxTimeMS'] = opts.maxTimeMS;
+        return model.collection.findOne(castFilter as never, findOpts);
+      }
       let q = model.findOne(filter).setOptions({ fieldsAsRaw: SAFE_FIELDS_AS_RAW });
       if (opts.projection) q = q.select(opts.projection);
       if (opts.maxTimeMS) q = q.maxTimeMS(opts.maxTimeMS);
-      return opts.lean ? q.lean().exec() : q.exec();
+      return q.exec();
     },
     create: async (doc: Record<string, unknown>) => model.create(doc),
     updateMany: async (filter: Record<string, unknown>, update: Record<string, unknown>) => {
@@ -74,10 +96,9 @@ function wrapModel(model: mongoose.Model<Record<string, unknown>>) {
       pipeline: Array<Record<string, unknown>>,
       opts: { maxTimeMS?: number } = {},
     ) => {
-      const agg = model.aggregate(pipeline as never);
-      agg.option({ fieldsAsRaw: SAFE_FIELDS_AS_RAW });
-      if (opts.maxTimeMS) agg.option({ maxTimeMS: opts.maxTimeMS });
-      return agg.exec();
+      const aggOpts: Record<string, unknown> = { fieldsAsRaw: Object.create(null) };
+      if (opts.maxTimeMS) aggOpts['maxTimeMS'] = opts.maxTimeMS;
+      return model.collection.aggregate(pipeline, aggOpts).toArray();
     },
     ensureIndexes: async () => {
       await model.createIndexes();
@@ -4712,72 +4733,71 @@ describeMongo('GlobalEventRepository real MongoDB integration', () => {
           (await OutboxModel.findOne({ outboxKey: 'mongo-date-ok#1' }).lean())?.['status'],
         ).toBe('committed');
 
-        // 18d. Pre-existing raw staging row containing inherited Object.prototype key `toString: [1, { a: 1 }]` deserializes cleanly via MongoDBRepository (null-prototype fieldsAsRaw) and promotes via Map literal CAS.
-        const eidToString = 'mongo-raw-tostring-staging';
-        await repo.upsertEvent(mkEv(eidToString, 'ToString Raw', nowMs - 20_000));
-        await OutboxModel.updateOne(
-          { outboxKey: `${eidToString}#1` },
-          { $set: { status: 'staging' } },
-        );
+        // 18d. Pre-existing raw staging rows containing inherited Object.prototype keys (`toString`, `valueOf`, `constructor`, `__proto__`) deserialize cleanly via MongoDBRepository (native null-prototype fieldsAsRaw) and promote via Map literal CAS.
         const outboxMongoRepo = new MongoDBRepository<Record<string, unknown>>(
           OutboxModel as never,
         );
-        const rawToStrBaseRow = await outboxMongoRepo.findOne(
-          { outboxKey: `${eidToString}#1` },
-          { lean: true },
-        );
-        const rawToStrBaseMeta = (rawToStrBaseRow!['event'] as Record<string, unknown>)[
-          'metadata'
-        ] as Record<string, unknown>;
-        const rawToStrProv = new Map<string, unknown>([
-          ['toString', [1, { a: 1 }]],
-          ['source', 'legacy-raw'],
-        ]);
-        const rawToStrMeta = new Map<string, unknown>(Object.entries(rawToStrBaseMeta));
-        rawToStrMeta.set('provenance', rawToStrProv);
-        await OutboxModel.collection.updateOne(
-          { outboxKey: `${eidToString}#1` },
-          { $set: { 'event.metadata': rawToStrMeta } },
-        );
-        const rawToStrRow = await outboxMongoRepo.findOne(
-          { outboxKey: `${eidToString}#1` },
-          { lean: true },
-        );
-        expect(rawToStrRow).not.toBeNull();
-        const readToStrArr = (
-          (
-            (rawToStrRow?.['event'] as Record<string, unknown>)['metadata'] as Record<
-              string,
-              unknown
-            >
-          )['provenance'] as Record<string, unknown>
-        )['toString'] as unknown[];
-        expect(Buffer.isBuffer(readToStrArr[1])).toBe(false);
-        expect(readToStrArr[1]).toEqual({ a: 1 });
-        // Tamper DB row -> must fail closed ('in_flight').
-        const rawToStrTampered = new Map<string, unknown>(Object.entries(rawToStrBaseMeta));
-        rawToStrTampered.set(
-          'provenance',
-          new Map<string, unknown>([
-            ['toString', [1, { a: 2 }]],
+        for (const protoKey of ['toString', 'valueOf', 'constructor', '__proto__'] as const) {
+          const eidProtoKey = `mongo-raw-${protoKey.replace(/[^a-z]/gi, '').toLowerCase()}-staging`;
+          await repo.upsertEvent(mkEv(eidProtoKey, `Raw ${protoKey}`, nowMs - 20_000));
+          await OutboxModel.updateOne(
+            { outboxKey: `${eidProtoKey}#1` },
+            { $set: { status: 'staging' } },
+          );
+          const rawBaseRow = await outboxMongoRepo.findOne(
+            { outboxKey: `${eidProtoKey}#1` },
+            { lean: true },
+          );
+          const rawBaseMeta = (rawBaseRow!['event'] as Record<string, unknown>)[
+            'metadata'
+          ] as Record<string, unknown>;
+          const rawProv = new Map<string, unknown>([
+            [protoKey, [1, { a: 1 }]],
             ['source', 'legacy-raw'],
-          ]),
-        );
-        await OutboxModel.collection.updateOne(
-          { outboxKey: `${eidToString}#1` },
-          { $set: { 'event.metadata': rawToStrTampered } },
-        );
-        expect(await repo.reconcileStagingOutboxRow(eidToString, rawToStrRow as never)).toBe(
-          'in_flight',
-        );
-        // Restore exact raw row -> must commit cleanly.
-        await OutboxModel.collection.updateOne(
-          { outboxKey: `${eidToString}#1` },
-          { $set: { 'event.metadata': rawToStrMeta } },
-        );
-        expect(await repo.reconcileStagingOutboxRow(eidToString, rawToStrRow as never)).toBe(
-          'committed',
-        );
+          ]);
+          const rawMeta = new Map<string, unknown>(Object.entries(rawBaseMeta));
+          rawMeta.set('provenance', rawProv);
+          await OutboxModel.collection.updateOne(
+            { outboxKey: `${eidProtoKey}#1` },
+            { $set: { 'event.metadata': rawMeta } },
+          );
+          const rawRow = await outboxMongoRepo.findOne(
+            { outboxKey: `${eidProtoKey}#1` },
+            { lean: true },
+          );
+          expect(rawRow).not.toBeNull();
+          const readProv = (
+            (rawRow?.['event'] as Record<string, unknown>)['metadata'] as Record<string, unknown>
+          )['provenance'] as Record<string, unknown>;
+          expect(Object.prototype.hasOwnProperty.call(readProv, protoKey)).toBe(true);
+          const readArr = readProv[protoKey] as unknown[];
+          expect(Buffer.isBuffer(readArr[1])).toBe(false);
+          expect(readArr[1]).toEqual({ a: 1 });
+          // Tamper DB row -> must fail closed ('in_flight').
+          const rawTampered = new Map<string, unknown>(Object.entries(rawBaseMeta));
+          rawTampered.set(
+            'provenance',
+            new Map<string, unknown>([
+              [protoKey, [1, { a: 2 }]],
+              ['source', 'legacy-raw'],
+            ]),
+          );
+          await OutboxModel.collection.updateOne(
+            { outboxKey: `${eidProtoKey}#1` },
+            { $set: { 'event.metadata': rawTampered } },
+          );
+          expect(await repo.reconcileStagingOutboxRow(eidProtoKey, rawRow as never)).toBe(
+            'in_flight',
+          );
+          // Restore exact raw row -> must commit cleanly.
+          await OutboxModel.collection.updateOne(
+            { outboxKey: `${eidProtoKey}#1` },
+            { $set: { 'event.metadata': rawMeta } },
+          );
+          expect(await repo.reconcileStagingOutboxRow(eidProtoKey, rawRow as never)).toBe(
+            'committed',
+          );
+        }
 
         // 18e. Empty and recursively empty objects are preserved by Mongoose (`minimize: false`) so lost-ownership rollback deletes the orphan live doc.
         await clearAll();
@@ -4859,6 +4879,76 @@ describeMongo('GlobalEventRepository real MongoDB integration', () => {
           expect(liveDocsForEvent[0]?.['revisionSeq']).toBe(2);
           expect(await EventModel.countDocuments({ eventId: eidEmpty, revisionSeq: 1 })).toBe(0);
         }
+
+        // 18f. Large concurrency token updates drop optional lastCommittedSnapshot when needed so valid rev 2 commits within the 15 MiB command budget.
+        await clearAll();
+        const eidSnapDrop = 'mongo-optional-snapshot-budget';
+        const hugeToken = 'z'.repeat(5_347_737);
+        const snapDropR1 = await repo.upsertEvent(
+          mkEv(eidSnapDrop, 'Snap Drop V1', nowMs - 20_000, {
+            metadata: { collectorIngestedAt: hugeToken, ongoing: true, endDate: null },
+          }),
+        );
+        expect(snapDropR1.accepted).toBe(true);
+        const snapDropR2 = await repo.upsertEvent(
+          mkEv(eidSnapDrop, 'Snap Drop V2', nowMs - 10_000, {
+            metadata: { collectorIngestedAt: hugeToken, ongoing: true, endDate: null },
+          }),
+        );
+        expect(snapDropR2.accepted).toBe(true);
+        expect(snapDropR2.revisionSeq).toBe(2);
+        expect(
+          (await OutboxModel.findOne({ outboxKey: `${eidSnapDrop}#2` }).lean())?.['status'],
+        ).toBe('committed');
+        expect((await EventModel.findOne({ eventId: eidSnapDrop }).lean())?.['title']).toBe(
+          'Snap Drop V2',
+        );
+
+        // 18g. BSON Double sizing for -0 fails closed when serialized filter + update bytes exceed the 15 MiB budget.
+        await clearAll();
+        const eidNegZero = 'mongo-neg-zero-budget';
+        const negZeroDoc: Record<string, unknown> = {
+          eventId: eidNegZero,
+          revisionSeq: 1,
+          ongoing: false,
+          endTimestamp: null,
+          ongoingUntil: null,
+          metadata: {
+            collectorIngestedAt: {
+              pad: 'x'.repeat(4 * 1024 * 1024),
+              negZeros: Array.from({ length: 20_000 }, () => -0),
+            },
+          },
+          timestamp: new Date(nowMs - 10_000),
+          expiresAt: new Date(nowMs + 86_400_000),
+        };
+        await EventModel.collection.insertOne(negZeroDoc);
+        const buildBudgetFilter = (
+          repo as unknown as {
+            buildWrittenConcurrencyFilter: (
+              base: Record<string, unknown>,
+              written: Record<string, unknown>,
+              existing: Record<string, unknown> | undefined,
+              seq: number,
+              updatePayloadBytes?: number | null,
+            ) => Record<string, unknown>;
+          }
+        ).buildWrittenConcurrencyFilter.bind(repo);
+        const negZeroFilter = buildBudgetFilter(
+          { eventId: eidNegZero },
+          negZeroDoc,
+          undefined,
+          1,
+          11_254_609,
+        );
+        expect(negZeroFilter['$expr']).toEqual({ $eq: [1, 0] });
+        expect(
+          (
+            await EventModel.updateMany(negZeroFilter, {
+              $set: { title: 'Should Not Write' },
+            }).exec()
+          ).modifiedCount,
+        ).toBe(0);
       }
     } finally {
       restoreAll();

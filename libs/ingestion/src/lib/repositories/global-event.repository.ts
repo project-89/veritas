@@ -3656,42 +3656,11 @@ export class GlobalEventRepository implements OnModuleInit {
     }));
   }
 
-  private containsMap(value: unknown): boolean {
-    const seen = new WeakSet<object>();
-    const walk = (node: unknown): boolean => {
-      if (node === null || typeof node !== 'object') return false;
-      if (node instanceof Map) return true;
-      if (node instanceof Date) return false;
-      if (seen.has(node)) return false;
-      seen.add(node);
-      try {
-        if (Array.isArray(node)) {
-          for (let i = 0; i < node.length; i += 1) {
-            if (walk(node[i])) return true;
-          }
-          return false;
-        }
-        const rec = node as Record<string, unknown>;
-        for (const k in rec) {
-          if (!Object.prototype.hasOwnProperty.call(rec, k)) continue;
-          if (walk(rec[k])) return true;
-        }
-        return false;
-      } finally {
-        seen.delete(node);
-      }
-    };
-    return walk(value);
-  }
-
-  private measureBsonBytesExact(doc: Record<string, unknown>): number {
+  private measureStrictSerializedBsonBytes(doc: Record<string, unknown>): number | null {
     try {
-      if (this.containsMap(doc)) {
-        return mongo.BSON.serialize(doc).byteLength;
-      }
-      return mongo.BSON.calculateObjectSize(doc);
+      return mongo.BSON.serialize(doc).byteLength;
     } catch {
-      return Buffer.byteLength(JSON.stringify(doc), 'utf8');
+      return null;
     }
   }
 
@@ -4934,11 +4903,10 @@ export class GlobalEventRepository implements OnModuleInit {
     if (casBinding && this.isPlainDocumentObject(casBinding.event)) {
       const boundEvent = casBinding.event;
       const strictResult = this.buildStrictBsonEqualsExpr('$event', boundEvent);
-      if (
-        strictResult &&
-        this.measureBsonBytes(boundEvent) + this.measureBsonBytes(strictResult.astStub) <=
-          14 * 1024 * 1024
-      ) {
+      const strictExprBytes = strictResult
+        ? this.measureStrictSerializedBsonBytes(strictResult.expr)
+        : null;
+      if (strictResult && strictExprBytes !== null && strictExprBytes <= 14 * 1024 * 1024) {
         exprs.push(strictResult.expr);
       } else {
         // Fail closed when the full payload cannot be strictly bound inside the $expr budget.
@@ -6080,11 +6048,11 @@ export class GlobalEventRepository implements OnModuleInit {
     fieldExpr: Record<string, unknown>,
     expectedVal: unknown,
     varName: string,
-  ): { ok: boolean; estimatedBytes: number } {
+  ): boolean {
     const ref = `$$${varName}`;
     if (expectedVal === undefined || expectedVal === null) {
       casExprs.push({ $in: [{ $type: fieldExpr }, ['missing', 'null']] });
-      return { ok: true, estimatedBytes: 128 };
+      return true;
     }
     if (typeof expectedVal === 'string') {
       casExprs.push({
@@ -6095,7 +6063,7 @@ export class GlobalEventRepository implements OnModuleInit {
           },
         },
       });
-      return { ok: true, estimatedBytes: Buffer.byteLength(expectedVal, 'utf8') + 256 };
+      return true;
     }
     if (expectedVal instanceof Date && Number.isFinite(expectedVal.getTime())) {
       casExprs.push({
@@ -6106,7 +6074,7 @@ export class GlobalEventRepository implements OnModuleInit {
           },
         },
       });
-      return { ok: true, estimatedBytes: 256 };
+      return true;
     }
     if (typeof expectedVal === 'boolean') {
       casExprs.push({
@@ -6117,7 +6085,7 @@ export class GlobalEventRepository implements OnModuleInit {
           },
         },
       });
-      return { ok: true, estimatedBytes: 256 };
+      return true;
     }
     if (typeof expectedVal === 'number' && Number.isFinite(expectedVal)) {
       casExprs.push({
@@ -6131,7 +6099,7 @@ export class GlobalEventRepository implements OnModuleInit {
           },
         },
       });
-      return { ok: true, estimatedBytes: 256 };
+      return true;
     }
     if (typeof expectedVal === 'object') {
       const strict = this.buildStrictBsonEqualsExpr(ref, expectedVal);
@@ -6142,9 +6110,7 @@ export class GlobalEventRepository implements OnModuleInit {
             in: strict.expr,
           },
         });
-        const valBytes = this.measureBsonBytesExact({ v: expectedVal });
-        const astBytes = this.measureBsonBytesExact(strict.astStub);
-        return { ok: true, estimatedBytes: valBytes + astBytes + 128 };
+        return true;
       }
       if (typeof (expectedVal as Record<string, unknown>)['_bsontype'] === 'string') {
         casExprs.push({
@@ -6158,51 +6124,76 @@ export class GlobalEventRepository implements OnModuleInit {
             },
           },
         });
-        return { ok: true, estimatedBytes: this.measureBsonBytesExact({ v: expectedVal }) + 256 };
+        return true;
       }
-      return { ok: false, estimatedBytes: Number.POSITIVE_INFINITY };
+      return false;
     }
-    return { ok: false, estimatedBytes: Number.POSITIVE_INFINITY };
+    return false;
   }
 
   private appendConcurrencyFieldCasExprsWithBudget(
     filter: Record<string, unknown>,
     casExprs: Array<Record<string, unknown>>,
     fields: { topIngested: unknown; metaIngested: unknown; collectorIngested: unknown },
-    updatePayloadBytes = 0,
-  ): void {
-    const maxFilterBytes = Math.max(
-      0,
-      MAX_CONCURRENCY_FILTER_COMMAND_BUDGET_BYTES - Math.max(0, updatePayloadBytes),
-    );
-    let estimatedFilterBytes =
-      this.measureBsonBytesExact(filter) + this.measureBsonBytesExact({ casExprs }) + 1024;
+    updatePayloadBytes: number | null = 0,
+  ): boolean {
+    if (
+      updatePayloadBytes === null ||
+      typeof updatePayloadBytes !== 'number' ||
+      !Number.isFinite(updatePayloadBytes) ||
+      updatePayloadBytes < 0 ||
+      updatePayloadBytes > MAX_CONCURRENCY_FILTER_COMMAND_BUDGET_BYTES
+    ) {
+      // Fail closed when update payload size cannot be strictly measured within the command budget.
+      casExprs.length = 0;
+      casExprs.push({ $eq: [1, 0] });
+      return false;
+    }
     const { topProvIngestedExpr, metaProvIngestedExpr, metaCollectorExpr } =
       this.buildConcurrencyFieldExprs();
-    const r1 = this.appendConcurrencyFieldCasExpr(
+    const ok1 = this.appendConcurrencyFieldCasExpr(
       casExprs,
       topProvIngestedExpr,
       fields.topIngested,
       'tpi',
     );
-    const r2 = this.appendConcurrencyFieldCasExpr(
+    const ok2 = this.appendConcurrencyFieldCasExpr(
       casExprs,
       metaProvIngestedExpr,
       fields.metaIngested,
       'mpi',
     );
-    const r3 = this.appendConcurrencyFieldCasExpr(
+    const ok3 = this.appendConcurrencyFieldCasExpr(
       casExprs,
       metaCollectorExpr,
       fields.collectorIngested,
       'mci',
     );
-    estimatedFilterBytes += r1.estimatedBytes + r2.estimatedBytes + r3.estimatedBytes;
-    if (!r1.ok || !r2.ok || !r3.ok || estimatedFilterBytes > maxFilterBytes) {
+    if (!ok1 || !ok2 || !ok3) {
+      // Fail closed when exact concurrency token equality cannot be expressed.
+      casExprs.length = 0;
+      casExprs.push({ $eq: [1, 0] });
+      return false;
+    }
+    const candidateFilter: Record<string, unknown> = {
+      ...filter,
+      ...(casExprs.length === 1
+        ? { $expr: casExprs[0] }
+        : casExprs.length > 1
+          ? { $expr: { $and: casExprs } }
+          : {}),
+    };
+    const actualFilterBytes = this.measureStrictSerializedBsonBytes(candidateFilter);
+    if (
+      actualFilterBytes === null ||
+      actualFilterBytes + updatePayloadBytes > MAX_CONCURRENCY_FILTER_COMMAND_BUDGET_BYTES
+    ) {
       // Fail closed when exact concurrency token equality cannot fit within the command budget.
       casExprs.length = 0;
       casExprs.push({ $eq: [1, 0] });
+      return false;
     }
+    return true;
   }
 
   private buildWrittenConcurrencyFilter(
@@ -6210,7 +6201,7 @@ export class GlobalEventRepository implements OnModuleInit {
     writtenDoc: Partial<GlobalEventDoc>,
     existingDoc: GlobalEventDoc | undefined,
     writtenSeq: number,
-    updatePayloadBytes = 0,
+    updatePayloadBytes: number | null = 0,
   ): Record<string, unknown> {
     const writtenTopIngested = this.resolveWrittenTopIngestedAt(writtenDoc, existingDoc);
     const writtenMetaIngested = readMetadataProvenanceIngestedAt(writtenDoc.metadata);
@@ -6353,7 +6344,7 @@ export class GlobalEventRepository implements OnModuleInit {
   } {
     const metaObj = (doc.metadata ?? canonicalEvent.metadata ?? {}) as Record<string, unknown>;
     const reuseMeta = cachedMeta !== undefined && cachedMeta.metadataRef === metaObj;
-    const metaBsonBytes = reuseMeta ? cachedMeta.bsonBytes : this.measureBsonBytes(metaObj);
+    let metaBsonBytes = reuseMeta ? cachedMeta.bsonBytes : this.measureBsonBytes(metaObj);
     let snapshotMetaBsonBytes = reuseMeta ? cachedMeta.snapshotBsonBytes : metaBsonBytes;
     let metaJsonBytes = reuseMeta ? cachedMeta.jsonBytes : metaBsonBytes;
     let bsonValidated = reuseMeta ? cachedMeta.bsonValidated : false;
@@ -6371,13 +6362,34 @@ export class GlobalEventRepository implements OnModuleInit {
       };
     }
     if (!reuseMeta) {
+      const serializedMetaBytes = this.measureStrictSerializedBsonBytes(metaObj);
+      if (serializedMetaBytes !== null) {
+        metaBsonBytes = serializedMetaBytes;
+        snapshotMetaBsonBytes = serializedMetaBytes;
+        bsonValidated = true;
+      }
+      if (metaBsonBytes > MAX_PERSISTED_EVENT_BSON_BYTES) {
+        return {
+          persistedPayloadBytes: metaBsonBytes,
+          maxMeasuredBytes: metaBsonBytes,
+          metaSizes: {
+            metadataRef: metaObj,
+            bsonBytes: metaBsonBytes,
+            snapshotBsonBytes: metaBsonBytes,
+            jsonBytes: metaJsonBytes,
+            bsonValidated,
+          },
+        };
+      }
       try {
         const metaJsonStr = JSON.stringify(metaObj);
         metaJsonBytes =
           metaJsonStr !== undefined ? Buffer.byteLength(metaJsonStr, 'utf8') : metaBsonBytes;
         snapshotMetaBsonBytes =
           metaJsonStr !== undefined && this.valueContainsDate(metaObj)
-            ? this.measureBsonBytes(JSON.parse(metaJsonStr) as Record<string, unknown>)
+            ? (this.measureStrictSerializedBsonBytes(
+                JSON.parse(metaJsonStr) as Record<string, unknown>,
+              ) ?? metaBsonBytes)
             : metaBsonBytes;
       } catch {
         metaJsonBytes = metaBsonBytes;
@@ -7692,10 +7704,11 @@ export class GlobalEventRepository implements OnModuleInit {
                 existing.lastCommittedSnapshot !== undefined &&
                 existing.lastCommittedSnapshot !== null
               ) {
-                const withExistingSnapBytes = this.measureBsonBytes({
-                  ...docToWrite,
-                  lastCommittedSnapshot: existing.lastCommittedSnapshot,
-                });
+                const withExistingSnapBytes =
+                  this.measureStrictSerializedBsonBytes({
+                    ...docToWrite,
+                    lastCommittedSnapshot: existing.lastCommittedSnapshot,
+                  }) ?? Number.POSITIVE_INFINITY;
                 if (withExistingSnapBytes <= MAX_PERSISTED_EVENT_BSON_BYTES) {
                   docToWrite.lastCommittedSnapshot = existing.lastCommittedSnapshot;
                   docToWrite.fallbackPayloadBytes =
@@ -7720,10 +7733,11 @@ export class GlobalEventRepository implements OnModuleInit {
                   existing,
                   parsedExistingLiveSeq,
                 );
-                const withPrevSnapBytes = this.measureBsonBytes({
-                  ...docToWrite,
-                  lastCommittedSnapshot: prevSnap,
-                });
+                const withPrevSnapBytes =
+                  this.measureStrictSerializedBsonBytes({
+                    ...docToWrite,
+                    lastCommittedSnapshot: prevSnap,
+                  }) ?? Number.POSITIVE_INFINITY;
                 if (withPrevSnapBytes <= MAX_PERSISTED_EVENT_BSON_BYTES) {
                   docToWrite.lastCommittedSnapshot = prevSnap;
                   docToWrite.fallbackPayloadBytes = this.measureSnapshotPayloadBytes(prevSnap);
@@ -7788,33 +7802,47 @@ export class GlobalEventRepository implements OnModuleInit {
               const existingTopIngested = existing.provenance?.ingestedAt;
               const existingMetaIngested = readMetadataProvenanceIngestedAt(existing.metadata);
               const existingCollectorIngested = (existing.metadata ?? {})['collectorIngestedAt'];
-              const condFilter: Record<string, unknown> = {
-                ...(existing._id !== undefined
-                  ? { _id: existing._id }
-                  : { eventId: canonicalEvent.id }),
-                ongoing: existing.ongoing === true ? true : { $ne: true },
-                endTimestamp: existing.endTimestamp instanceof Date ? existing.endTimestamp : null,
+              const buildLiveCondFilter = (
+                targetDoc: Partial<GlobalEventDoc>,
+              ): { condFilter: Record<string, unknown>; fitInBudget: boolean } => {
+                const candidateCondFilter: Record<string, unknown> = {
+                  ...(existing._id !== undefined
+                    ? { _id: existing._id }
+                    : { eventId: canonicalEvent.id }),
+                  ongoing: existing.ongoing === true ? true : { $ne: true },
+                  endTimestamp:
+                    existing.endTimestamp instanceof Date ? existing.endTimestamp : null,
+                };
+                const casExprs: Array<Record<string, unknown>> = [];
+                this.applyCasCounterCondition(
+                  candidateCondFilter,
+                  casExprs,
+                  'revisionSeq',
+                  existing.revisionSeq,
+                  parsedExistingLiveSeq >= 1 ? parsedExistingLiveSeq : null,
+                  1,
+                );
+                const fitInBudget = this.appendConcurrencyFieldCasExprsWithBudget(
+                  candidateCondFilter,
+                  casExprs,
+                  {
+                    topIngested: existingTopIngested,
+                    metaIngested: existingMetaIngested,
+                    collectorIngested: existingCollectorIngested,
+                  },
+                  this.measureStrictSerializedBsonBytes(targetDoc as Record<string, unknown>),
+                );
+                this.attachCasExprs(candidateCondFilter, casExprs);
+                return { condFilter: candidateCondFilter, fitInBudget };
               };
-              const casExprs: Array<Record<string, unknown>> = [];
-              this.applyCasCounterCondition(
-                condFilter,
-                casExprs,
-                'revisionSeq',
-                existing.revisionSeq,
-                parsedExistingLiveSeq >= 1 ? parsedExistingLiveSeq : null,
-                1,
-              );
-              this.appendConcurrencyFieldCasExprsWithBudget(
-                condFilter,
-                casExprs,
-                {
-                  topIngested: existingTopIngested,
-                  metaIngested: existingMetaIngested,
-                  collectorIngested: existingCollectorIngested,
-                },
-                this.measureBsonBytesExact(docToWrite as Record<string, unknown>),
-              );
-              this.attachCasExprs(condFilter, casExprs);
+              let built = buildLiveCondFilter(docToWrite);
+              if (!built.fitInBudget && docToWrite.lastCommittedSnapshot != null) {
+                docToWrite.lastCommittedSnapshot = null;
+                docToWrite.fallbackPayloadBytes = null;
+                docToWrite.payloadBytes = effectivePersistedPayloadBytes;
+                built = buildLiveCondFilter(docToWrite);
+              }
+              const condFilter = built.condFilter;
               const modified = await this.repo.updateMany(
                 condFilter as Partial<GlobalEventDoc> & Record<string, unknown>,
                 docToWrite,
@@ -8002,7 +8030,9 @@ export class GlobalEventRepository implements OnModuleInit {
                     docToWrite,
                     existing,
                     authoritativeSeq,
-                    this.measureBsonBytesExact(rollbackUpdate as Record<string, unknown>),
+                    this.measureStrictSerializedBsonBytes(
+                      rollbackUpdate as Record<string, unknown>,
+                    ),
                   );
                   await this.repo.updateMany(
                     rollbackFilter as Partial<GlobalEventDoc> & Record<string, unknown>,

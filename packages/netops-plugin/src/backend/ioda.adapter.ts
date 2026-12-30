@@ -1024,7 +1024,7 @@ export class IodaSignalAdapter implements SignalAdapter {
       this.startBackgroundBackfill(remainingUnresolved);
     }
 
-    if (this.cacheStore && mapped.length > 0) {
+    if (this.cacheStore && !degraded && mapped.length > 0) {
       try {
         await this.cacheStore.saveSignals({
           adapterName: this.name,
