@@ -48391,20 +48391,20 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         expect(backfillCache.saveSignals).not.toHaveBeenCalled();
       }
 
-      // SidecarIngestService does not record idempotencyKey when ingest reports retryable failedEventIds.
+      // SidecarIngestService excludes failed namespaced event IDs from idempotencyKey caching while caching successful siblings.
       {
         const retryIngest = jest
           .fn()
-          .mockResolvedValueOnce({
+          .mockImplementationOnce(async (events: Array<{ id: string }>) => ({
             accepted: 0,
             deduplicated: 0,
-            failedEventIds: ['idem-retry-evt'],
-          })
-          .mockResolvedValueOnce({
+            failedEventIds: [events[0]!.id],
+          }))
+          .mockImplementationOnce(async (events: Array<{ id: string }>) => ({
             accepted: 1,
             deduplicated: 0,
-            acceptedEventIds: ['idem-retry-evt'],
-          });
+            acceptedEventIds: [events[0]!.id],
+          }));
         const retryBody = {
           events: [
             {
@@ -48420,6 +48420,43 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         const secondAttempt = await sidecar.ingestEvents('guard-node', retryBody, retryIngest);
         expect(secondAttempt.accepted).toBe(1);
         expect(retryIngest).toHaveBeenCalledTimes(2);
+
+        const mixedIngest = jest
+          .fn()
+          .mockImplementationOnce(async (events: Array<{ id: string }>) => ({
+            accepted: 1,
+            deduplicated: 0,
+            acceptedEventIds: [events[0]!.id],
+            failedEventIds: [events[1]!.id],
+          }))
+          .mockImplementationOnce(async (events: Array<{ id: string }>) => ({
+            accepted: 1,
+            deduplicated: 0,
+            acceptedEventIds: [events[0]!.id],
+          }));
+        const mixedBody = {
+          events: [
+            {
+              ...baseSidecarEv,
+              id: 'idem-mixed-ok',
+              idempotencyKey: 'key-idem-mixed-ok',
+            },
+            {
+              ...baseSidecarEv,
+              id: 'idem-mixed-fail',
+              idempotencyKey: 'key-idem-mixed-fail',
+            },
+          ],
+        };
+        await expect(sidecar.ingestEvents('guard-node', mixedBody, mixedIngest)).rejects.toThrow(
+          /retry required/i,
+        );
+        const mixedRetry = await sidecar.ingestEvents('guard-node', mixedBody, mixedIngest);
+        expect(mixedRetry.accepted).toBe(1);
+        expect(mixedRetry.deduplicated).toBe(1);
+        expect(mixedIngest).toHaveBeenCalledTimes(2);
+        const retriedEvents = mixedIngest.mock.calls[1]![0] as Array<{ id: string }>;
+        expect(retriedEvents.map((e) => e.id)).toEqual(['sidecar:guard-node:idem-mixed-fail']);
       }
     });
   });

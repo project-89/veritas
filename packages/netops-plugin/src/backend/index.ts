@@ -52,7 +52,7 @@ export const NETOPS_SIGNAL_ADAPTERS: PluginSignalAdapterRegistration[] = [
     intervalMinutes: 30,
     initialDelayMs: 30_000,
     fetchTimeoutMs: 45_000,
-    windowHours: 168,
+    windowHours: 504,
     available: () => true,
     adapter: ripeStatSignalAdapter,
   },

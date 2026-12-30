@@ -5200,6 +5200,23 @@ describeMongo('GlobalEventRepository real MongoDB integration', () => {
           expect(rCloseV6.accepted).toBe(0);
           expect(rCloseV6.deduplicated).toBe(0);
           expect(rCloseV6.failedEventIds).toEqual([eid]);
+          // Age out uncommitted rev 2 and drain so closed watermark rolls back to v5, allowing v6 retry to commit rev 3.
+          await OutboxModel.collection.updateOne(
+            { outboxKey: `${eid}#2` },
+            { $set: { createdAt: new Date(nowMs - 120_000) } },
+          );
+          await ClosureModel.collection.updateOne(
+            { eventId: eid },
+            { $set: { contentPersistedAt: new Date(nowMs - 120_000) } },
+          );
+          await s.svc.drainPendingFoldOutbox(5);
+          const closeV6Retry = await s.svc.ingestExternalEventsDetailed([
+            mkClose('Close v6', 40_000),
+          ]);
+          expect(closeV6Retry.accepted).toBe(1);
+          const liveCloseAfter = await EventModel.findOne({ eventId: eid }).lean();
+          expect(liveCloseAfter?.['title']).toBe('Close v6');
+          expect(liveCloseAfter?.['revisionSeq']).toBe(3);
           await s.svc.onModuleDestroy();
         }
 

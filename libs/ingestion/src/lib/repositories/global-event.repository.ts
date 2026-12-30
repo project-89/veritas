@@ -5593,6 +5593,22 @@ export class GlobalEventRepository implements OnModuleInit {
           rollbackPatch['closedCollectorOrderIngestedAt'] = null;
           applyWatermarkRollbackFromLive(live);
         } else if (
+          live !== null &&
+          liveSeq >= 1 &&
+          liveSeq < seq &&
+          !liveIsAbandoned &&
+          liveClosed
+        ) {
+          requiresTipCas = true;
+          rollbackPatch['closed'] = true;
+          rollbackPatch['committedClosed'] = true;
+          rollbackPatch['endTimestamp'] = live.endTimestamp ?? null;
+          applyWatermarkRollbackFromLive(live);
+          rollbackPatch['closedIngestedAt'] = rollbackPatch['ingestedAt'] ?? null;
+          rollbackPatch['closedCollectorOrderAt'] = rollbackPatch['collectorOrderAt'] ?? null;
+          rollbackPatch['closedCollectorOrderIngestedAt'] =
+            rollbackPatch['collectorOrderIngestedAt'] ?? null;
+        } else if (
           (live === null || liveIsAbandoned) &&
           (parsedCommitted === null || parsedCommitted === 0)
         ) {
@@ -5610,28 +5626,26 @@ export class GlobalEventRepository implements OnModuleInit {
           parsedCommitted >= 1 &&
           parsedCommitted < seq
         ) {
+          const priorEv = await loadPriorCommittedEvent(parsedCommitted);
           let priorCommittedWasOpen = false;
           if (ledger.committedClosed === true) {
             priorCommittedWasOpen = false;
-          } else {
-            const priorEv = await loadPriorCommittedEvent(parsedCommitted);
-            if (priorEv) {
-              const priorMeta = this.isPlainDocumentObject(priorEv['metadata'])
-                ? (priorEv['metadata'] as Record<string, unknown>)
-                : undefined;
-              const priorIsClosed = readEventLifecycleState({
-                timestamp: priorEv['timestamp'],
-                ongoing: typeof priorEv['ongoing'] === 'boolean' ? priorEv['ongoing'] : undefined,
-                endTimestamp: priorEv['endTimestamp'],
-                metadata: priorMeta,
-              }).isClosed;
-              priorCommittedWasOpen = !priorIsClosed;
-              if (priorIsClosed) {
-                (patch as Partial<GlobalEventClosureDoc>).committedClosed = true;
-              }
-            } else {
-              priorCommittedWasOpen = ledger.committedClosed === false;
+          } else if (priorEv) {
+            const priorMeta = this.isPlainDocumentObject(priorEv['metadata'])
+              ? (priorEv['metadata'] as Record<string, unknown>)
+              : undefined;
+            const priorIsClosed = readEventLifecycleState({
+              timestamp: priorEv['timestamp'],
+              ongoing: typeof priorEv['ongoing'] === 'boolean' ? priorEv['ongoing'] : undefined,
+              endTimestamp: priorEv['endTimestamp'],
+              metadata: priorMeta,
+            }).isClosed;
+            priorCommittedWasOpen = !priorIsClosed;
+            if (priorIsClosed) {
+              (patch as Partial<GlobalEventClosureDoc>).committedClosed = true;
             }
+          } else {
+            priorCommittedWasOpen = ledger.committedClosed === false;
           }
           if (priorCommittedWasOpen) {
             requiresTipCas = true;
@@ -5643,6 +5657,23 @@ export class GlobalEventRepository implements OnModuleInit {
             rollbackPatch['closedCollectorOrderAt'] = null;
             rollbackPatch['closedCollectorOrderIngestedAt'] = null;
             rollbackPatch['contentFingerprint'] = null;
+          } else if (priorEv) {
+            requiresTipCas = true;
+            rollbackPatch['closed'] = true;
+            rollbackPatch['committedClosed'] = true;
+            applyWatermarkRollbackFromSnapshot(priorEv);
+            const priorMeta = this.isPlainDocumentObject(priorEv['metadata'])
+              ? (priorEv['metadata'] as Record<string, unknown>)
+              : undefined;
+            const priorEndMs = this.toComparableMs(
+              priorEv['endTimestamp'] ?? priorMeta?.['endDate'],
+            );
+            rollbackPatch['endTimestamp'] =
+              priorEndMs !== null ? new Date(priorEndMs) : (ledger.endTimestamp ?? null);
+            rollbackPatch['closedIngestedAt'] = rollbackPatch['ingestedAt'] ?? null;
+            rollbackPatch['closedCollectorOrderAt'] = rollbackPatch['collectorOrderAt'] ?? null;
+            rollbackPatch['closedCollectorOrderIngestedAt'] =
+              rollbackPatch['collectorOrderIngestedAt'] ?? null;
           }
         }
       } else if (isUnappliedOpenTip && typeof this.repo?.findOne === 'function') {
