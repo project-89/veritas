@@ -2827,9 +2827,16 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
           return { highestSeq: publishedSeq, publishedCount };
         }
       }
+      const hasOutboxReadMethods =
+        typeof this.eventRepo?.getPendingFoldOutboxRows === 'function' ||
+        typeof this.eventRepo?.getPendingFoldOutboxIndex === 'function' ||
+        typeof this.eventRepo?.getFoldOutboxRowsByKeys === 'function';
       if (
         useLease &&
-        (!lease || leaseMissingLedger || typeof this.eventRepo?.getLifecycleState === 'function')
+        (!lease ||
+          leaseMissingLedger ||
+          typeof this.eventRepo?.getLifecycleState === 'function' ||
+          hasOutboxReadMethods)
       ) {
         return { highestSeq: -1, publishedCount: 0 };
       }
@@ -3124,6 +3131,16 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
       typeof this.eventRepo?.getFoldOutboxRowsByKeys === 'function' &&
       typeof this.eventRepo?.verifyFoldDrainLease === 'function' &&
       typeof this.eventRepo?.markFoldPublished === 'function';
+    const canFallbackToSingleDrain = typeof this.eventRepo?.getLifecycleState === 'function';
+    const deferOrFallback = async (item: (typeof items)[number]): Promise<void> => {
+      if (canFallbackToSingleDrain) {
+        fallbackSingle.push(item);
+      } else {
+        await this.eventRepo
+          ?.deferFoldOutboxRetry?.(item.eventId, 1, 5_000)
+          .catch(() => undefined);
+      }
+    };
     const fastCandidates: typeof items = [];
     const fallbackSingle: typeof items = [];
     for (const item of items) {
@@ -3149,7 +3166,9 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
             chunk.map((item) => `${item.eventId}#1`),
           );
         } catch {
-          fallbackSingle.push(...chunk);
+          for (const item of chunk) {
+            await deferOrFallback(item);
+          }
           continue;
         }
         const indexByKey = new Map<string, (typeof indexRows)[number]>();
@@ -3168,7 +3187,7 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
             this.readSafePositiveInt(idxRow.seq) !== 1 ||
             idxRow.status !== 'committed'
           ) {
-            fallbackSingle.push(item);
+            await deferOrFallback(item);
             continue;
           }
           const estBytes =
@@ -3227,7 +3246,9 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
         try {
           for (const item of subBatch) {
             if (this.destroyed) {
-              fallbackSingle.push(item);
+              if (canFallbackToSingleDrain) {
+                fallbackSingle.push(item);
+              }
               continue;
             }
             try {
@@ -3237,10 +3258,10 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
               if (acq && acq !== 'missing') {
                 leased.push({ item, lease: acq, released: false });
               } else {
-                fallbackSingle.push(item);
+                await deferOrFallback(item);
               }
             } catch {
-              fallbackSingle.push(item);
+              await deferOrFallback(item);
             }
           }
           if (leased.length === 0) continue;
@@ -3334,13 +3355,7 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
                   .catch(() => undefined);
               }
               entry.released = true;
-              if (typeof this.eventRepo?.getLifecycleState === 'function' || !row) {
-                fallbackSingle.push(entry.item);
-              } else {
-                await this.eventRepo
-                  ?.deferFoldOutboxRetry?.(entry.item.eventId, 1, 5_000)
-                  .catch(() => undefined);
-              }
+              await deferOrFallback(entry.item);
             }
           }
           if (readyToAppend.length === 0) continue;
@@ -3503,6 +3518,7 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
   ): Promise<{
     accepted: number;
     deduplicated: number;
+    acceptedEventIds?: string[];
     failedEventIds?: string[];
     permanentFailedEventIds?: string[];
   }> {
@@ -3522,6 +3538,7 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
     this.pruneDedup();
 
     let accepted = 0;
+    const acceptedEventIds: string[] = [];
     const { reconciled, droppedDuplicates } = this.reconcileEventBatch(events);
     let deduplicated = droppedDuplicates;
     const failedEventIds: string[] = [];
@@ -3632,6 +3649,7 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
                   this.markLocallyBroadcast(normalizedEvent.id, nextSeq);
                 }
                 accepted += 1;
+                acceptedEventIds.push(normalizedEvent.id);
                 if (
                   (this.foldJournal?.enabled || typeof this.foldJournal?.tryInitialize === 'function') &&
                   !this.destroyed &&
@@ -3808,6 +3826,7 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
                   this.markLocallyBroadcast(normalizedEvent.id, nextSeq);
                 }
                 accepted += 1;
+                acceptedEventIds.push(normalizedEvent.id);
                 if (
                   (this.foldJournal?.enabled || typeof this.foldJournal?.tryInitialize === 'function') &&
                   !this.destroyed
@@ -3911,6 +3930,7 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
             this.markLocallyBroadcast(normalizedEvent.id, nextRevisionSeq);
           }
           accepted += 1;
+          acceptedEventIds.push(normalizedEvent.id);
 
           if (
             (this.foldJournal?.enabled || typeof this.foldJournal?.tryInitialize === 'function') &&
@@ -4154,6 +4174,7 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
               }
               if (remoteContentChanged) {
                 accepted += 1;
+                acceptedEventIds.push(normalizedEvent.id);
               } else {
                 deduplicated += 1;
               }
@@ -4259,6 +4280,7 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
         this.subject.next(stampedEventB);
         this.markLocallyBroadcast(normalizedEvent.id, branchBRevisionSeq);
         accepted += 1;
+        acceptedEventIds.push(normalizedEvent.id);
 
         // Emit to the Fold journal ONLY after durable persistence succeeds so a failed
         // initial write never permanently occupies Fold rev 1 with stale content.
@@ -4296,10 +4318,13 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
       await this.drainBatchFoldRevisions(batchFoldDrains);
     }
 
-    return failedEventIds.length > 0 || permanentFailedEventIds.length > 0
+    return failedEventIds.length > 0 ||
+      permanentFailedEventIds.length > 0 ||
+      acceptedEventIds.length > 0
       ? {
           accepted,
           deduplicated,
+          ...(acceptedEventIds.length > 0 ? { acceptedEventIds } : {}),
           ...(failedEventIds.length > 0 ? { failedEventIds } : {}),
           ...(permanentFailedEventIds.length > 0 ? { permanentFailedEventIds } : {}),
         }

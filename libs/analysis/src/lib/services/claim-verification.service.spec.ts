@@ -12055,5 +12055,116 @@ describe('ClaimVerificationService', () => {
         });
       }
     });
+
+    it('guards past 100 JSON containers, truncated JSON snippets, prose label newlines, escaped quote padding, empty-container newlines, and malformed tokenless edges', async () => {
+      mockEvidenceFetch(fetchSpy, [], []);
+      const makeSingleAdapter = (source: string, excerpt: string): EvidenceAdapter => ({
+        name: `JSON Guard ${source}`,
+        sourceType: 'network' as const,
+        claimDomains: ['json-guard'],
+        canVerify: () => true,
+        fetchEvidence: async () => [
+          {
+            source,
+            sourceType: 'network' as const,
+            credibilityScore: 0.9,
+            data: {},
+            excerpt,
+            relevance: 0.9,
+            freshness: 0.95,
+            stance: 'neutral' as const,
+            retrievedAt: '2026-12-28T05:00:00.000Z',
+          },
+        ],
+      });
+      let idx = 0;
+      const runCase = async (snippet: string, excerpt: string) => {
+        const svc = new ClaimVerificationService(makeConfigService('test-key'), undefined, undefined, [
+          makeSingleAdapter('Observer', snippet),
+        ]);
+        const citations = [{ source: 'Observer', excerpt, credibility: 'high' as const }];
+        installMockLlm(svc, {
+          status: 'verified',
+          confidence: 0.9,
+          supporting: citations,
+          contradicting: [],
+          reasoning: `JSON guard audit ${idx}`,
+          caveats: [],
+        });
+        return svc.verifySingleClaim(makeClaim({ claim: `JSON guard audit ${++idx}` }));
+      };
+
+      const bigPrettyJson = JSON.stringify(
+        {
+          id: 7,
+          status: 'confirmed false alarm',
+          cc: 'IR',
+          rows: Array.from({ length: 400 }, (_, i) => ({
+            seq: i,
+            note: `padding-entry-${i}`,
+          })),
+        },
+        null,
+        2,
+      );
+
+      const mustReject: ReadonlyArray<[string, string]> = [
+        // Beyond 100 preceding JSON records
+        [`${'{}\n'.repeat(100)}{"no outage":true}`, 'outage":true'],
+        // Truncated JSON snippets (including >8k char doc cut by truncateSnippetSafely)
+        ['{"id":7,"status":"confirmed false alarm","cc":"IR","rows":[1', '"status":"confirmed"'],
+        ['{"peer":{"state":"down"},"cc":"IR","z":[1', '"state":"down","cc":"IR"'],
+        ['{"id":1,"flag":"true","x":[1', '"id":1,"flag":true'],
+        ['{"no outage":true,"x":[1', 'outage":true'],
+        [bigPrettyJson, '"status":"confirmed"'],
+        // Prose structured-label boundary stays strict outside JSON containers
+        ['Outage: US,\n"Recovery": CA', 'US Recovery'],
+        // Escaped whitespace and punctuation do not defeat omitted-quote protection
+        ['{"id":1,"flag":"true\\u0020"}', '"id":1,"flag":"true'],
+        ['{"id":1,"flag":"true\\u0020"}', '"id": 1, "flag": "true'],
+        ['{"id":1,"flag":"true\\n"}', '"id":1,"flag":"true'],
+        ['{"id":1,"flag":"true\\t"}', '"id":1,"flag":"true'],
+        ['{"id":1,"flag":"true\\u0021"}', '"id":1,"flag":"true'],
+        ['{"id":1,"flag":"\\u0020true","other":"ok"}', 'true","other":"ok"'],
+        // Deleted comma around empty container with newline and NDJSON cross-record join
+        ['Alert [{},\nnull] seen', '{}null] seen'],
+        ['{}\n{"a":1}', '{} {"a":1}'],
+        // Malformed tokenless structural edges
+        ['Alert ["",""] seen', 'Alert [""""]'],
+        ['Alert ["",""] seen', '[""""] seen'],
+        ['Alert {"":""} seen', 'Alert {"" ""}'],
+      ];
+      for (const [snip, ex] of mustReject) {
+        expect({ snip: snip.slice(0, 80), ex, status: (await runCase(snip, ex)).status }).toEqual({
+          snip: snip.slice(0, 80),
+          ex,
+          status: 'unverified',
+        });
+      }
+
+      const mustAccept: ReadonlyArray<[string, string]> = [
+        [`${'{}\n'.repeat(100)}{"no outage":true}`, '"no outage":true'],
+        ['{"id":7,"status":"confirmed false alarm","cc":"IR","rows":[1', '"status":"confirmed false alarm"'],
+        ['{"id":7,"status":"confirmed false alarm","cc":"IR","rows":[1', '"status":"confirmed'],
+        ['{"peer":{"state":"down"},"cc":"IR","z":[1', '"state":"down"},"cc":"IR"'],
+        ['Alert [2026-01-01: outage in Iran', 'outage in Iran'],
+        ['[{"id":1},{"mb":2}]', '{"id":1},\n{"mb":2'],
+        ['[{"id":1},\n{"mb":2}]', '{"id":1},{"mb":2'],
+        ['{"id":1,"flag":"true\\u0020"}', '"id":1,"flag":"true\\u0020"'],
+        ['Alert [{},\nnull] seen', '{},null] seen'],
+        ['Alert [{},null] seen', '{},\nnull] seen'],
+        ['Alert [null,\n{}] seen', 'Alert [null,{}]'],
+        ['Alert [null,{}] seen', 'Alert [null,\n{}]'],
+        ['Alert ["",""] seen', 'Alert ["", ""]'],
+        ['Alert ["",""] seen', 'Alert [ "",'],
+      ];
+      for (const [snip, ex] of mustAccept) {
+        expect({ snip: snip.slice(0, 80), ex, status: (await runCase(snip, ex)).status }).toEqual({
+          snip: snip.slice(0, 80),
+          ex,
+          status: 'verified',
+        });
+      }
+    });
   });
 });

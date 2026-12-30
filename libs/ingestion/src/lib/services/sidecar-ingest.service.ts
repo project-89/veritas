@@ -568,6 +568,7 @@ export class SidecarIngestService {
     ) => Promise<{
       accepted: number;
       deduplicated: number;
+      acceptedEventIds?: string[];
       failedEventIds?: string[];
       permanentFailedEventIds?: string[];
     }>,
@@ -767,7 +768,11 @@ export class SidecarIngestService {
     return {
       accepted: emitResult.accepted,
       deduplicated: totalDeduped,
-      eventIds: emitResult.accepted > 0 ? eventsToEmit.map((ev) => ev.id) : [],
+      eventIds: Array.isArray(emitResult.acceptedEventIds)
+        ? emitResult.acceptedEventIds
+        : emitResult.accepted > 0
+          ? eventsToEmit.map((ev) => ev.id)
+          : [],
     };
   }
 

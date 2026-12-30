@@ -17500,6 +17500,9 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
           const val = k.includes('.') ? readDotPath(row, k) : row[k];
           if (cond && typeof cond === 'object' && !(cond instanceof Date)) {
             const c = cond as Record<string, unknown>;
+            if ('$exists' in c && Boolean(val !== undefined) !== Boolean(c['$exists'])) {
+              return false;
+            }
             if ('$type' in c) {
               if (c['$type'] === 'string' && typeof val !== 'string') return false;
             }
@@ -23025,6 +23028,9 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
           const val = k.includes('.') ? readDotPath(row, k) : row[k];
           if (cond && typeof cond === 'object' && !(cond instanceof Date) && !(cond instanceof mongoose.Types.ObjectId)) {
             const c = cond as Record<string, unknown>;
+            if ('$exists' in c && Boolean(val !== undefined) !== Boolean(c['$exists'])) {
+              return false;
+            }
             if ('$type' in c) {
               if (c['$type'] === 'string' && typeof val !== 'string') return false;
             }
@@ -33229,6 +33235,287 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         expect(markFoldPublished).not.toHaveBeenCalled();
         expect(releaseFoldDrainLease).toHaveBeenCalled();
         expect(deferFoldOutboxRetry).toHaveBeenCalledWith(eid, 1, 5_000);
+      }
+    });
+
+    it('defers all fast-batch failure branches without lifecycle validation, recovers invalid-seq committed legacy snapshots, and excludes deduplicated IDs from sidecar eventIds', async () => {
+      const nowMs = Date.now();
+      const startIso = new Date(nowMs - 60_000).toISOString();
+      const makeEvent = (
+        id: string,
+        title: string,
+        tsOffsetMs = 0,
+        metadata: Record<string, unknown> = {},
+      ) => ({
+        id,
+        source: 'Cloudflare Radar',
+        category: 'network' as const,
+        severity: 'high' as const,
+        title,
+        description: `desc-${title}`,
+        timestamp: new Date(nowMs - 60_000 + tsOffsetMs).toISOString(),
+        location: { lat: 32, lng: 53, label: 'Iran', countryCode: 'IR', region: 'me' },
+        magnitude: 0.8,
+        metadata,
+        expiresAt: new Date(nowMs + 86_400_000).toISOString(),
+      });
+
+      // 1. Fast-batch failure branches without publish validators or getLifecycleState never fall back to appendChecked.
+      const cases = [
+        'rows-empty',
+        'rows-throw',
+        'rows-wrong-key',
+        'index-empty',
+        'index-throw',
+      ] as const;
+      for (const mode of cases) {
+        const eid = `fast-batch-fail-${mode}`;
+        const ev = makeEvent(eid, 'payload-A', 0, { ongoing: true });
+        const { dbService } = makeR72HydratedDb();
+        const helperRepo = new GlobalEventRepository(dbService as never);
+        await helperRepo.onModuleInit();
+        const snapFp = (
+          helperRepo as unknown as { computeSnapshotEventFingerprint: (e: unknown) => string }
+        ).computeSnapshotEventFingerprint.bind(helperRepo);
+        const fp = snapFp(ev);
+        const appendBatchChecked = jest.fn(async () => ({ results: [{ ok: true }] }));
+        const appendChecked = jest.fn(async () => ({ written: 1, duplicate: 0, failed: 0 }));
+        const markFoldPublished = jest.fn(async () => true);
+        const releaseFoldDrainLease = jest.fn(async () => undefined);
+        const deferFoldOutboxRetry = jest.fn(async () => undefined);
+        const eventRepo: Record<string, unknown> = {
+          acquireFoldDrainLease: jest.fn(async () => ({ owner: 'o', epoch: 1 })),
+          verifyFoldDrainLease: jest.fn(async () => true),
+          releaseFoldDrainLease,
+          deferFoldOutboxRetry,
+          markFoldPublished,
+          getFoldOutboxRowsByKeys: jest.fn(async () => {
+            if (mode === 'rows-empty') return [];
+            if (mode === 'rows-throw') throw new Error('rows read failed');
+            if (mode === 'rows-wrong-key') {
+              return [
+                {
+                  outboxKey: `${eid}#2`,
+                  eventId: eid,
+                  seq: 1,
+                  status: 'committed',
+                  fingerprint: fp,
+                  emitTs: nowMs,
+                  event: ev,
+                },
+              ];
+            }
+            return [
+              {
+                outboxKey: `${eid}#1`,
+                eventId: eid,
+                seq: 1,
+                status: 'committed',
+                fingerprint: fp,
+                emitTs: nowMs,
+                event: ev,
+              },
+            ];
+          }),
+        };
+        if (mode === 'index-empty' || mode === 'index-throw') {
+          eventRepo['getFoldOutboxIndexByKeys'] = jest.fn(async () => {
+            if (mode === 'index-throw') throw new Error('index read failed');
+            return [];
+          });
+        }
+        const foldJournal = {
+          enabled: true,
+          tryInitialize: jest.fn(async () => true),
+          appendBatchChecked,
+          appendChecked,
+        };
+        const agg = new GlobalEventAggregationService(
+          { get: jest.fn() } as unknown as ModuleRef,
+          eventRepo as never,
+          foldJournal as never,
+          [],
+          undefined,
+          [],
+        );
+        const drainBatch = (
+          agg as unknown as {
+            drainBatchFoldRevisions: (items: Array<Record<string, unknown>>) => Promise<void>;
+          }
+        ).drainBatchFoldRevisions.bind(agg);
+        await drainBatch([
+          {
+            eventId: eid,
+            upToSeq: 1,
+            createdFresh: true,
+            fallback: { event: ev, seq: 1, fingerprint: fp, emitTs: nowMs, isRevision: false },
+            entry: { foldPublishedSeq: 0 },
+          },
+        ]);
+        expect(appendBatchChecked).not.toHaveBeenCalled();
+        expect(appendChecked).not.toHaveBeenCalled();
+        expect(markFoldPublished).not.toHaveBeenCalled();
+        expect(deferFoldOutboxRetry).toHaveBeenCalledWith(eid, 1, 5_000);
+        if (mode === 'rows-empty' || mode === 'rows-throw' || mode === 'rows-wrong-key') {
+          expect(releaseFoldDrainLease).toHaveBeenCalled();
+        }
+      }
+
+      // 2. Invalid or missing snapshot seq with valid committed live revision is discovered and recovered.
+      expect(GlobalEventClosureModel.indexes()).toContainEqual([
+        { eventId: 1, _id: 1 },
+        expect.objectContaining({
+          name: 'legacy_committed_snapshots_eventId_idx',
+          partialFilterExpression: {
+            revisionSnapshots: { $exists: true },
+            liveCommittedSeq: { $gt: 0 },
+          },
+        }),
+      ]);
+      for (const variant of ['missing-seq', 'zero-seq'] as const) {
+        const { docs, closures, dbService } = makeR72HydratedDb();
+        const eid = `invalid-seq-committed-${variant}`;
+        const repo = new GlobalEventRepository(dbService as never);
+        await repo.onModuleInit();
+        const foldRepo = new FoldJournalRepository(dbService as never);
+        await foldRepo.onModuleInit();
+        const agg = new GlobalEventAggregationService(
+          { get: jest.fn() } as unknown as ModuleRef,
+          repo as never,
+          foldRepo,
+          [],
+          undefined,
+          [],
+        );
+        const live4 = {
+          _id: `live-${eid}`,
+          eventId: eid,
+          revisionSeq: 4,
+          source: 'Cloudflare Radar',
+          category: 'network',
+          severity: 'high',
+          title: `live-4-${variant}`,
+          description: `desc-${variant}`,
+          timestamp: new Date(startIso),
+          ongoing: true,
+          endTimestamp: null,
+          location: { lat: 32, lng: 53, label: 'Iran', countryCode: 'IR', region: 'me' },
+          magnitude: 0.8,
+          metadata: {
+            ongoing: true,
+            provenance: { ingestedAt: new Date(nowMs - 40_000).toISOString() },
+          },
+          expiresAt: new Date(nowMs + 86_400_000),
+        };
+        docs.push(live4);
+        const fpFn = (
+          repo as unknown as { computeSubstantiveFingerprint: (d: Record<string, unknown>) => string }
+        ).computeSubstantiveFingerprint.bind(repo);
+        const validFp = fpFn(live4);
+        const badSnap =
+          variant === 'missing-seq'
+            ? {
+                fingerprint: validFp,
+                emitTs: nowMs - 30_000,
+                event: makeEvent(eid, 'bad-4', 0, { ongoing: true }),
+              }
+            : {
+                seq: 0,
+                fingerprint: validFp,
+                emitTs: nowMs - 30_000,
+                event: makeEvent(eid, 'bad-4', 0, { ongoing: true }),
+              };
+        closures.push({
+          _id: new mongoose.Types.ObjectId(),
+          eventId: eid,
+          closed: false,
+          revisionSeq: 4,
+          liveCommittedSeq: 4,
+          foldPublishedSeq: 3,
+          outboxCompactedThroughSeq: 0,
+          lastAbandonedSeq: 0,
+          abandonedSeqs: [],
+          abandonedSeqsOverflowThroughSeq: 0,
+          abandonedCount: 0,
+          contentFingerprint: validFp,
+          source: 'Cloudflare Radar',
+          revisionSnapshots: [badSnap],
+        });
+        expect((await repo.getLifecycleState(eid))?.liveMatchesLedger).toBe(true);
+        expect(await repo.listPendingFoldOutboxEventIds(10, nowMs)).toEqual([eid]);
+        const sweepRes = await agg.drainPendingFoldOutbox(5);
+        expect(sweepRes.publishedRevisions).toBe(1);
+        expect(closures[0]?.['foldPublishedSeq']).toBe(4);
+        const foldTitles = (await foldRepo.read({ limit: 10 })).map(
+          (r) => (r.event as { title: string }).title,
+        );
+        expect(foldTitles).toEqual([`live-4-${variant}`]);
+        await agg.onModuleDestroy();
+      }
+
+      // 3. Mixed sidecar batch excludes deduplicated event IDs from eventIds while ingestExternalEvents stays 2-field.
+      {
+        const { dbService } = makeR72HydratedDb();
+        const repo = new GlobalEventRepository(dbService as never);
+        await repo.onModuleInit();
+        const agg = new GlobalEventAggregationService(
+          { get: jest.fn() } as unknown as ModuleRef,
+          repo as never,
+          undefined,
+          [],
+          undefined,
+          [],
+        );
+        const sidecar = new SidecarIngestService(
+          { findById: jest.fn(), addEvidenceSeed: jest.fn() } as never,
+          { prepareSeed: jest.fn() } as never,
+          [
+            {
+              nodeId: 'n-dedup',
+              name: 'Dedup Node',
+              token: 'n-dedup-token-secret',
+              collectorType: 'mesh-gateway',
+              defaultPrivacyScope: 'local-only',
+            },
+          ],
+        );
+        const emit = async (evs: unknown[]) => agg.ingestExternalEventsDetailed(evs as never);
+        const item1 = {
+          id: '1',
+          category: 'network' as const,
+          severity: 'high' as const,
+          title: 'Event 1',
+          timestamp: startIso,
+          location: { lat: 32, lng: 53, label: 'Iran', countryCode: 'IR' },
+          metadata: { ongoing: true, endDate: null },
+        };
+        const item2 = {
+          id: '2',
+          category: 'network' as const,
+          severity: 'medium' as const,
+          title: 'Event 2',
+          timestamp: startIso,
+          location: { lat: 32, lng: 53, label: 'Iran', countryCode: 'IR' },
+          metadata: { ongoing: true, endDate: null },
+        };
+        const first = await sidecar.ingestEvents('n-dedup', { events: [item1] }, emit);
+        expect(first).toEqual({
+          accepted: 1,
+          deduplicated: 0,
+          eventIds: ['sidecar:n-dedup:1'],
+        });
+        const mixed = await sidecar.ingestEvents('n-dedup', { events: [item1, item2] }, emit);
+        expect(mixed).toEqual({
+          accepted: 1,
+          deduplicated: 1,
+          eventIds: ['sidecar:n-dedup:2'],
+        });
+        const plainRes = await agg.ingestExternalEvents([
+          makeEvent('plain-two-field', 'Two Field', 0, { ongoing: true }),
+        ] as never);
+        expect(Object.keys(plainRes).sort()).toEqual(['accepted', 'deduplicated']);
+        expect(plainRes).toEqual({ accepted: 1, deduplicated: 0 });
+        await agg.onModuleDestroy();
       }
     });
   });

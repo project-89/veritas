@@ -1043,6 +1043,7 @@ export class GlobalEventRepository implements OnModuleInit {
   private readonly localContentPersistedHrNs = new Map<string, bigint>();
   private readonly instanceId = randomUUID();
   private legacySnapshotScanCursorEventId: string | null = null;
+  private committedLegacyFallbackCursorEventId: string | null = null;
   private outboxSweepSeq = 0;
   private outboxScanCursor: {
     nextAttemptAtMs: number | null;
@@ -8020,19 +8021,260 @@ export class GlobalEventRepository implements OnModuleInit {
       }
     };
 
+    const scanCommittedLegacyFallback = async (targetCap: number): Promise<void> => {
+      if (
+        ids.length >= targetCap ||
+        !this.closureRepo ||
+        typeof this.closureRepo.find !== 'function'
+      ) {
+        return;
+      }
+      try {
+        const legacyPageSize = Math.max(50, Math.min(200, (targetCap - ids.length) * 2));
+        const maxLegacyPages = 20;
+        const initialCursor = this.committedLegacyFallbackCursorEventId;
+        let cursor = initialCursor;
+        let wrapped = false;
+        let done = false;
+        for (let page = 0; page < maxLegacyPages && ids.length < targetCap && !done; page += 1) {
+          const fallbackFilter: Record<string, unknown> = {
+            revisionSnapshots: { $exists: true },
+            liveCommittedSeq: { $gt: 0 },
+            eventId:
+              cursor !== null ? { $type: 'string', $gt: cursor } : { $type: 'string', $gt: '' },
+            $expr: {
+              $and: [
+                { $eq: [{ $type: '$eventId' }, 'string'] },
+                { $gt: ['$eventId', { $literal: cursor ?? '' }] },
+              ],
+            },
+          };
+          const legacyRows = await this.closureRepo.find(
+            fallbackFilter as unknown as Partial<GlobalEventClosureDoc> & Record<string, unknown>,
+            {
+              sort: { eventId: 1 },
+              limit: legacyPageSize,
+              lean: true,
+              projection: {
+                eventId: 1,
+                revisionSeq: 1,
+                foldPublishedSeq: 1,
+                outboxCompactedThroughSeq: 1,
+                lastAbandonedSeq: 1,
+                abandonedSeqs: 1,
+                abandonedSeqsOverflowThroughSeq: 1,
+                liveCommittedSeq: 1,
+                'revisionSnapshots._bsontype': 1,
+              },
+            },
+          );
+          if (!Array.isArray(legacyRows) || legacyRows.length === 0) {
+            if (cursor !== null && !wrapped) {
+              cursor = null;
+              wrapped = true;
+              continue;
+            }
+            cursor = null;
+            break;
+          }
+          let lastSeenEventId: string | null = null;
+          let hitWrapCutoff = false;
+          const liveCheckItems: Array<{
+            doc: GlobalEventClosureDoc;
+            minSeq: number;
+            committedSeq: number;
+          }> = [];
+          for (const c of legacyRows) {
+            if (!c || typeof c.eventId !== 'string' || c.eventId.length === 0) continue;
+            if (wrapped && initialCursor !== null && c.eventId > initialCursor) {
+              hitWrapCutoff = true;
+              break;
+            }
+            lastSeenEventId = c.eventId;
+            if (checkedEventIds.has(c.eventId)) continue;
+            if (!Array.isArray(c.revisionSnapshots) || c.revisionSnapshots.length === 0) continue;
+            const parsedPublished = this.readNonNegativeIntCounter(c.foldPublishedSeq);
+            const parsedCompacted = this.readNonNegativeIntCounter(c.outboxCompactedThroughSeq);
+            if (parsedPublished === null || parsedCompacted === null) continue;
+            const minSeq = Math.max(parsedPublished, parsedCompacted);
+            const persistedCommitted = this.readNonNegativeIntCounter(c.liveCommittedSeq) ?? 0;
+            if (persistedCommitted > minSeq) {
+              liveCheckItems.push({ doc: c, minSeq, committedSeq: persistedCommitted });
+            }
+          }
+          const pageCandidates: Array<{ eventId: string; outboxKey: string }> = [];
+          if (liveCheckItems.length > 0) {
+            const fallbackIds = liveCheckItems.map((item) => item.doc.eventId);
+            const liveById = new Map<string, GlobalEventDoc>();
+            try {
+              if (typeof this.repo?.find === 'function') {
+                const liveDocs = await this.repo.find(
+                  { eventId: { $in: fallbackIds } } as unknown as Partial<GlobalEventDoc> &
+                    Record<string, unknown>,
+                  { lean: true, projection: { eventId: 1, revisionSeq: 1 } },
+                );
+                if (Array.isArray(liveDocs)) {
+                  for (const live of liveDocs) {
+                    if (live && typeof live.eventId === 'string') {
+                      liveById.set(live.eventId, live);
+                    }
+                  }
+                }
+              } else if (typeof this.repo?.findOne === 'function') {
+                for (const eid of fallbackIds) {
+                  const live = await this.repo.findOne(
+                    { eventId: eid } as Partial<GlobalEventDoc> & Record<string, unknown>,
+                    { lean: true, projection: { eventId: 1, revisionSeq: 1 } },
+                  );
+                  if (live && typeof live.eventId === 'string') {
+                    liveById.set(live.eventId, live);
+                  }
+                }
+              }
+            } catch {
+              liveById.clear();
+            }
+            for (const item of liveCheckItems) {
+              const live = liveById.get(item.doc.eventId);
+              if (!live) continue;
+              const liveSeq = this.readValidLiveRevisionSeq(live);
+              if (
+                liveSeq > item.minSeq &&
+                liveSeq <= item.committedSeq &&
+                !this.isSeqAbandonedInLedger(item.doc, liveSeq)
+              ) {
+                const overflowThrough =
+                  this.readNonNegativeIntCounter(item.doc.abandonedSeqsOverflowThroughSeq) ?? 0;
+                let earliestSeq = Math.max(item.minSeq + 1, overflowThrough + 1);
+                const maxSteps =
+                  (Array.isArray(item.doc.abandonedSeqs) ? item.doc.abandonedSeqs.length : 0) + 2;
+                let steps = 0;
+                while (
+                  steps < maxSteps &&
+                  earliestSeq < liveSeq &&
+                  this.isSeqAbandonedInLedger(item.doc, earliestSeq)
+                ) {
+                  earliestSeq += 1;
+                  steps += 1;
+                }
+                if (earliestSeq > liveSeq || this.isSeqAbandonedInLedger(item.doc, earliestSeq)) {
+                  earliestSeq = liveSeq;
+                }
+                pageCandidates.push({
+                  eventId: item.doc.eventId,
+                  outboxKey: `${item.doc.eventId}#${earliestSeq}`,
+                });
+              }
+            }
+          }
+          if (pageCandidates.length > 0) {
+            const existingByKey = new Map<string, GlobalEventFoldOutboxDoc>();
+            let batchReadOk = false;
+            try {
+              const existingRows = await this.outboxRepo!.find(
+                {
+                  outboxKey: { $in: pageCandidates.map((cand) => cand.outboxKey) },
+                } as unknown as Partial<GlobalEventFoldOutboxDoc> & Record<string, unknown>,
+                {
+                  limit: pageCandidates.length,
+                  projection: { outboxKey: 1, nextAttemptAt: 1, status: 1 },
+                  lean: true,
+                },
+              );
+              if (Array.isArray(existingRows)) {
+                batchReadOk = true;
+                for (const row of existingRows) {
+                  if (row && typeof row.outboxKey === 'string') {
+                    existingByKey.set(row.outboxKey, row);
+                  }
+                }
+              }
+            } catch {
+              batchReadOk = false;
+            }
+            for (const cand of pageCandidates) {
+              let existing: GlobalEventFoldOutboxDoc | null | undefined;
+              if (batchReadOk) {
+                existing = existingByKey.get(cand.outboxKey);
+              } else if (typeof this.outboxRepo!.findOne === 'function') {
+                try {
+                  const singleRow = await this.outboxRepo!.findOne(
+                    { outboxKey: cand.outboxKey } as Partial<GlobalEventFoldOutboxDoc> &
+                      Record<string, unknown>,
+                    { lean: true, projection: { outboxKey: 1, nextAttemptAt: 1, status: 1 } },
+                  );
+                  if (singleRow !== null && (!singleRow || typeof singleRow !== 'object')) {
+                    continue;
+                  }
+                  existing = singleRow;
+                } catch {
+                  continue;
+                }
+              } else {
+                continue;
+              }
+              const nextAttemptMs = existing ? this.toComparableMs(existing.nextAttemptAt) : null;
+              if (existing && nextAttemptMs !== null && nextAttemptMs > nowMs) {
+                continue;
+              }
+              checkedEventIds.add(cand.eventId);
+              ids.push(cand.eventId);
+              if (ids.length >= targetCap) {
+                cursor = cand.eventId;
+                done = true;
+                break;
+              }
+            }
+          }
+          if (done) break;
+          if (hitWrapCutoff) {
+            cursor = null;
+            done = true;
+            break;
+          }
+          if (!lastSeenEventId || (cursor !== null && lastSeenEventId <= cursor)) {
+            cursor = null;
+            break;
+          }
+          if (legacyRows.length < legacyPageSize) {
+            if (initialCursor !== null && !wrapped) {
+              cursor = null;
+              wrapped = true;
+              continue;
+            }
+            cursor = null;
+            break;
+          }
+          cursor = lastSeenEventId;
+        }
+        this.committedLegacyFallbackCursorEventId = cursor;
+      } catch (err) {
+        this.logger.warn(`Failed to scan committed legacy snapshot fallbacks: ${err}`);
+      }
+    };
+
     if (sweepSeq % 4 === 0 && this.closureRepo && typeof this.closureRepo.find === 'function') {
       const legacyReserve = Math.max(1, Math.min(safeLimit, Math.ceil(safeLimit / 4)));
       await scanLegacySnapshots(legacyReserve);
+      if (ids.length < legacyReserve) {
+        await scanCommittedLegacyFallback(legacyReserve);
+      }
       if (ids.length < safeLimit) {
         await scanIndexedOutbox(safeLimit);
       }
       if (ids.length < safeLimit) {
         await scanLegacySnapshots(safeLimit);
       }
+      if (ids.length < safeLimit) {
+        await scanCommittedLegacyFallback(safeLimit);
+      }
     } else {
       await scanIndexedOutbox(safeLimit);
       if (ids.length < safeLimit) {
         await scanLegacySnapshots(safeLimit);
+      }
+      if (ids.length < safeLimit) {
+        await scanCommittedLegacyFallback(safeLimit);
       }
     }
     return ids;

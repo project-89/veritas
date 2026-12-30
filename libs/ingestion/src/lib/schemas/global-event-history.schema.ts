@@ -241,6 +241,16 @@ GlobalEventClosureModel.index(
   },
 );
 GlobalEventClosureModel.index(
+  { eventId: 1, _id: 1 },
+  {
+    name: 'legacy_committed_snapshots_eventId_idx',
+    partialFilterExpression: {
+      revisionSnapshots: { $exists: true },
+      liveCommittedSeq: { $gt: 0 },
+    },
+  },
+);
+GlobalEventClosureModel.index(
   { lastAbandonedSeq: 1, eventId: 1 },
   {
     name: 'abandoned_ledgers_last_seq_idx',
