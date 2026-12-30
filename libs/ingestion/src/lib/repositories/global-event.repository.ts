@@ -4428,385 +4428,307 @@ export class GlobalEventRepository implements OnModuleInit {
   }
 
   private buildStrictBsonEqualsExpr(
-    fieldExpr: unknown,
+    fieldPath: string,
     expected: unknown,
-    budget: { remainingNodes: number; remainingBytes: number; nextVar: number },
-  ): Record<string, unknown> | null {
-    budget.remainingNodes -= 1;
-    budget.remainingBytes -= 128;
-    if (budget.remainingNodes < 0 || budget.remainingBytes < 0) {
+  ): { expr: Record<string, unknown>; astStub: Record<string, unknown> } | null {
+    const maxStrictDepth = MAX_CANONICAL_METADATA_DEPTH + 4;
+    const compareUtf8Keys = (a: string, b: string): number => {
+      const minLen = Math.min(a.length, b.length);
+      for (let i = 0; i < minLen; i += 1) {
+        const ca = a.charCodeAt(i);
+        const cb = b.charCodeAt(i);
+        if (ca !== cb) {
+          if ((ca >= 0xd800 && ca <= 0xdfff) || (cb >= 0xd800 && cb <= 0xdfff)) {
+            return Buffer.compare(Buffer.from(a, 'utf8'), Buffer.from(b, 'utf8'));
+          }
+          return ca < cb ? -1 : 1;
+        }
+      }
+      return a.length < b.length ? -1 : a.length > b.length ? 1 : 0;
+    };
+
+    const canonLevels: Array<{ hasArr: boolean; hasObj: boolean }> = [];
+    const numLevels: Array<{ hasArr: boolean; hasObj: boolean }> = [];
+    const ensureLevel = (
+      levels: Array<{ hasArr: boolean; hasObj: boolean }>,
+      depth: number,
+    ): { hasArr: boolean; hasObj: boolean } => {
+      while (levels.length <= depth) {
+        levels.push({ hasArr: false, hasObj: false });
+      }
+      return levels[depth]!;
+    };
+
+    const seen = new WeakSet<object>();
+    const analyzeAndCanonicalize = (
+      node: unknown,
+      depth: number,
+    ): { literal: unknown; hasObj: boolean; hasNum: boolean } | null => {
+      if (depth > maxStrictDepth) {
+        return null;
+      }
+      if (node === null || node === undefined) {
+        return { literal: null, hasObj: false, hasNum: false };
+      }
+      if (typeof node === 'string' || typeof node === 'boolean') {
+        return { literal: node, hasObj: false, hasNum: false };
+      }
+      if (typeof node === 'number') {
+        return Number.isFinite(node) ? { literal: node, hasObj: false, hasNum: true } : null;
+      }
+      if (node instanceof Date) {
+        const ms = node.getTime();
+        return Number.isNaN(ms) ? null : { literal: new Date(ms), hasObj: false, hasNum: false };
+      }
+      if (typeof node !== 'object') {
+        return null;
+      }
+      if ('_bsontype' in (node as Record<string, unknown>)) {
+        const bsonVal = node as {
+          _bsontype: unknown;
+          valueOf?: () => unknown;
+          toNumber?: () => number;
+        };
+        if (bsonVal._bsontype === 'Int32' || bsonVal._bsontype === 'Double') {
+          const n = typeof bsonVal.valueOf === 'function' ? Number(bsonVal.valueOf()) : Number.NaN;
+          return Number.isFinite(n) ? { literal: node, hasObj: false, hasNum: true } : null;
+        }
+        if (bsonVal._bsontype === 'Long') {
+          const n = typeof bsonVal.toNumber === 'function' ? bsonVal.toNumber() : Number.NaN;
+          return Number.isSafeInteger(n) ? { literal: node, hasObj: false, hasNum: true } : null;
+        }
+        return null;
+      }
+      if (seen.has(node)) {
+        return null;
+      }
+      seen.add(node);
+      try {
+        if (Array.isArray(node)) {
+          const out: unknown[] = new Array(node.length);
+          let hasObj = false;
+          let hasNum = false;
+          for (let i = 0; i < node.length; i += 1) {
+            const elem = node[i];
+            const sub = analyzeAndCanonicalize(elem === undefined ? null : elem, depth + 1);
+            if (!sub) return null;
+            out[i] = sub.literal;
+            if (sub.hasObj) hasObj = true;
+            if (sub.hasNum) hasNum = true;
+          }
+          if (hasObj) {
+            ensureLevel(canonLevels, depth).hasArr = true;
+          }
+          if (hasNum) {
+            ensureLevel(numLevels, depth).hasArr = true;
+          }
+          return { literal: out, hasObj, hasNum };
+        }
+        if (this.isPlainDocumentObject(node)) {
+          const keys = Object.keys(node)
+            .filter((k) => node[k] !== undefined)
+            .sort(compareUtf8Keys);
+          let hasNum = false;
+          let useMap = false;
+          const entries: Array<[string, unknown]> = new Array(keys.length);
+          for (let i = 0; i < keys.length; i += 1) {
+            const k = keys[i]!;
+            if (k === '__proto__' || k.startsWith('$') || k.includes('.')) {
+              useMap = true;
+            }
+            const sub = analyzeAndCanonicalize(node[k], depth + 1);
+            if (!sub) return null;
+            entries[i] = [k, sub.literal];
+            if (sub.hasNum) hasNum = true;
+          }
+          ensureLevel(canonLevels, depth).hasObj = true;
+          if (hasNum) {
+            ensureLevel(numLevels, depth).hasObj = true;
+          }
+          if (!useMap) {
+            const plain: Record<string, unknown> = {};
+            for (const [k, val] of entries) {
+              plain[k] = val;
+            }
+            const actualKeys = Object.keys(plain);
+            let sameOrder = actualKeys.length === keys.length;
+            if (sameOrder) {
+              for (let i = 0; i < keys.length; i += 1) {
+                if (actualKeys[i] !== keys[i]) {
+                  sameOrder = false;
+                  break;
+                }
+              }
+            }
+            if (sameOrder) {
+              return { literal: plain, hasObj: true, hasNum };
+            }
+          }
+          return { literal: new Map<string, unknown>(entries), hasObj: true, hasNum };
+        }
+        return null;
+      } finally {
+        seen.delete(node);
+      }
+    };
+
+    const analyzed = analyzeAndCanonicalize(expected, 0);
+    if (!analyzed) {
       return null;
     }
-    const isFlatPrimitive = (val: unknown): boolean =>
-      val === null ||
-      typeof val === 'string' ||
-      typeof val === 'boolean' ||
-      (typeof val === 'number' && Number.isFinite(val)) ||
-      (val instanceof Date && !Number.isNaN(val.getTime()));
-    const primitiveTypeTag = (val: unknown): string =>
-      val === null
-        ? 'null'
-        : typeof val === 'number'
-          ? 'num'
-          : typeof val === 'boolean'
-            ? 'bool'
-            : val instanceof Date
-              ? 'date'
-              : 'string';
-    const estimatePrimitiveBytes = (val: unknown): number =>
-      typeof val === 'string' ? Buffer.byteLength(val, 'utf8') + 16 : 24;
-    const withBoundRef = (
-      expr: unknown,
-      build: (ref: string) => Record<string, unknown>,
-    ): Record<string, unknown> => {
-      if (typeof expr === 'string') {
-        return build(expr);
+
+    const buildCanonicalizeExpr = (ref: string, idx: number): unknown => {
+      if (idx >= canonLevels.length) return ref;
+      const { hasArr, hasObj } = canonLevels[idx]!;
+      if (!hasArr && !hasObj) return ref;
+      const ve = `e${idx}`;
+      if (hasArr && !hasObj) {
+        return {
+          $cond: [
+            { $isArray: ref },
+            {
+              $map: {
+                input: ref,
+                as: ve,
+                in: buildCanonicalizeExpr(`$$${ve}`, idx + 1),
+              },
+            },
+            ref,
+          ],
+        };
       }
-      const varName = `v${budget.nextVar}`;
-      budget.nextVar += 1;
+      if (hasObj && !hasArr) {
+        return {
+          $cond: [
+            { $eq: [{ $type: ref }, 'object'] },
+            {
+              $arrayToObject: {
+                $map: {
+                  input: { $sortArray: { input: { $objectToArray: ref }, sortBy: { k: 1 } } },
+                  as: ve,
+                  in: {
+                    k: `$$${ve}.k`,
+                    v: buildCanonicalizeExpr(`$$${ve}.v`, idx + 1),
+                  },
+                },
+              },
+            },
+            ref,
+          ],
+        };
+      }
+      const vm = `m${idx}`;
       return {
-        $let: {
-          vars: { [varName]: expr },
-          in: build(`$$${varName}`),
-        },
+        $cond: [
+          { $or: [{ $isArray: ref }, { $eq: [{ $type: ref }, 'object'] }] },
+          {
+            $let: {
+              vars: {
+                [vm]: {
+                  $map: {
+                    input: {
+                      $cond: [
+                        { $isArray: ref },
+                        { $map: { input: ref, as: 'a', in: { v: '$$a' } } },
+                        { $sortArray: { input: { $objectToArray: ref }, sortBy: { k: 1 } } },
+                      ],
+                    },
+                    as: ve,
+                    in: {
+                      k: `$$${ve}.k`,
+                      v: buildCanonicalizeExpr(`$$${ve}.v`, idx + 1),
+                    },
+                  },
+                },
+              },
+              in: {
+                $cond: [
+                  { $isArray: ref },
+                  { $map: { input: `$$${vm}`, as: 'r', in: '$$r.v' } },
+                  { $arrayToObject: `$$${vm}` },
+                ],
+              },
+            },
+          },
+          ref,
+        ],
       };
     };
 
-    if (expected === null || expected === undefined) {
-      return { $eq: [{ $type: fieldExpr }, 'null'] };
-    }
-    if (typeof expected === 'string') {
-      budget.remainingBytes -= estimatePrimitiveBytes(expected);
-      if (budget.remainingBytes < 0) return null;
-      return withBoundRef(fieldExpr, (ref) => ({
-        $and: [{ $eq: [{ $type: ref }, 'string'] }, { $eq: [ref, { $literal: expected }] }],
-      }));
-    }
-    if (typeof expected === 'boolean') {
-      budget.remainingBytes -= 24;
-      if (budget.remainingBytes < 0) return null;
-      return withBoundRef(fieldExpr, (ref) => ({
-        $and: [{ $eq: [{ $type: ref }, 'bool'] }, { $eq: [ref, { $literal: expected }] }],
-      }));
-    }
-    if (typeof expected === 'number') {
-      if (!Number.isFinite(expected)) {
-        return null;
+    const buildNoDecimalExpr = (ref: string, idx: number): Record<string, unknown> => {
+      if (idx >= numLevels.length) {
+        return { $ne: [{ $type: ref }, 'decimal'] };
       }
-      budget.remainingBytes -= 24;
-      if (budget.remainingBytes < 0) return null;
-      return withBoundRef(fieldExpr, (ref) => ({
-        $and: [
-          { $in: [{ $type: ref }, ['int', 'long', 'double']] },
-          { $eq: [ref, { $literal: expected }] },
-        ],
-      }));
-    }
-    if (expected instanceof Date) {
-      if (Number.isNaN(expected.getTime())) {
-        return null;
+      const { hasArr, hasObj } = numLevels[idx]!;
+      if (!hasArr && !hasObj) {
+        return { $ne: [{ $type: ref }, 'decimal'] };
       }
-      budget.remainingBytes -= 24;
-      if (budget.remainingBytes < 0) return null;
-      return withBoundRef(fieldExpr, (ref) => ({
-        $and: [{ $eq: [{ $type: ref }, 'date'] }, { $eq: [ref, { $literal: expected }] }],
-      }));
-    }
-    if (Array.isArray(expected)) {
-      if (expected.length === 0) {
-        return withBoundRef(fieldExpr, (ref) => ({
-          $cond: [{ $eq: [{ $type: ref }, 'array'] }, { $eq: [{ $size: ref }, 0] }, false],
-        }));
-      }
-      if (expected.every((el) => el === undefined || isFlatPrimitive(el))) {
-        const normArr = expected.map((el) => (el === undefined ? null : el));
-        for (const el of normArr) {
-          budget.remainingBytes -= estimatePrimitiveBytes(el);
-          if (budget.remainingBytes < 0) return null;
-        }
-        const firstTag = primitiveTypeTag(normArr[0]);
-        const uniformTag = normArr.every((el) => primitiveTypeTag(el) === firstTag);
-        let typeClause: Record<string, unknown>;
-        if (uniformTag) {
-          typeClause = {
-            $allElementsTrue: {
-              $map: {
-                input: '__REF__',
-                as: 'e',
-                in:
-                  firstTag === 'num'
-                    ? { $in: [{ $type: '$$e' }, ['int', 'long', 'double']] }
-                    : { $eq: [{ $type: '$$e' }, firstTag] },
-              },
-            },
-          };
-        } else {
-          const tags = normArr.map(primitiveTypeTag);
-          budget.remainingBytes -= tags.length * 16;
-          if (budget.remainingBytes < 0) return null;
-          typeClause = {
-            $eq: [
-              {
-                $map: {
-                  input: '__REF__',
-                  as: 'e',
-                  in: {
-                    $cond: [
-                      { $in: [{ $type: '$$e' }, ['int', 'long', 'double']] },
-                      'num',
-                      { $type: '$$e' },
-                    ],
-                  },
-                },
-              },
-              { $literal: tags },
-            ],
-          };
-        }
-        return withBoundRef(fieldExpr, (ref) => {
-          const boundTypeClause = uniformTag
-            ? {
-                $allElementsTrue: {
-                  $map: {
-                    input: ref,
-                    as: 'e',
-                    in:
-                      firstTag === 'num'
-                        ? { $in: [{ $type: '$$e' }, ['int', 'long', 'double']] }
-                        : { $eq: [{ $type: '$$e' }, firstTag] },
-                  },
-                },
-              }
-            : {
-                $eq: [
-                  {
-                    $map: {
-                      input: ref,
-                      as: 'e',
-                      in: {
-                        $cond: [
-                          { $in: [{ $type: '$$e' }, ['int', 'long', 'double']] },
-                          'num',
-                          { $type: '$$e' },
-                        ],
-                      },
-                    },
-                  },
-                  (typeClause['$eq'] as unknown[])[1],
-                ],
-              };
-          return {
-            $cond: [
-              { $eq: [{ $type: ref }, 'array'] },
-              {
-                $and: [
-                  { $eq: [{ $size: ref }, normArr.length] },
-                  { $eq: [ref, { $literal: normArr }] },
-                  boundTypeClause,
-                ],
-              },
-              false,
-            ],
-          };
-        });
-      }
-      if (
-        expected.every((el) => {
-          if (!this.isPlainDocumentObject(el)) return false;
-          return Object.entries(el).every(([, val]) => val === undefined || isFlatPrimitive(val));
-        })
-      ) {
-        const expectedRowTriples: Array<Array<{ k: string; t: string; v: unknown }>> = [];
-        for (const el of expected) {
-          const obj = el as Record<string, unknown>;
-          const rowTriples: Array<{ k: string; t: string; v: unknown }> = [];
-          for (const [k, val] of Object.entries(obj)) {
-            if (val === undefined) continue;
-            budget.remainingBytes -=
-              Buffer.byteLength(k, 'utf8') + estimatePrimitiveBytes(val) + 32;
-            if (budget.remainingBytes < 0) return null;
-            rowTriples.push({ k, t: primitiveTypeTag(val), v: val });
-          }
-          expectedRowTriples.push(rowTriples);
-        }
-        return withBoundRef(fieldExpr, (ref) => ({
+      const ve = `d${idx}`;
+      if (hasArr && !hasObj) {
+        return {
           $cond: [
-            { $eq: [{ $type: ref }, 'array'] },
+            { $isArray: ref },
             {
-              $cond: [
-                { $eq: [{ $size: ref }, expected.length] },
-                {
-                  $allElementsTrue: {
-                    $map: {
-                      input: { $zip: { inputs: [ref, { $literal: expectedRowTriples }] } },
-                      as: 'pair',
-                      in: {
-                        $let: {
-                          vars: {
-                            actual: { $arrayElemAt: ['$$pair', 0] },
-                            exp: { $arrayElemAt: ['$$pair', 1] },
-                          },
-                          in: {
-                            $cond: [
-                              { $eq: [{ $type: '$$actual' }, 'object'] },
-                              {
-                                $and: [
-                                  {
-                                    $eq: [
-                                      { $size: { $objectToArray: '$$actual' } },
-                                      { $size: '$$exp' },
-                                    ],
-                                  },
-                                  {
-                                    $setEquals: [
-                                      {
-                                        $map: {
-                                          input: { $objectToArray: '$$actual' },
-                                          as: 'kv',
-                                          in: {
-                                            k: '$$kv.k',
-                                            t: {
-                                              $cond: [
-                                                {
-                                                  $in: [
-                                                    { $type: '$$kv.v' },
-                                                    ['int', 'long', 'double'],
-                                                  ],
-                                                },
-                                                'num',
-                                                { $type: '$$kv.v' },
-                                              ],
-                                            },
-                                            v: '$$kv.v',
-                                          },
-                                        },
-                                      },
-                                      '$$exp',
-                                    ],
-                                  },
-                                ],
-                              },
-                              false,
-                            ],
-                          },
-                        },
-                      },
-                    },
-                  },
+              $allElementsTrue: {
+                $map: {
+                  input: ref,
+                  as: ve,
+                  in: buildNoDecimalExpr(`$$${ve}`, idx + 1),
                 },
-                false,
-              ],
+              },
             },
-            false,
+            { $ne: [{ $type: ref }, 'decimal'] },
           ],
-        }));
+        };
       }
-      const varName = `v${budget.nextVar}`;
-      budget.nextVar += 1;
-      const ref = `$$${varName}`;
-      const elemExprs: Array<Record<string, unknown>> = [];
-      for (let i = 0; i < expected.length; i += 1) {
-        const sub = this.buildStrictBsonEqualsExpr(
-          { $arrayElemAt: [ref, i] },
-          expected[i] === undefined ? null : expected[i],
-          budget,
-        );
-        if (!sub) return null;
-        elemExprs.push(sub);
+      if (hasObj && !hasArr) {
+        return {
+          $cond: [
+            { $eq: [{ $type: ref }, 'object'] },
+            {
+              $allElementsTrue: {
+                $map: {
+                  input: { $objectToArray: ref },
+                  as: ve,
+                  in: buildNoDecimalExpr(`$$${ve}.v`, idx + 1),
+                },
+              },
+            },
+            { $ne: [{ $type: ref }, 'decimal'] },
+          ],
+        };
       }
       return {
-        $let: {
-          vars: { [varName]: fieldExpr },
-          in: {
-            $cond: [
-              { $eq: [{ $type: ref }, 'array'] },
-              {
-                $and: [{ $eq: [{ $size: ref }, expected.length] }, ...elemExprs],
-              },
-              false,
-            ],
-          },
-        },
-      };
-    }
-    if (this.isPlainDocumentObject(expected)) {
-      const entries = Object.entries(expected).filter(([, v]) => v !== undefined);
-      if (entries.length === 0) {
-        return withBoundRef(fieldExpr, (ref) => ({
-          $cond: [
-            { $eq: [{ $type: ref }, 'object'] },
-            { $eq: [{ $size: { $objectToArray: ref } }, 0] },
-            false,
-          ],
-        }));
-      }
-      if (entries.length > 8 && entries.every(([, v]) => isFlatPrimitive(v))) {
-        const expectedTriples: Array<{ k: string; t: string; v: unknown }> = [];
-        for (const [k, v] of entries) {
-          budget.remainingBytes -= Buffer.byteLength(k, 'utf8') + estimatePrimitiveBytes(v) + 32;
-          if (budget.remainingBytes < 0) return null;
-          expectedTriples.push({ k, t: primitiveTypeTag(v), v });
-        }
-        return withBoundRef(fieldExpr, (ref) => ({
-          $cond: [
-            { $eq: [{ $type: ref }, 'object'] },
-            {
-              $and: [
-                { $eq: [{ $size: { $objectToArray: ref } }, entries.length] },
-                {
-                  $setEquals: [
-                    {
-                      $map: {
-                        input: { $objectToArray: ref },
-                        as: 'kv',
-                        in: {
-                          k: '$$kv.k',
-                          t: {
-                            $cond: [
-                              { $in: [{ $type: '$$kv.v' }, ['int', 'long', 'double']] },
-                              'num',
-                              { $type: '$$kv.v' },
-                            ],
-                          },
-                          v: '$$kv.v',
-                        },
-                      },
-                    },
-                    { $literal: expectedTriples },
+        $cond: [
+          { $or: [{ $isArray: ref }, { $eq: [{ $type: ref }, 'object'] }] },
+          {
+            $allElementsTrue: {
+              $map: {
+                input: {
+                  $cond: [
+                    { $isArray: ref },
+                    ref,
+                    { $map: { input: { $objectToArray: ref }, as: 'kv', in: '$$kv.v' } },
                   ],
                 },
-              ],
+                as: ve,
+                in: buildNoDecimalExpr(`$$${ve}`, idx + 1),
+              },
             },
-            false,
-          ],
-        }));
-      }
-      const bindObj = typeof fieldExpr !== 'string';
-      const varName = bindObj ? `v${budget.nextVar}` : '';
-      if (bindObj) budget.nextVar += 1;
-      const ref = bindObj ? `$$${varName}` : (fieldExpr as string);
-      const entryExprs: Array<Record<string, unknown>> = [];
-      for (const [k, v] of entries) {
-        const sub = this.buildStrictBsonEqualsExpr(
-          { $getField: { field: { $literal: k }, input: ref } },
-          v,
-          budget,
-        );
-        if (!sub) return null;
-        entryExprs.push(sub);
-      }
-      const body: Record<string, unknown> = {
-        $cond: [
-          { $eq: [{ $type: ref }, 'object'] },
-          {
-            $and: [{ $eq: [{ $size: { $objectToArray: ref } }, entries.length] }, ...entryExprs],
           },
-          false,
+          { $ne: [{ $type: ref }, 'decimal'] },
         ],
       };
-      return bindObj ? { $let: { vars: { [varName]: fieldExpr }, in: body } } : body;
-    }
-    return null;
+    };
+
+    const canonExpr = buildCanonicalizeExpr(fieldPath, 0);
+    const noDecExpr = analyzed.hasNum ? buildNoDecimalExpr(fieldPath, 0) : null;
+    const eqClause = { $eq: [canonExpr, { $literal: analyzed.literal }] };
+    const stubEqClause = { $eq: [canonExpr, { $literal: {} }] };
+    return {
+      expr: noDecExpr ? { $and: [eqClause, noDecExpr] } : eqClause,
+      astStub: noDecExpr ? { $and: [stubEqClause, noDecExpr] } : stubEqClause,
+    };
   }
 
   private buildValidStagingPromotionFilter(
@@ -4871,13 +4793,13 @@ export class GlobalEventRepository implements OnModuleInit {
     }
     if (casBinding && this.isPlainDocumentObject(casBinding.event)) {
       const boundEvent = casBinding.event;
-      const strictEventExpr = this.buildStrictBsonEqualsExpr('$event', boundEvent, {
-        remainingNodes: 2500,
-        remainingBytes: 14 * 1024 * 1024,
-        nextVar: 0,
-      });
-      if (strictEventExpr && this.measureBsonBytes(strictEventExpr) <= 14 * 1024 * 1024) {
-        exprs.push(strictEventExpr);
+      const strictResult = this.buildStrictBsonEqualsExpr('$event', boundEvent);
+      if (
+        strictResult &&
+        this.measureBsonBytes(boundEvent) + this.measureBsonBytes(strictResult.astStub) <=
+          14 * 1024 * 1024
+      ) {
+        exprs.push(strictResult.expr);
       } else {
         // Fail closed when the full payload cannot be strictly bound inside the $expr budget.
         exprs.push({ $eq: [1, 0] });

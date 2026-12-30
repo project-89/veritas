@@ -21603,6 +21603,7 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
                 expr === null ||
                 typeof expr !== 'object' ||
                 expr instanceof Date ||
+                expr instanceof Map ||
                 '_bsontype' in (expr as Record<string, unknown>)
               )
                 return expr;
@@ -21630,6 +21631,7 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
                 if (v === null) return 'null';
                 if (Array.isArray(v)) return 'array';
                 if (v instanceof Date) return 'date';
+                if (v instanceof Map) return 'object';
                 if (typeof v === 'object' && '_bsontype' in (v as Record<string, unknown>)) {
                   const bt = String((v as { _bsontype: unknown })._bsontype);
                   if (bt === 'Decimal128') return 'decimal';
@@ -21647,12 +21649,58 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
                 const v = evalFilterExpr(op['$size'], vars);
                 return Array.isArray(v) ? v.length : 0;
               }
+              if ('$isArray' in op) {
+                return Array.isArray(evalFilterExpr(op['$isArray'], vars));
+              }
               if ('$objectToArray' in op) {
                 const v = evalFilterExpr(op['$objectToArray'], vars);
+                if (v instanceof Map) {
+                  return Array.from(v.entries()).map(([key, val]) => ({ k: key, v: val }));
+                }
                 if (!v || typeof v !== 'object' || Array.isArray(v)) return [];
                 return Object.entries(v as Record<string, unknown>)
                   .filter(([, val]) => val !== undefined)
                   .map(([key, val]) => ({ k: key, v: val }));
+              }
+              if ('$sortArray' in op) {
+                const spec = op['$sortArray'] as { input: unknown; sortBy: Record<string, 1 | -1> };
+                const arr = evalFilterExpr(spec.input, vars);
+                if (!Array.isArray(arr)) return [];
+                const sortEntries = Object.entries(spec.sortBy);
+                return [...arr].sort((a, b) => {
+                  for (const [field, dir] of sortEntries) {
+                    const av =
+                      a && typeof a === 'object'
+                        ? (a as Record<string, unknown>)[field]
+                        : undefined;
+                    const bv =
+                      b && typeof b === 'object'
+                        ? (b as Record<string, unknown>)[field]
+                        : undefined;
+                    if (av === bv) continue;
+                    if (typeof av === 'string' && typeof bv === 'string') {
+                      const cmp = Buffer.compare(Buffer.from(av, 'utf8'), Buffer.from(bv, 'utf8'));
+                      if (cmp !== 0) return cmp * dir;
+                    } else {
+                      return (String(av ?? '') < String(bv ?? '') ? -1 : 1) * dir;
+                    }
+                  }
+                  return 0;
+                });
+              }
+              if ('$arrayToObject' in op) {
+                const arr = evalFilterExpr(op['$arrayToObject'], vars);
+                if (!Array.isArray(arr)) return new Map<string, unknown>();
+                const out = new Map<string, unknown>();
+                for (const item of arr) {
+                  if (Array.isArray(item) && item.length >= 2) {
+                    out.set(String(item[0]), item[1]);
+                  } else if (item && typeof item === 'object') {
+                    const rec = item as { k?: unknown; v?: unknown };
+                    out.set(String(rec.k), rec.v);
+                  }
+                }
+                return out;
               }
               if ('$getField' in op) {
                 const spec = op['$getField'] as { field: unknown; input: unknown };
@@ -21769,15 +21817,37 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
                   if (Array.isArray(a) && Array.isArray(b)) {
                     return a.length === b.length && a.every((el, idx) => eqVal(el, b[idx]));
                   }
+                  const isObjOrMap = (
+                    x: unknown,
+                  ): x is Map<string, unknown> | Record<string, unknown> =>
+                    x instanceof Map ||
+                    (Boolean(x) &&
+                      typeof x === 'object' &&
+                      !Array.isArray(x) &&
+                      !(x instanceof Date) &&
+                      !('_bsontype' in (x as Record<string, unknown>)));
+                  const toEntries = (
+                    x: Map<string, unknown> | Record<string, unknown>,
+                  ): Array<[string, unknown]> =>
+                    x instanceof Map
+                      ? Array.from(x.entries())
+                      : Object.entries(x).filter(([, val]) => val !== undefined);
+                  if (isObjOrMap(a) && isObjOrMap(b)) {
+                    const ea = toEntries(a);
+                    const eb = toEntries(b);
+                    return (
+                      ea.length === eb.length &&
+                      ea.every(([ka, va], idx) => ka === eb[idx]![0] && eqVal(va, eb[idx]![1]))
+                    );
+                  }
                   return a === b;
                 };
                 return eqVal(av, bv);
               }
-              if ('$ne' in op)
-                return (
-                  evalFilterExpr((op['$ne'] as [unknown, unknown])[0], vars) !==
-                  evalFilterExpr((op['$ne'] as [unknown, unknown])[1], vars)
-                );
+              if ('$ne' in op) {
+                const [a, b] = op['$ne'] as [unknown, unknown];
+                return !evalFilterExpr({ $eq: [a, b] }, vars);
+              }
               if ('$subtract' in op) {
                 const [a, b] = op['$subtract'] as [unknown, unknown];
                 return Number(evalFilterExpr(a, vars)) - Number(evalFilterExpr(b, vars));
@@ -21814,7 +21884,10 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
               if (opKeys.length > 0 && opKeys.every((ok) => !ok.startsWith('$'))) {
                 const projected: Record<string, unknown> = {};
                 for (const ok of opKeys) {
-                  projected[ok] = evalFilterExpr(op[ok], vars);
+                  const val = evalFilterExpr(op[ok], vars);
+                  if (val !== undefined) {
+                    projected[ok] = val;
+                  }
                 }
                 return projected;
               }
@@ -27887,7 +27960,13 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
                 return expr;
               }
               if (Array.isArray(expr)) return expr.map((item) => evalFilterExpr(item, vars));
-              if (expr === null || typeof expr !== 'object' || expr instanceof Date) return expr;
+              if (
+                expr === null ||
+                typeof expr !== 'object' ||
+                expr instanceof Date ||
+                expr instanceof Map
+              )
+                return expr;
               if ('_bsontype' in (expr as Record<string, unknown>)) return expr;
               const op = expr as Record<string, unknown>;
               if ('$literal' in op) return op['$literal'];
@@ -27915,6 +27994,7 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
                 if (v === null) return 'null';
                 if (Array.isArray(v)) return 'array';
                 if (v instanceof Date) return 'date';
+                if (v instanceof Map) return 'object';
                 if (typeof v === 'object' && '_bsontype' in (v as Record<string, unknown>)) {
                   const bt = String((v as { _bsontype: unknown })._bsontype);
                   if (bt === 'Decimal128') return 'decimal';
@@ -27932,12 +28012,58 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
                 const v = evalFilterExpr(op['$size'], vars);
                 return Array.isArray(v) ? v.length : 0;
               }
+              if ('$isArray' in op) {
+                return Array.isArray(evalFilterExpr(op['$isArray'], vars));
+              }
               if ('$objectToArray' in op) {
                 const v = evalFilterExpr(op['$objectToArray'], vars);
+                if (v instanceof Map) {
+                  return Array.from(v.entries()).map(([key, val]) => ({ k: key, v: val }));
+                }
                 if (!v || typeof v !== 'object' || Array.isArray(v)) return [];
                 return Object.entries(v as Record<string, unknown>)
                   .filter(([, val]) => val !== undefined)
                   .map(([key, val]) => ({ k: key, v: val }));
+              }
+              if ('$sortArray' in op) {
+                const spec = op['$sortArray'] as { input: unknown; sortBy: Record<string, 1 | -1> };
+                const arr = evalFilterExpr(spec.input, vars);
+                if (!Array.isArray(arr)) return [];
+                const sortEntries = Object.entries(spec.sortBy);
+                return [...arr].sort((a, b) => {
+                  for (const [field, dir] of sortEntries) {
+                    const av =
+                      a && typeof a === 'object'
+                        ? (a as Record<string, unknown>)[field]
+                        : undefined;
+                    const bv =
+                      b && typeof b === 'object'
+                        ? (b as Record<string, unknown>)[field]
+                        : undefined;
+                    if (av === bv) continue;
+                    if (typeof av === 'string' && typeof bv === 'string') {
+                      const cmp = Buffer.compare(Buffer.from(av, 'utf8'), Buffer.from(bv, 'utf8'));
+                      if (cmp !== 0) return cmp * dir;
+                    } else {
+                      return (String(av ?? '') < String(bv ?? '') ? -1 : 1) * dir;
+                    }
+                  }
+                  return 0;
+                });
+              }
+              if ('$arrayToObject' in op) {
+                const arr = evalFilterExpr(op['$arrayToObject'], vars);
+                if (!Array.isArray(arr)) return new Map<string, unknown>();
+                const out = new Map<string, unknown>();
+                for (const item of arr) {
+                  if (Array.isArray(item) && item.length >= 2) {
+                    out.set(String(item[0]), item[1]);
+                  } else if (item && typeof item === 'object') {
+                    const rec = item as { k?: unknown; v?: unknown };
+                    out.set(String(rec.k), rec.v);
+                  }
+                }
+                return out;
               }
               if ('$getField' in op) {
                 const spec = op['$getField'] as { field: unknown; input: unknown };
@@ -28081,6 +28207,29 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
                   if (Array.isArray(x) && Array.isArray(y)) {
                     return x.length === y.length && x.every((el, idx) => eqVal(el, y[idx]));
                   }
+                  const isObjOrMap = (
+                    z: unknown,
+                  ): z is Map<string, unknown> | Record<string, unknown> =>
+                    z instanceof Map ||
+                    (Boolean(z) &&
+                      typeof z === 'object' &&
+                      !Array.isArray(z) &&
+                      !(z instanceof Date) &&
+                      !('_bsontype' in (z as Record<string, unknown>)));
+                  const toEntries = (
+                    z: Map<string, unknown> | Record<string, unknown>,
+                  ): Array<[string, unknown]> =>
+                    z instanceof Map
+                      ? Array.from(z.entries())
+                      : Object.entries(z).filter(([, val]) => val !== undefined);
+                  if (isObjOrMap(x) && isObjOrMap(y)) {
+                    const ex = toEntries(x);
+                    const ey = toEntries(y);
+                    return (
+                      ex.length === ey.length &&
+                      ex.every(([kx, vx], idx) => kx === ey[idx]![0] && eqVal(vx, ey[idx]![1]))
+                    );
+                  }
                   return x === y;
                 };
                 return eqVal(av, bv);
@@ -28151,7 +28300,10 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
               if (opKeys.length > 0 && opKeys.every((ok) => !ok.startsWith('$'))) {
                 const projected: Record<string, unknown> = {};
                 for (const ok of opKeys) {
-                  projected[ok] = evalFilterExpr(op[ok], vars);
+                  const val = evalFilterExpr(op[ok], vars);
+                  if (val !== undefined) {
+                    projected[ok] = val;
+                  }
                 }
                 return projected;
               }
@@ -46589,7 +46741,7 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         expect(() => OutboxCastProbe.find(strictFilter).cast(OutboxCastProbe)).not.toThrow();
         expect(outbox.length).toBeGreaterThanOrEqual(1);
 
-        // Compact staging filter bounds for row arrays & deep primitive arrays, plus fail-closed overflow.
+        // Compact staging filter bounds for row arrays, deep primitive arrays, nested objects, and complex shapes.
         const rowsMeta = Array.from({ length: 100 }, (_, i) => ({
           id: i,
           name: `row-${i}`,
@@ -46598,7 +46750,7 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         const rowsFilter = filterFn('rows-ev', 1, 'b'.repeat(64), {
           event: { id: 'rows-ev', title: 'Rows', metadata: { rows: rowsMeta } },
         });
-        const rowsFilterBytes = mongoose.mongo.BSON.calculateObjectSize(rowsFilter);
+        const rowsFilterBytes = mongoose.mongo.BSON.serialize(rowsFilter).byteLength;
         expect(rowsFilterBytes).toBeLessThan(64 * 1024);
         expect(() => OutboxCastProbe.find(rowsFilter).cast(OutboxCastProbe)).not.toThrow();
 
@@ -46609,17 +46761,73 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         const deepFilter = filterFn('deep-ev', 1, 'c'.repeat(64), {
           event: { id: 'deep-ev', title: 'Deep', metadata: deepArrNode },
         });
-        const deepFilterBytes = mongoose.mongo.BSON.calculateObjectSize(deepFilter);
+        const deepFilterBytes = mongoose.mongo.BSON.serialize(deepFilter).byteLength;
         expect(deepFilterBytes).toBeLessThan(64 * 1024);
         expect(() => OutboxCastProbe.find(deepFilter).cast(OutboxCastProbe)).not.toThrow();
 
-        // Synthetic heterogeneous deeply-nested object exceeding node budget must fail closed with { $eq: [1, 0] }.
+        // Large nested objects, 700 nested rows, 5,000-point polygon, and 900 features all stay compact and cast cleanly.
         const hugeObj: Record<string, unknown> = {};
         for (let i = 0; i < 700; i += 1) {
           hugeObj[`h${i}`] = { nested: { a: i, b: `s${i}` } };
         }
-        const overflowFilter = filterFn('ovf-ev', 1, 'd'.repeat(64), {
-          event: { id: 'ovf-ev', title: 'Ovf', metadata: hugeObj },
+        const hugeFilter = filterFn('huge-ev', 1, 'd'.repeat(64), {
+          event: { id: 'huge-ev', title: 'Huge', metadata: hugeObj },
+        });
+        expect(JSON.stringify(hugeFilter)).not.toContain('{"$eq":[1,0]}');
+        expect(mongoose.mongo.BSON.serialize(hugeFilter).byteLength).toBeLessThan(128 * 1024);
+        expect(() => OutboxCastProbe.find(hugeFilter).cast(OutboxCastProbe)).not.toThrow();
+
+        const rows700Filter = filterFn('rows700-ev', 1, 'e'.repeat(64), {
+          event: {
+            id: 'rows700-ev',
+            title: 'Rows700',
+            metadata: {
+              rows: Array.from({ length: 700 }, (_, i) => ({ id: i, reading: { value: i } })),
+            },
+          },
+        });
+        expect(JSON.stringify(rows700Filter)).not.toContain('{"$eq":[1,0]}');
+        expect(mongoose.mongo.BSON.serialize(rows700Filter).byteLength).toBeLessThan(128 * 1024);
+        expect(() => OutboxCastProbe.find(rows700Filter).cast(OutboxCastProbe)).not.toThrow();
+
+        const poly5000Filter = filterFn('poly5000-ev', 1, 'f'.repeat(64), {
+          event: {
+            id: 'poly5000-ev',
+            title: 'Poly5000',
+            metadata: {
+              type: 'Polygon',
+              coordinates: [Array.from({ length: 5000 }, (_, i) => [i * 0.01, -i * 0.01])],
+            },
+          },
+        });
+        expect(JSON.stringify(poly5000Filter)).not.toContain('{"$eq":[1,0]}');
+        expect(mongoose.mongo.BSON.serialize(poly5000Filter).byteLength).toBeLessThan(256 * 1024);
+        expect(() => OutboxCastProbe.find(poly5000Filter).cast(OutboxCastProbe)).not.toThrow();
+
+        const feat900Filter = filterFn('feat900-ev', 1, '0'.repeat(64), {
+          event: {
+            id: 'feat900-ev',
+            title: 'Feat900',
+            metadata: {
+              features: Array.from({ length: 900 }, (_, i) => ({
+                id: i,
+                tags: ['a', 'b'],
+                p: { x: i },
+              })),
+            },
+          },
+        });
+        expect(JSON.stringify(feat900Filter)).not.toContain('{"$eq":[1,0]}');
+        expect(mongoose.mongo.BSON.serialize(feat900Filter).byteLength).toBeLessThan(128 * 1024);
+        expect(() => OutboxCastProbe.find(feat900Filter).cast(OutboxCastProbe)).not.toThrow();
+
+        // Out-of-contract synthetic payload exceeding max strict depth fails closed with { $eq: [1, 0] }.
+        let tooDeep: unknown = { leaf: 1 };
+        for (let d = 0; d < 25; d += 1) {
+          tooDeep = { d: tooDeep };
+        }
+        const overflowFilter = filterFn('ovf-ev', 1, '1'.repeat(64), {
+          event: { id: 'ovf-ev', title: 'Ovf', metadata: tooDeep },
         });
         expect(JSON.stringify(overflowFilter)).toContain('{"$eq":[1,0]}');
         expect(JSON.stringify(overflowFilter)).not.toContain('$bsonSize');

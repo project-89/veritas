@@ -2988,6 +2988,8 @@ describeMongo('GlobalEventRepository real MongoDB integration', () => {
         expect(resB.revisionSeq).toBe(2);
         const ledgerB = await ClosureModel.findOne({ eventId: eidB }).lean();
         const liveB = await EventModel.findOne({ eventId: eidB }).lean();
+        expect(ledgerB?.['revisionSeq']).toBe(3);
+        expect(ledgerB?.['hasUncommittedTip']).toBe(true);
         expect(ledgerB?.['liveCommittedSeq']).toBe(2);
         expect(liveB?.['revisionSeq']).toBe(2);
         expect((await OutboxModel.findOne({ outboxKey: `${eidB}#1` }).lean())?.['status']).toBe(
@@ -3755,7 +3757,7 @@ describeMongo('GlobalEventRepository real MongoDB integration', () => {
           id: rowsRetained!['_id'],
           event: rowsRetained!['event'] as Record<string, unknown>,
         });
-        expect(mongoose.mongo.BSON.calculateObjectSize(rowsFilter)).toBeLessThan(64 * 1024);
+        expect(mongoose.mongo.BSON.serialize(rowsFilter).byteLength).toBeLessThan(64 * 1024);
         await OutboxModel.collection.updateOne(
           { outboxKey: `${eidRows}#1` },
           { $set: { 'event.metadata.rows.5.v': mongoose.mongo.Decimal128.fromString('7.5') } },
@@ -4110,6 +4112,263 @@ describeMongo('GlobalEventRepository real MongoDB integration', () => {
         expect(injectedConcurrentBig).toBe(true);
         expect(fetchedOversizedBytes).toBeLessThanOrEqual(12_000);
         expect(foRes).toEqual([]);
+      }
+
+      // 16. Complex nested metadata shapes, tricky UTF-8 keys, and max-depth mixed containers promote and reject tampers cleanly.
+      {
+        await clearAll();
+
+        // 16a. 700 nested row objects (previously exceeded node budget): insert, retry, update/close, and Decimal128 tamper rejection.
+        const eidRows700 = 'mongo-rows700-canon';
+        const rows700 = Array.from({ length: 700 }, (_, i) => ({
+          id: i,
+          reading: { value: i },
+        }));
+        const insRows700 = await repo.upsertEvent(
+          mkEv(eidRows700, 'Rows700 Open', nowMs - 40_000, {
+            metadata: { ongoing: true, endDate: null, rows: rows700 },
+          }),
+        );
+        expect(insRows700.accepted).toBe(true);
+        expect(insRows700.revisionSeq).toBe(1);
+        expect(
+          (await OutboxModel.findOne({ outboxKey: `${eidRows700}#1` }).lean())?.['status'],
+        ).toBe('committed');
+
+        await OutboxModel.updateOne(
+          { outboxKey: `${eidRows700}#1` },
+          { $set: { status: 'staging' } },
+        );
+        const rows700Row = await OutboxModel.findOne({ outboxKey: `${eidRows700}#1` }).lean();
+        await OutboxModel.collection.updateOne(
+          { outboxKey: `${eidRows700}#1` },
+          {
+            $set: {
+              'event.metadata.rows.350.reading.value': mongoose.mongo.Decimal128.fromString('350'),
+            },
+          },
+        );
+        expect(await repo.reconcileStagingOutboxRow(eidRows700, rows700Row as never)).toBe(
+          'in_flight',
+        );
+        await OutboxModel.collection.updateOne(
+          { outboxKey: `${eidRows700}#1` },
+          { $set: { 'event.metadata.rows.350.reading.value': 350 } },
+        );
+        expect(await repo.reconcileStagingOutboxRow(eidRows700, rows700Row as never)).toBe(
+          'committed',
+        );
+
+        const dupRows700 = await repo.upsertEvent(
+          mkEv(eidRows700, 'Rows700 Open', nowMs - 40_000, {
+            metadata: { ongoing: true, endDate: null, rows: rows700 },
+          }),
+        );
+        expect(dupRows700.accepted).toBe(true);
+        expect(dupRows700.contentChanged).toBe(false);
+        expect(dupRows700.revisionSeq).toBe(1);
+
+        const closeRows700 = await repo.upsertEvent(
+          mkEv(eidRows700, 'Rows700 Closed', nowMs - 10_000, {
+            metadata: {
+              ongoing: false,
+              endDate: new Date(nowMs - 5_000).toISOString(),
+              resolved: true,
+            },
+          }),
+        );
+        expect(closeRows700.accepted).toBe(true);
+        expect(closeRows700.revisionSeq).toBe(2);
+        expect(
+          (await OutboxModel.findOne({ outboxKey: `${eidRows700}#2` }).lean())?.['status'],
+        ).toBe('committed');
+
+        // 16b. 5,000-point GeoJSON polygon and 900 feature objects promote fast and reject tampers.
+        const eidPoly = 'mongo-poly5000-canon';
+        const poly5000 = {
+          type: 'Polygon',
+          coordinates: [Array.from({ length: 5000 }, (_, i) => [i * 0.01, -i * 0.01])],
+        };
+        const insPoly = await repo.upsertEvent(
+          mkEv(eidPoly, 'Poly5000', nowMs - 30_000, { metadata: poly5000 }),
+        );
+        expect(insPoly.accepted).toBe(true);
+        expect((await OutboxModel.findOne({ outboxKey: `${eidPoly}#1` }).lean())?.['status']).toBe(
+          'committed',
+        );
+        await OutboxModel.updateOne({ outboxKey: `${eidPoly}#1` }, { $set: { status: 'staging' } });
+        const polyRow = await OutboxModel.findOne({ outboxKey: `${eidPoly}#1` }).lean();
+        await OutboxModel.collection.updateOne(
+          { outboxKey: `${eidPoly}#1` },
+          {
+            $set: {
+              'event.metadata.coordinates.0.2500.0': mongoose.mongo.Decimal128.fromString('25'),
+            },
+          },
+        );
+        expect(await repo.reconcileStagingOutboxRow(eidPoly, polyRow as never)).toBe('in_flight');
+        await OutboxModel.collection.updateOne(
+          { outboxKey: `${eidPoly}#1` },
+          { $set: { 'event.metadata.coordinates.0.2500.0': 25 } },
+        );
+        expect(await repo.reconcileStagingOutboxRow(eidPoly, polyRow as never)).toBe('committed');
+        const updPoly = await repo.upsertEvent(
+          mkEv(eidPoly, 'Poly5000 Closed', nowMs - 10_000, {
+            metadata: {
+              ongoing: false,
+              endDate: new Date(nowMs - 5_000).toISOString(),
+              closed: true,
+            },
+          }),
+        );
+        expect(updPoly.accepted).toBe(true);
+        expect(updPoly.revisionSeq).toBe(2);
+
+        const eidFeat = 'mongo-feat900-canon';
+        const features = Array.from({ length: 900 }, (_, i) => ({
+          id: i,
+          tags: ['a', 'b'],
+          p: { x: i },
+        }));
+        const insFeat = await repo.upsertEvent(
+          mkEv(eidFeat, 'Feat900', nowMs - 30_000, { metadata: { features } }),
+        );
+        expect(insFeat.accepted).toBe(true);
+        expect((await OutboxModel.findOne({ outboxKey: `${eidFeat}#1` }).lean())?.['status']).toBe(
+          'committed',
+        );
+        await OutboxModel.updateOne({ outboxKey: `${eidFeat}#1` }, { $set: { status: 'staging' } });
+        const featRow = await OutboxModel.findOne({ outboxKey: `${eidFeat}#1` }).lean();
+        await OutboxModel.collection.updateOne(
+          { outboxKey: `${eidFeat}#1` },
+          { $set: { 'event.metadata.features.450.p.x': '450' } },
+        );
+        expect(await repo.reconcileStagingOutboxRow(eidFeat, featRow as never)).toBe('in_flight');
+        await OutboxModel.collection.updateOne(
+          { outboxKey: `${eidFeat}#1` },
+          { $set: { 'event.metadata.features.450.p.x': 450 } },
+        );
+        expect(await repo.reconcileStagingOutboxRow(eidFeat, featRow as never)).toBe('committed');
+
+        // 16c. Tricky UTF-8, numeric-index, empty, punctuation, and dotted keys promote and reject single-key tampers.
+        const eidTricky = 'mongo-tricky-keys-canon';
+        const trickyMeta: Record<string, unknown> = {
+          '🔥': 1,
+          '\uffff': 2,
+          '123': { 'a.b': [1, null, true], '!bang': 0 },
+          '10': 'ten',
+          '2': 'two',
+          '0': 'zero',
+          '': 'empty-val',
+          emptyObj: {},
+          emptyArr: [],
+        };
+        const insTricky = await repo.upsertEvent(
+          mkEv(eidTricky, 'Tricky Keys', nowMs - 20_000, { metadata: trickyMeta }),
+        );
+        expect(insTricky.accepted).toBe(true);
+        expect(
+          (await OutboxModel.findOne({ outboxKey: `${eidTricky}#1` }).lean())?.['status'],
+        ).toBe('committed');
+        await OutboxModel.updateOne(
+          { outboxKey: `${eidTricky}#1` },
+          { $set: { status: 'staging' } },
+        );
+        const trickyOrigRow = await OutboxModel.findOne({ outboxKey: `${eidTricky}#1` }).lean();
+        const origTrickyMeta = (trickyOrigRow!['event'] as Record<string, unknown>)[
+          'metadata'
+        ] as Record<string, unknown>;
+        for (const tamperedMeta of [
+          {
+            ...origTrickyMeta,
+            '123': { ...(origTrickyMeta['123'] as Record<string, unknown>), '!bang': 1 },
+          },
+          {
+            ...origTrickyMeta,
+            '123': {
+              ...(origTrickyMeta['123'] as Record<string, unknown>),
+              'a.b': [1, null, false],
+            },
+          },
+          { ...origTrickyMeta, '': 'empty-tamper' },
+        ]) {
+          await OutboxModel.collection.updateOne(
+            { outboxKey: `${eidTricky}#1` },
+            { $set: { 'event.metadata': tamperedMeta } },
+          );
+          expect(await repo.reconcileStagingOutboxRow(eidTricky, trickyOrigRow as never)).toBe(
+            'in_flight',
+          );
+        }
+        await OutboxModel.collection.updateOne(
+          { outboxKey: `${eidTricky}#1` },
+          { $set: { 'event.metadata': origTrickyMeta } },
+        );
+        expect(await repo.reconcileStagingOutboxRow(eidTricky, trickyOrigRow as never)).toBe(
+          'committed',
+        );
+
+        // 16d. Worst-case depth-16 mixed arrays and objects stays below MongoDB's 200 BSON nesting cap and rejects deep Decimal128 tamper.
+        const eidDepth = 'mongo-depth16-mixed-canon';
+        let chainA: unknown = { b: 2, a: 1, n: null, e: [] };
+        let chainB: unknown = { y: 4, x: 3, n: null, e: {} };
+        for (let i = 0; i < 14; i += 1) {
+          chainA = { z: chainA, a: [null, i] };
+          chainB = [chainB, null, []];
+        }
+        const insDepth = await repo.upsertEvent(
+          mkEv(eidDepth, 'Depth16 Mixed', nowMs - 20_000, {
+            metadata: { chainA, chainB },
+          }),
+        );
+        expect(insDepth.accepted).toBe(true);
+        expect((await OutboxModel.findOne({ outboxKey: `${eidDepth}#1` }).lean())?.['status']).toBe(
+          'committed',
+        );
+        await OutboxModel.updateOne(
+          { outboxKey: `${eidDepth}#1` },
+          { $set: { status: 'staging' } },
+        );
+        const depthRow = await OutboxModel.findOne({ outboxKey: `${eidDepth}#1` }).lean();
+        const deepXPath = `event.metadata.chainB.${Array(14).fill('0').join('.')}.x`;
+        await OutboxModel.collection.updateOne(
+          { outboxKey: `${eidDepth}#1` },
+          { $set: { [deepXPath]: mongoose.mongo.Decimal128.fromString('3') } },
+        );
+        expect(await repo.reconcileStagingOutboxRow(eidDepth, depthRow as never)).toBe('in_flight');
+        await OutboxModel.collection.updateOne(
+          { outboxKey: `${eidDepth}#1` },
+          { $set: { [deepXPath]: 3 } },
+        );
+        expect(await repo.reconcileStagingOutboxRow(eidDepth, depthRow as never)).toBe('committed');
+
+        // 16e. Pure string metadata (no numbers) promotes cleanly and rejects Decimal128 tamper.
+        const eidStr = 'mongo-string-only-canon';
+        const insStr = await repo.upsertEvent(
+          mkEv(eidStr, 'Str Only', nowMs - 20_000, {
+            metadata: { a: '1', nested: { z: '2', b: '3' } },
+          }),
+        );
+        expect(insStr.accepted).toBe(true);
+        expect((await OutboxModel.findOne({ outboxKey: `${eidStr}#1` }).lean())?.['status']).toBe(
+          'committed',
+        );
+        await OutboxModel.updateOne({ outboxKey: `${eidStr}#1` }, { $set: { status: 'staging' } });
+        const strRow = await OutboxModel.findOne({ outboxKey: `${eidStr}#1` }).lean();
+        await OutboxModel.collection.updateOne(
+          { outboxKey: `${eidStr}#1` },
+          {
+            $set: {
+              'event.metadata.a': mongoose.mongo.Decimal128.fromString('1'),
+            },
+          },
+        );
+        expect(await repo.reconcileStagingOutboxRow(eidStr, strRow as never)).toBe('in_flight');
+        await OutboxModel.collection.updateOne(
+          { outboxKey: `${eidStr}#1` },
+          { $set: { 'event.metadata.a': '1' } },
+        );
+        expect(await repo.reconcileStagingOutboxRow(eidStr, strRow as never)).toBe('committed');
       }
     } finally {
       restoreAll();
