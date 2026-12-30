@@ -362,7 +362,9 @@ export class EventsController implements OnModuleInit, OnModuleDestroy {
         err instanceof RecentEventsReadError ||
         (err as { code?: unknown } | null)?.code === 'RECENT_EVENTS_READ_ERROR'
       ) {
-        throw new ServiceUnavailableException('Recent events query failed due to a transient read error');
+        throw new ServiceUnavailableException(
+          'Recent events query failed due to a transient read error',
+        );
       }
       throw err;
     }
@@ -415,7 +417,9 @@ export class EventsController implements OnModuleInit, OnModuleDestroy {
             },
           });
           // News feeds only — signal sources (USGS, CoinGecko...) have no framing.
-          const newsEvents = selectorRan ? events : events.filter((e) => e.source.startsWith('RSS:'));
+          const newsEvents = selectorRan
+            ? events
+            : events.filter((e) => e.source.startsWith('RSS:'));
 
           return clusterGlobalEvents(newsEvents, { windowMs })
             .filter((story) => story.perspectives.length >= 2 && story.events.length >= 2)

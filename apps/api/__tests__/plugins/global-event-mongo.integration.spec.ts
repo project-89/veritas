@@ -1065,4 +1065,237 @@ describeMongo('GlobalEventRepository real MongoDB integration', () => {
     repos['GlobalEvent']!.aggregate = origEvAgg;
     expect(await faultCtrl.getSurgeZones()).toBeDefined();
   }, 60_000);
+
+  it('preserves authoritative legacy snapshots across coarse abandonment, resolves mixed BSON _id types and Binary subtypes without collision, preserves partial hydration batches on network errors, and rejects out-of-range snapshot dates', async () => {
+    const nowMs = Date.now();
+    const recentDate = new Date(nowMs - 60_000);
+    const expiresDate = new Date(nowMs + 86_400_000);
+
+    // 1. Legacy inline snapshot under overflow watermark and legacy lastAbandonedSeq.
+    for (const mode of ['overflow', 'legacyLastAbandoned'] as const) {
+      await Promise.all([EventModel.deleteMany({}), ClosureModel.deleteMany({}), OutboxModel.deleteMany({})]);
+      const eid = `mongo-legacy-snap-${mode}`;
+      await repo.upsertEvent({
+        id: eid,
+        source: 'Cloudflare Radar',
+        category: 'network',
+        severity: 'high',
+        title: 'Authoritative Rev 1',
+        description: 'd1',
+        timestamp: new Date(nowMs - 30_000).toISOString(),
+        location: { lat: 32, lng: 53, label: 'Tehran', region: 'me' },
+        magnitude: 0.7,
+        metadata: { ongoing: true, endDate: null },
+        expiresAt: expiresDate.toISOString(),
+      });
+      await repo.upsertEvent({
+        id: eid,
+        source: 'Cloudflare Radar',
+        category: 'network',
+        severity: 'high',
+        title: 'Conflicting Payload Rev 2',
+        description: 'd2',
+        timestamp: new Date(nowMs - 20_000).toISOString(),
+        location: { lat: 32, lng: 53, label: 'Tehran', region: 'me' },
+        magnitude: 0.8,
+        metadata: { ongoing: true, endDate: null },
+        expiresAt: expiresDate.toISOString(),
+      });
+      const orig1 = await OutboxModel.findOne({ outboxKey: `${eid}#1` }).lean();
+      const conflict2 = await OutboxModel.findOne({ outboxKey: `${eid}#2` }).lean();
+      expect(orig1 && conflict2).toBeTruthy();
+      await ClosureModel.updateOne(
+        { eventId: eid },
+        {
+          $set: {
+            revisionSeq: 68,
+            liveCommittedSeq: 68,
+            foldPublishedSeq: 0,
+            outboxCompactedThroughSeq: 0,
+            revisionSnapshots: [
+              {
+                seq: 1,
+                fingerprint: orig1!['fingerprint'],
+                emitTs: orig1!['emitTs'],
+                event: orig1!['event'],
+              },
+            ],
+            ...(mode === 'overflow'
+              ? {
+                  abandonedSeqs: Array.from({ length: 64 }, (_, i) => i + 4),
+                  abandonedSeqsOverflowThroughSeq: 3,
+                  lastAbandonedSeq: 67,
+                }
+              : {
+                  abandonedSeqsOverflowThroughSeq: 0,
+                  lastAbandonedSeq: 3,
+                }),
+          },
+          ...(mode === 'legacyLastAbandoned' ? { $unset: { abandonedSeqs: 1 } } : {}),
+        },
+      );
+      await OutboxModel.deleteMany({ eventId: eid });
+      await OutboxModel.collection.insertOne({
+        ...conflict2,
+        _id: new mongoose.Types.ObjectId(),
+        outboxKey: `${eid}#1`,
+        seq: 1,
+        status: 'committed',
+        nextAttemptAt: new Date(nowMs - 1_000),
+      });
+      const conflictRow = await OutboxModel.findOne({ outboxKey: `${eid}#1` }).lean();
+      const lc = await repo.getLifecycleState(eid, { includeSnapshots: true });
+      expect(lc?.legacySnapshotFingerprints?.[1]).toBe(orig1!['fingerprint']);
+      expect(lc?.abandonedSeqs).not.toContain(1);
+      expect(await repo.validateOutboxRowForPublish(eid, conflictRow as never)).toBe('reject');
+
+      await OutboxModel.deleteMany({ eventId: eid });
+      expect(await repo.reconcileOutboxGap(eid, 1, undefined, nowMs)).toBe('repaired_committed');
+      const repaired = await OutboxModel.findOne({ outboxKey: `${eid}#1` }).lean();
+      expect(repaired?.['fingerprint']).toBe(orig1!['fingerprint']);
+    }
+
+    // 2. Mixed non-ObjectId _id types + Binary subtype separation + synthesized candidate ID collision.
+    await Promise.all([EventModel.deleteMany({}), ClosureModel.deleteMany({}), OutboxModel.deleteMany({})]);
+    const oidA = new mongoose.Types.ObjectId();
+    const sharedPrefix = `mix-${'m'.repeat(1200)}`;
+    const truncOidId = `${sharedPrefix}-oidA`;
+    const synthCollisionId = `${truncOidId.slice(0, 984)}#${oidA.toHexString()}`;
+    const b0 = new mongoose.mongo.BSON.Binary(Buffer.from('abc'), 0);
+    const b128 = new mongoose.mongo.BSON.Binary(Buffer.from('abc'), 128);
+    const uuid = new mongoose.mongo.BSON.UUID();
+    const mixedSpecs: Array<{ _id: unknown; eventId: string; lng: number }> = [
+      { _id: new mongoose.Types.ObjectId(), eventId: 'normal-base-ev', lng: 1 },
+      { _id: oidA, eventId: truncOidId, lng: 2 },
+      { _id: new mongoose.Types.ObjectId(), eventId: synthCollisionId, lng: 3 },
+      { _id: 'alpha', eventId: `${sharedPrefix}-str`, lng: 4 },
+      { _id: '507f1f77bcf86cd799439011', eventId: `${sharedPrefix}-hex24`, lng: 5 },
+      { _id: 42, eventId: `${sharedPrefix}-num`, lng: 6 },
+      { _id: mongoose.mongo.Long.fromString('9007199254740993'), eventId: `${sharedPrefix}-long`, lng: 7 },
+      { _id: b0, eventId: `${sharedPrefix}-bin0`, lng: 8 },
+      { _id: b128, eventId: `${sharedPrefix}-bin128`, lng: 9 },
+      { _id: uuid, eventId: `${sharedPrefix}-uuid`, lng: 10 },
+      { _id: new Date('2026-01-01T00:00:00.000Z'), eventId: `${sharedPrefix}-date`, lng: 11 },
+      { _id: true, eventId: `${sharedPrefix}-bool`, lng: 12 },
+    ];
+    await EventModel.collection.insertMany(
+      mixedSpecs.map((s) => ({
+        _id: s._id as mongoose.Types.ObjectId,
+        eventId: s.eventId,
+        revisionSeq: 1,
+        source: 'Cloudflare Radar',
+        category: 'network',
+        severity: 'high',
+        title: `Mixed ${s.lng} Region${s.lng}`,
+        description: 'd',
+        timestamp: new Date(nowMs - s.lng * 1_000),
+        location: { lat: 20 + s.lng, lng: s.lng * 5, label: `Place${s.lng}`, region: 'me' },
+        magnitude: 0.7,
+        metadata: {},
+        expiresAt: expiresDate,
+      })),
+    );
+    await ClosureModel.collection.insertMany(
+      mixedSpecs.map((s) => ({
+        eventId: s.eventId,
+        revisionSeq: 1,
+        liveCommittedSeq: 1,
+        lastAbandonedSeq: 0,
+        abandonedSeqs: [],
+      })),
+    );
+    const ctrl = new EventsController({} as never, repo as never);
+    const recentIds = (await ctrl.getRecent('20')).map((e) => e.id).sort();
+    expect(recentIds).toEqual(mixedSpecs.map((s) => s.eventId).sort());
+
+    // Pending zone resolution with mixed non-ObjectId oversized events returns HTTP 200 without ZoneAggregationReadError.
+    await EventModel.collection.updateMany(
+      { _id: { $in: ['alpha', b0, b128] } as never },
+      { $set: { revisionSeq: 2 } },
+    );
+    await ClosureModel.collection.updateMany(
+      { eventId: { $in: [`${sharedPrefix}-str`, `${sharedPrefix}-bin0`, `${sharedPrefix}-bin128`] } },
+      { $set: { revisionSeq: 2, liveCommittedSeq: 1 } },
+    );
+    expect(await ctrl.getSurgeZones()).toBeDefined();
+
+    // 3. Later hydration batch MongoNetworkError on 65 real MongoDB events preserves 64 verified events uncached.
+    await Promise.all([EventModel.deleteMany({}), ClosureModel.deleteMany({}), OutboxModel.deleteMany({})]);
+    const bulkEvs: Array<Record<string, unknown>> = [];
+    const bulkCls: Array<Record<string, unknown>> = [];
+    for (let i = 0; i < 65; i += 1) {
+      const eid = `mongo-partial-${String(i).padStart(2, '0')}`;
+      bulkEvs.push({
+        eventId: eid,
+        revisionSeq: 1,
+        source: 'Cloudflare Radar',
+        category: 'network',
+        severity: 'high',
+        title: `Unique Event ${i} City${i}`,
+        description: `desc-${i}`,
+        timestamp: new Date(nowMs - i * 1_000),
+        location: { lat: 10 + (i % 40), lng: 10 + i, label: `Loc${i}`, region: 'me' },
+        magnitude: 0.5,
+        payloadBytes: 1024,
+        payloadBytesVersion: 2,
+        metadata: {},
+        expiresAt: expiresDate,
+      });
+      bulkCls.push({ eventId: eid, revisionSeq: 1, liveCommittedSeq: 1, lastAbandonedSeq: 0, abandonedSeqs: [] });
+    }
+    await EventModel.collection.insertMany(bulkEvs);
+    await ClosureModel.collection.insertMany(bulkCls);
+    const origEvAgg = repos['GlobalEvent']!.aggregate;
+    let hydCall = 0;
+    repos['GlobalEvent']!.aggregate = async (p, opts) => {
+      const m = (p[0]?.['$match'] ?? {}) as Record<string, unknown>;
+      if (m['eventId'] && typeof m['eventId'] === 'object' && '$in' in (m['eventId'] as Record<string, unknown>)) {
+        hydCall += 1;
+        if (hydCall === 2) {
+          throw Object.assign(new Error('connection reset'), { name: 'MongoNetworkError' });
+        }
+      }
+      return origEvAgg(p, opts);
+    };
+    const partialCtrl = new EventsController({} as never, repo as never);
+    expect(await partialCtrl.getRecent('100')).toHaveLength(64);
+    repos['GlobalEvent']!.aggregate = origEvAgg;
+    expect(await partialCtrl.getRecent('100')).toHaveLength(65);
+
+    // 4. Out-of-range numeric snapshot timestamp 8.7e15 does not make getEventById throw.
+    await Promise.all([EventModel.deleteMany({}), ClosureModel.deleteMany({})]);
+    await EventModel.collection.insertOne({
+      eventId: 'mongo-oob-date',
+      revisionSeq: 2,
+      source: 'Cloudflare Radar',
+      category: 'network',
+      severity: 'high',
+      title: 'Uncommitted 2',
+      description: 'd',
+      timestamp: recentDate,
+      location: { lat: 32, lng: 53, label: 'Tehran', region: 'me' },
+      magnitude: 0.7,
+      metadata: {},
+      expiresAt: expiresDate,
+      lastCommittedSnapshot: {
+        eventId: 'mongo-oob-date',
+        revisionSeq: 1,
+        source: 'Cloudflare Radar',
+        category: 'network',
+        severity: 'high',
+        title: 'OOB Snap',
+        timestamp: 8.7e15,
+        location: { lat: 32, lng: 53, label: 'Tehran', region: 'me' },
+        expiresAt: expiresDate,
+      },
+    });
+    await ClosureModel.collection.insertOne({
+      eventId: 'mongo-oob-date',
+      revisionSeq: 2,
+      liveCommittedSeq: 1,
+      lastAbandonedSeq: 0,
+      abandonedSeqs: [],
+    });
+    expect(await repo.getEventById('mongo-oob-date')).toBeNull();
+  }, 60_000);
 });

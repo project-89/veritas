@@ -19352,7 +19352,17 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
               aggregate: jest.fn(async (pipeline: Array<Record<string, unknown>>) => {
                 const match = (pipeline[0]?.['$match'] as Record<string, unknown>) ?? {};
                 const isPhase2 = pipeline.some((s) => '$expr' in ((s['$match'] as Record<string, unknown>) ?? {}));
+                const hasSort = pipeline.some((s) => '$sort' in s);
+                const projStage = pipeline.find((s) => '$project' in s) as
+                  | { $project?: Record<string, 0 | 1> }
+                  | undefined;
                 let res = rows.filter((r) => matchFilter(r, match));
+                if (!hasSort && projStage?.$project && !isPhase2) {
+                  const limStage = pipeline.find((s) => '$limit' in s);
+                  const lim = limStage?.['$limit'] as number | undefined;
+                  if (typeof lim === 'number' && lim > 0) res = res.slice(0, lim);
+                  return res.map((r) => applyProjection(r, projStage.$project!));
+                }
                 if (isPhase2) {
                   const exprStage = pipeline.find((s) => '$expr' in ((s['$match'] as Record<string, unknown>) ?? {}));
                   const lteArgs = ((exprStage?.['$match'] as { $expr?: { $lte?: unknown[] } })?.$expr?.$lte) ?? [];
@@ -38234,7 +38244,16 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         });
         let capturedLedgerPipe = '';
         (eventCol as unknown as { aggregate: jest.Mock }).aggregate = jest.fn(async (pipeline: Array<Record<string, unknown>>) => {
-          capturedLedgerPipe = JSON.stringify(pipeline);
+          const match = (pipeline[0]?.['$match'] ?? {}) as Record<string, unknown>;
+          if (match['_id'] && typeof match['_id'] === 'object' && '$in' in (match['_id'] as Record<string, unknown>)) {
+            const ids = (match['_id'] as { $in: unknown[] }).$in;
+            return docs
+              .filter((d) => ids.includes(d['_id']))
+              .map((d) => ({ _id: d['_id'], eventId: d['eventId'] }));
+          }
+          if (!capturedLedgerPipe) {
+            capturedLedgerPipe = JSON.stringify(pipeline);
+          }
           return [
             {
               _id: { kind: 'zone', row: 9, col: 38 },
@@ -38952,23 +38971,37 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
           metadata: {},
           expiresAt: new Date(nowMs + 86_400_000),
         });
-        (eventCol as unknown as { aggregate: jest.Mock }).aggregate = jest.fn(async () => [
-          {
-            _id: 'trunc-r100',
-            eventId: `trunc-${'z'.repeat(1200)}`.slice(0, 1024),
-            eventIdTruncated: true,
-            revisionSeq: 1,
-            source: 'Cloudflare Radar',
-            category: 'network',
-            severity: 'high',
-            title: 'Truncated',
-            timestamp: new Date(startIso),
-            location: { lat: 32, lng: 53, label: 'Iran', countryCode: 'IR', region: 'me' },
-            magnitude: 0.8,
-            expiresAt: new Date(nowMs + 86_400_000),
+        (eventCol as unknown as { aggregate: jest.Mock }).aggregate = jest.fn(
+          async (pipeline: Array<Record<string, unknown>>) => {
+            const match = (pipeline[0]?.['$match'] ?? {}) as Record<string, unknown>;
+            if (
+              match['_id'] &&
+              typeof match['_id'] === 'object' &&
+              '$in' in (match['_id'] as Record<string, unknown>)
+            ) {
+              throw Object.assign(new Error('MaxTimeMSExpired'), { code: 50 });
+            }
+            if (match['ongoing'] || match['endTimestamp'] || match['lastCommittedSnapshot.revisionSeq']) {
+              return [];
+            }
+            return [
+              {
+                _id: 'trunc-r100',
+                eventId: `trunc-${'z'.repeat(1200)}`.slice(0, 1024),
+                eventIdTruncated: true,
+                revisionSeq: 1,
+                source: 'Cloudflare Radar',
+                category: 'network',
+                severity: 'high',
+                title: 'Truncated',
+                timestamp: new Date(startIso),
+                location: { lat: 32, lng: 53, label: 'Iran', countryCode: 'IR', region: 'me' },
+                magnitude: 0.8,
+                expiresAt: new Date(nowMs + 86_400_000),
+              },
+            ];
           },
-        ]);
-        eventCol.find.mockRejectedValueOnce(Object.assign(new Error('MaxTimeMSExpired'), { code: 50 }));
+        );
         closureCol.find.mockClear();
         const repo = new GlobalEventRepository(dbService as never);
         await repo.onModuleInit();
@@ -39351,6 +39384,293 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         ).toBe('abandoned');
         expect(RecentEventsReadError).toBeDefined();
         await agg.onModuleDestroy();
+      }
+    });
+
+    it('preserves authoritative legacy snapshots across coarse abandonment, isolates CastError IDs in find-only repos, separates Binary subtypes and synthesized candidate IDs, preserves partial hydration batches on transient errors, and guards out-of-range snapshot dates', async () => {
+      const nowMs = Date.now();
+      const startIso = new Date(nowMs - 60_000).toISOString();
+
+      // 1. Authoritative legacy inline snapshot under abandonedSeqsOverflowThroughSeq and legacy lastAbandonedSeq.
+      for (const mode of ['overflow', 'legacyLastAbandoned'] as const) {
+        const { closures, outboxRows, dbService } = makeR72HydratedDb();
+        const repo = new GlobalEventRepository(dbService as never);
+        await repo.onModuleInit();
+        const eid = `legacy-snap-${mode}`;
+        await repo.upsertEvent(
+          mkR72Event(eid, nowMs - 30_000, {
+            title: 'Authoritative Rev 1',
+            timestamp: startIso,
+            metadata: { ongoing: true, endDate: null },
+          }),
+        );
+        await repo.upsertEvent(
+          mkR72Event(eid, nowMs - 20_000, {
+            title: 'Conflicting Payload Rev 1',
+            timestamp: startIso,
+            metadata: { ongoing: true, endDate: null },
+          }),
+        );
+        const origRow1 = outboxRows.find((r) => r['outboxKey'] === `${eid}#1`)!;
+        const conflictRow2 = outboxRows.find((r) => r['outboxKey'] === `${eid}#2`)!;
+        const ledger = closures.find((c) => c['eventId'] === eid)!;
+        ledger['revisionSeq'] = 68;
+        ledger['liveCommittedSeq'] = 68;
+        ledger['foldPublishedSeq'] = 0;
+        ledger['outboxCompactedThroughSeq'] = 0;
+        ledger['revisionSnapshots'] = [
+          {
+            seq: 1,
+            fingerprint: origRow1['fingerprint'],
+            emitTs: origRow1['emitTs'],
+            event: origRow1['event'],
+          },
+        ];
+        if (mode === 'overflow') {
+          ledger['abandonedSeqs'] = Array.from({ length: 64 }, (_, i) => i + 4);
+          ledger['abandonedSeqsOverflowThroughSeq'] = 3;
+          ledger['lastAbandonedSeq'] = 67;
+        } else {
+          delete ledger['abandonedSeqs'];
+          ledger['abandonedSeqsOverflowThroughSeq'] = 0;
+          ledger['lastAbandonedSeq'] = 3;
+        }
+        // Replace outbox row #1 with internally consistent conflicting payload.
+        outboxRows.splice(0, outboxRows.length, {
+          ...conflictRow2,
+          outboxKey: `${eid}#1`,
+          seq: 1,
+          status: 'committed',
+          nextAttemptAt: new Date(nowMs - 1_000),
+        });
+        const lc = await repo.getLifecycleState(eid, { includeSnapshots: true });
+        expect(lc?.legacySnapshotFingerprints?.[1]).toBe(origRow1['fingerprint']);
+        expect(lc?.abandonedSeqs).not.toContain(1);
+        expect(
+          await repo.validateOutboxRowForPublish(eid, outboxRows[0] as never),
+        ).toBe('reject');
+        expect(await repo.listPendingFoldOutboxEventIds(10, nowMs)).toContain(eid);
+
+        // Removing conflicting outbox row lets reconcileOutboxGap materialize authoritative snapshot as committed.
+        outboxRows.length = 0;
+        expect(await repo.reconcileOutboxGap(eid, 1, undefined, nowMs)).toBe('repaired_committed');
+        const repaired = outboxRows.find((r) => r['outboxKey'] === `${eid}#1`);
+        expect(repaired?.['status']).toBe('committed');
+        expect(repaired?.['fingerprint']).toBe(origRow1['fingerprint']);
+      }
+
+      // 2. Find-only repo isolates Mongoose CastError on non-ObjectId _id in getRecentEvents and aggregateZoneActivity.
+      {
+        const oid = new mongoose.Types.ObjectId();
+        const goodTruncId = `good-oid-${'a'.repeat(1200)}`;
+        const badStrTruncId = `bad-str-${'b'.repeat(1200)}`;
+        const { docs, closures, eventCol, dbService } = makeR72HydratedDb();
+        const mkDoc = (id: unknown, eventId: string, title: string) => ({
+          _id: id,
+          eventId,
+          revisionSeq: 1,
+          source: 'Cloudflare Radar',
+          category: 'network',
+          severity: 'high',
+          title,
+          description: 'd',
+          timestamp: new Date(startIso),
+          location: { lat: 32, lng: 53, label: 'Iran', countryCode: 'IR', region: 'me' },
+          magnitude: 0.7,
+          metadata: {},
+          expiresAt: new Date(nowMs + 86_400_000),
+        });
+        docs.push(mkDoc(oid, goodTruncId, 'Good OID Trunc'), mkDoc('alpha', badStrTruncId, 'Bad String'));
+        closures.push(
+          { eventId: goodTruncId, revisionSeq: 1, liveCommittedSeq: 1, lastAbandonedSeq: 0, abandonedSeqs: [] },
+          { eventId: badStrTruncId, revisionSeq: 1, liveCommittedSeq: 1, lastAbandonedSeq: 0, abandonedSeqs: [] },
+        );
+        const origFind = eventCol.find.getMockImplementation()!;
+        const origFindOne = eventCol.findOne.getMockImplementation()!;
+        const castErr = () => Object.assign(new Error('Cast to ObjectId failed for value "alpha"'), { name: 'CastError' });
+        eventCol.find.mockImplementation(async (q: Record<string, unknown> = {}, opts?: unknown) => {
+          const idQ = q['_id'] as { $in?: unknown[] } | undefined;
+          if (idQ?.$in?.includes('alpha')) throw castErr();
+          return origFind(q, opts as never);
+        });
+        eventCol.findOne.mockImplementation(async (q: Record<string, unknown>, opts?: unknown) => {
+          if (q['_id'] === 'alpha') throw castErr();
+          return origFindOne(q, opts as never);
+        });
+        const repo = new GlobalEventRepository(dbService as never);
+        await repo.onModuleInit();
+        const ctrl = new EventsController({} as never, repo as never);
+        const recent = await ctrl.getRecent('10');
+        expect(recent.map((e) => e.id)).toEqual([goodTruncId]);
+      }
+
+      // 3. Binary sub_type distinction + synthesized truncated candidate ID isolation.
+      {
+        const oidA = new mongoose.Types.ObjectId();
+        const b0 = new mongoose.mongo.BSON.Binary(Buffer.from('abc'), 0);
+        const b128 = new mongoose.mongo.BSON.Binary(Buffer.from('abc'), 128);
+        const sharedPrefix = `shared-${'p'.repeat(1200)}`;
+        const truncId0 = `${sharedPrefix}-sub0`;
+        const truncId128 = `${sharedPrefix}-sub128`;
+        const truncIdA = `${sharedPrefix}-oidA`;
+        const synthCollisionId = `${truncIdA.slice(0, MAX_EVENT_ID_BYTES - 40)}#${oidA.toHexString()}`;
+        const { docs, closures, eventCol, dbService } = makeR72HydratedDb();
+        const mkDoc = (id: unknown, eventId: string, title: string, lng: number) => ({
+          _id: id,
+          eventId,
+          revisionSeq: 1,
+          source: 'Cloudflare Radar',
+          category: 'network',
+          severity: 'high',
+          title,
+          description: 'd',
+          timestamp: new Date(startIso),
+          location: { lat: 32, lng, label: `Zone ${lng}`, countryCode: 'IR', region: 'me' },
+          magnitude: 0.7,
+          metadata: {},
+          expiresAt: new Date(nowMs + 86_400_000),
+        });
+        const d0 = mkDoc(b0, truncId0, 'Binary Subtype Zero', 10);
+        const d128 = mkDoc(b128, truncId128, 'Binary Subtype 128', 20);
+        const dA = mkDoc(oidA, truncIdA, 'ObjectId Truncated Alpha', 30);
+        const dColl = mkDoc(new mongoose.Types.ObjectId(), synthCollisionId, 'Real Event Named Like Truncated Key', 40);
+        docs.push(d0, d128, dA, dColl);
+        for (const d of docs) {
+          closures.push({ eventId: d['eventId'], revisionSeq: 1, liveCommittedSeq: 1, lastAbandonedSeq: 0, abandonedSeqs: [] });
+        }
+        (eventCol as unknown as { aggregate: jest.Mock }).aggregate = jest.fn(async (p: Array<Record<string, unknown>>) => {
+          const match = (p[0]?.['$match'] ?? {}) as Record<string, unknown>;
+          if (match['_id'] && typeof match['_id'] === 'object' && '$in' in (match['_id'] as Record<string, unknown>)) {
+            const ids = (match['_id'] as { $in: unknown[] }).$in;
+            return docs.filter((d) =>
+              ids.some((id) => {
+                if (id === d['_id']) return true;
+                const a = id as { _bsontype?: string; sub_type?: number; toString?: (e?: string) => string };
+                const b = d['_id'] as { _bsontype?: string; sub_type?: number; toString?: (e?: string) => string };
+                return (
+                  a?._bsontype === 'Binary' &&
+                  b?._bsontype === 'Binary' &&
+                  a.sub_type === b.sub_type &&
+                  a.toString?.('base64') === b.toString?.('base64')
+                );
+              }),
+            );
+          }
+          if (match['eventId'] && typeof match['eventId'] === 'object' && '$in' in (match['eventId'] as Record<string, unknown>)) {
+            const eids = (match['eventId'] as { $in: string[] }).$in;
+            return docs.filter((d) => eids.includes(d['eventId'] as string));
+          }
+          if (match['ongoing'] || match['endTimestamp'] || match['lastCommittedSnapshot.revisionSeq']) {
+            return [];
+          }
+          return [
+            { ...d0, eventId: `${sharedPrefix.slice(0, 984)}#`, eventIdTruncated: true },
+            { ...d128, eventId: `${sharedPrefix.slice(0, 984)}#`, eventIdTruncated: true },
+            { ...dA, eventId: synthCollisionId, eventIdTruncated: true },
+            { ...dColl, eventIdTruncated: false },
+          ];
+        });
+        const repo = new GlobalEventRepository(dbService as never);
+        await repo.onModuleInit();
+        const ctrl = new EventsController({} as never, repo as never);
+        const ids = (await ctrl.getRecent('20')).map((e) => e.id).sort();
+        expect(ids).toEqual([synthCollisionId, truncId0, truncId128, truncIdA].sort());
+      }
+
+      // 4. Later hydration batch network failure preserves 64 verified events uncached; batch 1 failure returns 503.
+      {
+        const { docs, closures, eventCol, dbService } = makeR72HydratedDb();
+        for (let i = 0; i < 65; i += 1) {
+          const eid = `partial-hyd-${String(i).padStart(2, '0')}`;
+          docs.push({
+            _id: new mongoose.Types.ObjectId(),
+            eventId: eid,
+            revisionSeq: 1,
+            source: 'Cloudflare Radar',
+            category: 'network',
+            severity: 'high',
+            title: `Distinct Outage ${i} City${i}`,
+            description: `d-${i}`,
+            timestamp: new Date(nowMs - i * 1_000),
+            location: { lat: 10 + (i % 40), lng: 10 + i, label: `Loc ${i}`, region: 'me' },
+            magnitude: 0.5,
+            payloadBytes: 1024,
+            payloadBytesVersion: 2,
+            metadata: {},
+            expiresAt: new Date(nowMs + 86_400_000),
+          });
+          closures.push({ eventId: eid, revisionSeq: 1, liveCommittedSeq: 1, lastAbandonedSeq: 0, abandonedSeqs: [] });
+        }
+        let hydrationCalls = 0;
+        let failAtCall = 2;
+        (eventCol as unknown as { aggregate: jest.Mock }).aggregate = jest.fn(async (p: Array<Record<string, unknown>>) => {
+          const match = (p[0]?.['$match'] ?? {}) as Record<string, unknown>;
+          if (match['eventId'] && typeof match['eventId'] === 'object' && '$in' in (match['eventId'] as Record<string, unknown>)) {
+            hydrationCalls += 1;
+            if (hydrationCalls === failAtCall) {
+              throw Object.assign(new Error('connection reset'), { name: 'MongoNetworkError' });
+            }
+            const eids = (match['eventId'] as { $in: string[] }).$in;
+            return docs.filter((d) => eids.includes(d['eventId'] as string));
+          }
+          if (match['ongoing'] || match['endTimestamp'] || match['lastCommittedSnapshot.revisionSeq']) {
+            return [];
+          }
+          return docs.map((d) => ({ ...d, eventIdTruncated: false, hasStoredPayloadBytes: true }));
+        });
+        const repo = new GlobalEventRepository(dbService as never);
+        await repo.onModuleInit();
+        const ctrl = new EventsController({} as never, repo as never);
+        const partial = await ctrl.getRecent('100');
+        expect(partial).toHaveLength(64);
+        hydrationCalls = 0;
+        failAtCall = -1;
+        expect(await ctrl.getRecent('100')).toHaveLength(65);
+
+        // Batch 1 failing (0 verified) returns HTTP 503 uncached.
+        const ctrl503 = new EventsController({} as never, repo as never);
+        hydrationCalls = 0;
+        failAtCall = 1;
+        await expect(ctrl503.getRecent('100')).rejects.toMatchObject({ status: 503 });
+        hydrationCalls = 0;
+        failAtCall = -1;
+        expect(await ctrl503.getRecent('100')).toHaveLength(65);
+      }
+
+      // 5. Out-of-range numeric snapshot date 8.7e15 makes getEventById return null cleanly without throwing.
+      {
+        const { docs, closures, dbService } = makeR72HydratedDb();
+        const eid = 'oob-date-snap';
+        docs.push({
+          _id: new mongoose.Types.ObjectId(),
+          eventId: eid,
+          revisionSeq: 2,
+          source: 'Cloudflare Radar',
+          category: 'network',
+          severity: 'high',
+          title: 'Uncommitted 2',
+          description: 'd',
+          timestamp: new Date(startIso),
+          location: { lat: 32, lng: 53, label: 'Iran', region: 'me' },
+          magnitude: 0.7,
+          metadata: {},
+          expiresAt: new Date(nowMs + 86_400_000),
+          lastCommittedSnapshot: {
+            eventId: eid,
+            revisionSeq: 1,
+            source: 'Cloudflare Radar',
+            category: 'network',
+            severity: 'high',
+            title: 'OOB Snapshot',
+            timestamp: 8.7e15,
+            location: { lat: 32, lng: 53, label: 'Iran', region: 'me' },
+            expiresAt: new Date(nowMs + 86_400_000),
+          },
+        });
+        closures.push({ eventId: eid, revisionSeq: 2, liveCommittedSeq: 1, lastAbandonedSeq: 0, abandonedSeqs: [] });
+        const repo = new GlobalEventRepository(dbService as never);
+        await repo.onModuleInit();
+        expect(await repo.getEventById(eid)).toBeNull();
       }
     });
   });

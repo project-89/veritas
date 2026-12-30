@@ -2828,66 +2828,28 @@ export class GlobalEventRepository implements OnModuleInit {
         }
         const unresolvedDocIds = Array.from(unresolvedByKey.values());
         const resolvedEventIdByDocId = new Map<string, string>();
-        if (typeof this.repo.find === 'function') {
-          try {
-            const idRows = await this.repo.find(
-              { _id: { $in: unresolvedDocIds } } as unknown as Partial<GlobalEventDoc> &
-                Record<string, unknown>,
-              {
-                projection: { _id: 1, eventId: 1 },
-                limit: unresolvedDocIds.length,
-                lean: true,
-                maxTimeMS: remainingDeadlineMs(),
-              },
-            );
-            if (Array.isArray(idRows)) {
-              for (const row of idRows) {
-                const rk = row ? this.safeDocIdKey(row._id) : null;
-                if (rk !== null && typeof row.eventId === 'string' && row.eventId) {
-                  resolvedEventIdByDocId.set(rk, row.eventId);
-                }
-              }
-            }
-          } catch (err) {
-            if (isMaxTimeError(err)) {
+        const { docs: idRows } = await this.fetchDocsByRawIds(
+          unresolvedDocIds,
+          { _id: 1, eventId: 1 },
+          {
+            getRemainingMs: () => (Date.now() >= deadlineMs ? null : remainingDeadlineMs()),
+            isTimeoutErr: isMaxTimeError,
+            onTimeout: () => {
               deadlineExceeded = true;
-              return;
-            }
-            transientReadError = true;
-            this.logger.warn(
-              `aggregateZoneActivity failed closed resolving oversized pending eventIds: ${err}`,
-            );
-          }
-        } else if (typeof this.repo.findOne === 'function') {
-          for (const did of unresolvedDocIds) {
-            if (Date.now() >= deadlineMs) {
-              deadlineExceeded = true;
-              return;
-            }
-            const dk = this.safeDocIdKey(did);
-            if (dk === null) continue;
-            try {
-              const row = await this.repo.findOne(
-                { _id: did } as unknown as Partial<GlobalEventDoc> & Record<string, unknown>,
-                {
-                  projection: { _id: 1, eventId: 1 },
-                  lean: true,
-                  maxTimeMS: remainingDeadlineMs(),
-                },
-              );
-              if (row && typeof row.eventId === 'string' && row.eventId) {
-                resolvedEventIdByDocId.set(dk, row.eventId);
-              }
-            } catch (err) {
-              if (isMaxTimeError(err)) {
-                deadlineExceeded = true;
-                return;
-              }
+            },
+            onReadError: () => {
               transientReadError = true;
-              this.logger.warn(
-                `aggregateZoneActivity failed closed resolving oversized pending eventId ${dk}: ${err}`,
-              );
-            }
+            },
+            logLabel: 'aggregateZoneActivity oversized pending eventIds',
+          },
+        );
+        if (deadlineExceeded) {
+          return;
+        }
+        for (const row of idRows) {
+          const rk = row ? this.safeDocIdKey(row._id) : null;
+          if (rk !== null && typeof row.eventId === 'string' && row.eventId) {
+            resolvedEventIdByDocId.set(rk, row.eventId);
           }
         }
         chunk = chunk
@@ -4314,9 +4276,20 @@ export class GlobalEventRepository implements OnModuleInit {
       }
       try {
         let s: unknown;
-        if (bsonType === 'Binary' && typeof obj['toString'] === 'function') {
+        if (bsonType === 'Binary') {
+          const subType = obj['sub_type'];
+          if (typeof subType !== 'number' || !Number.isInteger(subType)) {
+            return null;
+          }
+          if (typeof obj['toString'] !== 'function') {
+            return null;
+          }
           s = (obj['toString'] as (enc?: string) => unknown)('base64');
-        } else if (typeof obj['toHexString'] === 'function') {
+          return typeof s === 'string' && s !== '[object Object]'
+            ? `bson:Binary:${subType}:${s}`
+            : null;
+        }
+        if (typeof obj['toHexString'] === 'function') {
           s = (obj['toHexString'] as () => unknown)();
         } else if (typeof obj['toString'] === 'function') {
           s = (obj['toString'] as () => unknown)();
@@ -4345,6 +4318,145 @@ export class GlobalEventRepository implements OnModuleInit {
       return null;
     }
     return null;
+  }
+
+  private isMongooseCastError(err: unknown): boolean {
+    if (!err || typeof err !== 'object') return false;
+    const name = (err as { name?: unknown }).name;
+    if (name === 'CastError' || name === 'BSONError') return true;
+    const msg = (err as { message?: unknown }).message;
+    return typeof msg === 'string' && /Cast to ObjectId failed/i.test(msg);
+  }
+
+  private async fetchDocsByRawIds(
+    rawIds: readonly unknown[],
+    projection: Record<string, 1 | 0>,
+    opts: {
+      extraFindFilter?: Record<string, unknown>;
+      getRemainingMs: () => number | null;
+      isTimeoutErr: (err: unknown) => boolean;
+      onTimeout: () => void;
+      onReadError: () => void;
+      logLabel: string;
+    },
+  ): Promise<{ docs: GlobalEventDoc[]; readFailed: boolean }> {
+    if (rawIds.length === 0) {
+      return { docs: [], readFailed: false };
+    }
+    const rem0 = opts.getRemainingMs();
+    if (rem0 === null) {
+      opts.onTimeout();
+      return { docs: [], readFailed: false };
+    }
+    if (typeof this.repo.aggregate === 'function') {
+      try {
+        const rows = await this.repo.aggregate<GlobalEventDoc>(
+          [
+            { $match: { _id: { $in: [...rawIds] } } },
+            { $limit: rawIds.length },
+            { $project: projection },
+          ],
+          { maxTimeMS: rem0 },
+        );
+        return { docs: Array.isArray(rows) ? rows : [], readFailed: false };
+      } catch (err) {
+        if (opts.isTimeoutErr(err)) {
+          opts.onTimeout();
+          return { docs: [], readFailed: false };
+        }
+        opts.onReadError();
+        this.logger.warn(`Failed closed resolving ${opts.logLabel}: ${err}`);
+        return { docs: [], readFailed: true };
+      }
+    }
+    const runSingle = async (): Promise<{ docs: GlobalEventDoc[]; readFailed: boolean }> => {
+      const collected: GlobalEventDoc[] = [];
+      let readFailed = false;
+      for (const did of rawIds) {
+        const rem = opts.getRemainingMs();
+        if (rem === null) {
+          opts.onTimeout();
+          return { docs: collected, readFailed: false };
+        }
+        const singleFilter = { _id: did, ...(opts.extraFindFilter ?? {}) } as unknown as Partial<GlobalEventDoc> &
+          Record<string, unknown>;
+        try {
+          const row =
+            typeof this.repo.findOne === 'function'
+              ? await this.repo.findOne(singleFilter, {
+                  projection,
+                  lean: true,
+                  maxTimeMS: rem,
+                })
+              : typeof this.repo.find === 'function'
+                ? (
+                    await this.repo.find(singleFilter, {
+                      projection,
+                      limit: 1,
+                      lean: true,
+                      maxTimeMS: rem,
+                    })
+                  )[0] ?? null
+                : null;
+          if (row) {
+            collected.push(row);
+          }
+        } catch (innerErr) {
+          if (opts.isTimeoutErr(innerErr)) {
+            opts.onTimeout();
+            return { docs: collected, readFailed: false };
+          }
+          if (this.isMongooseCastError(innerErr)) {
+            continue;
+          }
+          opts.onReadError();
+          readFailed = true;
+          this.logger.warn(`Failed closed resolving ${opts.logLabel}: ${innerErr}`);
+          break;
+        }
+      }
+      return { docs: collected, readFailed };
+    };
+    if (typeof this.repo.find === 'function') {
+      try {
+        const rows = await this.repo.find(
+          { _id: { $in: [...rawIds] }, ...(opts.extraFindFilter ?? {}) } as unknown as Partial<GlobalEventDoc> &
+            Record<string, unknown>,
+          {
+            projection,
+            limit: rawIds.length,
+            lean: true,
+            maxTimeMS: rem0,
+          },
+        );
+        return { docs: Array.isArray(rows) ? rows : [], readFailed: false };
+      } catch (err) {
+        if (opts.isTimeoutErr(err)) {
+          opts.onTimeout();
+          return { docs: [], readFailed: false };
+        }
+        if (this.isMongooseCastError(err)) {
+          return runSingle();
+        }
+        opts.onReadError();
+        this.logger.warn(`Failed closed resolving ${opts.logLabel}: ${err}`);
+        return { docs: [], readFailed: true };
+      }
+    }
+    if (typeof this.repo.findOne === 'function') {
+      return runSingle();
+    }
+    return { docs: [], readFailed: false };
+  }
+
+  private isSeqDefinitivelyAbandonedInLedger(ledger: GlobalEventClosureDoc, seq: number): boolean {
+    const normSeq = this.readValidPositiveIntSeq(seq);
+    if (normSeq === null) return false;
+    if (this.isSeqExplicitlyAbandonedInLedger(ledger, normSeq)) return true;
+    return (
+      !this.isSeqCoarselyAbandonedInLedger(ledger, normSeq) &&
+      this.isSeqAbandonedInLedger(ledger, normSeq)
+    );
   }
 
   private isSeqExplicitlyAbandonedInLedger(ledger: GlobalEventClosureDoc, seq: number): boolean {
@@ -6528,7 +6640,10 @@ export class GlobalEventRepository implements OnModuleInit {
       if (v instanceof Date && Number.isFinite(v.getTime())) return v;
       if (typeof v === 'string' || typeof v === 'number') {
         const ms = typeof v === 'number' ? v : Date.parse(v);
-        if (Number.isFinite(ms)) return new Date(ms);
+        if (Number.isFinite(ms)) {
+          const d = new Date(ms);
+          if (Number.isFinite(d.getTime())) return d;
+        }
       }
       return null;
     };
@@ -6704,8 +6819,17 @@ export class GlobalEventRepository implements OnModuleInit {
       return null;
     }
     const seq = this.readValidPositiveIntSeq(targetSeq);
-    if (seq === null || this.isSeqAbandonedInLedger(ledger, seq)) {
+    if (seq === null || this.isSeqDefinitivelyAbandonedInLedger(ledger, seq)) {
       return null;
+    }
+    if (this.isSeqCoarselyAbandonedInLedger(ledger, seq)) {
+      const rawLiveCommitted = (ledger as unknown as Record<string, unknown>)['liveCommittedSeq'];
+      const hasPersistedLiveCommitted =
+        rawLiveCommitted !== undefined && rawLiveCommitted !== null;
+      const liveCommittedSeq = this.readNonNegativeIntCounter(ledger.liveCommittedSeq) ?? 0;
+      if (hasPersistedLiveCommitted && seq > liveCommittedSeq) {
+        return null;
+      }
     }
     const compactedThrough =
       this.readNonNegativeIntCounter(ledger.outboxCompactedThroughSeq) ?? 0;
@@ -6775,26 +6899,26 @@ export class GlobalEventRepository implements OnModuleInit {
       legacySnapshotFingerprints: ReadonlyMap<number, string>;
     },
   ): 'ok' | 'abandoned' | 'reject' {
-    if (this.isSeqExplicitlyAbandonedInLedger(ledger, rSeq)) {
+    if (this.isSeqDefinitivelyAbandonedInLedger(ledger, rSeq)) {
       return 'abandoned';
     }
     const coarseAbandoned = this.isSeqCoarselyAbandonedInLedger(ledger, rSeq);
-    if (!coarseAbandoned && this.isSeqAbandonedInLedger(ledger, rSeq)) {
-      return 'abandoned';
-    }
+    const legacyFp = ctx.legacySnapshotFingerprints.get(rSeq);
+    const hasAuthoritativeLegacy = legacyFp !== undefined;
+    const failVerdict: 'abandoned' | 'reject' =
+      coarseAbandoned && !hasAuthoritativeLegacy ? 'abandoned' : 'reject';
     if (!this.isValidCommittedOutboxRow(row, eventId, rSeq)) {
-      return coarseAbandoned ? 'abandoned' : 'reject';
+      return failVerdict;
     }
     if (ctx.ledgerSeq >= 1 && rSeq > ctx.ledgerSeq) {
       return 'reject';
     }
-    const legacyFp = ctx.legacySnapshotFingerprints.get(rSeq);
     if (ctx.hasPersistedLiveCommitted && rSeq > ctx.liveCommittedSeq) {
       if (!legacyFp || row.fingerprint !== legacyFp) {
-        return coarseAbandoned ? 'abandoned' : 'reject';
+        return failVerdict;
       }
     } else if (legacyFp !== undefined && row.fingerprint !== legacyFp) {
-      return coarseAbandoned ? 'abandoned' : 'reject';
+      return failVerdict;
     }
     if (
       rSeq === ctx.ledgerSeq &&
@@ -6802,14 +6926,14 @@ export class GlobalEventRepository implements OnModuleInit {
       ledger.contentFingerprint.length > 0 &&
       row.fingerprint !== ledger.contentFingerprint
     ) {
-      return coarseAbandoned ? 'abandoned' : 'reject';
+      return failVerdict;
     }
     if (
       typeof row.fingerprint !== 'string' ||
       row.fingerprint.length === 0 ||
       !this.doesOutboxPayloadMatchFingerprint(row.event, row.fingerprint)
     ) {
-      return coarseAbandoned ? 'abandoned' : 'reject';
+      return failVerdict;
     }
     return 'ok';
   }
@@ -10489,6 +10613,11 @@ export class GlobalEventRepository implements OnModuleInit {
                   ...casPayload,
                 };
                 const nextCovered = Math.max(nextPublished, compactedThrough);
+                const rawNextCommitted = (nextLedgerView as unknown as Record<string, unknown>)[
+                  'liveCommittedSeq'
+                ];
+                const hasPersistedNextCommitted =
+                  rawNextCommitted !== undefined && rawNextCommitted !== null;
                 const nextCommitted =
                   this.readNonNegativeIntCounter(nextLedgerView.liveCommittedSeq) ?? 0;
                 const hasUnpublishedValidSnap = existing.revisionSnapshots.some((s) => {
@@ -10496,9 +10625,10 @@ export class GlobalEventRepository implements OnModuleInit {
                   return (
                     parsed !== null &&
                     parsed.seq > nextCovered &&
-                    (!this.isSeqAbandonedInLedger(nextLedgerView, parsed.seq) ||
-                      (parsed.seq <= nextCommitted &&
-                        !this.isSeqExplicitlyAbandonedInLedger(nextLedgerView, parsed.seq)))
+                    !this.isSeqDefinitivelyAbandonedInLedger(nextLedgerView, parsed.seq) &&
+                    (!this.isSeqCoarselyAbandonedInLedger(nextLedgerView, parsed.seq) ||
+                      !hasPersistedNextCommitted ||
+                      parsed.seq <= nextCommitted)
                   );
                 });
                 if (hasUnpublishedValidSnap) return false;
@@ -11002,13 +11132,22 @@ export class GlobalEventRepository implements OnModuleInit {
             const parsedCompacted = this.readNonNegativeIntCounter(c.outboxCompactedThroughSeq);
             if (parsedPublished === null || parsedCompacted === null) continue;
             const minSeq = Math.max(parsedPublished, parsedCompacted);
+            const rawLegacyCommitted = (c as unknown as Record<string, unknown>)[
+              'liveCommittedSeq'
+            ];
+            const hasPersistedCommitted =
+              rawLegacyCommitted !== undefined && rawLegacyCommitted !== null;
+            const persistedCommittedVal = this.readNonNegativeIntCounter(c.liveCommittedSeq) ?? 0;
             const pendingSeqs: number[] = [];
             for (const s of c.revisionSnapshots) {
               const parsed = this.parseValidLegacyRevisionSnapshot(s, c.eventId);
               if (
                 parsed !== null &&
                 parsed.seq > minSeq &&
-                !this.isSeqAbandonedInLedger(c, parsed.seq)
+                !this.isSeqDefinitivelyAbandonedInLedger(c, parsed.seq) &&
+                (!this.isSeqCoarselyAbandonedInLedger(c, parsed.seq) ||
+                  !hasPersistedCommitted ||
+                  parsed.seq <= persistedCommittedVal)
               ) {
                 pendingSeqs.push(parsed.seq);
               }
@@ -12001,7 +12140,14 @@ export class GlobalEventRepository implements OnModuleInit {
         if (ledgerSeq >= 1 && parsed.seq > ledgerSeq) {
           continue;
         }
-        if (this.isSeqAbandonedInLedger(ledger, parsed.seq)) {
+        if (this.isSeqDefinitivelyAbandonedInLedger(ledger, parsed.seq)) {
+          continue;
+        }
+        if (
+          this.isSeqCoarselyAbandonedInLedger(ledger, parsed.seq) &&
+          hasPersistedLiveCommitted &&
+          parsed.seq > liveCommittedSeq
+        ) {
           continue;
         }
         if (parsed.seq === ledgerSeq && tipFp !== null && parsed.fingerprint !== tipFp) {
@@ -12032,7 +12178,10 @@ export class GlobalEventRepository implements OnModuleInit {
     if (overflowThrough > minSeq && ledgerSeq >= 1) {
       const upper = Math.min(ledgerSeq, overflowThrough, minSeq + MAX_UNPUBLISHED_SNAPSHOTS + 10);
       for (let s = minSeq + 1; s <= upper; s++) {
-        if (s === liveCommittedSeq && !this.isSeqExplicitlyAbandonedInLedger(ledger, s)) {
+        if (
+          (s === liveCommittedSeq || legacySnapshotFingerprints.has(s)) &&
+          !this.isSeqExplicitlyAbandonedInLedger(ledger, s)
+        ) {
           continue;
         }
         abandonedSeqSet.add(s);
@@ -13254,6 +13403,10 @@ export class GlobalEventRepository implements OnModuleInit {
                   enriched.push(d);
                   continue;
                 }
+                if (d.eventIdTruncated && this.isMongooseCastError(err)) {
+                  enriched.push(d);
+                  continue;
+                }
                 if (options?.throwOnReadError) {
                   throw new RecentEventsReadError(
                     `getRecentEvents legacy metadata read failed: ${err instanceof Error ? err.message : String(err)}`,
@@ -13366,64 +13519,26 @@ export class GlobalEventRepository implements OnModuleInit {
         }
         const uniqueTruncIds = Array.from(uniqueTruncByKey.values());
         if (uniqueTruncIds.length > 0) {
-          if (Date.now() >= hydrationDeadlineMs) {
-            hydrationTimedOut = true;
-          } else if (typeof this.repo.find === 'function') {
-            try {
-              const rows = await this.repo.find(
-                { _id: { $in: uniqueTruncIds } } as unknown as Partial<GlobalEventDoc> &
-                  Record<string, unknown>,
-                {
-                  projection: { _id: 1, eventId: 1 },
-                  limit: uniqueTruncIds.length,
-                  lean: true,
-                  maxTimeMS: remainingHydrationMs(),
-                },
-              );
-              if (Array.isArray(rows)) {
-                for (const row of rows) {
-                  const rk = row ? this.safeDocIdKey(row._id) : null;
-                  if (rk !== null && typeof row.eventId === 'string' && row.eventId) {
-                    resolvedTruncEventIdById.set(rk, row.eventId);
-                  }
-                }
-              }
-            } catch (err) {
-              if (isHydrationTimeoutError(err)) {
+          const { docs: rows } = await this.fetchDocsByRawIds(
+            uniqueTruncIds,
+            { _id: 1, eventId: 1 },
+            {
+              getRemainingMs: () =>
+                Date.now() >= hydrationDeadlineMs ? null : remainingHydrationMs(),
+              isTimeoutErr: isHydrationTimeoutError,
+              onTimeout: () => {
                 hydrationTimedOut = true;
-              } else {
+              },
+              onReadError: () => {
                 transientReadError = true;
-              }
-              // Unresolved truncated docs fail closed below.
-            }
-          } else if (typeof this.repo.findOne === 'function') {
-            for (const tid of uniqueTruncIds) {
-              if (Date.now() >= hydrationDeadlineMs) {
-                hydrationTimedOut = true;
-                break;
-              }
-              const dk = this.safeDocIdKey(tid);
-              if (dk === null) continue;
-              try {
-                const row = await this.repo.findOne(
-                  { _id: tid } as unknown as Partial<GlobalEventDoc> & Record<string, unknown>,
-                  {
-                    projection: { _id: 1, eventId: 1 },
-                    lean: true,
-                    maxTimeMS: remainingHydrationMs(),
-                  },
-                );
-                if (row && typeof row.eventId === 'string' && row.eventId) {
-                  resolvedTruncEventIdById.set(dk, row.eventId);
-                }
-              } catch (err) {
-                if (isHydrationTimeoutError(err)) {
-                  hydrationTimedOut = true;
-                  break;
-                }
-                transientReadError = true;
-                // Fail closed for this document.
-              }
+              },
+              logLabel: 'getRecentEvents truncated eventIds',
+            },
+          );
+          for (const row of rows) {
+            const rk = row ? this.safeDocIdKey(row._id) : null;
+            if (rk !== null && typeof row.eventId === 'string' && row.eventId) {
+              resolvedTruncEventIdById.set(rk, row.eventId);
             }
           }
         }
@@ -13633,53 +13748,32 @@ export class GlobalEventRepository implements OnModuleInit {
           }
         }
         if (missingSnapTruncDocIds.length > 0 && !hydrationTimedOut) {
-          const uniqueMissingTruncIds = Array.from(new Set(missingSnapTruncDocIds));
-          if (Date.now() >= hydrationDeadlineMs) {
-            hydrationTimedOut = true;
-          } else if (typeof this.repo.find === 'function') {
-            try {
-              const snapRows = await this.repo.find(
-                { _id: { $in: uniqueMissingTruncIds } } as unknown as Partial<GlobalEventDoc> &
-                  Record<string, unknown>,
-                {
-                  projection: LAST_COMMITTED_CANDIDATE_PROJECTION,
-                  limit: uniqueMissingTruncIds.length,
-                  lean: true,
-                  maxTimeMS: remainingHydrationMs(),
-                },
-              );
-              recordFetchedSnapRows(snapRows);
-            } catch (err) {
-              if (isHydrationTimeoutError(err)) {
-                hydrationTimedOut = true;
-              } else {
-                transientReadError = true;
-              }
+          const uniqueMissingTruncByKey = new Map<string, unknown>();
+          for (const tid of missingSnapTruncDocIds) {
+            const dk = this.safeDocIdKey(tid);
+            if (dk !== null && !uniqueMissingTruncByKey.has(dk)) {
+              uniqueMissingTruncByKey.set(dk, tid);
             }
-          } else if (typeof this.repo.findOne === 'function') {
-            for (const tid of uniqueMissingTruncIds) {
-              if (hydrationTimedOut || Date.now() >= hydrationDeadlineMs) {
-                hydrationTimedOut = true;
-                break;
-              }
-              try {
-                const row = await this.repo.findOne(
-                  { _id: tid } as unknown as Partial<GlobalEventDoc> & Record<string, unknown>,
-                  {
-                    projection: LAST_COMMITTED_CANDIDATE_PROJECTION,
-                    lean: true,
-                    maxTimeMS: remainingHydrationMs(),
-                  },
-                );
-                if (row) recordFetchedSnapRows([row]);
-              } catch (err) {
-                if (isHydrationTimeoutError(err)) {
+          }
+          const uniqueMissingTruncIds = Array.from(uniqueMissingTruncByKey.values());
+          if (uniqueMissingTruncIds.length > 0) {
+            const { docs: snapRows } = await this.fetchDocsByRawIds(
+              uniqueMissingTruncIds,
+              LAST_COMMITTED_CANDIDATE_PROJECTION,
+              {
+                getRemainingMs: () =>
+                  Date.now() >= hydrationDeadlineMs ? null : remainingHydrationMs(),
+                isTimeoutErr: isHydrationTimeoutError,
+                onTimeout: () => {
                   hydrationTimedOut = true;
-                  break;
-                }
-                transientReadError = true;
-              }
-            }
+                },
+                onReadError: () => {
+                  transientReadError = true;
+                },
+                logLabel: 'getRecentEvents fallback snapshots for truncated eventIds',
+              },
+            );
+            recordFetchedSnapRows(snapRows);
           }
         }
         const fallbackCandidates: Array<{
@@ -13797,7 +13891,21 @@ export class GlobalEventRepository implements OnModuleInit {
           `getRecentEvents skipped ${skippedMalformedPhase1} malformed document(s) during candidate projection`,
         );
       }
-      mergedDocs = validMergedDocs;
+      const truncCandNamespace = `__trunc_${randomUUID()}`;
+      const originalProjectedIdByCandKey = new Map<string, string>();
+      const preparedDocs: GlobalEventDoc[] = [];
+      for (const d of validMergedDocs) {
+        if (d.eventIdTruncated) {
+          const dk = this.safeDocIdKey(d._id);
+          if (dk === null) continue;
+          const synthCandKey = `${truncCandNamespace}:${dk}`;
+          originalProjectedIdByCandKey.set(synthCandKey, d.eventId);
+          preparedDocs.push({ ...d, eventId: synthCandKey });
+        } else {
+          preparedDocs.push(d);
+        }
+      }
+      mergedDocs = preparedDocs;
 
       const dedupedDocs = this.dedupeDocs(mergedDocs);
       const boundedDocs = selectBoundedEventsWithOngoingReserve(
@@ -13819,10 +13927,13 @@ export class GlobalEventRepository implements OnModuleInit {
         }
         hasStoredPayloadBytesById.set(d.eventId, d.hasStoredPayloadBytes === true);
       }
+      const candKeyByEventObj = new WeakMap<GlobalEvent, string>();
       const projectedEvents: GlobalEvent[] = [];
       for (const d of boundedDocs) {
         try {
-          projectedEvents.push(this.toGlobalEvent(d, nowMs, false, true));
+          const pe = this.toGlobalEvent(d, nowMs, false, true);
+          candKeyByEventObj.set(pe, d.eventId);
+          projectedEvents.push(pe);
         } catch (err) {
           const safeId = typeof d.eventId === 'string' ? d.eventId : '';
           this.logger.warn(
@@ -13854,7 +13965,10 @@ export class GlobalEventRepository implements OnModuleInit {
             }
           }
         }
-        return selected;
+        return selected.map((ev) => {
+          const origId = originalProjectedIdByCandKey.get(ev.id);
+          return origId !== undefined ? { ...ev, id: origId } : ev;
+        });
       }
 
       const projectedById = new Map<string, GlobalEvent>(
@@ -13868,6 +13982,7 @@ export class GlobalEventRepository implements OnModuleInit {
       const droppedCandKeys = new Set<string>();
       let fetchedBytes = 0;
       let budgetExhausted = false;
+      let hydrationAbortedOnReadError = false;
 
       type HydrationEntry = {
         candKey: string;
@@ -13927,10 +14042,10 @@ export class GlobalEventRepository implements OnModuleInit {
       const executeSizeFencedQuery = async (
         entries: HydrationEntry[],
         perDocCap: number | null,
-      ): Promise<GlobalEventDoc[]> => {
+      ): Promise<{ docs: GlobalEventDoc[]; readFailed: boolean }> => {
         if (hydrationTimedOut || Date.now() >= hydrationDeadlineMs) {
           hydrationTimedOut = true;
-          return [];
+          return { docs: [], readFailed: false };
         }
         const isTruncated = entries[0]!.isTruncated;
         const lookupKeys = entries.map((e) => e.lookupKey);
@@ -13950,31 +14065,51 @@ export class GlobalEventRepository implements OnModuleInit {
           }
           pipeline.push({ $limit: entries.length }, { $project: { lastCommittedSnapshot: 0 } });
           try {
-            return await this.repo.aggregate<GlobalEventDoc>(pipeline, {
+            const docs = await this.repo.aggregate<GlobalEventDoc>(pipeline, {
               maxTimeMS: remainingHydrationMs(),
             });
+            return { docs: Array.isArray(docs) ? docs : [], readFailed: false };
           } catch (err) {
             if (isHydrationTimeoutError(err)) {
               hydrationTimedOut = true;
-              return [];
+              return { docs: [], readFailed: false };
             }
-            if (options?.throwOnReadError) {
-              throw new RecentEventsReadError(
-                `getRecentEvents hydration aggregate failed: ${err instanceof Error ? err.message : String(err)}`,
-              );
-            }
-            throw err;
+            transientReadError = true;
+            this.logger.warn(
+              `getRecentEvents hydration aggregate failed: ${err instanceof Error ? err.message : String(err)}`,
+            );
+            return { docs: [], readFailed: true };
           }
         }
-        const findFilter: Record<string, unknown> = { ...idFilter };
+        const extraSizeFilter: Record<string, unknown> = {};
         if (perDocCap !== null && entries.every((e) => e.hasStoredBytes)) {
-          findFilter['$or'] = [
+          extraSizeFilter['$or'] = [
             { livePayloadBytes: { $lte: perDocCap } },
             { livePayloadBytes: { $exists: false }, payloadBytes: { $lte: perDocCap } },
           ];
         }
+        if (isTruncated) {
+          return this.fetchDocsByRawIds(
+            lookupKeys,
+            { lastCommittedSnapshot: 0 },
+            {
+              extraFindFilter: extraSizeFilter,
+              getRemainingMs: () =>
+                Date.now() >= hydrationDeadlineMs ? null : remainingHydrationMs(),
+              isTimeoutErr: isHydrationTimeoutError,
+              onTimeout: () => {
+                hydrationTimedOut = true;
+              },
+              onReadError: () => {
+                transientReadError = true;
+              },
+              logLabel: 'getRecentEvents truncated hydration',
+            },
+          );
+        }
+        const findFilter: Record<string, unknown> = { ...idFilter, ...extraSizeFilter };
         try {
-          return await this.repo.find(
+          const docs = await this.repo.find(
             findFilter as unknown as Partial<GlobalEventDoc> & Record<string, unknown>,
             {
               limit: entries.length,
@@ -13983,17 +14118,17 @@ export class GlobalEventRepository implements OnModuleInit {
               maxTimeMS: remainingHydrationMs(),
             },
           );
+          return { docs: Array.isArray(docs) ? docs : [], readFailed: false };
         } catch (err) {
           if (isHydrationTimeoutError(err)) {
             hydrationTimedOut = true;
-            return [];
+            return { docs: [], readFailed: false };
           }
-          if (options?.throwOnReadError) {
-            throw new RecentEventsReadError(
-              `getRecentEvents hydration query failed: ${err instanceof Error ? err.message : String(err)}`,
-            );
-          }
-          throw err;
+          transientReadError = true;
+          this.logger.warn(
+            `getRecentEvents hydration query failed: ${err instanceof Error ? err.message : String(err)}`,
+          );
+          return { docs: [], readFailed: true };
         }
       };
 
@@ -14270,7 +14405,7 @@ export class GlobalEventRepository implements OnModuleInit {
         } catch (err) {
           if (isHydrationTimeoutError(err)) {
             hydrationTimedOut = true;
-          } else {
+          } else if (!(entry.isTruncated && this.isMongooseCastError(err))) {
             transientReadError = true;
           }
           return null;
@@ -14294,8 +14429,11 @@ export class GlobalEventRepository implements OnModuleInit {
           if (liveSize !== null && liveSize > remainingBudget) {
             return null;
           }
-          const liveDocs = await executeSizeFencedQuery([entry], remainingBudget);
-          if (hydrationTimedOut) return null;
+          const { docs: liveDocs, readFailed } = await executeSizeFencedQuery(
+            [entry],
+            remainingBudget,
+          );
+          if (hydrationTimedOut || readFailed) return null;
           const liveDoc = liveDocs[0];
           if (!liveDoc) return null;
           const charged = chargeLiveMaterialized(liveDoc);
@@ -14385,53 +14523,91 @@ export class GlobalEventRepository implements OnModuleInit {
             ? { _id: { $in: lookupKeys } }
             : { eventId: { $in: lookupKeys } };
           let metaDocs: GlobalEventDoc[] = [];
-          try {
-            metaDocs =
-              useAggregateProjection && this.repo.aggregate
-                ? await this.repo.aggregate<GlobalEventDoc>(
-                    [
-                      { $match: idFilter },
-                      { $limit: chunk.length },
+          if (!useAggregateProjection && chunkIsTruncated) {
+            const fetchedMeta = await this.fetchDocsByRawIds(
+              lookupKeys,
+              {
+                _id: 1,
+                eventId: 1,
+                revisionSeq: 1,
+                livePayloadBytes: 1,
+                payloadBytes: 1,
+                fallbackPayloadBytes: 1,
+                payloadBytesVersion: 1,
+              },
+              {
+                getRemainingMs: () =>
+                  Date.now() >= hydrationDeadlineMs ? null : remainingHydrationMs(),
+                isTimeoutErr: isHydrationTimeoutError,
+                onTimeout: () => {
+                  hydrationTimedOut = true;
+                },
+                onReadError: () => {
+                  transientReadError = true;
+                },
+                logLabel: 'getRecentEvents fallback metadata for truncated eventIds',
+              },
+            );
+            if (hydrationTimedOut || fetchedMeta.readFailed) {
+              for (const entry of chunk) {
+                applyMaterialized(entry, null);
+              }
+              if (fetchedMeta.readFailed) {
+                hydrationAbortedOnReadError = true;
+              }
+              break;
+            }
+            metaDocs = fetchedMeta.docs;
+          } else {
+            try {
+              metaDocs =
+                useAggregateProjection && this.repo.aggregate
+                  ? await this.repo.aggregate<GlobalEventDoc>(
+                      [
+                        { $match: idFilter },
+                        { $limit: chunk.length },
+                        {
+                          $project: {
+                            _id: 1,
+                            eventId: 1,
+                            revisionSeq: 1,
+                            livePayloadBytes: VERSIONED_LIVE_PAYLOAD_BYTES_EXPR,
+                            fallbackPayloadBytes: VERSIONED_FALLBACK_PAYLOAD_BYTES_EXPR,
+                            payloadBytesVersion: 1,
+                          },
+                        },
+                      ],
+                      { maxTimeMS: remainingHydrationMs() },
+                    )
+                  : await this.repo.find(
+                      idFilter as unknown as Partial<GlobalEventDoc> & Record<string, unknown>,
                       {
-                        $project: {
+                        projection: {
                           _id: 1,
                           eventId: 1,
                           revisionSeq: 1,
-                          livePayloadBytes: VERSIONED_LIVE_PAYLOAD_BYTES_EXPR,
-                          fallbackPayloadBytes: VERSIONED_FALLBACK_PAYLOAD_BYTES_EXPR,
+                          livePayloadBytes: 1,
+                          payloadBytes: 1,
+                          fallbackPayloadBytes: 1,
                           payloadBytesVersion: 1,
                         },
+                        limit: chunk.length,
+                        lean: true,
+                        maxTimeMS: remainingHydrationMs(),
                       },
-                    ],
-                    { maxTimeMS: remainingHydrationMs() },
-                  )
-                : await this.repo.find(
-                    idFilter as unknown as Partial<GlobalEventDoc> & Record<string, unknown>,
-                    {
-                      projection: {
-                        _id: 1,
-                        eventId: 1,
-                        revisionSeq: 1,
-                        livePayloadBytes: 1,
-                        payloadBytes: 1,
-                        fallbackPayloadBytes: 1,
-                        payloadBytesVersion: 1,
-                      },
-                      limit: chunk.length,
-                      lean: true,
-                      maxTimeMS: remainingHydrationMs(),
-                    },
-                  );
-          } catch (err) {
-            if (isHydrationTimeoutError(err)) {
-              hydrationTimedOut = true;
+                    );
+            } catch (err) {
+              if (isHydrationTimeoutError(err)) {
+                hydrationTimedOut = true;
+                break;
+              }
+              transientReadError = true;
+              hydrationAbortedOnReadError = true;
+              for (const entry of chunk) {
+                applyMaterialized(entry, null);
+              }
               break;
             }
-            transientReadError = true;
-            for (const entry of chunk) {
-              applyMaterialized(entry, null);
-            }
-            continue;
           }
           const metaByLookup = new Map<string, GlobalEventDoc>();
           for (const md of metaDocs) {
@@ -14563,63 +14739,93 @@ export class GlobalEventRepository implements OnModuleInit {
                 ? { _id: { $in: verifiableNonVisible.map((x) => x.entry.lookupKey) } }
                 : { eventId: { $in: verifiableFbIds } };
               let snapRows: GlobalEventDoc[] = [];
-              try {
-                snapRows =
-                  useAggregateProjection && this.repo.aggregate
-                    ? await this.repo.aggregate<GlobalEventDoc>(
-                        [
-                          { $match: snapFilter },
-                          { $limit: verifiableNonVisible.length },
+              if (!useAggregateProjection && chunkIsTruncated) {
+                const fetchedSnaps = await this.fetchDocsByRawIds(
+                  verifiableNonVisible.map((x) => x.entry.lookupKey),
+                  {
+                    _id: 1,
+                    eventId: 1,
+                    revisionSeq: 1,
+                    fallbackPayloadBytes: 1,
+                    lastCommittedSnapshot: 1,
+                  },
+                  {
+                    extraFindFilter: { fallbackPayloadBytes: { $lte: perDocFbCap } },
+                    getRemainingMs: () =>
+                      Date.now() >= hydrationDeadlineMs ? null : remainingHydrationMs(),
+                    isTimeoutErr: isHydrationTimeoutError,
+                    onTimeout: () => {
+                      hydrationTimedOut = true;
+                    },
+                    onReadError: () => {
+                      transientReadError = true;
+                    },
+                    logLabel: 'getRecentEvents fallback snapshots batch for truncated eventIds',
+                  },
+                );
+                if (fetchedSnaps.readFailed) {
+                  hydrationAbortedOnReadError = true;
+                }
+                snapRows = fetchedSnaps.docs;
+              } else {
+                try {
+                  snapRows =
+                    useAggregateProjection && this.repo.aggregate
+                      ? await this.repo.aggregate<GlobalEventDoc>(
+                          [
+                            { $match: snapFilter },
+                            { $limit: verifiableNonVisible.length },
+                            {
+                              $project: {
+                                _id: 1,
+                                eventId: 1,
+                                revisionSeq: 1,
+                                fallbackPayloadBytes: VERSIONED_FALLBACK_PAYLOAD_BYTES_EXPR,
+                                lastCommittedSnapshot: {
+                                  $cond: [
+                                    {
+                                      $and: [
+                                        HAS_PLAIN_LAST_COMMITTED_SNAPSHOT_EXPR,
+                                        {
+                                          $lte: [VERSIONED_FALLBACK_PAYLOAD_BYTES_EXPR, perDocFbCap],
+                                        },
+                                      ],
+                                    },
+                                    '$lastCommittedSnapshot',
+                                    '$$REMOVE',
+                                  ],
+                                },
+                              },
+                            },
+                          ],
+                          { maxTimeMS: remainingHydrationMs() },
+                        )
+                      : await this.repo.find(
                           {
-                            $project: {
+                            ...snapFilter,
+                            fallbackPayloadBytes: { $lte: perDocFbCap },
+                          } as unknown as Partial<GlobalEventDoc> & Record<string, unknown>,
+                          {
+                            projection: {
                               _id: 1,
                               eventId: 1,
                               revisionSeq: 1,
-                              fallbackPayloadBytes: VERSIONED_FALLBACK_PAYLOAD_BYTES_EXPR,
-                              lastCommittedSnapshot: {
-                                $cond: [
-                                  {
-                                    $and: [
-                                      HAS_PLAIN_LAST_COMMITTED_SNAPSHOT_EXPR,
-                                      {
-                                        $lte: [VERSIONED_FALLBACK_PAYLOAD_BYTES_EXPR, perDocFbCap],
-                                      },
-                                    ],
-                                  },
-                                  '$lastCommittedSnapshot',
-                                  '$$REMOVE',
-                                ],
-                              },
+                              fallbackPayloadBytes: 1,
+                              lastCommittedSnapshot: 1,
                             },
+                            limit: verifiableNonVisible.length,
+                            lean: true,
+                            maxTimeMS: remainingHydrationMs(),
                           },
-                        ],
-                        { maxTimeMS: remainingHydrationMs() },
-                      )
-                    : await this.repo.find(
-                        {
-                          ...snapFilter,
-                          fallbackPayloadBytes: { $lte: perDocFbCap },
-                        } as unknown as Partial<GlobalEventDoc> & Record<string, unknown>,
-                        {
-                          projection: {
-                            _id: 1,
-                            eventId: 1,
-                            revisionSeq: 1,
-                            fallbackPayloadBytes: 1,
-                            lastCommittedSnapshot: 1,
-                          },
-                          limit: verifiableNonVisible.length,
-                          lean: true,
-                          maxTimeMS: remainingHydrationMs(),
-                        },
-                      );
-              } catch (err) {
-                if (isHydrationTimeoutError(err)) {
-                  hydrationTimedOut = true;
-                } else {
-                  transientReadError = true;
+                        );
+                } catch (err) {
+                  if (isHydrationTimeoutError(err)) {
+                    hydrationTimedOut = true;
+                  } else {
+                    transientReadError = true;
+                  }
+                  snapRows = [];
                 }
-                snapRows = [];
               }
               const snapRowByLookup = new Map<string, GlobalEventDoc>();
               const prechargedByLookup = new Map<string, { snapBsonBytes: number }>();
@@ -14741,9 +14947,16 @@ export class GlobalEventRepository implements OnModuleInit {
                 applyMaterialized(entry, null);
                 continue;
               }
-              const liveDocs = await executeSizeFencedQuery([entry], remLive);
-              if (hydrationTimedOut) {
+              const { docs: liveDocs, readFailed: liveReadFailed } = await executeSizeFencedQuery(
+                [entry],
+                remLive,
+              );
+              if (hydrationTimedOut || liveReadFailed) {
                 applyMaterialized(entry, null);
+                if (liveReadFailed) {
+                  hydrationAbortedOnReadError = true;
+                  break;
+                }
                 continue;
               }
               const liveDoc = liveDocs[0];
@@ -14784,7 +14997,8 @@ export class GlobalEventRepository implements OnModuleInit {
         const pendingEntries: HydrationEntry[] = [];
         const fallbackEntries: HydrationEntry[] = [];
         for (const item of toHydrate) {
-          const candKey = hydratedEventIdToCandKey.get(item.id) ?? item.id;
+          const candKey =
+            candKeyByEventObj.get(item) ?? hydratedEventIdToCandKey.get(item.id) ?? item.id;
           if (hydratedByCandKey.has(candKey) || droppedCandKeys.has(candKey)) {
             continue;
           }
@@ -14842,6 +15056,7 @@ export class GlobalEventRepository implements OnModuleInit {
             hydratedByCandKey.set(fbEntry.candKey, ev);
             hydratedBytesByCandKey.set(fbEntry.candKey, evBytes);
             hydratedEventIdToCandKey.set(ev.id, fbEntry.candKey);
+            candKeyByEventObj.set(ev, fbEntry.candKey);
           });
         }
 
@@ -14867,7 +15082,12 @@ export class GlobalEventRepository implements OnModuleInit {
         );
 
         let cursor = 0;
-        while (cursor < pendingEntries.length && !budgetExhausted && !hydrationTimedOut) {
+        while (
+          cursor < pendingEntries.length &&
+          !budgetExhausted &&
+          !hydrationTimedOut &&
+          !hydrationAbortedOnReadError
+        ) {
           if (Date.now() >= hydrationDeadlineMs) {
             hydrationTimedOut = true;
             break;
@@ -14936,7 +15156,17 @@ export class GlobalEventRepository implements OnModuleInit {
                 ? remainingBudget
                 : Math.floor(chunkCap / chunkEntries.length)
               : null;
-          const fullDocs = await executeSizeFencedQuery(chunkEntries, perDocCap);
+          const { docs: fullDocs, readFailed: chunkReadFailed } = await executeSizeFencedQuery(
+            chunkEntries,
+            perDocCap,
+          );
+          if (chunkReadFailed) {
+            hydrationAbortedOnReadError = true;
+            for (const entry of chunkEntries) {
+              droppedCandKeys.add(entry.candKey);
+            }
+            break;
+          }
           const chargedFullDocs: Array<{ fd: GlobalEventDoc; materialized: MaterializedDoc }> = [];
           for (const fd of fullDocs) {
             if (!fd) continue;
@@ -15005,7 +15235,14 @@ export class GlobalEventRepository implements OnModuleInit {
                 perDocCap !== null &&
                 remainingNow > perDocCap
               ) {
-                const retryDocs = await executeSizeFencedQuery([entry], remainingNow);
+                const { docs: retryDocs, readFailed: retryReadFailed } =
+                  await executeSizeFencedQuery([entry], remainingNow);
+                if (retryReadFailed) {
+                  hydrationAbortedOnReadError = true;
+                  droppedCandKeys.add(entry.candKey);
+                  passDrifted = true;
+                  continue;
+                }
                 const chargedRetryDocs: Array<{ fd: GlobalEventDoc; materialized: MaterializedDoc }> =
                   [];
                 for (const rfd of retryDocs) {
@@ -15041,7 +15278,13 @@ export class GlobalEventRepository implements OnModuleInit {
                   }
                 }
               }
-              if (!materialized && hasClosureLedger && !budgetExhausted && !hydrationTimedOut) {
+              if (
+                !materialized &&
+                hasClosureLedger &&
+                !budgetExhausted &&
+                !hydrationTimedOut &&
+                !hydrationAbortedOnReadError
+              ) {
                 const remainingAfterMiss = maxHydratedBytes - fetchedBytes;
                 if (remainingAfterMiss > 0) {
                   materialized = (await hydrateFallbackEntry(entry, remainingAfterMiss)) ?? undefined;
@@ -15080,18 +15323,20 @@ export class GlobalEventRepository implements OnModuleInit {
             hydratedByCandKey.set(entry.candKey, ev);
             hydratedBytesByCandKey.set(entry.candKey, evBytes);
             hydratedEventIdToCandKey.set(ev.id, entry.candKey);
+            candKeyByEventObj.set(ev, entry.candKey);
           }
         }
         return passDrifted;
       };
 
       let anyDrifted = await hydrateCandidates(selected);
-      if (anyDrifted && options?.selectCandidates) {
-        for (let round = 0; round < 2 && anyDrifted; round += 1) {
+      if (anyDrifted && options?.selectCandidates && !hydrationTimedOut && !hydrationAbortedOnReadError) {
+        for (let round = 0; round < 2 && anyDrifted && !hydrationTimedOut && !hydrationAbortedOnReadError; round += 1) {
           const reconciledPool: GlobalEvent[] = [];
           for (const cand of projectedEvents) {
-            if (droppedCandKeys.has(cand.id)) continue;
-            reconciledPool.push(hydratedByCandKey.get(cand.id) ?? cand);
+            const candKey = candKeyByEventObj.get(cand) ?? cand.id;
+            if (droppedCandKeys.has(candKey)) continue;
+            reconciledPool.push(hydratedByCandKey.get(candKey) ?? cand);
           }
           selected = options.selectCandidates(reconciledPool, nowMs);
           if (budgetExhausted) break;
@@ -15115,7 +15360,8 @@ export class GlobalEventRepository implements OnModuleInit {
       const result: GlobalEvent[] = [];
       let returnedBytes = 0;
       for (const item of selected) {
-        const candKey = hydratedEventIdToCandKey.get(item.id) ?? item.id;
+        const candKey =
+          candKeyByEventObj.get(item) ?? hydratedEventIdToCandKey.get(item.id) ?? item.id;
         const ev = hydratedByCandKey.get(candKey);
         const evBytes = hydratedBytesByCandKey.get(candKey);
         if (!ev || evBytes === undefined) continue;
