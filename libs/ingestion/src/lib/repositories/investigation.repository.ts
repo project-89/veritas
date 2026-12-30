@@ -13,6 +13,8 @@ import {
 
 export const DEFAULT_MAX_PERSISTED_INVESTIGATION_BYTES = 12 * 1024 * 1024;
 const HARD_MAX_PERSISTED_INVESTIGATION_BYTES = 15 * 1024 * 1024;
+const MAX_CAS_ATTEMPTS = 20;
+const MAX_CAS_BACKOFF_MS = 40;
 const MAX_SMALL_METADATA_PATCH_BYTES = 2048;
 const SMALL_METADATA_PATCH_KEYS = new Set([
   'name',
@@ -313,7 +315,7 @@ export class InvestigationRepository implements OnModuleInit {
     delete sanitizedPatch['updatedAt'];
     delete sanitizedPatch['createdAt'];
     const cleanPatch = sanitizedPatch as Partial<Investigation>;
-    for (let attempt = 0; attempt < 8; attempt++) {
+    for (let attempt = 0; attempt < MAX_CAS_ATTEMPTS; attempt++) {
       const existing = await this.findById(id);
       if (!existing) {
         return null;
@@ -389,6 +391,9 @@ export class InvestigationRepository implements OnModuleInit {
             __v: typeof rawVersion === 'number' ? rawVersion + 1 : 1,
             updatedAt: nextUpdatedAt,
           } as unknown as Investigation;
+        }
+        if (attempt + 1 < MAX_CAS_ATTEMPTS) {
+          await this.sleepCasBackoff(attempt);
         }
         continue;
       }
@@ -484,7 +489,7 @@ export class InvestigationRepository implements OnModuleInit {
     this.ensureInitialized();
     const hasExplicitMaxBytes = options?.maxPersistedBsonBytes !== undefined;
     const maxBytes = options?.maxPersistedBsonBytes ?? DEFAULT_MAX_PERSISTED_INVESTIGATION_BYTES;
-    for (let attempt = 0; attempt < 8; attempt++) {
+    for (let attempt = 0; attempt < MAX_CAS_ATTEMPTS; attempt++) {
       const investigation = await this.findById(id);
       if (!investigation) {
         throw new InvestigationNotFoundError(id);
@@ -591,6 +596,9 @@ export class InvestigationRepository implements OnModuleInit {
             return fallback;
           }
         }
+        if (attempt + 1 < MAX_CAS_ATTEMPTS) {
+          await this.sleepCasBackoff(attempt);
+        }
         continue;
       }
 
@@ -603,6 +611,12 @@ export class InvestigationRepository implements OnModuleInit {
     }
 
     throw new InvestigationConcurrentModificationError(id, 'appending evidence seed to');
+  }
+
+  private async sleepCasBackoff(attempt: number): Promise<void> {
+    const capMs = Math.min(MAX_CAS_BACKOFF_MS, 2 * Math.pow(2, Math.min(attempt, 4)));
+    const delayMs = Math.floor(Math.random() * capMs) + 1;
+    await new Promise<void>((resolve) => setTimeout(resolve, delayMs));
   }
 
   /**

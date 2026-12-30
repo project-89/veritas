@@ -76,6 +76,7 @@ const ALL_SEVERITIES = new Set<EventSeverity>(['low', 'medium', 'high', 'critica
 const VESSEL_POLL_MS = 60_000;
 const VESSEL_FETCH_LIMIT = 500;
 const EMPTY_VESSELS: VesselRecord[] = [];
+const PLUGIN_GLOBE_LAYER_ENTRIES = Object.entries(GENERATED_GLOBE_LAYER_COMPONENTS);
 
 function isWorldMapEvent(event: GlobalEvent): boolean {
   if (event.source === 'CoinGecko') return false;
@@ -532,7 +533,22 @@ export default function WorldMapPage() {
     return buildDefaultObjectInspection(liveSelection, ownerLayer);
   }, [globeLayers, selectedObject]);
 
-  const pluginGlobeLayerEntries = Object.entries(GENERATED_GLOBE_LAYER_COMPONENTS);
+  const handlePluginSelectObject = useCallback(
+    (item: unknown) => {
+      if (item && typeof item === 'object' && 'layerId' in item && 'objectId' in item) {
+        handleObjectClick(item as GlobeObjectSelection);
+      }
+    },
+    [handleObjectClick],
+  );
+
+  const pluginLayerRegistrars = useMemo(() => {
+    const map: Record<string, (layer: GlobeLayerDefinition | null) => void> = {};
+    for (const [slotKey] of PLUGIN_GLOBE_LAYER_ENTRIES) {
+      map[slotKey] = (layer) => handleRegisterPluginLayer(slotKey, layer);
+    }
+    return map;
+  }, [handleRegisterPluginLayer]);
 
   return (
     <div className="flex flex-col h-[calc(100vh-49px)] bg-nerv-bg">
@@ -553,19 +569,15 @@ export default function WorldMapPage() {
             onVesselClick={handleVesselClick}
             focusLocation={focus}
           />
-          {pluginGlobeLayerEntries.length > 0 && (
+          {PLUGIN_GLOBE_LAYER_ENTRIES.length > 0 && (
             <div className="hidden" aria-hidden="true">
-              {pluginGlobeLayerEntries.map(([slotKey, LayerComponent]) => (
+              {PLUGIN_GLOBE_LAYER_ENTRIES.map(([slotKey, LayerComponent]) => (
                 <LayerComponent
                   key={slotKey}
                   capabilities={capabilitiesSnapshot?.plugins}
                   active={layerEnabledOverrides[pluginLayers[slotKey]?.id ?? slotKey] ?? false}
-                  onSelectObject={(item) => {
-                    if (item && typeof item === 'object' && 'layerId' in item && 'objectId' in item) {
-                      handleObjectClick(item as GlobeObjectSelection);
-                    }
-                  }}
-                  onRegisterLayer={(layer) => handleRegisterPluginLayer(slotKey, layer)}
+                  onSelectObject={handlePluginSelectObject}
+                  onRegisterLayer={pluginLayerRegistrars[slotKey]}
                   fetchEvents={handleFetchPluginEvents}
                 />
               ))}

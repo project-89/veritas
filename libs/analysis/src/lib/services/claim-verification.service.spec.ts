@@ -12165,6 +12165,118 @@ describe('ClaimVerificationService', () => {
           status: 'verified',
         });
       }
+
+      // Truncated first JSON string, truncated decimal/exponent tails, excessive nesting, and second tokenless container edges.
+      const extraMustReject: ReadonlyArray<[string, string]> = [
+        ['{"status":"confirmed false alarm', '"status":"confirmed"'],
+        [`{"status":"confirmed false alarm ${'x'.repeat(8100)}"}`, '"status":"confirmed"'],
+        ['{"x":"no outage', 'outage"'],
+        ['{"no outage":true,"x":1.', 'outage":true'],
+        ['{"no outage":true,"x":1.2e-', 'outage":true'],
+        [`{"no outage":true,"x":${'['.repeat(32)}1${']'.repeat(32)}}`, 'outage":true'],
+        [`{"no outage":true,"x":${'['.repeat(32)}1`, 'outage":true'],
+        [`{"x":${'['.repeat(32)}"no outage":true${']'.repeat(32)}}`, 'outage":true'],
+        ['Alert {} ["",""] seen', 'Alert {} [""""]'],
+        ['Alert ["",""] {} seen', '[""""] {} seen'],
+        ['Alert {} ["",""] {} seen', 'Alert {} [""""] {}'],
+        ['Alert {} ["",""] seen', 'Alert [""""] {}'],
+      ];
+      for (const [snip, ex] of extraMustReject) {
+        expect({ snip: snip.slice(0, 80), ex, status: (await runCase(snip, ex)).status }).toEqual({
+          snip: snip.slice(0, 80),
+          ex,
+          status: 'unverified',
+        });
+      }
+
+      const extraMustAccept: ReadonlyArray<[string, string]> = [
+        ['Alert {} ["",""] seen', 'Alert {}'],
+        ['Alert {} ["",""] seen', '["",""] seen'],
+        ['Alert ["",""] {} seen', '{} seen'],
+        ['Alert {} ["",""] seen', 'Alert {} ["",""]'],
+        ['{"status":"confirmed false alarm', '"status":"confirmed false alarm'],
+      ];
+      for (const [snip, ex] of extraMustAccept) {
+        expect({ snip: snip.slice(0, 80), ex, status: (await runCase(snip, ex)).status }).toEqual({
+          snip: snip.slice(0, 80),
+          ex,
+          status: 'verified',
+        });
+      }
+    });
+
+    it('keeps JSON candidate re-lexing and depth-exceeded repeated spans within strict time bounds', async () => {
+      mockEvidenceFetch(fetchSpy, [], []);
+      const makeAdapters = (texts: ReadonlyArray<string>): EvidenceAdapter[] =>
+        texts.map((text, i) => ({
+          name: `Perf Adapter ${i}`,
+          sourceType: 'network' as const,
+          claimDomains: ['json-perf'],
+          canVerify: () => true,
+          fetchEvidence: async () => [
+            {
+              source: `Perf${i}`,
+              sourceType: 'network' as const,
+              credibilityScore: 0.9,
+              data: {},
+              excerpt: text,
+              relevance: 0.9,
+              freshness: 0.95,
+              stance: 'neutral' as const,
+              retrievedAt: '2026-12-28T05:00:00.000Z',
+            },
+          ],
+        }));
+
+      // 1. Repeated `"a",` inside large JSON arrays should cache lexemes and avoid quadratic rescanning.
+      const repeatedSvc = new ClaimVerificationService(
+        makeConfigService('test-key'),
+        undefined,
+        undefined,
+        makeAdapters(Array.from({ length: 4 }, (_, i) => `[${'"a",'.repeat(1900)}${i}`)),
+      );
+      installMockLlm(repeatedSvc, {
+        status: 'verified',
+        confidence: 0.9,
+        supporting: [{ source: 'Perf0', excerpt: '"a":', credibility: 'high' as const }],
+        contradicting: [],
+        reasoning: 'Repeated array lex benchmark',
+        caveats: [],
+      });
+      const t0 = Date.now();
+      const repRes = await repeatedSvc.verifySingleClaim(
+        makeClaim({ claim: 'Repeated array lex benchmark' }),
+      );
+      const repElapsedMs = Date.now() - t0;
+      expect(repRes.status).toBe('unverified');
+      expect(repElapsedMs).toBeLessThan(250);
+
+      // 2. Deeply nested unclosed objects repeated across 12 snippets x 50 citations must run in linear cached time.
+      const deepSvc = new ClaimVerificationService(
+        makeConfigService('test-key'),
+        undefined,
+        undefined,
+        makeAdapters(Array.from({ length: 12 }, (_, i) => `${'{"a":'.repeat(1600)}${i}`)),
+      );
+      installMockLlm(deepSvc, {
+        status: 'verified',
+        confidence: 0.9,
+        supporting: Array.from({ length: 50 }, (_, ci) => ({
+          source: `Perf${ci % 12}`,
+          excerpt: `"a":${ci}`,
+          credibility: 'high' as const,
+        })),
+        contradicting: [],
+        reasoning: 'Deep nesting cache benchmark',
+        caveats: [],
+      });
+      const t1 = Date.now();
+      const deepRes = await deepSvc.verifySingleClaim(
+        makeClaim({ claim: 'Deep nesting cache benchmark' }),
+      );
+      const deepElapsedMs = Date.now() - t1;
+      expect(deepRes.status).toBe('unverified');
+      expect(deepElapsedMs).toBeLessThan(500);
     });
   });
 });

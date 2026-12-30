@@ -1999,6 +1999,15 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
       : event;
   }
 
+  private hasOutboxReadCapability(): boolean {
+    return (
+      typeof this.eventRepo?.getPendingFoldOutboxRows === 'function' ||
+      typeof this.eventRepo?.getPendingFoldOutboxIndex === 'function' ||
+      typeof this.eventRepo?.getFoldOutboxRowsByKeys === 'function' ||
+      typeof this.eventRepo?.getFoldOutboxIndexByKeys === 'function'
+    );
+  }
+
   private isOutboxRetryDeferred(nextAttemptAt?: Date | string | null): boolean {
     if (!nextAttemptAt) return false;
     const ms =
@@ -2462,16 +2471,29 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
               stopDrain = true;
               break;
             }
-            const fallbackAllowed =
-              !usePagedOutbox ||
-              (lifecycle.liveMatchesLedger === true &&
-                Boolean(fallback) &&
-                fallback!.seq === lifecycle.revisionSeq &&
-                (lifecycle.liveCommittedSeq === undefined ||
-                  lifecycle.liveCommittedSeq >= fallback!.seq) &&
+            const isAbandonedFallback =
+              Array.isArray(lifecycle.abandonedSeqs) &&
+              Boolean(fallback) &&
+              lifecycle.abandonedSeqs.includes(fallback!.seq);
+            const isCompactedFallback =
+              lifecycle.outboxCompactedThroughSeq !== undefined &&
+              Boolean(fallback) &&
+              fallback!.seq <= lifecycle.outboxCompactedThroughSeq;
+            const fallbackCommittedOk =
+              lifecycle.liveCommittedSeq === undefined ||
+              lifecycle.liveCommittedSeqPersisted === false ||
+              (Boolean(fallback) && lifecycle.liveCommittedSeq >= fallback!.seq);
+            const fallbackAllowed = Boolean(
+              fallback &&
+                lifecycle.liveMatchesLedger === true &&
+                fallback.seq === lifecycle.revisionSeq &&
+                !isAbandonedFallback &&
+                !isCompactedFallback &&
+                fallbackCommittedOk &&
                 (!lifecycle.liveEvent ||
                   this.eventUpdateFingerprint(lifecycle.liveEvent) ===
-                    this.eventUpdateFingerprint(fallback!.event)));
+                    this.eventUpdateFingerprint(fallback.event)),
+            );
             if (
               rows.length === 0 &&
               !usedFallbackOnce &&
@@ -2538,7 +2560,7 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
                   continue;
                 }
               }
-              if (usePagedOutbox && publishedCount === 0 && !usedFallbackOnce) {
+              if (publishedCount === 0 && !usedFallbackOnce) {
                 await this.eventRepo
                   .deferFoldOutboxRetry?.(eventId, undefined, 5_000)
                   .catch(() => undefined);
@@ -2827,10 +2849,7 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
           return { highestSeq: publishedSeq, publishedCount };
         }
       }
-      const hasOutboxReadMethods =
-        typeof this.eventRepo?.getPendingFoldOutboxRows === 'function' ||
-        typeof this.eventRepo?.getPendingFoldOutboxIndex === 'function' ||
-        typeof this.eventRepo?.getFoldOutboxRowsByKeys === 'function';
+      const hasOutboxReadMethods = this.hasOutboxReadCapability();
       if (
         useLease &&
         (!lease ||

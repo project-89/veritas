@@ -33518,5 +33518,483 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         await agg.onModuleDestroy();
       }
     });
+
+    it('retains legacy snapshots until committed live revision is covered and alternates reserved fallback sweeps', async () => {
+      const nowMs = Date.now();
+      const startIso = new Date(nowMs - 60_000).toISOString();
+      const makeEvent = (
+        id: string,
+        title: string,
+        tsOffsetMs = 0,
+        metadata: Record<string, unknown> = {},
+      ) => ({
+        id,
+        source: 'Cloudflare Radar',
+        category: 'network' as const,
+        severity: 'high' as const,
+        title,
+        description: `desc-${title}`,
+        timestamp: new Date(nowMs - 60_000 + tsOffsetMs).toISOString(),
+        location: { lat: 32, lng: 53, label: 'Iran', countryCode: 'IR', region: 'me' },
+        magnitude: 0.8,
+        metadata,
+        expiresAt: new Date(nowMs + 86_400_000).toISOString(),
+      });
+      // 1. Abandoning gap rev 1 must retain revisionSnapshots while live committed rev 2 is unpublished.
+      {
+        const { docs, closures, outboxRows, dbService } = makeR72HydratedDb();
+        const eid = 'legacy-retain-committed-rev2';
+        const repo = new GlobalEventRepository(dbService as never);
+        await repo.onModuleInit();
+        const foldRepo = new FoldJournalRepository(dbService as never);
+        await foldRepo.onModuleInit();
+        const agg = new GlobalEventAggregationService(
+          { get: jest.fn() } as unknown as ModuleRef,
+          repo as never,
+          foldRepo,
+          [],
+          undefined,
+          [],
+        );
+        const live2 = {
+          _id: `live-${eid}`,
+          eventId: eid,
+          revisionSeq: 2,
+          source: 'Cloudflare Radar',
+          category: 'network',
+          severity: 'high',
+          title: 'Committed Live Rev 2',
+          description: 'desc',
+          timestamp: new Date(startIso),
+          ongoing: true,
+          endTimestamp: null,
+          location: { lat: 32, lng: 53, label: 'Iran', countryCode: 'IR', region: 'me' },
+          magnitude: 0.8,
+          metadata: {
+            ongoing: true,
+            provenance: { ingestedAt: new Date(nowMs - 30_000).toISOString() },
+          },
+          expiresAt: new Date(nowMs + 86_400_000),
+        };
+        docs.push(live2);
+        const fpFn = (
+          repo as unknown as { computeSubstantiveFingerprint: (d: Record<string, unknown>) => string }
+        ).computeSubstantiveFingerprint.bind(repo);
+        closures.push({
+          _id: new mongoose.Types.ObjectId(),
+          eventId: eid,
+          closed: false,
+          revisionSeq: 2,
+          liveCommittedSeq: 2,
+          foldPublishedSeq: 0,
+          outboxCompactedThroughSeq: 0,
+          lastAbandonedSeq: 0,
+          abandonedSeqs: [],
+          abandonedSeqsOverflowThroughSeq: 0,
+          abandonedCount: 0,
+          contentFingerprint: fpFn(live2),
+          source: 'Cloudflare Radar',
+          revisionSnapshots: [{ seq: 0, fingerprint: 'bad', emitTs: nowMs - 40_000, event: {} }],
+        });
+        expect(await repo.reconcileOutboxGap(eid, 1, undefined, nowMs)).toBe('repaired_abandoned');
+        expect(await repo.markFoldPublished(eid, 1, { abandoned: true })).toBe(true);
+        expect(closures[0]?.['foldPublishedSeq']).toBe(1);
+        expect(closures[0]?.['revisionSnapshots']).toBeDefined();
+        expect(await repo.listPendingFoldOutboxEventIds(10, nowMs)).toEqual([eid]);
+        outboxRows.length = 0;
+        const drainRes = await agg.drainPendingFoldOutbox(5);
+        expect(drainRes.publishedRevisions).toBe(1);
+        expect(closures[0]?.['foldPublishedSeq']).toBe(2);
+        expect(closures[0]?.['revisionSnapshots']).toBeUndefined();
+        const titles = (await foldRepo.read({ limit: 10 })).map(
+          (r) => (r.event as { title: string }).title,
+        );
+        expect(titles).toEqual(['Committed Live Rev 2']);
+        await agg.onModuleDestroy();
+      }
+
+      // 2. Fifty recurring positive-seq legacy snapshots must not starve committed legacy fallbacks across sweeps.
+      {
+        const { docs, closures, dbService } = makeR72HydratedDb();
+        const repo = new GlobalEventRepository(dbService as never);
+        await repo.onModuleInit();
+        const fpFn = (
+          repo as unknown as { computeSubstantiveFingerprint: (d: Record<string, unknown>) => string }
+        ).computeSubstantiveFingerprint.bind(repo);
+        for (let i = 0; i < 50; i += 1) {
+          const eid = `a-legacy-pos-${String(i).padStart(2, '0')}`;
+          closures.push({
+            _id: new mongoose.Types.ObjectId(),
+            eventId: eid,
+            closed: false,
+            revisionSeq: 2,
+            liveCommittedSeq: 2,
+            foldPublishedSeq: 1,
+            outboxCompactedThroughSeq: 0,
+            lastAbandonedSeq: 0,
+            abandonedSeqs: [],
+            abandonedSeqsOverflowThroughSeq: 0,
+            abandonedCount: 0,
+            contentFingerprint: `fp-${i}`,
+            source: 'Cloudflare Radar',
+            revisionSnapshots: [
+              {
+                seq: 2,
+                fingerprint: `fp-${i}`,
+                emitTs: nowMs - 30_000,
+                event: makeEvent(eid, `pos-${i}`, i, { ongoing: true }),
+              },
+            ],
+          });
+        }
+        const fallbackIds = ['z-committed-fb-0', 'z-committed-fb-1'];
+        for (const eid of fallbackIds) {
+          const live = {
+            _id: `live-${eid}`,
+            eventId: eid,
+            revisionSeq: 2,
+            source: 'Cloudflare Radar',
+            category: 'network',
+            severity: 'high',
+            title: `fb-${eid}`,
+            description: 'desc',
+            timestamp: new Date(startIso),
+            ongoing: true,
+            endTimestamp: null,
+            location: { lat: 32, lng: 53, label: 'Iran', countryCode: 'IR', region: 'me' },
+            magnitude: 0.8,
+            metadata: {
+              ongoing: true,
+              provenance: { ingestedAt: new Date(nowMs - 30_000).toISOString() },
+            },
+            expiresAt: new Date(nowMs + 86_400_000),
+          };
+          docs.push(live);
+          closures.push({
+            _id: new mongoose.Types.ObjectId(),
+            eventId: eid,
+            closed: false,
+            revisionSeq: 2,
+            liveCommittedSeq: 2,
+            foldPublishedSeq: 1,
+            outboxCompactedThroughSeq: 0,
+            lastAbandonedSeq: 0,
+            abandonedSeqs: [],
+            abandonedSeqsOverflowThroughSeq: 0,
+            abandonedCount: 0,
+            contentFingerprint: fpFn(live),
+            source: 'Cloudflare Radar',
+            revisionSnapshots: [{ seq: 0, fingerprint: 'bad', emitTs: nowMs - 40_000, event: {} }],
+          });
+        }
+        const discovered = new Set<string>();
+        for (let s = 0; s < 12; s += 1) {
+          for (const id of await repo.listPendingFoldOutboxEventIds(50, nowMs)) {
+            discovered.add(id);
+          }
+        }
+        for (const eid of fallbackIds) {
+          expect(discovered.has(eid)).toBe(true);
+        }
+      }
+    });
+
+    it('rolls back unapplied closing tips on abandonment and preserves live uncommitted revisions superseded by newer tips', async () => {
+      const nowMs = Date.now();
+      const startIso = new Date(nowMs - 60_000).toISOString();
+      const endIso = new Date(nowMs - 20_000).toISOString();
+      const makeEvent = (
+        id: string,
+        title: string,
+        tsOffsetMs = 0,
+        metadata: Record<string, unknown> = {},
+      ) => ({
+        id,
+        source: 'Cloudflare Radar',
+        category: 'network' as const,
+        severity: 'high' as const,
+        title,
+        description: `desc-${title}`,
+        timestamp: new Date(nowMs - 60_000 + tsOffsetMs).toISOString(),
+        location: { lat: 32, lng: 53, label: 'Iran', countryCode: 'IR', region: 'me' },
+        magnitude: 0.8,
+        metadata,
+        expiresAt: new Date(nowMs + 86_400_000).toISOString(),
+      });
+
+      // 1. Abandoning an unapplied closing tip rolls closed back to false so subsequent open updates succeed.
+      {
+        const { docs, closures, outboxRows, eventCol, dbService } = makeR72HydratedDb();
+        const eid = 'rollback-unapplied-close';
+        const repo = new GlobalEventRepository(dbService as never);
+        await repo.onModuleInit();
+        const foldRepo = new FoldJournalRepository(dbService as never);
+        await foldRepo.onModuleInit();
+        const agg = new GlobalEventAggregationService(
+          { get: jest.fn() } as unknown as ModuleRef,
+          repo as never,
+          foldRepo,
+          [],
+          undefined,
+          [],
+        );
+
+        await agg.ingestExternalEvents([
+          makeEvent(eid, 'Open v1', 0, { ongoing: true, endDate: null }),
+        ] as never);
+        eventCol.updateMany.mockRejectedValueOnce(new Error('live close failed'));
+        const closeFail = await agg.ingestExternalEventsDetailed([
+          makeEvent(eid, 'Close v2', 10_000, { ongoing: false, endDate: endIso }),
+        ] as never);
+        expect(closeFail.failedEventIds).toEqual([eid]);
+        const closeRow = outboxRows.find((r) => r['eventId'] === eid && r['seq'] === 2)!;
+        closeRow['createdAt'] = new Date(nowMs - 120_000);
+        await agg.drainPendingFoldOutbox(5);
+
+        expect(closures[0]?.['lastAbandonedSeq']).toBe(2);
+        expect(closures[0]?.['closed']).toBe(false);
+        expect(docs[0]?.['revisionSeq']).toBe(1);
+
+        const openV3 = await agg.ingestExternalEvents([
+          makeEvent(eid, 'Open v3', 20_000, { ongoing: true, endDate: null }),
+        ] as never);
+        expect(openV3).toEqual({ accepted: 1, deduplicated: 0 });
+        expect(docs[0]?.['title']).toBe('Open v3');
+        expect(docs[0]?.['revisionSeq']).toBe(3);
+
+        // A genuinely closed TTL-expired event (live missing, committed >= 1) must NOT unclose.
+        const ttlEid = 'ttl-closed-stays-closed';
+        closures.push({
+          _id: new mongoose.Types.ObjectId(),
+          eventId: ttlEid,
+          closed: true,
+          revisionSeq: 3,
+          liveCommittedSeq: 2,
+          foldPublishedSeq: 2,
+          outboxCompactedThroughSeq: 0,
+          lastAbandonedSeq: 0,
+          abandonedSeqs: [],
+          abandonedSeqsOverflowThroughSeq: 0,
+          abandonedCount: 0,
+          contentFingerprint: 'closed-fp',
+          source: 'Cloudflare Radar',
+        });
+        await (
+          repo as unknown as {
+            claimDurableAbandonment: (id: string, seq: number) => Promise<string>;
+          }
+        ).claimDurableAbandonment(ttlEid, 3);
+        expect(closures.find((c) => c['eventId'] === ttlEid)?.['closed']).toBe(true);
+        await agg.onModuleDestroy();
+      }
+
+      // 2. Overlapping failed writers leaving live on rev 2 while ledger sits on uncommitted rev 3 (open and stale closed) commit rev 2.
+      for (const variant of ['open-rev3', 'stale-closed-rev3'] as const) {
+        const { docs, closures, outboxRows, dbService } = makeR72HydratedDb();
+        const eid = `overlap-live-rev2-${variant}`;
+        const repo = new GlobalEventRepository(dbService as never);
+        await repo.onModuleInit();
+        const live2 = {
+          _id: `live-${eid}`,
+          eventId: eid,
+          revisionSeq: 2,
+          source: 'Cloudflare Radar',
+          category: 'network',
+          severity: 'high',
+          title: `Live Rev 2 ${variant}`,
+          description: 'desc',
+          timestamp: new Date(startIso),
+          ongoing: true,
+          endTimestamp: null,
+          location: { lat: 32, lng: 53, label: 'Iran', countryCode: 'IR', region: 'me' },
+          magnitude: 0.8,
+          metadata: {
+            ongoing: true,
+            provenance: { ingestedAt: new Date(nowMs - 90_000).toISOString() },
+          },
+          expiresAt: new Date(nowMs + 86_400_000),
+        };
+        docs.push(live2);
+        const fpFn = (
+          repo as unknown as { computeSubstantiveFingerprint: (d: Record<string, unknown>) => string }
+        ).computeSubstantiveFingerprint.bind(repo);
+        const fp2 = fpFn(live2);
+        closures.push({
+          _id: new mongoose.Types.ObjectId(),
+          eventId: eid,
+          closed: variant === 'stale-closed-rev3',
+          revisionSeq: 3,
+          liveCommittedSeq: 1,
+          foldPublishedSeq: 1,
+          outboxCompactedThroughSeq: 0,
+          lastAbandonedSeq: 0,
+          abandonedSeqs: [],
+          abandonedSeqsOverflowThroughSeq: 0,
+          abandonedCount: 0,
+          contentFingerprint: 'fp-rev3-unapplied',
+          contentPersistedAt: new Date(nowMs - 120_000),
+          closedAt: variant === 'stale-closed-rev3' ? new Date(nowMs - 120_000) : null,
+          source: 'Cloudflare Radar',
+        });
+        const staged2 = {
+          _id: `outbox-${eid}-2`,
+          outboxKey: `${eid}#2`,
+          eventId: eid,
+          seq: 2,
+          status: 'staging',
+          fingerprint: fp2,
+          emitTs: nowMs - 90_000,
+          payloadBytes: 256,
+          event: makeEvent(eid, `Live Rev 2 ${variant}`, 0, { ongoing: true }),
+          createdAt: new Date(nowMs - 90_000),
+          nextAttemptAt: new Date(nowMs - 90_000),
+        };
+        outboxRows.push(staged2);
+        const rec = await repo.reconcileStagingOutboxRow(eid, staged2 as never, nowMs);
+        expect(rec).toBe('committed');
+        expect(closures[0]?.['liveCommittedSeq']).toBe(2);
+        if (variant === 'stale-closed-rev3') {
+          expect(closures[0]?.['closed']).toBe(false);
+          expect(closures[0]?.['abandonedSeqs']).toContain(3);
+        }
+        expect((await repo.getEventById(eid))?.title).toBe(`Live Rev 2 ${variant}`);
+        expect((await repo.getRecentEvents({ limit: 10 })).map((e) => e.id)).toContain(eid);
+      }
+    });
+
+    it('refuses abandoned non-paged fallback and index-only leased fallback bypasses', async () => {
+      const nowMs = Date.now();
+      const makeEvent = (
+        id: string,
+        title: string,
+        tsOffsetMs = 0,
+        metadata: Record<string, unknown> = {},
+      ) => ({
+        id,
+        source: 'Cloudflare Radar',
+        category: 'network' as const,
+        severity: 'high' as const,
+        title,
+        description: `desc-${title}`,
+        timestamp: new Date(nowMs - 60_000 + tsOffsetMs).toISOString(),
+        location: { lat: 32, lng: 53, label: 'Iran', countryCode: 'IR', region: 'me' },
+        magnitude: 0.8,
+        metadata,
+        expiresAt: new Date(nowMs + 86_400_000).toISOString(),
+      });
+      // 1. Empty batch lookup falling back to single drain on non-paged repo must NOT publish an abandoned fallback.
+      {
+        const eid = 'abandoned-non-paged-fb';
+        const ev = makeEvent(eid, 'Abandoned Rev 1', 0, { ongoing: true });
+        const appendBatchChecked = jest.fn(async () => ({ results: [{ ok: true }] }));
+        const appendChecked = jest.fn(async () => ({ written: 1, duplicate: 0, failed: 0 }));
+        const markFoldPublished = jest.fn(async () => true);
+        const deferFoldOutboxRetry = jest.fn(async () => undefined);
+        const eventRepo: Record<string, unknown> = {
+          acquireFoldDrainLease: jest.fn(async () => ({ owner: 'o', epoch: 1 })),
+          verifyFoldDrainLease: jest.fn(async () => true),
+          releaseFoldDrainLease: jest.fn(async () => undefined),
+          deferFoldOutboxRetry,
+          markFoldPublished,
+          getFoldOutboxRowsByKeys: jest.fn(async () => []),
+          getLifecycleState: jest.fn(async () => ({
+            revisionSeq: 1,
+            foldPublishedSeq: 0,
+            liveCommittedSeq: 0,
+            outboxCompactedThroughSeq: 0,
+            abandonedSeqs: [1],
+            closed: false,
+            liveMatchesLedger: false,
+            liveEvent: null,
+            revisionSnapshots: [],
+          })),
+        };
+        const agg = new GlobalEventAggregationService(
+          { get: jest.fn() } as unknown as ModuleRef,
+          eventRepo as never,
+          {
+            enabled: true,
+            tryInitialize: jest.fn(async () => true),
+            appendBatchChecked,
+            appendChecked,
+          } as never,
+          [],
+          undefined,
+          [],
+        );
+        const drainBatch = (
+          agg as unknown as {
+            drainBatchFoldRevisions: (items: Array<Record<string, unknown>>) => Promise<void>;
+          }
+        ).drainBatchFoldRevisions.bind(agg);
+        await drainBatch([
+          {
+            eventId: eid,
+            upToSeq: 1,
+            createdFresh: true,
+            fallback: {
+              event: ev,
+              seq: 1,
+              fingerprint: 'fp-1',
+              emitTs: nowMs,
+              isRevision: false,
+            },
+            entry: { foldPublishedSeq: 0 },
+          },
+        ]);
+        expect(appendBatchChecked).not.toHaveBeenCalled();
+        expect(appendChecked).not.toHaveBeenCalled();
+        expect(markFoldPublished).not.toHaveBeenCalled();
+        expect(deferFoldOutboxRetry).toHaveBeenCalled();
+        await agg.onModuleDestroy();
+      }
+
+      // 2. Index-only repository with leases and getFoldOutboxIndexByKeys must NOT bypass leased fallback guard.
+      {
+        const eid = 'index-only-lease-guard';
+        const ev = makeEvent(eid, 'Index Guard', 0, { ongoing: true });
+        const appendChecked = jest.fn(async () => ({ written: 1, duplicate: 0, failed: 0 }));
+        const markFoldPublished = jest.fn(async () => true);
+        const eventRepo: Record<string, unknown> = {
+          acquireFoldDrainLease: jest.fn(async () => ({ owner: 'o', epoch: 1 })),
+          verifyFoldDrainLease: jest.fn(async () => true),
+          releaseFoldDrainLease: jest.fn(async () => undefined),
+          markFoldPublished,
+          getFoldOutboxIndexByKeys: jest.fn(async () => []),
+        };
+        const agg = new GlobalEventAggregationService(
+          { get: jest.fn() } as unknown as ModuleRef,
+          eventRepo as never,
+          {
+            enabled: true,
+            tryInitialize: jest.fn(async () => true),
+            appendChecked,
+          } as never,
+          [],
+          undefined,
+          [],
+        );
+        const drainDetailed = (
+          agg as unknown as {
+            drainPendingFoldRevisionsDetailed: (
+              eventId: string,
+              upToSeq: number,
+              fallback?: Record<string, unknown>,
+            ) => Promise<{ highestSeq: number; publishedCount: number }>;
+          }
+        ).drainPendingFoldRevisionsDetailed.bind(agg);
+        const res = await drainDetailed(eid, 1, {
+          event: ev,
+          seq: 1,
+          fingerprint: 'fp-idx',
+          emitTs: nowMs,
+          isRevision: false,
+        });
+        expect(res).toEqual({ highestSeq: -1, publishedCount: 0 });
+        expect(appendChecked).not.toHaveBeenCalled();
+        expect(markFoldPublished).not.toHaveBeenCalled();
+        await agg.onModuleDestroy();
+      }
+    });
   });
 });

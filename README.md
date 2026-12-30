@@ -76,7 +76,7 @@ DuckDuckGo HTML + Google News RSS for query enrichment; Brave Search API used au
 ## Quick start
 
 ### Prerequisites
-- Node.js 18+, MongoDB, Redis
+- Node.js 20.18.1+, MongoDB, Redis
 - Python 3 (for yt-dlp, sherlock)
 - Optional: Memgraph with MAGE for graph algorithms
 

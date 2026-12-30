@@ -10,6 +10,9 @@
     ".": "./src/index.ts",
     "./backend": "./src/backend/index.ts"
   },
+  "engines": {
+    "node": ">=20.18.1"
+  },
   "dependencies": {
     "@veritas/analysis": "workspace:*",
     "@veritas/shared/types": "workspace:*",
