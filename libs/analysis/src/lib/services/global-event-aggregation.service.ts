@@ -168,6 +168,7 @@ interface EventRepository {
     revisionSeq: number;
     foldPublishedSeq: number;
     liveCommittedSeq?: number;
+    liveCommittedSeqPersisted?: boolean;
     outboxCompactedThroughSeq?: number;
     closed: boolean;
     contentFingerprint?: string;
@@ -2557,6 +2558,7 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
               if (stopDrain || retryPage) break;
 
               const workingRow: OutboxLike = { ...row, seq: rowSeq };
+              const wasInitiallyCommitted = workingRow.status === 'committed';
               let effectiveStatus: unknown = workingRow.status;
               if (effectiveStatus === 'staging') {
                 if (typeof this.eventRepo.reconcileStagingOutboxRow === 'function') {
@@ -2616,6 +2618,39 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
                   .catch(() => undefined);
                 stopDrain = true;
                 break;
+              }
+              if (isPersistedOutbox && wasInitiallyCommitted) {
+                const checkCommittedOwnership = (lc: NonNullable<typeof lifecycle>) => {
+                  const enforceLiveCommitted = lc.liveCommittedSeqPersisted !== false;
+                  const exceedsLive =
+                    enforceLiveCommitted &&
+                    typeof lc.liveCommittedSeq === 'number' &&
+                    rowSeq > lc.liveCommittedSeq;
+                  const tipMismatch =
+                    rowSeq === lc.revisionSeq &&
+                    typeof lc.contentFingerprint === 'string' &&
+                    lc.contentFingerprint.length > 0 &&
+                    workingRow.fingerprint !== lc.contentFingerprint;
+                  return exceedsLive || tipMismatch;
+                };
+                if (checkCommittedOwnership(lifecycle)) {
+                  const freshLc = await this.eventRepo
+                    .getLifecycleState?.(eventId, { includeSnapshots: false })
+                    .catch(() => null);
+                  if (freshLc) {
+                    lifecycle = freshLc;
+                  }
+                  if (checkCommittedOwnership(lifecycle)) {
+                    this.logger.warn(
+                      `Refusing to emit unowned committed outbox row ${eventId}#${rowSeq}`,
+                    );
+                    await this.eventRepo
+                      .deferFoldOutboxRetry?.(eventId, rowSeq, 5_000)
+                      .catch(() => undefined);
+                    stopDrain = true;
+                    break;
+                  }
+                }
               }
               const snapEvent = workingRow.event;
               if (!this.isPlainEventObject(snapEvent) || snapEvent.id !== eventId) {

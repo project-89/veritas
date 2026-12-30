@@ -11580,5 +11580,120 @@ describe('ClaimVerificationService', () => {
         });
       }
     });
+
+    it('rejects comma fallback bypasses, opposite-edge quote fabrications, dropped tokenless elements, and fabricated container edges while allowing escaped quotes and compact tokenless JSON values', async () => {
+      mockEvidenceFetch(fetchSpy, [], []);
+      const makeSingleAdapter = (source: string, excerpt: string, url?: string): EvidenceAdapter => ({
+        name: `JSON Edge ${source}`,
+        sourceType: 'network' as const,
+        claimDomains: ['json-edge'],
+        canVerify: () => true,
+        fetchEvidence: async () => [
+          {
+            source,
+            sourceType: 'network' as const,
+            credibilityScore: 0.9,
+            url,
+            data: {},
+            excerpt,
+            relevance: 0.9,
+            freshness: 0.95,
+            stance: 'neutral' as const,
+            retrievedAt: '2026-12-28T05:00:00.000Z',
+          },
+        ],
+      });
+      let idx = 0;
+      const runCase = async (
+        status: 'verified' | 'false',
+        snippet: string,
+        excerpt: string,
+      ) => {
+        const svc = new ClaimVerificationService(makeConfigService('test-key'), undefined, undefined, [
+          makeSingleAdapter('Observer', snippet),
+        ]);
+        const citations = [{ source: 'Observer', excerpt, credibility: 'high' as const }];
+        installMockLlm(svc, {
+          status,
+          confidence: 0.9,
+          supporting: status === 'verified' ? citations : [],
+          contradicting: status === 'false' ? citations : [],
+          reasoning: `JSON edge audit ${idx}`,
+          caveats: [],
+        });
+        return svc.verifySingleClaim(makeClaim({ claim: `JSON edge audit ${++idx}` }));
+      };
+
+      const mustReject: ReadonlyArray<[string, string]> = [
+        // Comma delimiter JSON-string fallback bypasses
+        ['{"note":"123 routes"}', ',123,'],
+        ['{"note":"123 routes"}', '123,'],
+        ['{"note":"123 routes"}', ',123'],
+        ['{"note":"a, b 123 routes"}', ',123,'],
+        // Opposite-edge fabricated quotes and punctuation
+        ['{"note":"123 routes"}', '""123'],
+        ['{"note":"123 routes"}', '!"123'],
+        ['{"note":"123 routes"}', '""note":"123'],
+        ['{"note":"123 routes"}', '!"note":"123"'],
+        ['{"note":"hello true"}', 'true""'],
+        ['{"note":"hello true"}', 'true"!'],
+        // Fabricated escaped quotes
+        ['{"note":"123 beta"}', '123\\"'],
+        ['{"note":"123 beta"}', '"note":"123\\"'],
+        // Dropped tokenless elements while an unclipped token remains
+        ['["alpha 123",[],true,"456 beta"]', '123",true,"456'],
+        ['["alpha 123",[],true,"456 beta"]', '123","",true,"456'],
+        ['["alpha 123",[],true,"456 beta"]', '123",true'],
+        ['["alpha 123",[],true,"456 beta"]', '123",[],true}}'],
+        // Fabricated nested container boundaries
+        ['["alpha 123",[],{}]', '123",[]]'],
+        ['[[],{},"456 beta"]', '[{},"456'],
+        ['Report: {"note":"123 beta"}', 'Report: [{"note":"123'],
+        ['Alert {"name":"John Smith","active":true,"id":[1]} logged', 'Smith","active":true,"id":[1]}} logged'],
+        // Truncated or mismatched compact JSON property key/value
+        ['{"asn":13335,"errors":[]}', '{"asn":13335,"errors"'],
+        ['{"asn":13335,"errors":[]}', '{"asn":13335,"errors":{}}'],
+      ];
+      for (const [snip, ex] of mustReject) {
+        expect({ snip, ex, status: (await runCase('verified', snip, ex)).status }).toEqual({
+          snip,
+          ex,
+          status: 'unverified',
+        });
+      }
+
+      const mustAccept: ReadonlyArray<[string, string]> = [
+        // Exact comma delimiter inside JSON string value
+        ['{"note":"a,123,b"}', ',123,'],
+        // Valid unclipped edge quotes
+        ['{"note":"123 routes"}', '"123'],
+        ['{"note":"123 routes"}', '"note":"123'],
+        ['{"note":"hello true"}', 'true"'],
+        // Verbatim escaped quotes
+        ['{"note":"123\\" beta"}', '"note":"123\\"'],
+        ['{"note":"123\\" beta"}', '123\\"'],
+        ['{"note":"alpha \\"123"}', '\\"123"'],
+        ['{"note":"alpha \\"123"}', '\\"123"}'],
+        // Valid tokenless elements and prefix/suffix nested container boundaries
+        ['["alpha 123",[],true,"456 beta"]', '123",[],true,"456'],
+        ['["alpha 123",[],true,"456 beta"]', '123",[],true'],
+        ['["alpha 123",[],{}]', '123",[]'],
+        ['["alpha 123",[],{}]', '123",[],{}]'],
+        ['[[],{},"456 beta"]', '{},"456'],
+        ['[[],{},"456 beta"]', '[[],{},"456'],
+        ['Report: {"note":"123 beta"}', 'Report: {"note":"123'],
+        // Exact compact JSON quotes ending in tokenless values
+        ['{"asn":13335,"errors":[]}', '{"asn":13335,"errors":[]}'],
+        ['{"asn":13335,"errors":{}}', '{"asn":13335,"errors":{}}'],
+        ['{"asn":13335,"note":""}', '{"asn":13335,"note":""}'],
+      ];
+      for (const [snip, ex] of mustAccept) {
+        expect({ snip, ex, status: (await runCase('verified', snip, ex)).status }).toEqual({
+          snip,
+          ex,
+          status: 'verified',
+        });
+      }
+    });
   });
 });

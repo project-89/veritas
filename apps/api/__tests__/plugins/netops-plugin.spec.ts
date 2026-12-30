@@ -14026,7 +14026,7 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         // Inject 9 more committed rows of 2 MiB each directly (updating ledger revisionSeq to 10).
         await (dbService.getRepository('GlobalEventClosure') as ReturnType<typeof makeValidatedDb>['closureCol']).updateMany(
           { eventId: 'cf-r60-budget' },
-          { revisionSeq: 10 },
+          { revisionSeq: 10, liveCommittedSeq: 10 },
         );
         for (let seq = 2; seq <= 10; seq += 1) {
           await outboxCol.create({
@@ -30697,7 +30697,7 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         expect(outboxRows.find((r) => r['outboxKey'] === 'coll-stage-ev#4')?.['status']).toBe(
           'staging',
         );
-        expect(closures[0]?.['liveCommittedSeq']).toBe(3);
+        expect(closures).toEqual([]);
 
         // Pre-existing committed collision at rev 4 also rejects without overwriting live.
         const comm = makeR72HydratedDb();
@@ -30814,6 +30814,518 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         expect(docs[0]?.['revisionSeq']).toEqual([3]);
         expect(docs[0]?.['title']).toBe('old');
         expect(outboxRows.map((r) => r['seq'])).toEqual([3]);
+      }
+    });
+
+    it('prevents collision-induced closures, hides unowned committed rows, enforces payload fingerprints, and reallocates overtaken abandoned revisions', async () => {
+      const nowMs = Date.now();
+      const startIso = new Date(nowMs - 60_000).toISOString();
+      const endIso = new Date(nowMs - 10_000).toISOString();
+      const makeEvent = (
+        id: string,
+        title: string,
+        tsOffsetMs = 0,
+        meta: Record<string, unknown> = {},
+      ) => ({
+        id,
+        source: 'Cloudflare Radar',
+        category: 'network' as const,
+        severity: 'high' as const,
+        title,
+        description: `desc-${title}`,
+        timestamp: startIso,
+        location: { lat: 32, lng: 53, label: 'Iran', countryCode: 'IR', region: 'me' },
+        magnitude: 0.8,
+        metadata: {
+          provenance: { ingestedAt: new Date(nowMs - 30_000 + tsOffsetMs).toISOString() },
+          ...meta,
+        },
+        expiresAt: new Date(nowMs + 86_400_000).toISOString(),
+      });
+      const makeLiveDoc = (
+        id: string,
+        title: string,
+        revisionSeq: number,
+        ingestedOffsetMs = 0,
+      ) => ({
+        _id: `live-${id}`,
+        eventId: id,
+        revisionSeq,
+        source: 'Cloudflare Radar',
+        category: 'network',
+        severity: 'high',
+        title,
+        description: `desc-${title}`,
+        timestamp: new Date(nowMs - 60_000),
+        ongoing: true,
+        endTimestamp: null,
+        location: { lat: 32, lng: 53, label: 'Iran', countryCode: 'IR', region: 'me' },
+        magnitude: 0.8,
+        metadata: {
+          ongoing: true,
+          provenance: { ingestedAt: new Date(nowMs - 30_000 + ingestedOffsetMs).toISOString() },
+        },
+        expiresAt: new Date(nowMs + 86_400_000),
+      });
+
+      // 1a. Bootstrap closing update with pre-existing collision at rev 4 throws and leaves event open without creating a closed ledger.
+      {
+        const { docs, closures, outboxRows, dbService } = makeR72HydratedDb();
+        const live3 = makeLiveDoc('close-coll-pre', 'open-3', 3);
+        docs.push(live3);
+        const repo = new GlobalEventRepository(dbService as never);
+        await repo.onModuleInit();
+        const fpFn = (
+          repo as unknown as { computeSubstantiveFingerprint: (d: Record<string, unknown>) => string }
+        ).computeSubstantiveFingerprint.bind(repo);
+        outboxRows.push(
+          {
+            _id: new mongoose.Types.ObjectId(),
+            outboxKey: 'close-coll-pre#3',
+            eventId: 'close-coll-pre',
+            seq: 3,
+            status: 'committed',
+            fingerprint: fpFn(live3),
+            emitTs: nowMs - 30_000,
+            event: makeEvent('close-coll-pre', 'open-3', 0, { ongoing: true }),
+          },
+          {
+            _id: new mongoose.Types.ObjectId(),
+            outboxKey: 'close-coll-pre#4',
+            eventId: 'close-coll-pre',
+            seq: 4,
+            status: 'staging',
+            fingerprint: 's'.repeat(64),
+            emitTs: nowMs - 20_000,
+            event: makeEvent('close-coll-pre', 'foreign-4', 1_000, { ongoing: true }),
+          },
+        );
+        await expect(
+          repo.upsertEvent(
+            makeEvent('close-coll-pre', 'close-4', 5_000, { ongoing: false, endDate: endIso }),
+          ),
+        ).rejects.toThrow(/Outbox sequence collision/);
+        expect(closures).toEqual([]);
+        expect(docs[0]?.['revisionSeq']).toBe(3);
+
+        // Once the collision row is cleared, a newer open update succeeds.
+        const idx = outboxRows.findIndex((r) => r['outboxKey'] === 'close-coll-pre#4');
+        outboxRows.splice(idx, 1);
+        const openRes = await repo.upsertEvent(
+          makeEvent('close-coll-pre', 'open-4', 6_000, { ongoing: true }),
+        );
+        expect(openRes.accepted).toBe(true);
+        expect(openRes.revisionSeq).toBe(4);
+        expect(closures[0]?.['closed']).toBe(false);
+      }
+
+      // 1b. Post-closureRepo.create race on closing update rolls back the newly created uncommitted closed ledger.
+      {
+        const { docs, closures, outboxRows, dbService } = makeR72HydratedDb();
+        const live3 = makeLiveDoc('close-coll-race', 'open-3', 3);
+        docs.push(live3);
+        const repo = new GlobalEventRepository(dbService as never);
+        await repo.onModuleInit();
+        const fpFn = (
+          repo as unknown as { computeSubstantiveFingerprint: (d: Record<string, unknown>) => string }
+        ).computeSubstantiveFingerprint.bind(repo);
+        outboxRows.push({
+          _id: new mongoose.Types.ObjectId(),
+          outboxKey: 'close-coll-race#3',
+          eventId: 'close-coll-race',
+          seq: 3,
+          status: 'committed',
+          fingerprint: fpFn(live3),
+          emitTs: nowMs - 30_000,
+          event: makeEvent('close-coll-race', 'open-3', 0, { ongoing: true }),
+        });
+        const closureCol = dbService.getRepository('GlobalEventClosure') as unknown as {
+          create: (d: Record<string, unknown>) => Promise<Record<string, unknown>>;
+        };
+        const origCreate = closureCol.create;
+        closureCol.create = async (d) => {
+          const created = await origCreate(d);
+          outboxRows.push({
+            _id: new mongoose.Types.ObjectId(),
+            outboxKey: 'close-coll-race#4',
+            eventId: 'close-coll-race',
+            seq: 4,
+            status: 'staging',
+            fingerprint: 'f'.repeat(64),
+            emitTs: nowMs - 10_000,
+            event: makeEvent('close-coll-race', 'foreign-4', 1_000, { ongoing: true }),
+          });
+          return created;
+        };
+        await expect(
+          repo.upsertEvent(
+            makeEvent('close-coll-race', 'close-4', 5_000, { ongoing: false, endDate: endIso }),
+          ),
+        ).rejects.toThrow(/Outbox sequence collision/);
+        expect(closures).toEqual([]);
+      }
+
+      // 1c. Existing open ledger pre-check and post-updateMany race rollback prevent closing on collision.
+      {
+        const { docs, closures, outboxRows, dbService } = makeR72HydratedDb();
+        const live3 = makeLiveDoc('close-existing-coll', 'open-3', 3);
+        docs.push(live3);
+        const repo = new GlobalEventRepository(dbService as never);
+        await repo.onModuleInit();
+        const fpFn = (
+          repo as unknown as { computeSubstantiveFingerprint: (d: Record<string, unknown>) => string }
+        ).computeSubstantiveFingerprint.bind(repo);
+        const open3Fp = fpFn(live3);
+        closures.push({
+          _id: new mongoose.Types.ObjectId(),
+          eventId: 'close-existing-coll',
+          closed: false,
+          endTimestamp: null,
+          ingestedAt: new Date(nowMs - 30_000),
+          closedIngestedAt: null,
+          revisionSeq: 3,
+          liveCommittedSeq: 3,
+          foldPublishedSeq: 2,
+          outboxCompactedThroughSeq: 0,
+          lastAbandonedSeq: 0,
+          abandonedSeqs: [],
+          abandonedSeqsOverflowThroughSeq: 0,
+          abandonedCount: 0,
+          contentPersistedAt: new Date(nowMs - 30_000),
+          contentFingerprint: open3Fp,
+          source: 'Cloudflare Radar',
+        });
+        outboxRows.push(
+          {
+            _id: new mongoose.Types.ObjectId(),
+            outboxKey: 'close-existing-coll#3',
+            eventId: 'close-existing-coll',
+            seq: 3,
+            status: 'committed',
+            fingerprint: open3Fp,
+            emitTs: nowMs - 30_000,
+            event: makeEvent('close-existing-coll', 'open-3', 0, { ongoing: true }),
+          },
+          {
+            _id: new mongoose.Types.ObjectId(),
+            outboxKey: 'close-existing-coll#4',
+            eventId: 'close-existing-coll',
+            seq: 4,
+            status: 'staging',
+            fingerprint: 's'.repeat(64),
+            emitTs: nowMs - 20_000,
+            event: makeEvent('close-existing-coll', 'foreign-4', 1_000, { ongoing: true }),
+          },
+        );
+        await expect(
+          repo.upsertEvent(
+            makeEvent('close-existing-coll', 'close-4', 5_000, { ongoing: false, endDate: endIso }),
+          ),
+        ).rejects.toThrow(/Outbox sequence collision/);
+        expect(closures[0]?.['closed']).toBe(false);
+        expect(closures[0]?.['revisionSeq']).toBe(3);
+
+        // Remove pre-existing row and inject it right after updateMany to exercise rollbackExistingLedger.
+        outboxRows.splice(1, 1);
+        const closureCol = dbService.getRepository('GlobalEventClosure') as unknown as {
+          updateMany: (f: Record<string, unknown>, u: Record<string, unknown>) => Promise<number>;
+        };
+        const origUpdateMany = closureCol.updateMany;
+        let injected = false;
+        closureCol.updateMany = async (f, u) => {
+          const mod = await origUpdateMany(f, u);
+          if (!injected && mod > 0 && u['revisionSeq'] === 4) {
+            injected = true;
+            outboxRows.push({
+              _id: new mongoose.Types.ObjectId(),
+              outboxKey: 'close-existing-coll#4',
+              eventId: 'close-existing-coll',
+              seq: 4,
+              status: 'staging',
+              fingerprint: 'r'.repeat(64),
+              emitTs: nowMs - 10_000,
+              event: makeEvent('close-existing-coll', 'race-4', 1_000, { ongoing: true }),
+            });
+          }
+          return mod;
+        };
+        await expect(
+          repo.upsertEvent(
+            makeEvent('close-existing-coll', 'close-4', 5_000, { ongoing: false, endDate: endIso }),
+          ),
+        ).rejects.toThrow(/Outbox sequence collision/);
+        expect(closures[0]?.['closed']).toBe(false);
+        expect(closures[0]?.['revisionSeq']).toBe(3);
+        expect(closures[0]?.['contentFingerprint']).toBe(open3Fp);
+      }
+
+      // 2. Foreign committed collision at rev 4 is hidden from getLifecycleState, blocks advancing to rev 5, and drain defers unowned committed rows.
+      {
+        const { docs, closures, outboxRows, dbService } = makeR72HydratedDb();
+        const live3 = makeLiveDoc('unowned-comm', 'old', 3);
+        docs.push(live3);
+        const repo = new GlobalEventRepository(dbService as never);
+        await repo.onModuleInit();
+        const fpFn = (
+          repo as unknown as { computeSubstantiveFingerprint: (d: Record<string, unknown>) => string }
+        ).computeSubstantiveFingerprint.bind(repo);
+        const oldFp = fpFn(live3);
+        const staleEv = makeEvent('unowned-comm', 'stale', 1_000, { ongoing: true });
+        closures.push({
+          _id: new mongoose.Types.ObjectId(),
+          eventId: 'unowned-comm',
+          closed: false,
+          revisionSeq: 4,
+          liveCommittedSeq: 3,
+          foldPublishedSeq: 2,
+          outboxCompactedThroughSeq: 0,
+          lastAbandonedSeq: 0,
+          abandonedSeqs: [],
+          abandonedSeqsOverflowThroughSeq: 0,
+          abandonedCount: 0,
+          ingestedAt: new Date(nowMs - 25_000),
+          contentPersistedAt: new Date(nowMs - 25_000),
+          contentFingerprint: 'x'.repeat(64),
+          source: 'Cloudflare Radar',
+        });
+        outboxRows.push(
+          {
+            _id: new mongoose.Types.ObjectId(),
+            outboxKey: 'unowned-comm#3',
+            eventId: 'unowned-comm',
+            seq: 3,
+            status: 'committed',
+            fingerprint: oldFp,
+            emitTs: nowMs - 30_000,
+            event: makeEvent('unowned-comm', 'old', 0, { ongoing: true }),
+          },
+          {
+            _id: new mongoose.Types.ObjectId(),
+            outboxKey: 'unowned-comm#4',
+            eventId: 'unowned-comm',
+            seq: 4,
+            status: 'committed',
+            fingerprint: 's'.repeat(64),
+            emitTs: nowMs - 20_000,
+            event: staleEv,
+          },
+        );
+        const lc = await repo.getLifecycleState('unowned-comm');
+        expect(lc?.revisionSnapshots.map((s) => (s.event as { title: string }).title)).toEqual([
+          'old',
+        ]);
+        await expect(
+          repo.upsertEvent(makeEvent('unowned-comm', 'latest', 10_000, { ongoing: true })),
+        ).rejects.toThrow(/Outbox sequence collision/);
+        expect(closures[0]?.['revisionSeq']).toBe(4);
+        expect(docs[0]?.['revisionSeq']).toBe(3);
+
+        // drainPendingFoldRevisionsDetailed refuses persisted committed rows above liveCommittedSeq or with mismatched tip fingerprint.
+        for (const scenario of [
+          { liveCommittedSeq: 3, revisionSeq: 4, rowSeq: 4, tipFp: 'x'.repeat(64), rowFp: 'x'.repeat(64) },
+          { liveCommittedSeq: 4, revisionSeq: 4, rowSeq: 4, tipFp: 't'.repeat(64), rowFp: 'w'.repeat(64) },
+        ]) {
+          const appendChecked = jest.fn(async () => ({ written: 1, duplicate: 0, failed: 0 }));
+          const deferFoldOutboxRetry = jest.fn(async () => undefined);
+          const mockEventRepo = {
+            getLifecycleState: jest.fn(async () => ({
+              revisionSeq: scenario.revisionSeq,
+              foldPublishedSeq: 3,
+              liveCommittedSeq: scenario.liveCommittedSeq,
+              liveCommittedSeqPersisted: true,
+              outboxCompactedThroughSeq: 0,
+              closed: false,
+              contentFingerprint: scenario.tipFp,
+              liveMatchesLedger: false,
+              liveEvent: null,
+              revisionSnapshots: [],
+            })),
+            getPendingFoldOutboxRows: jest.fn(async () => [
+              {
+                outboxKey: `drain-own#${scenario.rowSeq}`,
+                eventId: 'drain-own',
+                seq: scenario.rowSeq,
+                status: 'committed' as const,
+                fingerprint: scenario.rowFp,
+                emitTs: nowMs,
+                event: makeEvent('drain-own', 'unowned', 0, { ongoing: true }),
+              },
+            ]),
+            deferFoldOutboxRetry,
+          };
+          const agg = new GlobalEventAggregationService(
+            { get: jest.fn() } as unknown as ModuleRef,
+            mockEventRepo as never,
+            { enabled: true, tryInitialize: jest.fn(async () => true), appendChecked } as never,
+            [],
+            undefined,
+            [],
+          );
+          const drainFn = (
+            agg as unknown as {
+              drainPendingFoldRevisionsDetailed: (
+                id: string,
+                upTo: number,
+              ) => Promise<{ highestSeq: number; publishedCount: number }>;
+            }
+          ).drainPendingFoldRevisionsDetailed.bind(agg);
+          const res = await drainFn('drain-own', scenario.rowSeq);
+          expect(res.publishedCount).toBe(0);
+          expect(appendChecked).not.toHaveBeenCalled();
+          expect(deferFoldOutboxRetry).toHaveBeenCalled();
+        }
+      }
+
+      // 3. Matching fingerprint metadata cannot conceal a stale payload during staging, bootstrap, or markRevisionLiveCommitted.
+      {
+        const { docs, closures, outboxRows, dbService } = makeR72HydratedDb();
+        const live3 = makeLiveDoc('fp-spoof', 'old', 3);
+        docs.push(live3);
+        const repo = new GlobalEventRepository(dbService as never);
+        await repo.onModuleInit();
+        const fpFn = (
+          repo as unknown as { computeSubstantiveFingerprint: (d: Record<string, unknown>) => string }
+        ).computeSubstantiveFingerprint.bind(repo);
+        const toDocFn = (
+          repo as unknown as { toDocument: (e: Record<string, unknown>) => Record<string, unknown> }
+        ).toDocument.bind(repo);
+        const newEv = makeEvent('fp-spoof', 'new', 5_000, { ongoing: true });
+        const newFp = fpFn(toDocFn(newEv));
+        const oldFp = fpFn(live3);
+        // Mismatched bootstrap staging row at rev 3 must reject rather than overwrite.
+        outboxRows.push({
+          _id: new mongoose.Types.ObjectId(),
+          outboxKey: 'fp-spoof#3',
+          eventId: 'fp-spoof',
+          seq: 3,
+          status: 'staging',
+          fingerprint: oldFp,
+          emitTs: nowMs - 30_000,
+          event: makeEvent('fp-spoof', 'stale-payload-with-old-fp', 0, { ongoing: true }),
+        });
+        await expect(repo.upsertEvent(newEv)).rejects.toThrow(/Outbox sequence collision/);
+        expect(closures).toEqual([]);
+        expect(outboxRows[0]?.['status']).toBe('staging');
+        expect((outboxRows[0]?.['event'] as { title: string }).title).toBe(
+          'stale-payload-with-old-fp',
+        );
+
+        // Fix rev 3 and spoof rev 4 staging row with newFp metadata but stale title.
+        outboxRows[0]!['status'] = 'committed';
+        outboxRows[0]!['event'] = makeEvent('fp-spoof', 'old', 0, { ongoing: true });
+        outboxRows.push({
+          _id: new mongoose.Types.ObjectId(),
+          outboxKey: 'fp-spoof#4',
+          eventId: 'fp-spoof',
+          seq: 4,
+          status: 'staging',
+          fingerprint: newFp,
+          emitTs: nowMs - 20_000,
+          event: makeEvent('fp-spoof', 'stale', 0, { ongoing: true }),
+        });
+        await expect(repo.upsertEvent(newEv)).rejects.toThrow(/Outbox sequence collision/);
+        expect(docs[0]?.['title']).toBe('old');
+        expect(closures).toEqual([]);
+
+        // markRevisionLiveCommitted rejects spoofed staging and committed rows whose payload does not match expectedFingerprint.
+        closures.push({
+          _id: new mongoose.Types.ObjectId(),
+          eventId: 'fp-spoof',
+          revisionSeq: 4,
+          liveCommittedSeq: 3,
+          foldPublishedSeq: 0,
+          outboxCompactedThroughSeq: 0,
+        });
+        const markFn = (
+          repo as unknown as {
+            markRevisionLiveCommitted: (
+              id: string,
+              seq: number,
+              opts: Record<string, unknown>,
+            ) => Promise<string>;
+          }
+        ).markRevisionLiveCommitted.bind(repo);
+        await expect(
+          markFn('fp-spoof', 4, { requireOutbox: true, expectedFingerprint: newFp }),
+        ).rejects.toThrow(/Invalid or mismatched staging outbox row/);
+        outboxRows[1]!['status'] = 'committed';
+        await expect(
+          markFn('fp-spoof', 4, { requireOutbox: true, expectedFingerprint: newFp }),
+        ).rejects.toThrow(/Invalid or mismatched committed outbox row/);
+      }
+
+      // 4. Overtaken abandoned race in stageOutboxRow reallocates cleanly instead of throwing Outbox sequence collision.
+      {
+        const { docs, closures, outboxRows, dbService } = makeR72HydratedDb();
+        const live3 = makeLiveDoc('overtaken-ab', 'rev-3', 3);
+        docs.push(live3);
+        const repo = new GlobalEventRepository(dbService as never);
+        await repo.onModuleInit();
+        const fpFn = (
+          repo as unknown as { computeSubstantiveFingerprint: (d: Record<string, unknown>) => string }
+        ).computeSubstantiveFingerprint.bind(repo);
+        const rev3Fp = fpFn(live3);
+        closures.push({
+          _id: new mongoose.Types.ObjectId(),
+          eventId: 'overtaken-ab',
+          closed: false,
+          endTimestamp: null,
+          ingestedAt: new Date(nowMs - 30_000),
+          closedIngestedAt: null,
+          revisionSeq: 3,
+          liveCommittedSeq: 3,
+          foldPublishedSeq: 2,
+          outboxCompactedThroughSeq: 0,
+          lastAbandonedSeq: 0,
+          abandonedSeqs: [],
+          abandonedSeqsOverflowThroughSeq: 0,
+          abandonedCount: 0,
+          contentPersistedAt: new Date(nowMs - 30_000),
+          contentFingerprint: rev3Fp,
+          source: 'Cloudflare Radar',
+        });
+        outboxRows.push({
+          _id: new mongoose.Types.ObjectId(),
+          outboxKey: 'overtaken-ab#3',
+          eventId: 'overtaken-ab',
+          seq: 3,
+          status: 'committed',
+          fingerprint: rev3Fp,
+          emitTs: nowMs - 30_000,
+          event: makeEvent('overtaken-ab', 'rev-3', 0, { ongoing: true }),
+        });
+        const outboxCol = dbService.getRepository('GlobalEventFoldOutbox') as unknown as {
+          create: (d: Record<string, unknown>) => Promise<Record<string, unknown>>;
+        };
+        const origOutboxCreate = outboxCol.create;
+        let overtakenOnce = false;
+        outboxCol.create = async (d) => {
+          if (!overtakenOnce && d['outboxKey'] === 'overtaken-ab#4') {
+            overtakenOnce = true;
+            closures[0]!['abandonedSeqs'] = [4];
+            closures[0]!['lastAbandonedSeq'] = 4;
+            closures[0]!['abandonedCount'] = 1;
+            outboxRows.push({
+              _id: new mongoose.Types.ObjectId(),
+              outboxKey: 'overtaken-ab#4',
+              eventId: 'overtaken-ab',
+              seq: 4,
+              status: 'abandoned',
+              fingerprint: '0'.repeat(64),
+              emitTs: nowMs - 10_000,
+              event: {},
+              payloadBytes: 2,
+            });
+            throw Object.assign(new Error('E11000 duplicate key on outboxKey'), { code: 11000 });
+          }
+          return origOutboxCreate(d);
+        };
+        const upRes = await repo.upsertEvent(
+          makeEvent('overtaken-ab', 'rev-4-reallocated', 5_000, { ongoing: true }),
+        );
+        expect(upRes.accepted).toBe(true);
+        expect(upRes.revisionSeq).toBe(5);
+        expect(docs[0]?.['title']).toBe('rev-4-reallocated');
       }
     });
   });
