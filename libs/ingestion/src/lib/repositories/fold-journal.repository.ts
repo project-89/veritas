@@ -743,7 +743,7 @@ export class FoldJournalRepository implements OnModuleInit {
     }
 
     try {
-      return await this.repo.find(filter, { limit, sort: { t: 1, eventId: 1 } });
+      return await this.repo.find(filter, { limit, sort: { t: 1, eventId: 1 }, lean: true });
     } catch (error: unknown) {
       const err = error as Error;
       this.logger.error(`Fold journal read failed: ${err.message}`);
@@ -761,6 +761,7 @@ export class FoldJournalRepository implements OnModuleInit {
       const rows = await this.repo.find({ published: { $ne: false } } as Record<string, unknown>, {
         limit: 1,
         sort: { t: -1, eventId: -1 },
+        lean: true,
       });
       const last = rows[0];
       return last ? { t: last.t, eventId: last.eventId } : null;

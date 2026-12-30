@@ -18,20 +18,13 @@ import {
 import mongoose from 'mongoose';
 import { EventsController } from '../../src/app/controllers/events.controller';
 
-const SAFE_FIELDS_AS_RAW: Record<string, boolean> = Object.freeze(
-  Object.fromEntries(
-    Object.getOwnPropertyNames(Object.prototype)
-      .filter((k) => k !== '__proto__')
-      .map((k) => [k, false]),
-  ),
-);
-
 const MONGO_URI = process.env['MONGODB_TEST_URI'];
 const describeMongo = MONGO_URI ? describe : describe.skip;
 
 function wrapModel(model: mongoose.Model<Record<string, unknown>>) {
+  const repo = new MongoDBRepository<Record<string, unknown>>(model as never);
   return {
-    find: async (
+    find: (
       filter: Record<string, unknown> = {},
       opts: {
         projection?: Record<string, 0 | 1>;
@@ -41,68 +34,19 @@ function wrapModel(model: mongoose.Model<Record<string, unknown>>) {
         lean?: boolean;
         maxTimeMS?: number;
       } = {},
-    ) => {
-      if (opts.lean) {
-        const q = model.find(filter);
-        q.cast(model);
-        const castFilter = q.getFilter();
-        const findOpts: Record<string, unknown> = { fieldsAsRaw: Object.create(null) };
-        if (opts.projection) findOpts['projection'] = opts.projection;
-        if (opts.maxTimeMS) findOpts['maxTimeMS'] = opts.maxTimeMS;
-        let cursor = model.collection.find(castFilter as never, findOpts);
-        if (opts.skip) cursor = cursor.skip(opts.skip);
-        if (opts.limit) cursor = cursor.limit(opts.limit);
-        if (opts.sort) cursor = cursor.sort(opts.sort);
-        return cursor.toArray();
-      }
-      let q = model.find(filter).setOptions({ fieldsAsRaw: SAFE_FIELDS_AS_RAW });
-      if (opts.projection) q = q.select(opts.projection);
-      if (opts.sort) q = q.sort(opts.sort);
-      if (opts.skip) q = q.skip(opts.skip);
-      if (opts.limit) q = q.limit(opts.limit);
-      if (opts.maxTimeMS) q = q.maxTimeMS(opts.maxTimeMS);
-      return q.exec();
-    },
-    findOne: async (
+    ) => repo.find(filter, opts),
+    findOne: (
       filter: Record<string, unknown> = {},
       opts: { projection?: Record<string, 0 | 1>; lean?: boolean; maxTimeMS?: number } = {},
-    ) => {
-      if (opts.lean) {
-        const q = model.findOne(filter);
-        q.cast(model);
-        const castFilter = q.getFilter();
-        const findOpts: Record<string, unknown> = { fieldsAsRaw: Object.create(null) };
-        if (opts.projection) findOpts['projection'] = opts.projection;
-        if (opts.maxTimeMS) findOpts['maxTimeMS'] = opts.maxTimeMS;
-        return model.collection.findOne(castFilter as never, findOpts);
-      }
-      let q = model.findOne(filter).setOptions({ fieldsAsRaw: SAFE_FIELDS_AS_RAW });
-      if (opts.projection) q = q.select(opts.projection);
-      if (opts.maxTimeMS) q = q.maxTimeMS(opts.maxTimeMS);
-      return q.exec();
-    },
-    create: async (doc: Record<string, unknown>) => model.create(doc),
-    updateMany: async (filter: Record<string, unknown>, update: Record<string, unknown>) => {
-      const res = await model.updateMany(filter, update).exec();
-      return res.modifiedCount ?? 0;
-    },
-    updateById: async (id: string, update: Record<string, unknown>) =>
-      model.findByIdAndUpdate(id, update, { new: true }).exec(),
-    deleteMany: async (filter: Record<string, unknown>) => {
-      const res = await model.deleteMany(filter).exec();
-      return res.deletedCount ?? 0;
-    },
-    aggregate: async (
-      pipeline: Array<Record<string, unknown>>,
-      opts: { maxTimeMS?: number } = {},
-    ) => {
-      const aggOpts: Record<string, unknown> = { fieldsAsRaw: Object.create(null) };
-      if (opts.maxTimeMS) aggOpts['maxTimeMS'] = opts.maxTimeMS;
-      return model.collection.aggregate(pipeline, aggOpts).toArray();
-    },
-    ensureIndexes: async () => {
-      await model.createIndexes();
-    },
+    ) => repo.findOne(filter, opts),
+    create: (doc: Record<string, unknown>) => repo.create(doc),
+    updateMany: (filter: Record<string, unknown>, update: Record<string, unknown>) =>
+      repo.updateMany(filter, update),
+    updateById: (id: string, update: Record<string, unknown>) => repo.updateById(id, update),
+    deleteMany: (filter: Record<string, unknown>) => repo.deleteMany(filter),
+    aggregate: (pipeline: Array<Record<string, unknown>>, opts: { maxTimeMS?: number } = {}) =>
+      repo.aggregate<Record<string, unknown>>(pipeline, opts),
+    ensureIndexes: () => repo.ensureIndexes(),
   };
 }
 
@@ -4949,9 +4893,440 @@ describeMongo('GlobalEventRepository real MongoDB integration', () => {
             }).exec()
           ).modifiedCount,
         ).toBe(0);
+
+        // 18h. Undefined object properties are omitted and array undefined entries normalize to null so BSON sizing and rollback CAS match MongoDB writes.
+        await clearAll();
+        const eidUndef = 'mongo-undef-metadata';
+        expect((await repo.upsertEvent(mkEv(eidUndef, 'Undef V1', nowMs - 20_000))).accepted).toBe(
+          true,
+        );
+        const hugeUndefKey = 'x'.repeat(13_000_000);
+        const undefR2 = await repo.upsertEvent(
+          mkEv(eidUndef, 'Undef V2', nowMs - 10_000, {
+            metadata: {
+              [hugeUndefKey]: undefined,
+              arr: [1, undefined, 2],
+              ongoing: true,
+              endDate: null,
+            },
+          }),
+        );
+        expect(undefR2.accepted).toBe(true);
+        expect(undefR2.revisionSeq).toBe(2);
+        const storedUndef = await EventModel.collection.findOne({ eventId: eidUndef });
+        expect(storedUndef).not.toBeNull();
+        const storedUndefBytes = mongoose.mongo.BSON.calculateObjectSize(
+          storedUndef as Record<string, unknown>,
+        );
+        expect(storedUndefBytes).toBeLessThan(MAX_PERSISTED_EVENT_BSON_BYTES);
+        expect(Math.abs((storedUndef?.['payloadBytes'] as number) - storedUndefBytes)).toBeLessThan(
+          128,
+        );
+        const storedUndefMeta = storedUndef?.['metadata'] as Record<string, unknown>;
+        expect(Object.prototype.hasOwnProperty.call(storedUndefMeta, hugeUndefKey)).toBe(false);
+        expect(storedUndefMeta['arr']).toEqual([1, null, 2]);
+
+        // Rollback CAS matches `{}` when `collectorIngestedAt: { x: undefined }` was normalized before write.
+        const eidUndefRb = 'mongo-undef-rollback';
+        const evUndefWrap = wrapModel(EventModel);
+        const origUndefUpd = evUndefWrap.updateMany;
+        let undefRbModified = 0;
+        let capturedRb = false;
+        evUndefWrap.updateMany = async (f: Record<string, unknown>, u: Record<string, unknown>) => {
+          const cnt = await origUndefUpd(f, u);
+          if (capturedRb) {
+            capturedRb = false;
+            undefRbModified = cnt;
+          }
+          return cnt;
+        };
+        const peerUndef = new GlobalEventRepository({
+          registerModel: () => undefined,
+          getRepository: (name: string) =>
+            name === 'GlobalEvent'
+              ? evUndefWrap
+              : wrapModel(name === 'GlobalEventClosure' ? ClosureModel : OutboxModel),
+        } as never);
+        await peerUndef.onModuleInit();
+        expect(
+          (await peerUndef.upsertEvent(mkEv(eidUndefRb, 'Undef RB V1', nowMs - 20_000))).accepted,
+        ).toBe(true);
+        const origUndefMark = (
+          peerUndef as unknown as {
+            markRevisionLiveCommitted: (
+              e: string,
+              s: number,
+              o?: Record<string, unknown>,
+            ) => Promise<string>;
+          }
+        ).markRevisionLiveCommitted.bind(peerUndef);
+        let firedUndefRb = false;
+        (
+          peerUndef as unknown as {
+            markRevisionLiveCommitted: (
+              e: string,
+              s: number,
+              o?: Record<string, unknown>,
+            ) => Promise<string>;
+          }
+        ).markRevisionLiveCommitted = async (e, s, o) => {
+          if (!firedUndefRb && e === eidUndefRb && s === 2) {
+            firedUndefRb = true;
+            capturedRb = true;
+            await ClosureModel.updateOne(
+              { eventId: eidUndefRb },
+              { $set: { abandonedSeqs: [2], lastAbandonedSeq: 2, abandonedCount: 1 } },
+            );
+            await OutboxModel.updateOne(
+              { outboxKey: `${eidUndefRb}#2` },
+              { $set: { status: 'abandoned' } },
+            );
+            return 'abandoned_lost';
+          }
+          return origUndefMark(e, s, o);
+        };
+        const undefRbRes = await peerUndef.upsertEvent(
+          mkEv(eidUndefRb, 'Undef RB V2', nowMs - 10_000, {
+            metadata: { collectorIngestedAt: { x: undefined }, ongoing: true, endDate: null },
+          }),
+        );
+        expect(firedUndefRb).toBe(true);
+        expect(undefRbModified).toBe(1);
+        expect(undefRbRes.accepted).toBe(true);
+        expect(undefRbRes.revisionSeq).toBe(3);
+
+        // 18i. Uncommitted ledger tips never falsely deduplicate eligible updates (open, close, reopen, stale, concurrent commit, and 10% fault injection).
+        await clearAll();
+        const FoldEntryModel18i =
+          (conn.models['FoldJournal'] as mongoose.Model<Record<string, unknown>> | undefined) ??
+          conn.model('FoldJournal', FoldJournalModel as unknown as mongoose.Schema, 'fold_journal');
+        const FoldCursorModel18i =
+          (conn.models['FoldJournalCursor'] as
+            | mongoose.Model<Record<string, unknown>>
+            | undefined) ??
+          conn.model(
+            'FoldJournalCursor',
+            FoldJournalCursorModel as unknown as mongoose.Schema,
+            'fold_journal_cursors',
+          );
+        await Promise.all([FoldEntryModel18i.deleteMany({}), FoldCursorModel18i.deleteMany({})]);
+        const makeStack = (
+          opts: {
+            interceptEvUpdate?: (
+              orig: (f: Record<string, unknown>, u: Record<string, unknown>) => Promise<number>,
+              f: Record<string, unknown>,
+              u: Record<string, unknown>,
+            ) => Promise<number>;
+            faultProb?: number;
+          } = {},
+        ) => {
+          const maybeFault = () => {
+            if (opts.faultProb && Math.random() < opts.faultProb) {
+              throw new Error('injected transient db fault');
+            }
+          };
+          const wrapWithFault = (m: mongoose.Model<Record<string, unknown>>, isEv = false) => {
+            const w = wrapModel(m);
+            const origFind = w.find;
+            const origFindOne = w.findOne;
+            const origCreate = w.create;
+            const origUpdateMany = w.updateMany;
+            const origDeleteMany = w.deleteMany;
+            const origAgg = w.aggregate;
+            if (opts.faultProb) {
+              w.find = async (f, o) => {
+                maybeFault();
+                return origFind(f, o);
+              };
+              w.findOne = async (f, o) => {
+                maybeFault();
+                return origFindOne(f, o);
+              };
+              w.create = async (d) => {
+                maybeFault();
+                return origCreate(d);
+              };
+              w.updateMany = async (f, u) => {
+                maybeFault();
+                return isEv && opts.interceptEvUpdate
+                  ? opts.interceptEvUpdate(origUpdateMany, f, u)
+                  : origUpdateMany(f, u);
+              };
+              w.deleteMany = async (f) => {
+                maybeFault();
+                return origDeleteMany(f);
+              };
+              w.aggregate = async (p, o) => {
+                maybeFault();
+                return origAgg(p, o);
+              };
+            } else if (isEv && opts.interceptEvUpdate) {
+              w.updateMany = (f, u) => opts.interceptEvUpdate!(origUpdateMany, f, u);
+            }
+            return w;
+          };
+          const map: Record<string, ReturnType<typeof wrapModel>> = {
+            GlobalEvent: wrapWithFault(EventModel, true),
+            GlobalEventClosure: wrapWithFault(ClosureModel),
+            GlobalEventFoldOutbox: wrapWithFault(OutboxModel),
+            FoldJournal: wrapWithFault(FoldEntryModel18i),
+            FoldJournalCursor: wrapWithFault(FoldCursorModel18i),
+          };
+          const dbSvc = {
+            registerModel: () => undefined,
+            getRepository: (n: string) => map[n],
+          };
+          const r = new GlobalEventRepository(dbSvc as never);
+          const fRepo = new FoldJournalRepository(dbSvc as never);
+          const svc = new GlobalEventAggregationService(
+            { get: jest.fn() } as unknown as ModuleRef,
+            r as never,
+            fRepo,
+            [],
+            undefined,
+            [],
+          );
+          return { r, fRepo, svc };
+        };
+
+        const initStack = async (opts: Parameters<typeof makeStack>[0] = {}) => {
+          const s = makeStack(opts);
+          await s.r.onModuleInit();
+          await s.fRepo.onModuleInit();
+          await s.fRepo.initializeAsync();
+          return s;
+        };
+
+        const mkVerEv = (
+          id: string,
+          title: string,
+          tsMs: number,
+          overrides: Record<string, unknown> = {},
+        ) =>
+          mkEv(id, title, nowMs - 120_000, {
+            provenance: {
+              sourceTier: 'tier-1',
+              observationType: 'sensor',
+              observedAt: new Date(nowMs - 120_000).toISOString(),
+              ingestedAt: new Date(tsMs).toISOString(),
+              degradedMode: false,
+            },
+            ...overrides,
+          });
+
+        // Case 1: open v5 committed -> open v7 live write fails -> open v6 returns retryable failure -> sweep abandons rev 2 -> resend v6 commits rev 3.
+        {
+          let failNextLive = false;
+          const s = await initStack({
+            interceptEvUpdate: async (orig, f, u) => {
+              if (failNextLive) {
+                failNextLive = false;
+                throw new Error('injected live write fail');
+              }
+              return orig(f, u);
+            },
+          });
+          const eid = 'mongo-uncomm-open';
+          const v5 = mkVerEv(eid, 'Open v5', nowMs - 50_000);
+          const v6 = mkVerEv(eid, 'Open v6', nowMs - 40_000);
+          const v7 = mkVerEv(eid, 'Open v7', nowMs - 30_000);
+          expect((await s.svc.ingestExternalEventsDetailed([v5])).accepted).toBe(1);
+          failNextLive = true;
+          expect((await s.svc.ingestExternalEventsDetailed([v7])).failedEventIds).toEqual([eid]);
+          const rV6 = await s.svc.ingestExternalEventsDetailed([v6]);
+          expect(rV6.accepted).toBe(0);
+          expect(rV6.deduplicated).toBe(0);
+          expect(rV6.failedEventIds).toEqual([eid]);
+          await OutboxModel.collection.updateOne(
+            { outboxKey: `${eid}#2` },
+            { $set: { createdAt: new Date(nowMs - 120_000) } },
+          );
+          await ClosureModel.collection.updateOne(
+            { eventId: eid },
+            { $set: { contentPersistedAt: new Date(nowMs - 120_000) } },
+          );
+          await s.svc.drainPendingFoldOutbox(5);
+          const rowAfterDrain = await OutboxModel.findOne({ outboxKey: `${eid}#2` }).lean();
+          const lcAfterDrain = await ClosureModel.findOne({ eventId: eid }).lean();
+          expect(
+            rowAfterDrain?.['status'] === 'abandoned' ||
+              (rowAfterDrain === null &&
+                (((lcAfterDrain?.['abandonedSeqs'] as number[] | undefined) ?? []).includes(2) ||
+                  ((lcAfterDrain?.['outboxCompactedThroughSeq'] as number | undefined) ?? 0) >= 2)),
+          ).toBe(true);
+          const rV6Retry = await s.svc.ingestExternalEventsDetailed([v6]);
+          expect(rV6Retry.accepted).toBe(1);
+          expect((await EventModel.findOne({ eventId: eid }).lean())?.['title']).toBe('Open v6');
+          expect((await EventModel.findOne({ eventId: eid }).lean())?.['revisionSeq']).toBe(3);
+
+          // Case 4: stale v4 < v5 while a newer open rev is uncommitted immediately deduplicates.
+          failNextLive = true;
+          const v9 = mkVerEv(eid, 'Open v9', nowMs - 10_000);
+          const v4 = mkVerEv(eid, 'Open v4', nowMs - 60_000);
+          expect((await s.svc.ingestExternalEventsDetailed([v9])).failedEventIds).toEqual([eid]);
+          const rV4 = await s.svc.ingestExternalEventsDetailed([v4]);
+          expect(rV4.accepted).toBe(0);
+          expect(rV4.deduplicated).toBe(1);
+          expect(rV4.failedEventIds ?? []).toEqual([]);
+          await s.svc.onModuleDestroy();
+        }
+
+        // Case 2: close v5 committed -> close v7 live write fails -> older close v6 returns failedEventIds.
+        {
+          let failNextLive = false;
+          const s = await initStack({
+            interceptEvUpdate: async (orig, f, u) => {
+              if (failNextLive) {
+                failNextLive = false;
+                throw new Error('injected close write fail');
+              }
+              return orig(f, u);
+            },
+          });
+          const eid = 'mongo-uncomm-close';
+          const mkClose = (title: string, offsetMs: number) =>
+            mkVerEv(eid, title, nowMs - offsetMs, {
+              metadata: { ongoing: false, endDate: new Date(nowMs - 80_000).toISOString() },
+            });
+          expect(
+            (await s.svc.ingestExternalEventsDetailed([mkClose('Close v5', 50_000)])).accepted,
+          ).toBe(1);
+          failNextLive = true;
+          expect(
+            (await s.svc.ingestExternalEventsDetailed([mkClose('Close v7', 30_000)]))
+              .failedEventIds,
+          ).toEqual([eid]);
+          const rCloseV6 = await s.svc.ingestExternalEventsDetailed([mkClose('Close v6', 40_000)]);
+          expect(rCloseV6.accepted).toBe(0);
+          expect(rCloseV6.deduplicated).toBe(0);
+          expect(rCloseV6.failedEventIds).toEqual([eid]);
+          await s.svc.onModuleDestroy();
+        }
+
+        // Case 3: open v5 committed -> close v7 live write fails -> newer open v8 returns failedEventIds while direct repo returns accepted:false + supersededByUncommitted:true.
+        {
+          let failNextLive = false;
+          const s = await initStack({
+            interceptEvUpdate: async (orig, f, u) => {
+              if (failNextLive) {
+                failNextLive = false;
+                throw new Error('injected close write fail');
+              }
+              return orig(f, u);
+            },
+          });
+          const eid = 'mongo-uncomm-reopen';
+          const v5 = mkVerEv(eid, 'Open v5', nowMs - 50_000);
+          const closeV7 = mkVerEv(eid, 'Close v7', nowMs - 30_000, {
+            metadata: { ongoing: false, endDate: new Date(nowMs - 80_000).toISOString() },
+          });
+          const openV8 = mkVerEv(eid, 'Open v8', nowMs - 20_000);
+          expect((await s.svc.ingestExternalEventsDetailed([v5])).accepted).toBe(1);
+          failNextLive = true;
+          expect((await s.svc.ingestExternalEventsDetailed([closeV7])).failedEventIds).toEqual([
+            eid,
+          ]);
+          const directRes = await s.r.upsertEvent(openV8);
+          expect(directRes.accepted).toBe(false);
+          expect(directRes.supersededByUncommitted).toBe(true);
+          const svcRes = await s.svc.ingestExternalEventsDetailed([openV8]);
+          expect(svcRes.accepted).toBe(0);
+          expect(svcRes.deduplicated).toBe(0);
+          expect(svcRes.failedEventIds).toEqual([eid]);
+          await s.svc.onModuleDestroy();
+        }
+
+        // Case 5: concurrent writer commits v7 during wait -> v6 cleanly returns deduplicated:1 with no failure.
+        {
+          let failNextLive = false;
+          const s1 = await initStack({
+            interceptEvUpdate: async (orig, f, u) => {
+              if (failNextLive) {
+                failNextLive = false;
+                throw new Error('injected pause fail');
+              }
+              return orig(f, u);
+            },
+          });
+          const s2 = await initStack();
+          const eid = 'mongo-uncomm-concurrent-commit';
+          const v5 = mkVerEv(eid, 'Conc v5', nowMs - 50_000);
+          const v6 = mkVerEv(eid, 'Conc v6', nowMs - 40_000);
+          const v7 = mkVerEv(eid, 'Conc v7', nowMs - 30_000);
+          expect((await s1.svc.ingestExternalEventsDetailed([v5])).accepted).toBe(1);
+          failNextLive = true;
+          expect((await s1.svc.ingestExternalEventsDetailed([v7])).failedEventIds).toEqual([eid]);
+          const waitTimer = setTimeout(() => {
+            void s2.svc.ingestExternalEventsDetailed([v7]);
+          }, 10);
+          const rV6 = await s1.svc.ingestExternalEventsDetailed([v6]);
+          clearTimeout(waitTimer);
+          expect(rV6.accepted).toBe(0);
+          expect(rV6.deduplicated).toBe(1);
+          expect(rV6.failedEventIds ?? []).toEqual([]);
+          expect((await EventModel.findOne({ eventId: eid }).lean())?.['title']).toBe('Conc v7');
+          await Promise.all([s1.svc.onModuleDestroy(), s2.svc.onModuleDestroy()]);
+        }
+
+        // Case 6: 3 replicas with 10% transient DB faults across 40 events never end below their newest acknowledged revision.
+        {
+          await clearAll();
+          await Promise.all([FoldEntryModel18i.deleteMany({}), FoldCursorModel18i.deleteMany({})]);
+          const replicas = await Promise.all([
+            initStack({ faultProb: 0.1 }),
+            initStack({ faultProb: 0.1 }),
+            initStack({ faultProb: 0.1 }),
+          ]);
+          const clean = await initStack();
+          const maxAckVer = new Map<string, number>();
+          const eventIds = Array.from({ length: 40 }, (_, i) => `mongo-fault-ev-${i}`);
+          for (const eid of eventIds) {
+            await clean.svc.ingestExternalEventsDetailed([
+              mkVerEv(eid, `${eid}-v1`, nowMs - 100_000),
+            ]);
+            maxAckVer.set(eid, 1);
+          }
+          for (let ver = 2; ver <= 4; ver += 1) {
+            await Promise.all(
+              eventIds.map(async (eid, idx) => {
+                const rep = replicas[(idx + ver) % replicas.length]!;
+                const ev = mkVerEv(eid, `${eid}-v${ver}`, nowMs - (100 - ver * 10) * 1_000);
+                const res = await rep.svc.ingestExternalEventsDetailed([ev]);
+                if (res.accepted > 0 || res.deduplicated > 0) {
+                  maxAckVer.set(eid, Math.max(maxAckVer.get(eid) ?? 0, ver));
+                }
+              }),
+            );
+          }
+          // Age out any uncommitted staging rows and drain so every unretried failure is abandoned.
+          await OutboxModel.collection.updateMany(
+            { status: 'staging' },
+            { $set: { createdAt: new Date(nowMs - 120_000) } },
+          );
+          await ClosureModel.collection.updateMany(
+            {},
+            { $set: { contentPersistedAt: new Date(nowMs - 120_000) } },
+          );
+          await clean.svc.drainPendingFoldOutbox(50);
+          let lostCount = 0;
+          for (const eid of eventIds) {
+            const live = await clean.r.getEventById(eid);
+            const title = live?.title ?? '';
+            const m = /-v(\d+)$/.exec(title);
+            const liveVer = m ? Number(m[1]) : 0;
+            if (liveVer < (maxAckVer.get(eid) ?? 1)) {
+              lostCount += 1;
+            }
+          }
+          expect(lostCount).toBe(0);
+          await Promise.all([
+            ...replicas.map((s) => s.svc.onModuleDestroy()),
+            clean.svc.onModuleDestroy(),
+          ]);
+        }
       }
     } finally {
       restoreAll();
     }
-  }, 90_000);
+  }, 120_000);
 });

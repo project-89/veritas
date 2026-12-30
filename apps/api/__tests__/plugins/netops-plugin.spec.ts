@@ -48335,6 +48335,92 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         expect(degradedAdapter.getHealth().degraded).toBe(true);
         expect(degradedCache.saveSignals).not.toHaveBeenCalled();
       }
+
+      // IodaSignalAdapter skips cacheStore.saveSignals when healthy poll still has background backfill pending.
+      {
+        const iodaNow = () => Date.parse('2026-12-28T01:00:05.000Z');
+        const backfillCache = {
+          findGlobalCache: jest.fn(async () => null),
+          saveSignals: jest.fn(async () => undefined),
+        };
+        const backfillFetch = jest.fn(async (input: string | URL) => {
+          const url = new URL(String(input));
+          if (url.hostname === 'stat.ripe.net') {
+            const asnNum = (url.searchParams.get('resource') ?? '').replace(/^AS/i, '');
+            return jsonResponse({
+              status: 'ok',
+              status_code: 200,
+              data: { located_resources: [{ resource: asnNum, location: 'DE' }] },
+            });
+          }
+          if (url.searchParams.get('entityType') === 'country') {
+            return jsonResponse({ data: [] });
+          }
+          const t = Math.floor(Date.parse('2026-12-28T01:00:00.000Z') / 1000);
+          return jsonResponse({
+            data: [101, 102, 103].map((asn) => ({
+              entity: { code: String(asn), name: `AS${asn}`, type: 'asn', attrs: {} },
+              datasource: 'bgp',
+              time: t,
+              level: 'critical',
+              condition: '< 0.25',
+              value: 10,
+              historyValue: 100,
+            })),
+          });
+        }) as unknown as typeof fetch;
+        const backfillAdapter = new IodaSignalAdapter({
+          nowFn: iodaNow,
+          maxAsnLookups: 1,
+          backgroundBackfill: true,
+          cacheStore: backfillCache as never,
+          http: new NetOpsHttpClient({
+            nowFn: iodaNow,
+            fetchFn: backfillFetch,
+            rateLimiter: fastLimiter(),
+          }),
+        });
+        const partialSignals = await backfillAdapter.fetchSignals({
+          keywords: [],
+          startDate: '2026-12-28T00:59:00.000Z',
+          endDate: '2026-12-28T01:00:05.000Z',
+        });
+        expect(partialSignals).toHaveLength(1);
+        expect(backfillAdapter.getHealth().degraded).toBe(false);
+        expect(backfillAdapter.getHealth().backfillPending).toBe(true);
+        expect(backfillCache.saveSignals).not.toHaveBeenCalled();
+      }
+
+      // SidecarIngestService does not record idempotencyKey when ingest reports retryable failedEventIds.
+      {
+        const retryIngest = jest
+          .fn()
+          .mockResolvedValueOnce({
+            accepted: 0,
+            deduplicated: 0,
+            failedEventIds: ['idem-retry-evt'],
+          })
+          .mockResolvedValueOnce({
+            accepted: 1,
+            deduplicated: 0,
+            acceptedEventIds: ['idem-retry-evt'],
+          });
+        const retryBody = {
+          events: [
+            {
+              ...baseSidecarEv,
+              id: 'idem-retry-evt',
+              idempotencyKey: 'key-idem-retry-1',
+            },
+          ],
+        };
+        await expect(sidecar.ingestEvents('guard-node', retryBody, retryIngest)).rejects.toThrow(
+          /retry required/i,
+        );
+        const secondAttempt = await sidecar.ingestEvents('guard-node', retryBody, retryIngest);
+        expect(secondAttempt.accepted).toBe(1);
+        expect(retryIngest).toHaveBeenCalledTimes(2);
+      }
     });
   });
 });

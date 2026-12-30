@@ -174,6 +174,7 @@ interface EventRepository {
     legacySnapshotFingerprints?: Record<number, string>;
     abandonedSeqs?: number[];
     closed: boolean;
+    committedClosed?: boolean;
     contentFingerprint?: string;
     contentPersistedAtMs?: number;
     contentPersistedHrNs?: bigint;
@@ -245,10 +246,7 @@ interface EventRepository {
     seq: number,
     extendMs?: number,
   ): Promise<boolean>;
-  releaseFoldDrainLease?(
-    eventId: string,
-    lease: { owner: string; epoch: number },
-  ): Promise<void>;
+  releaseFoldDrainLease?(eventId: string, lease: { owner: string; epoch: number }): Promise<void>;
   getPendingFoldOutboxRows?(
     eventId: string,
     afterSeq: number,
@@ -283,9 +281,7 @@ interface EventRepository {
       createdAt?: Date;
     }>
   >;
-  getFoldOutboxRowsByKeys?(
-    outboxKeys: string[],
-  ): Promise<
+  getFoldOutboxRowsByKeys?(outboxKeys: string[]): Promise<
     Array<{
       outboxKey: string;
       eventId: string;
@@ -743,7 +739,10 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
   }
 
   private enforceSeenBounds(): void {
-    while (this.seen.size > MAX_SEEN_ENTRIES || (this.seen.size > 1 && this.seenTotalBytes > MAX_SEEN_BYTES)) {
+    while (
+      this.seen.size > MAX_SEEN_ENTRIES ||
+      (this.seen.size > 1 && this.seenTotalBytes > MAX_SEEN_BYTES)
+    ) {
       const oldestKey = this.seen.keys().next().value;
       if (oldestKey === undefined) break;
       this.deleteSeenEntry(oldestKey);
@@ -1075,10 +1074,7 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
     }
   }
 
-  private async pollPluginAdapter(
-    parsed: ParsedPluginRegistration,
-    index: number,
-  ): Promise<void> {
+  private async pollPluginAdapter(parsed: ParsedPluginRegistration, index: number): Promise<void> {
     if (this.destroyed || this.pluginInFlight.has(index)) return;
     const available = this.isPluginAdapterAvailable(parsed);
     const prevAvailable = this.pluginAvailabilityState.get(index);
@@ -1185,7 +1181,9 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
         }
       }
 
-      this.logger.debug(`Plugin poll ${parsed.pluginId}/${parsed.name}: ${validEvents.length} events`);
+      this.logger.debug(
+        `Plugin poll ${parsed.pluginId}/${parsed.name}: ${validEvents.length} events`,
+      );
     } catch (err) {
       if (this.destroyed) return;
       if (err === timeoutSentinel) {
@@ -1258,8 +1256,7 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
         ? rawCountryCode.trim().toUpperCase()
         : undefined;
     const rawRegion = signal.metadata?.['region'];
-    const region =
-      typeof rawRegion === 'string' && rawRegion.trim() ? rawRegion.trim() : undefined;
+    const region = typeof rawRegion === 'string' && rawRegion.trim() ? rawRegion.trim() : undefined;
     return {
       id: typeof signal.id === 'string' ? signal.id : '',
       source:
@@ -1282,9 +1279,7 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
           ? { ...signal.metadata }
           : {},
       expiresAt: new Date(Date.now() + DEFAULT_EVENT_TTL_MS).toISOString(),
-      ...(rawProvenance !== undefined
-        ? { provenance: rawProvenance as TelemetryProvenance }
-        : {}),
+      ...(rawProvenance !== undefined ? { provenance: rawProvenance as TelemetryProvenance } : {}),
     };
   }
 
@@ -2091,7 +2086,9 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
             if (useLease) {
               const acquired = await this.eventRepo!.acquireFoldDrainLease!(eventId);
               if (acquired === 'missing') {
-                await this.eventRepo?.repairOrDeferMissingLedgerOutbox?.(eventId).catch(() => undefined);
+                await this.eventRepo
+                  ?.repairOrDeferMissingLedgerOutbox?.(eventId)
+                  .catch(() => undefined);
                 return;
               }
               if (!acquired) return;
@@ -2141,7 +2138,11 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
                 nextAttemptAt?: Date;
                 createdAt?: Date;
               };
-              const fetchRepairRows = async (afterSeq: number, upTo: number, rowLimit: number): Promise<RepairRow[]> => {
+              const fetchRepairRows = async (
+                afterSeq: number,
+                upTo: number,
+                rowLimit: number,
+              ): Promise<RepairRow[]> => {
                 if (typeof this.eventRepo?.getPendingFoldOutboxRows === 'function') {
                   const res = await this.eventRepo.getPendingFoldOutboxRows(eventId, afterSeq, {
                     upToSeq: upTo,
@@ -2157,7 +2158,9 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
                     upToSeq: upTo,
                     limit: rowLimit,
                   });
-                  const keys = idx.map((r) => r.outboxKey).filter((k) => typeof k === 'string' && k);
+                  const keys = idx
+                    .map((r) => r.outboxKey)
+                    .filter((k) => typeof k === 'string' && k);
                   if (keys.length > 0) {
                     const res = (await this.eventRepo.getFoldOutboxRowsByKeys(keys)) as RepairRow[];
                     return Array.isArray(res) ? res : [];
@@ -2166,9 +2169,7 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
                 return [];
               };
               let nextStartSeq =
-                prevCursor >= baseFloor && prevCursor < targetSeq
-                  ? prevCursor + 1
-                  : baseFloor + 1;
+                prevCursor >= baseFloor && prevCursor < targetSeq ? prevCursor + 1 : baseFloor + 1;
               let lastResolvedSeq = nextStartSeq - 1;
               let lastCheckedSeq = nextStartSeq - 1;
               let stoppedInFlight = false;
@@ -2251,13 +2252,15 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
                   ])) as RepairRow[];
                   if (Array.isArray(fetchedTip)) {
                     tipRow = fetchedTip.find(
-                      (r) => r && r.eventId === eventId && this.readSafePositiveInt(r.seq) === targetSeq,
+                      (r) =>
+                        r && r.eventId === eventId && this.readSafePositiveInt(r.seq) === targetSeq,
                     );
                   }
                 } else if (typeof this.eventRepo?.getPendingFoldOutboxRows === 'function') {
                   const fetchedTip = await fetchRepairRows(targetSeq - 1, targetSeq, 1);
                   tipRow = fetchedTip.find(
-                    (r) => r && r.eventId === eventId && this.readSafePositiveInt(r.seq) === targetSeq,
+                    (r) =>
+                      r && r.eventId === eventId && this.readSafePositiveInt(r.seq) === targetSeq,
                   );
                 }
                 if (tipRow) {
@@ -2371,7 +2374,8 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
     try {
       if (typeof this.eventRepo?.getLifecycleState === 'function') {
         const usePagedOutbox = typeof this.eventRepo.getPendingFoldOutboxRows === 'function';
-        let lifecycle: Awaited<ReturnType<NonNullable<EventRepository['getLifecycleState']>>> = null;
+        let lifecycle: Awaited<ReturnType<NonNullable<EventRepository['getLifecycleState']>>> =
+          null;
         try {
           lifecycle = await this.eventRepo.getLifecycleState(
             eventId,
@@ -2529,7 +2533,8 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
                       if (gapRes === 'repaired_abandoned') {
                         const assertGapFence =
                           lease && typeof this.eventRepo.verifyFoldDrainLease === 'function'
-                            ? () => this.eventRepo!.verifyFoldDrainLease!(eventId, lease!, expectedNext)
+                            ? () =>
+                                this.eventRepo!.verifyFoldDrainLease!(eventId, lease!, expectedNext)
                             : undefined;
                         if (assertGapFence && !(await assertGapFence().catch(() => false))) {
                           stopDrain = true;
@@ -2644,7 +2649,12 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
                   break;
                 }
               }
-              if (handledProjectedStep && selectedKeys.length === 0 && !stopDrain && !stopAfterPage) {
+              if (
+                handledProjectedStep &&
+                selectedKeys.length === 0 &&
+                !stopDrain &&
+                !stopAfterPage
+              ) {
                 if (expectedNext <= targetSeq) {
                   continue;
                 }
@@ -2873,9 +2883,9 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
                     break;
                   }
                 }
-                await this.eventRepo.deferFoldOutboxRetry?.(eventId, rowSeq, 5_000).catch(
-                  () => undefined,
-                );
+                await this.eventRepo
+                  .deferFoldOutboxRetry?.(eventId, rowSeq, 5_000)
+                  .catch(() => undefined);
                 stopDrain = true;
                 break;
               }
@@ -2895,9 +2905,9 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
                   effectiveStatus = lifecycle.liveMatchesLedger ? 'committed' : 'in_flight';
                 }
                 if (effectiveStatus === 'in_flight') {
-                  await this.eventRepo.deferFoldOutboxRetry?.(eventId, rowSeq, 5_000).catch(
-                    () => undefined,
-                  );
+                  await this.eventRepo
+                    .deferFoldOutboxRetry?.(eventId, rowSeq, 5_000)
+                    .catch(() => undefined);
                   stopDrain = true;
                   break;
                 }
@@ -2926,7 +2936,11 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
                     if (Array.isArray(lc.abandonedSeqs) && lc.abandonedSeqs.includes(rowSeq)) {
                       return 'abandoned' as const;
                     }
-                    if (typeof lc.revisionSeq === 'number' && lc.revisionSeq >= 1 && rowSeq > lc.revisionSeq) {
+                    if (
+                      typeof lc.revisionSeq === 'number' &&
+                      lc.revisionSeq >= 1 &&
+                      rowSeq > lc.revisionSeq
+                    ) {
                       return 'reject' as const;
                     }
                     if (
@@ -3028,9 +3042,7 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
                     abandoned: true,
                   }))
                 ) {
-                  const stillFenced = assertFence
-                    ? await assertFence().catch(() => false)
-                    : true;
+                  const stillFenced = assertFence ? await assertFence().catch(() => false) : true;
                   if (stillFenced) {
                     await this.eventRepo
                       .deferFoldOutboxRetry?.(eventId, rowSeq, 5_000)
@@ -3077,9 +3089,9 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
               if (!ok) {
                 const stillFenced = assertFence ? await assertFence().catch(() => false) : true;
                 if (stillFenced) {
-                  await this.eventRepo.deferFoldOutboxRetry?.(eventId, rowSeq).catch(
-                    () => undefined,
-                  );
+                  await this.eventRepo
+                    .deferFoldOutboxRetry?.(eventId, rowSeq)
+                    .catch(() => undefined);
                 }
                 stopDrain = true;
                 break;
@@ -3161,9 +3173,7 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
       }
     }
     const authoritativeCurrent =
-      rejLifecycle?.liveMatchesLedger && rejLifecycle.liveEvent
-        ? rejLifecycle.liveEvent
-        : current;
+      rejLifecycle?.liveMatchesLedger && rejLifecycle.liveEvent ? rejLifecycle.liveEvent : current;
     const cf = this.eventUpdateFingerprint(authoritativeCurrent);
     const currIngested = this.readEventIngestedAtMs(authoritativeCurrent);
     const liveCurrentSeq =
@@ -3262,9 +3272,7 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
       return;
     }
     const authoritativeCurrent =
-      rejLifecycle?.liveMatchesLedger && rejLifecycle.liveEvent
-        ? rejLifecycle.liveEvent
-        : current;
+      rejLifecycle?.liveMatchesLedger && rejLifecycle.liveEvent ? rejLifecycle.liveEvent : current;
     const cf = this.eventUpdateFingerprint(authoritativeCurrent);
     const liveSeq =
       typeof authoritativeCurrent.revisionSeq === 'number' && authoritativeCurrent.revisionSeq >= 1
@@ -3275,7 +3283,10 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
       : liveSeq;
     const stampedCurrent = this.withRevisionSeq(authoritativeCurrent, authoritativeSeq);
     const shouldReconcile = prevSeen.fingerprint !== cf || authoritativeSeq > prevSeen.revisionSeq;
-    const foldPublishedSeq = Math.max(prevSeen.foldPublishedSeq, rejLifecycle?.foldPublishedSeq ?? 0);
+    const foldPublishedSeq = Math.max(
+      prevSeen.foldPublishedSeq,
+      rejLifecycle?.foldPublishedSeq ?? 0,
+    );
     if (replaceEntry) {
       this.setSeenEntry(eventId, {
         ts: Date.now(),
@@ -3404,9 +3415,7 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
       if (canFallbackToSingleDrain) {
         fallbackSingle.push(item);
       } else {
-        await this.eventRepo
-          ?.deferFoldOutboxRetry?.(item.eventId, 1, 5_000)
-          .catch(() => undefined);
+        await this.eventRepo?.deferFoldOutboxRetry?.(item.eventId, 1, 5_000).catch(() => undefined);
       }
     };
     const fastCandidates: typeof items = [];
@@ -3628,9 +3637,7 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
           }
           if (readyToAppend.length === 0) continue;
 
-          let batchRes: Awaited<
-            ReturnType<NonNullable<FoldJournalSink['appendBatchChecked']>>
-          >;
+          let batchRes: Awaited<ReturnType<NonNullable<FoldJournalSink['appendBatchChecked']>>>;
           try {
             batchRes = await this.foldJournal.appendBatchChecked(
               readyToAppend.map((entry) => {
@@ -3726,6 +3733,7 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
     revisionSeq?: number;
     contentChanged?: boolean;
     createdFresh?: boolean;
+    supersededByUncommitted?: boolean;
   } {
     if (res && typeof res === 'object' && 'accepted' in res) {
       const typed = res as {
@@ -3734,16 +3742,35 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
         revisionSeq?: unknown;
         contentChanged?: unknown;
         createdFresh?: unknown;
+        supersededByUncommitted?: unknown;
       };
       return {
         accepted: typed.accepted !== false,
         current: typed.current,
         revisionSeq: typeof typed.revisionSeq === 'number' ? typed.revisionSeq : undefined,
-        contentChanged: typeof typed.contentChanged === 'boolean' ? typed.contentChanged : undefined,
+        contentChanged:
+          typeof typed.contentChanged === 'boolean' ? typed.contentChanged : undefined,
         ...(typed.createdFresh === true ? { createdFresh: true } : {}),
+        ...(typed.supersededByUncommitted === true ? { supersededByUncommitted: true } : {}),
       };
     }
     return { accepted: true };
+  }
+
+  private async upsertEventWithUncommittedWait(event: GlobalEvent) {
+    let res = this.parseUpsertResult(await this.eventRepo!.upsertEvent(event));
+    if (!res.accepted && res.supersededByUncommitted) {
+      for (const delayMs of [25, 50, 75]) {
+        if (this.destroyed) break;
+        await new Promise((resolve) => setTimeout(resolve, delayMs));
+        if (this.destroyed) break;
+        res = this.parseUpsertResult(await this.eventRepo!.upsertEvent(event));
+        if (res.accepted || !res.supersededByUncommitted) {
+          break;
+        }
+      }
+    }
+    return res;
   }
 
   private async withIngestLock<T>(eventId: string, fn: () => Promise<T>): Promise<T> {
@@ -3781,9 +3808,7 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
    * Detailed ingest entry point exposing per-event transient and permanent
    * persistence failure IDs for sidecar push reconciliation.
    */
-  async ingestExternalEventsDetailed(
-    events: GlobalEvent[],
-  ): Promise<{
+  async ingestExternalEventsDetailed(events: GlobalEvent[]): Promise<{
     accepted: number;
     deduplicated: number;
     acceptedEventIds?: string[];
@@ -3870,8 +3895,12 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
                 return;
               }
               try {
-                const res = this.parseUpsertResult(await this.eventRepo.upsertEvent(normalizedEvent));
+                const res = await this.upsertEventWithUncommittedWait(normalizedEvent);
                 if (!res.accepted) {
+                  if (res.supersededByUncommitted) {
+                    markFailed(normalizedEvent.id);
+                    return;
+                  }
                   if (res.current) {
                     const cf = this.eventUpdateFingerprint(res.current);
                     const liveSeq =
@@ -3893,7 +3922,9 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
                   return;
                 }
                 const acceptedEvent = res.current ?? normalizedEvent;
-                const effectiveFp = res.current ? this.eventUpdateFingerprint(acceptedEvent) : fingerprint;
+                const effectiveFp = res.current
+                  ? this.eventUpdateFingerprint(acceptedEvent)
+                  : fingerprint;
                 const effectiveIngestedMs = res.current
                   ? this.readEventIngestedAtMs(acceptedEvent)
                   : candIngestedMs;
@@ -3919,7 +3950,8 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
                 accepted += 1;
                 acceptedEventIds.push(normalizedEvent.id);
                 if (
-                  (this.foldJournal?.enabled || typeof this.foldJournal?.tryInitialize === 'function') &&
+                  (this.foldJournal?.enabled ||
+                    typeof this.foldJournal?.tryInitialize === 'function') &&
                   !this.destroyed &&
                   updatedEntry.foldPublishedSeq < nextSeq
                 ) {
@@ -3940,7 +3972,8 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
                 }
               } catch (err) {
                 const isPermanent = Boolean(
-                  (err as { isPermanentValidationError?: boolean } | null)?.isPermanentValidationError,
+                  (err as { isPermanentValidationError?: boolean } | null)
+                    ?.isPermanentValidationError,
                 );
                 this.logger.warn(`Failed to persist event ${normalizedEvent.id}: ${err}`);
                 if (isPermanent) {
@@ -3953,7 +3986,8 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
             }
             if (
               (!this.eventRepo || prevSeen.persistedFingerprint !== null) &&
-              (this.foldJournal?.enabled || typeof this.foldJournal?.tryInitialize === 'function') &&
+              (this.foldJournal?.enabled ||
+                typeof this.foldJournal?.tryInitialize === 'function') &&
               !this.destroyed &&
               prevSeen.foldPublishedSeq < prevSeen.revisionSeq
             ) {
@@ -3985,7 +4019,8 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
           const alreadyPersisted = !this.eventRepo || prevSeen.persistedFingerprint === fingerprint;
           if (alreadyEmitted && alreadyPersisted) {
             if (
-              (this.foldJournal?.enabled || typeof this.foldJournal?.tryInitialize === 'function') &&
+              (this.foldJournal?.enabled ||
+                typeof this.foldJournal?.tryInitialize === 'function') &&
               !this.destroyed &&
               prevSeen.foldPublishedSeq < prevSeen.revisionSeq
             ) {
@@ -4039,10 +4074,12 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
               }
               if (this.eventRepo) {
                 try {
-                  const res = this.parseUpsertResult(
-                    await this.eventRepo.upsertEvent(normalizedEvent),
-                  );
+                  const res = await this.upsertEventWithUncommittedWait(normalizedEvent);
                   if (!res.accepted) {
+                    if (res.supersededByUncommitted) {
+                      markFailed(normalizedEvent.id);
+                      return;
+                    }
                     if (res.current) {
                       await this.reconcileRejectedBranchA(
                         normalizedEvent.id,
@@ -4065,9 +4102,12 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
                     res.contentChanged === true || nextSeq > prevSeen.revisionSeq;
                 } catch (err) {
                   const isPermanent = Boolean(
-                    (err as { isPermanentValidationError?: boolean } | null)?.isPermanentValidationError,
+                    (err as { isPermanentValidationError?: boolean } | null)
+                      ?.isPermanentValidationError,
                   );
-                  this.logger.warn(`Failed to refresh event watermark ${normalizedEvent.id}: ${err}`);
+                  this.logger.warn(
+                    `Failed to refresh event watermark ${normalizedEvent.id}: ${err}`,
+                  );
                   markFailed(normalizedEvent.id, isPermanent);
                   return;
                 }
@@ -4096,7 +4136,8 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
                 accepted += 1;
                 acceptedEventIds.push(normalizedEvent.id);
                 if (
-                  (this.foldJournal?.enabled || typeof this.foldJournal?.tryInitialize === 'function') &&
+                  (this.foldJournal?.enabled ||
+                    typeof this.foldJournal?.tryInitialize === 'function') &&
                   !this.destroyed
                 ) {
                   const drained = await this.drainPendingFoldRevisions(
@@ -4134,13 +4175,15 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
           // Persist BEFORE emitting; defer lifecycle-sensitive publication if persistence fails.
           let persistedNow = alreadyPersisted;
           let acceptedEvent = normalizedEvent;
-          let nextRevisionSeq = alreadyEmitted
-            ? prevSeen.revisionSeq
-            : prevSeen.revisionSeq + 1;
+          let nextRevisionSeq = alreadyEmitted ? prevSeen.revisionSeq : prevSeen.revisionSeq + 1;
           if (this.eventRepo && !alreadyPersisted && !this.destroyed) {
             try {
-              const res = this.parseUpsertResult(await this.eventRepo.upsertEvent(normalizedEvent));
+              const res = await this.upsertEventWithUncommittedWait(normalizedEvent);
               if (!res.accepted) {
+                if (res.supersededByUncommitted) {
+                  markFailed(normalizedEvent.id);
+                  return;
+                }
                 if (res.current) {
                   await this.reconcileRejectedBranchA(
                     normalizedEvent.id,
@@ -4162,7 +4205,8 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
               }
             } catch (err) {
               const isPermanent = Boolean(
-                (err as { isPermanentValidationError?: boolean } | null)?.isPermanentValidationError,
+                (err as { isPermanentValidationError?: boolean } | null)
+                  ?.isPermanentValidationError,
               );
               this.logger.warn(`Failed to persist event ${normalizedEvent.id}: ${err}`);
               markFailed(normalizedEvent.id, isPermanent);
@@ -4248,7 +4292,8 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
             let existingIngested = this.readEventIngestedAtMs(existingInDb);
             let existingFp = this.eventUpdateFingerprint(existingInDb);
             existingDbFp = existingFp;
-            let lifecycle: Awaited<ReturnType<NonNullable<EventRepository['getLifecycleState']>>> = null;
+            let lifecycle: Awaited<ReturnType<NonNullable<EventRepository['getLifecycleState']>>> =
+              null;
             let lifecycleLookupFailed = false;
             if (typeof this.eventRepo?.getLifecycleState === 'function') {
               try {
@@ -4270,8 +4315,13 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
             const durableFoldSeq = lifecycle?.foldPublishedSeq ?? 0;
 
             if (lifecycle && !lifecycle.liveMatchesLedger) {
+              const durablyClosed =
+                lifecycle.committedClosed ??
+                (lifecycle.closed &&
+                  (lifecycle.liveCommittedSeq === undefined ||
+                    lifecycle.liveCommittedSeq >= lifecycle.revisionSeq));
               if (
-                lifecycle.closed &&
+                durablyClosed &&
                 !shouldAcceptEventRevision(
                   { ongoing: false, endTimestamp: new Date() },
                   normalizedEvent,
@@ -4350,10 +4400,12 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
                   return;
                 }
                 try {
-                  const res = this.parseUpsertResult(
-                    await this.eventRepo.upsertEvent(normalizedEvent),
-                  );
+                  const res = await this.upsertEventWithUncommittedWait(normalizedEvent);
                   if (!res.accepted) {
+                    if (res.supersededByUncommitted) {
+                      markFailed(normalizedEvent.id);
+                      return;
+                    }
                     if (res.current) {
                       await this.reconcileRejectedBranchB(
                         normalizedEvent.id,
@@ -4372,13 +4424,15 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
                   if (typeof res.revisionSeq === 'number') {
                     refreshedSeq = Math.max(durableSeq, res.revisionSeq);
                   }
-                  remoteContentChanged =
-                    res.contentChanged === true || refreshedSeq > durableSeq;
+                  remoteContentChanged = res.contentChanged === true || refreshedSeq > durableSeq;
                 } catch (err) {
                   const isPermanent = Boolean(
-                    (err as { isPermanentValidationError?: boolean } | null)?.isPermanentValidationError,
+                    (err as { isPermanentValidationError?: boolean } | null)
+                      ?.isPermanentValidationError,
                   );
-                  this.logger.warn(`Failed to refresh event watermark ${normalizedEvent.id}: ${err}`);
+                  this.logger.warn(
+                    `Failed to refresh event watermark ${normalizedEvent.id}: ${err}`,
+                  );
                   markFailed(normalizedEvent.id, isPermanent);
                   return;
                 }
@@ -4395,7 +4449,8 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
               let foldPublished = durableFoldSeq;
               if (
                 (lifecycle || remoteContentChanged) &&
-                (this.foldJournal?.enabled || typeof this.foldJournal?.tryInitialize === 'function') &&
+                (this.foldJournal?.enabled ||
+                  typeof this.foldJournal?.tryInitialize === 'function') &&
                 !this.destroyed &&
                 durableFoldSeq < refreshedSeq
               ) {
@@ -4480,8 +4535,12 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
         let acceptedEventB = normalizedEvent;
         if (this.eventRepo && !this.destroyed) {
           try {
-            const res = this.parseUpsertResult(await this.eventRepo.upsertEvent(normalizedEvent));
+            const res = await this.upsertEventWithUncommittedWait(normalizedEvent);
             if (!res.accepted) {
+              if (res.supersededByUncommitted) {
+                markFailed(normalizedEvent.id);
+                return;
+              }
               if (res.current) {
                 await this.reconcileRejectedBranchB(
                   normalizedEvent.id,

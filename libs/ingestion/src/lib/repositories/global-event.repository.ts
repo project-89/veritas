@@ -225,7 +225,14 @@ function sanitizeWellFormedValue(
       const mapped = new Array<unknown>(value.length);
       for (let i = 0; i < value.length; i += 1) {
         const item = value[i];
-        const next = sanitizeWellFormedValue(item, maxDepth, eventId, depth + 1, seen, nodeBudget);
+        const next = sanitizeWellFormedValue(
+          item === undefined ? null : item,
+          maxDepth,
+          eventId,
+          depth + 1,
+          seen,
+          nodeBudget,
+        );
         if (next !== item) changed = true;
         mapped[i] = next;
       }
@@ -254,6 +261,17 @@ function sanitizeWellFormedValue(
         );
       }
       seenKeys.add(safeKey);
+      if (v === undefined) {
+        nodeBudget.remaining -= 1;
+        if (nodeBudget.remaining < 0) {
+          throw new InvalidEventPayloadError(
+            eventId,
+            `Metadata exceeds maximum structural node count (${MAX_PERSISTED_METADATA_NODES})`,
+          );
+        }
+        changed = true;
+        continue;
+      }
       const safeVal = sanitizeWellFormedValue(v, maxDepth, eventId, depth + 1, seen, nodeBudget);
       if (safeKey !== k || safeVal !== v) changed = true;
       out[safeKey] = safeVal;
@@ -1234,6 +1252,7 @@ export interface GlobalEventUpsertResult {
   ledgerRevisionSeq?: number;
   contentChanged?: boolean;
   createdFresh?: boolean;
+  supersededByUncommitted?: boolean;
 }
 
 // ---------------------------------------------------------------------------
@@ -3658,7 +3677,7 @@ export class GlobalEventRepository implements OnModuleInit {
 
   private measureStrictSerializedBsonBytes(doc: Record<string, unknown>): number | null {
     try {
-      return mongo.BSON.serialize(doc).byteLength;
+      return mongo.BSON.serialize(doc, { ignoreUndefined: false }).byteLength;
     } catch {
       return null;
     }
@@ -3666,7 +3685,7 @@ export class GlobalEventRepository implements OnModuleInit {
 
   private measureBsonBytes(doc: Record<string, unknown>): number {
     try {
-      return mongo.BSON.calculateObjectSize(doc);
+      return mongo.BSON.calculateObjectSize(doc, { ignoreUndefined: false });
     } catch {
       return Buffer.byteLength(JSON.stringify(doc), 'utf8');
     }
@@ -7035,6 +7054,130 @@ export class GlobalEventRepository implements OnModuleInit {
     return { baseline: null, liveIsAbandoned: true, fallbackDoc: null };
   }
 
+  private async isSupersededOnlyByUncommittedRevision(
+    eventId: string,
+    canonicalEvent: GlobalEvent,
+    candDoc: Partial<GlobalEventDoc>,
+    candFp: string,
+    ledger: GlobalEventClosureDoc | null | undefined,
+    liveDoc?: GlobalEventDoc | null,
+  ): Promise<boolean> {
+    if (!ledger) {
+      return false;
+    }
+    const parsedLedgerSeq = this.readValidLiveRevisionSeq(ledger);
+    if (parsedLedgerSeq < 1) {
+      return false;
+    }
+    const rawLiveCommitted = (ledger as unknown as Record<string, unknown>)['liveCommittedSeq'];
+    const hasPersistedLiveCommitted = rawLiveCommitted !== undefined && rawLiveCommitted !== null;
+    if (!hasPersistedLiveCommitted && ledger.hasUncommittedTip !== true) {
+      return false;
+    }
+    const committedSeq = this.readNonNegativeIntCounter(ledger.liveCommittedSeq) ?? 0;
+    const liveSeq = liveDoc ? this.readValidLiveRevisionSeq(liveDoc) : 0;
+    if (Math.max(parsedLedgerSeq, liveSeq) <= committedSeq) {
+      return false;
+    }
+    const tipAbandoned =
+      this.isSeqDefinitivelyAbandonedInLedger(ledger, parsedLedgerSeq) ||
+      (this.isSeqCoarselyAbandonedInLedger(ledger, parsedLedgerSeq) &&
+        this.findAuthoritativeLegacySnapshot(eventId, ledger, parsedLedgerSeq) === null);
+    if (tipAbandoned && liveSeq <= committedSeq) {
+      return false;
+    }
+    const candClosed = readEventLifecycleState(canonicalEvent).isClosed;
+    if (ledger.committedClosed === true && !candClosed) {
+      return false;
+    }
+    if (committedSeq === 0) {
+      return true;
+    }
+    try {
+      let committedBaseline: unknown = null;
+      let isDocShape = false;
+      if (
+        liveDoc &&
+        liveSeq === committedSeq &&
+        !this.isSeqDefinitivelyAbandonedInLedger(ledger, committedSeq)
+      ) {
+        committedBaseline = liveDoc;
+        isDocShape = true;
+      } else if (liveDoc && liveDoc.lastCommittedSnapshot != null) {
+        const snap = this.parseLastCommittedLiveSnapshot(liveDoc.lastCommittedSnapshot, eventId);
+        if (snap && this.readValidLiveRevisionSeq(snap) === committedSeq) {
+          committedBaseline = snap;
+          isDocShape = true;
+        }
+      }
+      if (!committedBaseline && this.outboxRepo && typeof this.outboxRepo.findOne === 'function') {
+        const row = await this.outboxRepo.findOne(
+          {
+            outboxKey: `${eventId}#${committedSeq}`,
+          } as Partial<GlobalEventFoldOutboxDoc> & Record<string, unknown>,
+          { lean: true },
+        );
+        if (
+          row &&
+          this.isCommittedOutboxRowSubstantivelyValid(row, eventId, committedSeq, ledger) &&
+          this.isPlainDocumentObject(row.event)
+        ) {
+          committedBaseline = row.event;
+          isDocShape = false;
+        }
+      }
+      if (!committedBaseline) {
+        const legacy = this.findAuthoritativeLegacySnapshot(eventId, ledger, committedSeq);
+        if (legacy && this.isPlainDocumentObject(legacy.event)) {
+          committedBaseline = legacy.event;
+          isDocShape = false;
+        }
+      }
+      if (!committedBaseline) {
+        return true;
+      }
+      if (
+        !shouldAcceptEventRevision(committedBaseline as EventRevisionLike, canonicalEvent, true)
+      ) {
+        return false;
+      }
+      const candIngestedMs = this.readDocIngestedAtMs(candDoc);
+      const candNodeId = readSidecarCollectorNodeId(canonicalEvent);
+      const candOrderMs = readSidecarCollectorOrderMs(canonicalEvent);
+      const baseIngestedMs = this.readDocIngestedAtMs(
+        committedBaseline as { provenance?: { ingestedAt?: unknown } | null; metadata?: unknown },
+      );
+      const baseNodeId = readSidecarCollectorNodeId(
+        committedBaseline as { metadata?: Record<string, unknown> },
+      );
+      const baseOrderMs = readSidecarCollectorOrderMs(
+        committedBaseline as { metadata?: Record<string, unknown> },
+      );
+      const watermarkAdvanced =
+        (candNodeId !== null &&
+          baseNodeId === candNodeId &&
+          candOrderMs !== null &&
+          (baseOrderMs === null || candOrderMs > baseOrderMs)) ||
+        (candIngestedMs !== null && (baseIngestedMs === null || candIngestedMs > baseIngestedMs));
+      const sameContent = isDocShape
+        ? this.hasSameSubstantiveContent(committedBaseline as GlobalEventDoc, candDoc) &&
+          Boolean((committedBaseline as GlobalEventDoc).ongoing) === Boolean(candDoc.ongoing) &&
+          this.toComparableMs((committedBaseline as GlobalEventDoc).endTimestamp) ===
+            this.toComparableMs(candDoc.endTimestamp)
+        : this.doesOutboxPayloadMatchFingerprint(
+            committedBaseline as Record<string, unknown>,
+            candFp,
+          ) &&
+          readEventLifecycleState(committedBaseline as EventRevisionLike).isClosed === candClosed;
+      if (sameContent && !watermarkAdvanced) {
+        return false;
+      }
+      return true;
+    } catch {
+      return true;
+    }
+  }
+
   private async toVisibleLiveEvent(
     doc: GlobalEventDoc,
     ledger: GlobalEventClosureDoc | null | undefined,
@@ -7206,12 +7349,21 @@ export class GlobalEventRepository implements OnModuleInit {
                 (parsedExistingLedgerSeq >= 1 && parsedExistingLedgerSeq > allocatedByThisCallSeq))
             ) {
               const visibleCurrent = await this.toVisibleLiveEvent(existing, existingLifecycle);
+              const supersededByUncommitted = await this.isSupersededOnlyByUncommittedRevision(
+                canonicalEvent.id,
+                canonicalEvent,
+                doc,
+                docFp,
+                existingLifecycle,
+                existing,
+              );
               return {
                 accepted: false,
                 ...(visibleCurrent ? { current: visibleCurrent } : {}),
                 revisionSeq: existingSeq,
                 ...(existingLifecycle ? { ledgerRevisionSeq: normalizedLedgerSeq } : {}),
                 contentChanged: false,
+                ...(supersededByUncommitted ? { supersededByUncommitted: true } : {}),
               };
             }
             if (existingLifecycle) {
@@ -7226,12 +7378,21 @@ export class GlobalEventRepository implements OnModuleInit {
                 )
               ) {
                 const visibleCurrent = await this.toVisibleLiveEvent(existing, existingLifecycle);
+                const supersededByUncommitted = await this.isSupersededOnlyByUncommittedRevision(
+                  canonicalEvent.id,
+                  canonicalEvent,
+                  doc,
+                  docFp,
+                  existingLifecycle,
+                  existing,
+                );
                 return {
                   accepted: false,
                   ...(visibleCurrent ? { current: visibleCurrent } : {}),
                   revisionSeq: existingSeq,
                   ledgerRevisionSeq: normalizedLedgerSeq,
                   contentChanged: false,
+                  ...(supersededByUncommitted ? { supersededByUncommitted: true } : {}),
                 };
               }
             }
@@ -7248,12 +7409,21 @@ export class GlobalEventRepository implements OnModuleInit {
                 (acceptanceInfo.fallbackDoc
                   ? this.toGlobalEvent(acceptanceInfo.fallbackDoc, Date.now(), true)
                   : undefined);
+              const supersededByUncommitted = await this.isSupersededOnlyByUncommittedRevision(
+                canonicalEvent.id,
+                canonicalEvent,
+                doc,
+                docFp,
+                existingLifecycle,
+                existing,
+              );
               return {
                 accepted: false,
                 ...(visibleCurrent ? { current: visibleCurrent } : {}),
                 revisionSeq: existingSeq,
                 ...(existingLifecycle ? { ledgerRevisionSeq: normalizedLedgerSeq } : {}),
                 contentChanged: false,
+                ...(supersededByUncommitted ? { supersededByUncommitted: true } : {}),
               };
             }
             const contentChanged =
@@ -7616,12 +7786,21 @@ export class GlobalEventRepository implements OnModuleInit {
                 const visibleCurrent = latest
                   ? await this.toVisibleLiveEvent(latest, ledgerRes.ledger)
                   : undefined;
+                const supersededByUncommitted = await this.isSupersededOnlyByUncommittedRevision(
+                  canonicalEvent.id,
+                  effectiveCanonicalEvent,
+                  effectiveDoc,
+                  docFp,
+                  ledgerRes.ledger,
+                  latest ?? existing,
+                );
                 return {
                   accepted: false,
                   ...(visibleCurrent ? { current: visibleCurrent } : {}),
                   revisionSeq: liveSeq,
                   ledgerRevisionSeq: ledgerSeq,
                   contentChanged: false,
+                  ...(supersededByUncommitted ? { supersededByUncommitted: true } : {}),
                 };
               }
               latestLedgerAfterUpsert = ledgerRes.ledger ?? existingLifecycle;
@@ -7874,11 +8053,20 @@ export class GlobalEventRepository implements OnModuleInit {
                         )
                       : null;
                   const visibleCurrent = await this.toVisibleLiveEvent(latest, latestLifecycle);
+                  const supersededByUncommitted = await this.isSupersededOnlyByUncommittedRevision(
+                    canonicalEvent.id,
+                    effectiveCanonicalEvent,
+                    effectiveDoc,
+                    docFp,
+                    latestLifecycle,
+                    latest,
+                  );
                   return {
                     accepted: false,
                     ...(visibleCurrent ? { current: visibleCurrent } : {}),
                     revisionSeq: normalizedLatestSeq,
                     contentChanged: false,
+                    ...(supersededByUncommitted ? { supersededByUncommitted: true } : {}),
                   };
                 }
                 if (!shouldAcceptEventRevision(latest, effectiveCanonicalEvent, true)) {
@@ -7913,11 +8101,20 @@ export class GlobalEventRepository implements OnModuleInit {
                     (latestAcceptance.fallbackDoc
                       ? this.toGlobalEvent(latestAcceptance.fallbackDoc, Date.now(), true)
                       : undefined);
+                  const supersededByUncommitted = await this.isSupersededOnlyByUncommittedRevision(
+                    canonicalEvent.id,
+                    effectiveCanonicalEvent,
+                    effectiveDoc,
+                    docFp,
+                    latestLifecycle,
+                    latest,
+                  );
                   return {
                     accepted: false,
                     ...(visibleCurrent ? { current: visibleCurrent } : {}),
                     revisionSeq: normalizedLatestSeq,
                     contentChanged: false,
+                    ...(supersededByUncommitted ? { supersededByUncommitted: true } : {}),
                   };
                 }
                 if (
@@ -8173,7 +8370,19 @@ export class GlobalEventRepository implements OnModuleInit {
                 docFp,
               )
             ) {
-              return { accepted: false, contentChanged: false };
+              const supersededByUncommitted = await this.isSupersededOnlyByUncommittedRevision(
+                canonicalEvent.id,
+                canonicalEvent,
+                doc,
+                docFp,
+                lifecycle,
+                null,
+              );
+              return {
+                accepted: false,
+                contentChanged: false,
+                ...(supersededByUncommitted ? { supersededByUncommitted: true } : {}),
+              };
             }
             ledgerClosed = isDurablyClosed || candClosed;
             createContentChanged = lifecycle.contentFingerprint
@@ -8210,7 +8419,19 @@ export class GlobalEventRepository implements OnModuleInit {
               prefetchedLedger: { loaded: true, ledger: lifecycle },
             });
             if (!ledgerRes.accepted) {
-              return { accepted: false, contentChanged: false };
+              const supersededByUncommitted = await this.isSupersededOnlyByUncommittedRevision(
+                canonicalEvent.id,
+                canonicalEvent,
+                doc,
+                docFp,
+                ledgerRes.ledger,
+                null,
+              );
+              return {
+                accepted: false,
+                contentChanged: false,
+                ...(supersededByUncommitted ? { supersededByUncommitted: true } : {}),
+              };
             }
             createdFresh = ledgerRes.createdFresh === true;
             createSeq = ledgerRes.allocatedSeq;
@@ -8508,12 +8729,21 @@ export class GlobalEventRepository implements OnModuleInit {
               (fallbackForReject
                 ? this.toGlobalEvent(fallbackForReject, Date.now(), true)
                 : undefined);
+            const supersededByUncommitted = await this.isSupersededOnlyByUncommittedRevision(
+              canonicalEvent.id,
+              canonicalEvent,
+              doc,
+              docFp,
+              latestLifecycle,
+              latest,
+            );
             return {
               accepted: false,
               ...(visibleCurrent ? { current: visibleCurrent } : {}),
               revisionSeq: liveLatestSeq,
               ...(latestLifecycle ? { ledgerRevisionSeq: latestSeq } : {}),
               contentChanged: false,
+              ...(supersededByUncommitted ? { supersededByUncommitted: true } : {}),
             };
           }
           const docToCheck: Partial<GlobalEventDoc> = {
@@ -8565,10 +8795,19 @@ export class GlobalEventRepository implements OnModuleInit {
           }
         } else if (latestLifecycle && this.isLedgerClosed(latestLifecycle) && !candClosed) {
           const parsedLatestLifecycleSeq = this.readValidLiveRevisionSeq(latestLifecycle);
+          const supersededByUncommitted = await this.isSupersededOnlyByUncommittedRevision(
+            canonicalEvent.id,
+            canonicalEvent,
+            doc,
+            docFp,
+            latestLifecycle,
+            null,
+          );
           return {
             accepted: false,
             revisionSeq: parsedLatestLifecycleSeq >= 1 ? parsedLatestLifecycleSeq : 1,
             contentChanged: false,
+            ...(supersededByUncommitted ? { supersededByUncommitted: true } : {}),
           };
         }
         throw new Error(
@@ -14313,6 +14552,7 @@ export class GlobalEventRepository implements OnModuleInit {
     legacySnapshotFingerprints?: Record<number, string>;
     abandonedSeqs?: number[];
     closed: boolean;
+    committedClosed?: boolean;
     contentFingerprint?: string;
     contentPersistedAtMs?: number;
     contentPersistedHrNs?: bigint;
@@ -14573,6 +14813,11 @@ export class GlobalEventRepository implements OnModuleInit {
       legacySnapshotFingerprints: Object.fromEntries(legacySnapshotFingerprints),
       abandonedSeqs: Array.from(abandonedSeqSet).sort((a, b) => a - b),
       closed: this.isLedgerClosed(ledger),
+      committedClosed:
+        ledger.committedClosed === true ||
+        (ledger.committedClosed === undefined &&
+          this.isLedgerClosed(ledger) &&
+          (!hasPersistedLiveCommitted || (ledgerSeq >= 1 && liveCommittedSeq >= ledgerSeq))),
       contentFingerprint: ledger.contentFingerprint ?? undefined,
       contentPersistedAtMs:
         this.toComparableMs(ledger.contentPersistedAt ?? ledger.createdAt) ?? undefined,
