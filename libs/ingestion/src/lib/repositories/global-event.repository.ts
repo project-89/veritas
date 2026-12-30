@@ -1005,6 +1005,15 @@ export class InvalidEventPayloadError extends Error {
   }
 }
 
+class OutboxCollisionError extends Error {
+  readonly isOutboxCollision = true;
+
+  constructor(message: string) {
+    super(message);
+    this.name = 'OutboxCollisionError';
+  }
+}
+
 export interface GlobalEventUpsertResult {
   accepted: boolean;
   current?: GlobalEvent;
@@ -2567,7 +2576,21 @@ export class GlobalEventRepository implements OnModuleInit {
         { lean: true },
       );
       if (this.isValidCommittedOutboxRow(row, eventId, liveSeq)) {
-        return true;
+        const ledgerSeq = this.readValidLiveRevisionSeq(ledger);
+        const matchesTip =
+          liveSeq !== ledgerSeq ||
+          typeof ledger.contentFingerprint !== 'string' ||
+          ledger.contentFingerprint.length === 0 ||
+          row.fingerprint === ledger.contentFingerprint;
+        if (
+          matchesTip &&
+          typeof row.fingerprint === 'string' &&
+          row.fingerprint.length > 0 &&
+          this.doesOutboxPayloadMatchFingerprint(row.event, row.fingerprint)
+        ) {
+          return true;
+        }
+        return false;
       }
       if (row) {
         return false;
@@ -3764,6 +3787,66 @@ export class GlobalEventRepository implements OnModuleInit {
     return computed !== null && computed === expectedFingerprint;
   }
 
+  private isValidAbandonedOutboxRow(
+    row: unknown,
+    expectedEventId: string,
+    expectedSeq: number,
+  ): boolean {
+    if (!row || typeof row !== 'object') return false;
+    const rec = row as Record<string, unknown>;
+    if (rec['status'] !== 'abandoned') return false;
+    const rowSeq = this.readValidPositiveIntSeq(rec['seq']);
+    if (rowSeq === null || rowSeq !== expectedSeq) return false;
+    if (rec['eventId'] !== expectedEventId) return false;
+    return rec['outboxKey'] === `${expectedEventId}#${expectedSeq}`;
+  }
+
+  private evaluateCommittedOutboxOwnership(
+    eventId: string,
+    ledger: GlobalEventClosureDoc,
+    row: unknown,
+    rSeq: number,
+    ctx: {
+      ledgerSeq: number;
+      liveCommittedSeq: number;
+      hasPersistedLiveCommitted: boolean;
+      legacySnapshotSeqs: ReadonlySet<number>;
+    },
+  ): 'ok' | 'abandoned' | 'reject' {
+    if (this.isSeqAbandonedInLedger(ledger, rSeq)) {
+      return 'abandoned';
+    }
+    if (!this.isValidCommittedOutboxRow(row, eventId, rSeq)) {
+      return 'reject';
+    }
+    if (ctx.ledgerSeq >= 1 && rSeq > ctx.ledgerSeq) {
+      return 'reject';
+    }
+    if (
+      ctx.hasPersistedLiveCommitted &&
+      rSeq > ctx.liveCommittedSeq &&
+      !ctx.legacySnapshotSeqs.has(rSeq)
+    ) {
+      return 'reject';
+    }
+    if (
+      rSeq === ctx.ledgerSeq &&
+      typeof ledger.contentFingerprint === 'string' &&
+      ledger.contentFingerprint.length > 0 &&
+      row.fingerprint !== ledger.contentFingerprint
+    ) {
+      return 'reject';
+    }
+    if (
+      typeof row.fingerprint !== 'string' ||
+      row.fingerprint.length === 0 ||
+      !this.doesOutboxPayloadMatchFingerprint(row.event, row.fingerprint)
+    ) {
+      return 'reject';
+    }
+    return 'ok';
+  }
+
   private async isOutboxSlotAvailableForStaging(
     eventId: string,
     seq: number,
@@ -3830,10 +3913,33 @@ export class GlobalEventRepository implements OnModuleInit {
       const errCode = (err as { code?: unknown } | null)?.code;
       const isDuplicate = errCode === 11000 || /E11000|duplicate key/i.test(String(err));
       if (!isDuplicate) {
+        if (typeof this.outboxRepo.findOne === 'function') {
+          const persisted = await this.outboxRepo
+            .findOne(
+              { outboxKey } as Partial<GlobalEventFoldOutboxDoc> & Record<string, unknown>,
+              { lean: true },
+            )
+            .catch(() => null);
+          const matchesPersisted =
+            status === 'committed'
+              ? this.isValidCommittedOutboxRow(persisted, event.id, seq)
+              : this.isValidStagingOutboxRow(persisted, event.id, seq) ||
+                this.isValidCommittedOutboxRow(persisted, event.id, seq);
+          if (
+            matchesPersisted &&
+            persisted &&
+            persisted.fingerprint === snap.fingerprint &&
+            this.doesOutboxPayloadMatchFingerprint(persisted.event, snap.fingerprint)
+          ) {
+            return;
+          }
+        }
         throw err;
       }
       if (typeof this.outboxRepo.findOne !== 'function') {
-        throw new Error(`Outbox sequence collision at ${outboxKey}: cannot verify existing row`);
+        throw new OutboxCollisionError(
+          `Outbox sequence collision at ${outboxKey}: cannot verify existing row`,
+        );
       }
       const existingRow: GlobalEventFoldOutboxDoc | null = await this.outboxRepo.findOne(
         { outboxKey } as Partial<GlobalEventFoldOutboxDoc> & Record<string, unknown>,
@@ -3847,7 +3953,7 @@ export class GlobalEventRepository implements OnModuleInit {
           ) {
             return;
           }
-          throw new Error(
+          throw new OutboxCollisionError(
             `Outbox committed collision at ${outboxKey}: fingerprint or payload mismatch`,
           );
         }
@@ -3881,14 +3987,16 @@ export class GlobalEventRepository implements OnModuleInit {
               fresh.fingerprint !== snap.fingerprint ||
               !this.doesOutboxPayloadMatchFingerprint(fresh.event, snap.fingerprint)
             ) {
-              throw new Error(
+              throw new OutboxCollisionError(
                 `Failed to establish committed outbox row ${outboxKey} from staging`,
               );
             }
           }
           return;
         }
-        throw new Error(`Outbox sequence collision at ${outboxKey}: incompatible existing row`);
+        throw new OutboxCollisionError(
+          `Outbox sequence collision at ${outboxKey}: incompatible existing row`,
+        );
       }
       if (
         (this.isValidStagingOutboxRow(existingRow, event.id, seq) ||
@@ -3900,10 +4008,7 @@ export class GlobalEventRepository implements OnModuleInit {
       }
       if (
         existingRow &&
-        existingRow.status === 'abandoned' &&
-        existingRow.eventId === event.id &&
-        this.readValidPositiveIntSeq(existingRow.seq) === seq &&
-        existingRow.outboxKey === outboxKey &&
+        this.isValidAbandonedOutboxRow(existingRow, event.id, seq) &&
         this.closureRepo &&
         typeof this.closureRepo.findOne === 'function'
       ) {
@@ -3921,7 +4026,7 @@ export class GlobalEventRepository implements OnModuleInit {
           return;
         }
       }
-      throw new Error(
+      throw new OutboxCollisionError(
         `Outbox sequence collision at ${outboxKey}: existing row does not match allocated revision`,
       );
     }
@@ -4815,6 +4920,38 @@ export class GlobalEventRepository implements OnModuleInit {
           initialFoldPublishedSeq = bootstrapOutbox.initialFoldPublishedSeq;
           bootstrapPrevSeq = prevSeq;
         }
+        let precheckedBootstrapSlot = false;
+        if (
+          allocSeq !== bootstrapPrevSeq &&
+          this.outboxRepo &&
+          typeof this.outboxRepo.findOne === 'function'
+        ) {
+          for (let skip = 0; skip < 16; skip++) {
+            const slotRow = await this.outboxRepo.findOne(
+              { outboxKey: `${event.id}#${allocSeq}` } as Partial<GlobalEventFoldOutboxDoc> &
+                Record<string, unknown>,
+              { lean: true },
+            );
+            if (!slotRow) {
+              precheckedBootstrapSlot = true;
+              break;
+            }
+            if (this.isValidAbandonedOutboxRow(slotRow, event.id, allocSeq)) {
+              allocSeq += 1;
+              continue;
+            }
+            if (
+              (this.isValidStagingOutboxRow(slotRow, event.id, allocSeq) ||
+                this.isValidCommittedOutboxRow(slotRow, event.id, allocSeq)) &&
+              slotRow.fingerprint === state.contentFingerprint &&
+              this.doesOutboxPayloadMatchFingerprint(slotRow.event, state.contentFingerprint)
+            ) {
+              precheckedBootstrapSlot = true;
+              break;
+            }
+            break;
+          }
+        }
         const initialLiveCommittedSeq = state.bootstrapExisting
           ? Math.max(1, state.bootstrapExisting.seq)
           : 0;
@@ -4849,6 +4986,7 @@ export class GlobalEventRepository implements OnModuleInit {
         try {
           if (
             allocSeq !== bootstrapPrevSeq &&
+            !precheckedBootstrapSlot &&
             !(await this.isOutboxSlotAvailableForStaging(
               event.id,
               allocSeq,
@@ -4866,7 +5004,7 @@ export class GlobalEventRepository implements OnModuleInit {
             if (freshLedger !== null) {
               continue;
             }
-            throw new Error(
+            throw new OutboxCollisionError(
               `Outbox sequence collision at ${event.id}#${allocSeq}: existing row does not match allocated revision`,
             );
           }
@@ -4894,76 +5032,222 @@ export class GlobalEventRepository implements OnModuleInit {
                 'staging',
               );
             } catch (stageErr) {
+              if (!(stageErr instanceof OutboxCollisionError)) {
+                throw stageErr;
+              }
               const createdId =
                 (createdLedgerDoc as unknown as { _id?: unknown; id?: unknown } | null)?._id ??
                 (createdLedgerDoc as unknown as { id?: unknown } | null)?.id;
-              const rbFilter: Record<string, unknown> = {
-                ...(createdId !== undefined ? { _id: createdId } : {}),
-                eventId: event.id,
-                closed: state.closed ? true : { $ne: true },
-                contentFingerprint: state.contentFingerprint,
-              };
-              const rbExprs: Array<Record<string, unknown>> = [];
-              this.applyCasCounterCondition(rbFilter, rbExprs, 'revisionSeq', allocSeq, allocSeq, 1);
-              this.applyCasCounterCondition(
-                rbFilter,
-                rbExprs,
-                'liveCommittedSeq',
-                initialLiveCommittedSeq,
-                initialLiveCommittedSeq,
-              );
-              this.applyCasCounterCondition(
-                rbFilter,
-                rbExprs,
-                'foldPublishedSeq',
-                initialFoldPublishedSeq,
-                initialFoldPublishedSeq,
-              );
-              this.applyCasCounterCondition(
-                rbFilter,
-                rbExprs,
-                'outboxCompactedThroughSeq',
-                0,
-                0,
-              );
-              this.applyCasCounterCondition(rbFilter, rbExprs, 'abandonedCount', 0, 0);
-              this.attachCasExprs(rbFilter, rbExprs);
-              if (typeof this.closureRepo.deleteMany === 'function') {
-                await this.closureRepo
-                  .deleteMany(
-                    rbFilter as Partial<GlobalEventClosureDoc> & Record<string, unknown>,
-                  )
-                  .catch(() => undefined);
-              } else if (
-                typeof this.closureRepo.updateMany === 'function' &&
-                bootstrapPrevSeq !== null &&
-                state.bootstrapExisting
-              ) {
-                const prevClosed = readEventLifecycleState({
-                  timestamp: state.bootstrapExisting.doc.timestamp,
-                  ongoing: state.bootstrapExisting.doc.ongoing,
-                  endTimestamp: state.bootstrapExisting.doc.endTimestamp,
-                  metadata: state.bootstrapExisting.doc.metadata,
-                }).isClosed;
-                await this.closureRepo
-                  .updateMany(
-                    rbFilter as Partial<GlobalEventClosureDoc> & Record<string, unknown>,
-                    {
-                      closed: prevClosed,
-                      endTimestamp: prevClosed
-                        ? (state.bootstrapExisting.doc.endTimestamp ?? null)
-                        : null,
-                      closedAt: prevClosed ? now : null,
-                      closedIngestedAt: prevClosed
-                        ? state.bootstrapExisting.ingestedMs !== null
-                          ? new Date(state.bootstrapExisting.ingestedMs)
-                          : null
-                        : null,
-                      revisionSeq: bootstrapPrevSeq,
-                      contentFingerprint: state.bootstrapExisting.fingerprint,
-                    },
-                  )
-                  .catch(() => undefined);
+              let rolledBack = false;
+              let ownershipStillIntact = true;
+              for (let rbAttempt = 0; rbAttempt < 4; rbAttempt++) {
+                if (rbAttempt === 0 && typeof this.closureRepo.deleteMany === 'function') {
+                  const rbFilter: Record<string, unknown> = {
+                    ...(createdId !== undefined ? { _id: createdId } : {}),
+                    eventId: event.id,
+                    closed: state.closed ? true : { $ne: true },
+                    contentFingerprint: state.contentFingerprint,
+                  };
+                  const rbExprs: Array<Record<string, unknown>> = [];
+                  this.applyCasCounterCondition(
+                    rbFilter,
+                    rbExprs,
+                    'revisionSeq',
+                    allocSeq,
+                    allocSeq,
+                    1,
+                  );
+                  this.applyCasCounterCondition(
+                    rbFilter,
+                    rbExprs,
+                    'liveCommittedSeq',
+                    initialLiveCommittedSeq,
+                    initialLiveCommittedSeq,
+                  );
+                  this.applyCasCounterCondition(
+                    rbFilter,
+                    rbExprs,
+                    'foldPublishedSeq',
+                    initialFoldPublishedSeq,
+                    initialFoldPublishedSeq,
+                  );
+                  this.applyCasCounterCondition(
+                    rbFilter,
+                    rbExprs,
+                    'outboxCompactedThroughSeq',
+                    0,
+                    0,
+                  );
+                  this.applyCasCounterCondition(rbFilter, rbExprs, 'abandonedCount', 0, 0);
+                  this.attachCasExprs(rbFilter, rbExprs);
+                  const deleted = await this.closureRepo
+                    .deleteMany(
+                      rbFilter as Partial<GlobalEventClosureDoc> & Record<string, unknown>,
+                    )
+                    .catch(() => 0);
+                  if (deleted > 0) {
+                    rolledBack = true;
+                    break;
+                  }
+                }
+                const fresh =
+                  typeof this.closureRepo.findOne === 'function'
+                    ? await this.closureRepo
+                        .findOne(
+                          { eventId: event.id } as Partial<GlobalEventClosureDoc> &
+                            Record<string, unknown>,
+                          { lean: true },
+                        )
+                        .catch(() => null)
+                    : null;
+                if (
+                  !fresh ||
+                  this.readValidLiveRevisionSeq(fresh) !== allocSeq ||
+                  (fresh.contentFingerprint ?? null) !== state.contentFingerprint ||
+                  this.isLedgerClosed(fresh) !== state.closed
+                ) {
+                  ownershipStillIntact = false;
+                  break;
+                }
+                const freshCommitted = this.readNonNegativeIntCounter(fresh.liveCommittedSeq);
+                if (
+                  freshCommitted !== initialLiveCommittedSeq ||
+                  (freshCommitted !== null && freshCommitted >= allocSeq) ||
+                  this.isSeqAbandonedInLedger(fresh, allocSeq)
+                ) {
+                  ownershipStillIntact = false;
+                  break;
+                }
+                const freshPublished = this.readNonNegativeIntCounter(fresh.foldPublishedSeq);
+                const freshCompacted = this.readNonNegativeIntCounter(
+                  fresh.outboxCompactedThroughSeq,
+                );
+                const freshAbandonedCount = this.readNonNegativeIntCounter(fresh.abandonedCount);
+                if (
+                  (freshPublished !== null && freshPublished >= allocSeq) ||
+                  (freshCompacted !== null && freshCompacted >= allocSeq)
+                ) {
+                  ownershipStillIntact = false;
+                  break;
+                }
+                const rbFilter: Record<string, unknown> = {
+                  ...(fresh._id !== undefined ? { _id: fresh._id } : { eventId: event.id }),
+                  eventId: event.id,
+                  closed: state.closed ? true : { $ne: true },
+                  contentFingerprint: state.contentFingerprint,
+                };
+                const rbExprs: Array<Record<string, unknown>> = [];
+                this.applyCasCounterCondition(
+                  rbFilter,
+                  rbExprs,
+                  'revisionSeq',
+                  allocSeq,
+                  allocSeq,
+                  1,
+                );
+                this.applyCasCounterCondition(
+                  rbFilter,
+                  rbExprs,
+                  'liveCommittedSeq',
+                  fresh.liveCommittedSeq,
+                  freshCommitted,
+                );
+                this.applyCasCounterCondition(
+                  rbFilter,
+                  rbExprs,
+                  'foldPublishedSeq',
+                  fresh.foldPublishedSeq,
+                  freshPublished,
+                );
+                this.applyCasCounterCondition(
+                  rbFilter,
+                  rbExprs,
+                  'outboxCompactedThroughSeq',
+                  fresh.outboxCompactedThroughSeq,
+                  freshCompacted,
+                );
+                this.applyCasCounterCondition(
+                  rbFilter,
+                  rbExprs,
+                  'abandonedCount',
+                  fresh.abandonedCount,
+                  freshAbandonedCount,
+                );
+                this.attachCasExprs(rbFilter, rbExprs);
+                const noProgress =
+                  freshPublished === initialFoldPublishedSeq &&
+                  (freshCompacted ?? 0) === 0 &&
+                  (freshAbandonedCount ?? 0) === 0;
+                if (noProgress && typeof this.closureRepo.deleteMany === 'function') {
+                  const deleted = await this.closureRepo
+                    .deleteMany(
+                      rbFilter as Partial<GlobalEventClosureDoc> & Record<string, unknown>,
+                    )
+                    .catch(() => 0);
+                  if (deleted > 0) {
+                    rolledBack = true;
+                    break;
+                  }
+                } else if (
+                  bootstrapPrevSeq !== null &&
+                  state.bootstrapExisting &&
+                  typeof this.closureRepo.updateMany === 'function'
+                ) {
+                  const prevClosed = readEventLifecycleState({
+                    timestamp: state.bootstrapExisting.doc.timestamp,
+                    ongoing: state.bootstrapExisting.doc.ongoing,
+                    endTimestamp: state.bootstrapExisting.doc.endTimestamp,
+                    metadata: state.bootstrapExisting.doc.metadata,
+                  }).isClosed;
+                  const modified = await this.closureRepo
+                    .updateMany(
+                      rbFilter as Partial<GlobalEventClosureDoc> & Record<string, unknown>,
+                      {
+                        closed: prevClosed,
+                        endTimestamp: prevClosed
+                          ? (state.bootstrapExisting.doc.endTimestamp ?? null)
+                          : null,
+                        ingestedAt:
+                          state.bootstrapExisting.ingestedMs !== null
+                            ? new Date(state.bootstrapExisting.ingestedMs)
+                            : null,
+                        closedAt: prevClosed ? now : null,
+                        closedIngestedAt: prevClosed
+                          ? state.bootstrapExisting.ingestedMs !== null
+                            ? new Date(state.bootstrapExisting.ingestedMs)
+                            : null
+                          : null,
+                        revisionSeq: bootstrapPrevSeq,
+                        contentFingerprint: state.bootstrapExisting.fingerprint,
+                      },
+                    )
+                    .catch(() => 0);
+                  if (modified > 0) {
+                    rolledBack = true;
+                    break;
+                  }
+                } else if (
+                  !state.bootstrapExisting &&
+                  (freshPublished ?? 0) === 0 &&
+                  typeof this.closureRepo.deleteMany === 'function'
+                ) {
+                  const deleted = await this.closureRepo
+                    .deleteMany(
+                      rbFilter as Partial<GlobalEventClosureDoc> & Record<string, unknown>,
+                    )
+                    .catch(() => 0);
+                  if (deleted > 0) {
+                    rolledBack = true;
+                    break;
+                  }
+                } else {
+                  break;
+                }
+              }
+              if (!rolledBack && ownershipStillIntact) {
+                this.logger.warn(
+                  `Bootstrap ledger rollback did not match for ${event.id}#${allocSeq}`,
+                );
               }
               throw stageErr;
             }
@@ -5135,7 +5419,35 @@ export class GlobalEventRepository implements OnModuleInit {
         }
       }
       const substantiveChange = !fpMatchesTip || lifecycleClosedTransition || tipWasAbandoned;
-      const nextSeq = substantiveChange ? prevSeq + 1 : prevSeq;
+      let nextSeq = substantiveChange ? prevSeq + 1 : prevSeq;
+      let precheckedNextSlot = false;
+      if (substantiveChange && this.outboxRepo && typeof this.outboxRepo.findOne === 'function') {
+        for (let skip = 0; skip < 16; skip++) {
+          const slotRow = await this.outboxRepo.findOne(
+            { outboxKey: `${event.id}#${nextSeq}` } as Partial<GlobalEventFoldOutboxDoc> &
+              Record<string, unknown>,
+            { lean: true },
+          );
+          if (!slotRow) {
+            precheckedNextSlot = true;
+            break;
+          }
+          if (this.isValidAbandonedOutboxRow(slotRow, event.id, nextSeq)) {
+            nextSeq += 1;
+            continue;
+          }
+          if (
+            (this.isValidStagingOutboxRow(slotRow, event.id, nextSeq) ||
+              this.isValidCommittedOutboxRow(slotRow, event.id, nextSeq)) &&
+            slotRow.fingerprint === nextFp &&
+            this.doesOutboxPayloadMatchFingerprint(slotRow.event, nextFp)
+          ) {
+            precheckedNextSlot = true;
+            break;
+          }
+          break;
+        }
+      }
       const nextContentPersistedAt =
         substantiveChange || !existing.contentPersistedAt
           ? new Date()
@@ -5220,19 +5532,20 @@ export class GlobalEventRepository implements OnModuleInit {
           if (await hasLedgerMoved()) {
             continue;
           }
-          throw new Error(
+          throw new OutboxCollisionError(
             `Outbox sequence collision at ${event.id}#${prevSeq}: uncommitted committed outbox row blocks sequence advancement`,
           );
         }
       }
       if (
         (substantiveChange || reusedUnpublished) &&
+        !precheckedNextSlot &&
         !(await this.isOutboxSlotAvailableForStaging(event.id, nextSeq, nextFp))
       ) {
         if (await hasLedgerMoved()) {
           continue;
         }
-        throw new Error(
+        throw new OutboxCollisionError(
           `Outbox sequence collision at ${event.id}#${nextSeq}: existing row does not match allocated revision`,
         );
       }
@@ -5240,67 +5553,116 @@ export class GlobalEventRepository implements OnModuleInit {
         if (typeof this.closureRepo?.updateMany !== 'function') {
           return;
         }
-        const rbFilter: Record<string, unknown> = {
-          ...(existing._id !== undefined ? { _id: existing._id } : { eventId: event.id }),
-          closed: isClosed ? true : { $ne: true },
-          contentFingerprint: nextFp,
-        };
-        const rbExprs: Array<Record<string, unknown>> = [];
-        this.applyCasCounterCondition(rbFilter, rbExprs, 'revisionSeq', nextSeq, nextSeq, 1);
-        this.applyCasCounterCondition(
-          rbFilter,
-          rbExprs,
-          'liveCommittedSeq',
-          existing.liveCommittedSeq,
-          parsedCommitted,
-        );
-        this.applyCasCounterCondition(
-          rbFilter,
-          rbExprs,
-          'foldPublishedSeq',
-          existing.foldPublishedSeq,
-          parsedFoldPublished,
-        );
-        this.applyCasCounterCondition(
-          rbFilter,
-          rbExprs,
-          'outboxCompactedThroughSeq',
-          existing.outboxCompactedThroughSeq,
-          parsedCompacted,
-        );
-        this.applyCasCounterCondition(
-          rbFilter,
-          rbExprs,
-          'lastAbandonedSeq',
-          existing.lastAbandonedSeq,
-          parsedAbandoned,
-        );
-        this.applyCasCounterCondition(
-          rbFilter,
-          rbExprs,
-          'abandonedCount',
-          existing.abandonedCount,
-          parsedAbandonedCount,
-        );
-        this.attachCasExprs(rbFilter, rbExprs);
-        await this.closureRepo
-          .updateMany(rbFilter as Partial<GlobalEventClosureDoc> & Record<string, unknown>, {
-            closed: existing.closed === true,
-            endTimestamp: existing.endTimestamp ?? null,
-            ingestedAt: existing.ingestedAt ?? null,
-            closedIngestedAt: existing.closedIngestedAt ?? null,
-            collectorNodeId: existing.collectorNodeId ?? null,
-            collectorOrderAt: existing.collectorOrderAt ?? null,
-            closedCollectorOrderAt: existing.closedCollectorOrderAt ?? null,
-            collectorOrderIngestedAt: existing.collectorOrderIngestedAt ?? null,
-            closedCollectorOrderIngestedAt: existing.closedCollectorOrderIngestedAt ?? null,
-            closedAt: existing.closedAt ?? null,
-            revisionSeq: existing.revisionSeq,
-            contentPersistedAt: existing.contentPersistedAt ?? null,
-            contentFingerprint: existing.contentFingerprint ?? null,
-            source: existing.source,
-          })
-          .catch(() => undefined);
+        let rolledBack = false;
+        let ownershipStillIntact = true;
+        for (let rbAttempt = 0; rbAttempt < 4; rbAttempt++) {
+          const fresh =
+            typeof this.closureRepo.findOne === 'function'
+              ? await this.closureRepo
+                  .findOne(
+                    { eventId: event.id } as Partial<GlobalEventClosureDoc> &
+                      Record<string, unknown>,
+                    { lean: true },
+                  )
+                  .catch(() => null)
+              : null;
+          const targetLedger = fresh ?? existing;
+          if (fresh) {
+            const freshCommitted = this.readNonNegativeIntCounter(fresh.liveCommittedSeq);
+            const freshPublished = this.readNonNegativeIntCounter(fresh.foldPublishedSeq);
+            const freshCompacted = this.readNonNegativeIntCounter(
+              fresh.outboxCompactedThroughSeq,
+            );
+            if (
+              this.readValidLiveRevisionSeq(fresh) !== nextSeq ||
+              (fresh.contentFingerprint ?? null) !== nextFp ||
+              this.isLedgerClosed(fresh) !== isClosed ||
+              this.isSeqAbandonedInLedger(fresh, nextSeq) ||
+              freshCommitted !== parsedCommitted ||
+              (freshCommitted !== null && freshCommitted >= nextSeq) ||
+              (freshPublished !== null && freshPublished >= nextSeq) ||
+              (freshCompacted !== null && freshCompacted >= nextSeq)
+            ) {
+              ownershipStillIntact = false;
+              return;
+            }
+          }
+          const rbFilter: Record<string, unknown> = {
+            ...(targetLedger._id !== undefined
+              ? { _id: targetLedger._id }
+              : { eventId: event.id }),
+            closed: isClosed ? true : { $ne: true },
+            contentFingerprint: nextFp,
+          };
+          const rbExprs: Array<Record<string, unknown>> = [];
+          this.applyCasCounterCondition(rbFilter, rbExprs, 'revisionSeq', nextSeq, nextSeq, 1);
+          this.applyCasCounterCondition(
+            rbFilter,
+            rbExprs,
+            'liveCommittedSeq',
+            targetLedger.liveCommittedSeq,
+            parsedCommitted,
+          );
+          this.applyCasCounterCondition(
+            rbFilter,
+            rbExprs,
+            'foldPublishedSeq',
+            targetLedger.foldPublishedSeq,
+            this.readNonNegativeIntCounter(targetLedger.foldPublishedSeq),
+          );
+          this.applyCasCounterCondition(
+            rbFilter,
+            rbExprs,
+            'outboxCompactedThroughSeq',
+            targetLedger.outboxCompactedThroughSeq,
+            this.readNonNegativeIntCounter(targetLedger.outboxCompactedThroughSeq),
+          );
+          this.applyCasCounterCondition(
+            rbFilter,
+            rbExprs,
+            'lastAbandonedSeq',
+            targetLedger.lastAbandonedSeq,
+            this.readNonNegativeIntCounter(targetLedger.lastAbandonedSeq),
+          );
+          this.applyCasCounterCondition(
+            rbFilter,
+            rbExprs,
+            'abandonedCount',
+            targetLedger.abandonedCount,
+            this.readNonNegativeIntCounter(targetLedger.abandonedCount),
+          );
+          this.attachCasExprs(rbFilter, rbExprs);
+          const modified = await this.closureRepo
+            .updateMany(rbFilter as Partial<GlobalEventClosureDoc> & Record<string, unknown>, {
+              closed: existing.closed === true,
+              endTimestamp: existing.endTimestamp ?? null,
+              ingestedAt: existing.ingestedAt ?? null,
+              closedIngestedAt: existing.closedIngestedAt ?? null,
+              collectorNodeId: existing.collectorNodeId ?? null,
+              collectorOrderAt: existing.collectorOrderAt ?? null,
+              closedCollectorOrderAt: existing.closedCollectorOrderAt ?? null,
+              collectorOrderIngestedAt: existing.collectorOrderIngestedAt ?? null,
+              closedCollectorOrderIngestedAt: existing.closedCollectorOrderIngestedAt ?? null,
+              closedAt: existing.closedAt ?? null,
+              revisionSeq: existing.revisionSeq,
+              contentPersistedAt: existing.contentPersistedAt ?? null,
+              contentFingerprint: existing.contentFingerprint ?? null,
+              source: existing.source,
+            })
+            .catch(() => 0);
+          if (modified > 0) {
+            rolledBack = true;
+            return;
+          }
+          if (typeof this.closureRepo.findOne !== 'function') {
+            break;
+          }
+        }
+        if (!rolledBack && ownershipStillIntact) {
+          this.logger.warn(
+            `Existing ledger rollback did not match for ${event.id}#${nextSeq}`,
+          );
+        }
       };
       const payload: Partial<GlobalEventClosureDoc> = {
         eventId: event.id,
@@ -5406,7 +5768,9 @@ export class GlobalEventRepository implements OnModuleInit {
             try {
               await this.stageOutboxRow(event, doc, nextSeq, nextFp, ingestedMs, 'staging');
             } catch (stageErr) {
-              await rollbackExistingLedger();
+              if (stageErr instanceof OutboxCollisionError) {
+                await rollbackExistingLedger();
+              }
               throw stageErr;
             }
           }
@@ -5434,7 +5798,9 @@ export class GlobalEventRepository implements OnModuleInit {
         try {
           await this.stageOutboxRow(event, doc, nextSeq, nextFp, ingestedMs, 'staging');
         } catch (stageErr) {
-          await rollbackExistingLedger();
+          if (stageErr instanceof OutboxCollisionError) {
+            await rollbackExistingLedger();
+          }
           throw stageErr;
         }
       }
@@ -6271,10 +6637,15 @@ export class GlobalEventRepository implements OnModuleInit {
         row.payloadBytes = 2;
         row.fingerprint = ABANDONED_OUTBOX_FINGERPRINT;
         row.status = 'abandoned';
+      } else if (modified > 0 && status === 'committed') {
+        row.status = 'committed';
       }
       return modified > 0;
     };
     const resolveLostCas = async (): Promise<'committed' | 'abandoned' | 'in_flight'> => {
+      if (ledger && this.isSeqAbandonedInLedger(ledger, rowSeq)) {
+        return 'abandoned';
+      }
       if (this.outboxRepo && typeof this.outboxRepo.findOne === 'function') {
         const fresh = await this.outboxRepo.findOne(
           { outboxKey: row.outboxKey } as Partial<GlobalEventFoldOutboxDoc> &
@@ -6282,12 +6653,27 @@ export class GlobalEventRepository implements OnModuleInit {
           { lean: true },
         );
         if (this.isValidCommittedOutboxRow(fresh, eventId, rowSeq)) {
-          row.fingerprint = fresh.fingerprint;
-          row.emitTs = fresh.emitTs;
-          row.event = fresh.event;
-          row.payloadBytes = fresh.payloadBytes;
-          row.status = 'committed';
-          return 'committed';
+          const ledgerSeq = ledger ? this.readValidLiveRevisionSeq(ledger) : 0;
+          const matchesTip =
+            !ledger ||
+            rowSeq !== ledgerSeq ||
+            typeof ledger.contentFingerprint !== 'string' ||
+            ledger.contentFingerprint.length === 0 ||
+            fresh.fingerprint === ledger.contentFingerprint;
+          if (
+            matchesTip &&
+            typeof fresh.fingerprint === 'string' &&
+            fresh.fingerprint.length > 0 &&
+            this.doesOutboxPayloadMatchFingerprint(fresh.event, fresh.fingerprint)
+          ) {
+            row.fingerprint = fresh.fingerprint;
+            row.emitTs = fresh.emitTs;
+            row.event = fresh.event;
+            row.payloadBytes = fresh.payloadBytes;
+            row.status = 'committed';
+            return 'committed';
+          }
+          return 'in_flight';
         }
         if ((fresh as { status?: unknown } | null)?.status === 'abandoned') return 'abandoned';
       }
@@ -6296,7 +6682,15 @@ export class GlobalEventRepository implements OnModuleInit {
     const abandonViaLedger = async (): Promise<'committed' | 'abandoned' | 'in_flight'> => {
       const abandonClaim = await this.claimDurableAbandonment(eventId, rowSeq);
       if (abandonClaim === 'committed') {
-        return (await markStatus('committed')) ? 'committed' : resolveLostCas();
+        if (
+          this.isValidStagingOutboxRow(row, eventId, rowSeq) &&
+          typeof row.fingerprint === 'string' &&
+          row.fingerprint.length > 0 &&
+          this.doesOutboxPayloadMatchFingerprint(row.event, row.fingerprint)
+        ) {
+          return (await markStatus('committed')) ? 'committed' : resolveLostCas();
+        }
+        return resolveLostCas();
       }
       return (await markStatus('abandoned')) ? 'abandoned' : resolveLostCas();
     };
@@ -7338,6 +7732,162 @@ export class GlobalEventRepository implements OnModuleInit {
     };
   }
 
+  private evaluatePublishRowAgainstLedger(
+    eventId: string,
+    ledger: GlobalEventClosureDoc,
+    row: {
+      outboxKey?: string;
+      eventId?: string;
+      seq: number;
+      fingerprint: string;
+      emitTs: number;
+      event: Record<string, unknown>;
+      status?: string;
+    },
+    rSeq: number,
+    liveCommittedSeqOverride?: number,
+  ): 'ok' | 'abandoned' | 'reject' {
+    const ledgerSeq = this.readValidLiveRevisionSeq(ledger);
+    const foldPublishedSeq = this.readNonNegativeIntCounter(ledger.foldPublishedSeq) ?? 0;
+    const outboxCompactedThroughSeq =
+      this.readNonNegativeIntCounter(ledger.outboxCompactedThroughSeq) ?? 0;
+    const rawLiveCommitted = (ledger as unknown as Record<string, unknown>)['liveCommittedSeq'];
+    const hasPersistedLiveCommitted = rawLiveCommitted !== undefined && rawLiveCommitted !== null;
+    const liveCommittedSeq = Math.max(
+      this.readNonNegativeIntCounter(ledger.liveCommittedSeq) ?? 0,
+      liveCommittedSeqOverride ?? 0,
+    );
+    const minSeq = Math.max(foldPublishedSeq, outboxCompactedThroughSeq);
+    const legacySnapshotSeqs = new Set<number>(
+      Array.isArray(ledger.revisionSnapshots)
+        ? ledger.revisionSnapshots
+            .map((s) => this.parseValidLegacyRevisionSnapshot(s, eventId))
+            .filter(
+              (s): s is GlobalEventRevisionSnapshot =>
+                s !== null &&
+                s.seq > minSeq &&
+                !this.isSeqAbandonedInLedger(ledger, s.seq) &&
+                this.doesOutboxPayloadMatchFingerprint(s.event, s.fingerprint),
+            )
+            .map((s) => s.seq)
+        : [],
+    );
+    return this.evaluateCommittedOutboxOwnership(eventId, ledger, row, rSeq, {
+      ledgerSeq,
+      liveCommittedSeq,
+      hasPersistedLiveCommitted,
+      legacySnapshotSeqs,
+    });
+  }
+
+  async validateOutboxRowForPublish(
+    eventId: string,
+    row: {
+      outboxKey?: string;
+      eventId?: string;
+      seq: number;
+      fingerprint: string;
+      emitTs: number;
+      event: Record<string, unknown>;
+      status?: string;
+    },
+  ): Promise<'ok' | 'abandoned' | 'reject'> {
+    await this.ensureInitialized();
+    if (!this.closureRepo || typeof this.closureRepo.findOne !== 'function') {
+      return 'reject';
+    }
+    const rSeq = this.readValidPositiveIntSeq(row?.seq);
+    if (rSeq === null) {
+      return 'reject';
+    }
+    const ledger = await this.closureRepo.findOne(
+      { eventId } as Partial<GlobalEventClosureDoc> & Record<string, unknown>,
+      { lean: true },
+    );
+    if (!ledger) {
+      return 'reject';
+    }
+    const rawLiveCommitted = (ledger as unknown as Record<string, unknown>)['liveCommittedSeq'];
+    const persistedCommitted = this.readNonNegativeIntCounter(ledger.liveCommittedSeq) ?? 0;
+    let liveCommittedOverride = 0;
+    if (rawLiveCommitted === undefined || rawLiveCommitted === null || persistedCommitted < rSeq) {
+      const live = await this.repo.findOne(
+        { eventId } as Partial<GlobalEventDoc> & Record<string, unknown>,
+        { lean: true },
+      );
+      const liveSeq = live ? this.readValidLiveRevisionSeq(live) : 0;
+      const liveSeqAbandoned =
+        live && liveSeq >= 1 ? this.isSeqAbandonedInLedger(ledger, liveSeq) : false;
+      const liveDurablyCommitted =
+        live && liveSeq >= 1 && !liveSeqAbandoned
+          ? await this.isLiveSeqDurablyCommitted(eventId, ledger, liveSeq)
+          : false;
+      if (liveDurablyCommitted) {
+        liveCommittedOverride = liveSeq;
+      }
+    }
+    return this.evaluatePublishRowAgainstLedger(eventId, ledger, row, rSeq, liveCommittedOverride);
+  }
+
+  async validateOutboxRowsForPublishBatch(
+    items: Array<{
+      eventId: string;
+      row: {
+        outboxKey?: string;
+        eventId?: string;
+        seq: number;
+        fingerprint: string;
+        emitTs: number;
+        event: Record<string, unknown>;
+        status?: string;
+      };
+    }>,
+  ): Promise<Map<string, 'ok' | 'abandoned' | 'reject'>> {
+    await this.ensureInitialized();
+    const out = new Map<string, 'ok' | 'abandoned' | 'reject'>();
+    if (items.length === 0) {
+      return out;
+    }
+    if (!this.closureRepo || typeof this.closureRepo.find !== 'function') {
+      for (const item of items) {
+        const key = item.row.outboxKey ?? `${item.eventId}#${String(item.row.seq)}`;
+        out.set(key, await this.validateOutboxRowForPublish(item.eventId, item.row));
+      }
+      return out;
+    }
+    const uniqueIds = Array.from(new Set(items.map((it) => it.eventId)));
+    const ledgers = await this.closureRepo.find(
+      { eventId: { $in: uniqueIds } } as unknown as Partial<GlobalEventClosureDoc> &
+        Record<string, unknown>,
+      { lean: true },
+    );
+    const ledgerById = new Map<string, GlobalEventClosureDoc>();
+    if (Array.isArray(ledgers)) {
+      for (const l of ledgers) {
+        if (l && typeof l.eventId === 'string') {
+          ledgerById.set(l.eventId, l);
+        }
+      }
+    }
+    for (const item of items) {
+      const rSeq = this.readValidPositiveIntSeq(item.row?.seq);
+      const key = item.row.outboxKey ?? `${item.eventId}#${String(item.row.seq)}`;
+      const ledger = ledgerById.get(item.eventId);
+      if (!ledger || rSeq === null) {
+        out.set(key, 'reject');
+        continue;
+      }
+      const rawLiveCommitted = (ledger as unknown as Record<string, unknown>)['liveCommittedSeq'];
+      const persistedCommitted = this.readNonNegativeIntCounter(ledger.liveCommittedSeq) ?? 0;
+      if (rawLiveCommitted === undefined || rawLiveCommitted === null || persistedCommitted < rSeq) {
+        out.set(key, await this.validateOutboxRowForPublish(item.eventId, item.row));
+        continue;
+      }
+      out.set(key, this.evaluatePublishRowAgainstLedger(item.eventId, ledger, item.row, rSeq, 0));
+    }
+    return out;
+  }
+
   async getLifecycleState(
     eventId: string,
     options?: { includeSnapshots?: boolean },
@@ -7347,6 +7897,8 @@ export class GlobalEventRepository implements OnModuleInit {
     liveCommittedSeq: number;
     liveCommittedSeqPersisted?: boolean;
     outboxCompactedThroughSeq: number;
+    legacySnapshotSeqs?: number[];
+    abandonedSeqs?: number[];
     closed: boolean;
     contentFingerprint?: string;
     contentPersistedAtMs?: number;
@@ -7402,11 +7954,37 @@ export class GlobalEventRepository implements OnModuleInit {
           .map((s) => this.parseValidLegacyRevisionSnapshot(s, eventId))
           .filter(
             (s): s is GlobalEventRevisionSnapshot =>
-              s !== null && s.seq > minSeq && !this.isSeqAbandonedInLedger(ledger, s.seq),
+              s !== null &&
+              s.seq > minSeq &&
+              !this.isSeqAbandonedInLedger(ledger, s.seq) &&
+              this.doesOutboxPayloadMatchFingerprint(s.event, s.fingerprint),
           )
           .sort((a, b) => a.seq - b.seq)
       : [];
     const legacySnapshotSeqs = new Set(legacyInlineSnapshots.map((s) => s.seq));
+    const abandonedSeqSet = new Set<number>();
+    const rawAbandonedSeqs = ledger.abandonedSeqs;
+    if (Array.isArray(rawAbandonedSeqs)) {
+      for (const s of rawAbandonedSeqs) {
+        const parsed = this.readValidPositiveIntSeq(s);
+        if (parsed !== null && parsed > minSeq && (ledgerSeq < 1 || parsed <= ledgerSeq)) {
+          abandonedSeqSet.add(parsed);
+        }
+      }
+    }
+    const overflowThrough = this.readNonNegativeIntCounter(ledger.abandonedSeqsOverflowThroughSeq) ?? 0;
+    if (overflowThrough > minSeq && ledgerSeq >= 1) {
+      const upper = Math.min(ledgerSeq, overflowThrough, minSeq + MAX_UNPUBLISHED_SNAPSHOTS + 10);
+      for (let s = minSeq + 1; s <= upper; s++) {
+        abandonedSeqSet.add(s);
+      }
+    }
+    const ownershipCtx = {
+      ledgerSeq,
+      liveCommittedSeq,
+      hasPersistedLiveCommitted,
+      legacySnapshotSeqs,
+    };
     if (
       legacyInlineSnapshots.length > 0 &&
       this.outboxRepo &&
@@ -7470,29 +8048,18 @@ export class GlobalEventRepository implements OnModuleInit {
           if (r.status === 'abandoned') {
             merged.delete(rSeq);
           } else if (r.status === 'committed') {
-            if (this.isSeqAbandonedInLedger(ledger, rSeq)) {
+            const verdict = this.evaluateCommittedOutboxOwnership(
+              eventId,
+              ledger,
+              r,
+              rSeq,
+              ownershipCtx,
+            );
+            if (verdict === 'abandoned') {
               merged.delete(rSeq);
               continue;
             }
-            if (!this.isValidCommittedOutboxRow(r, eventId, rSeq)) {
-              continue;
-            }
-            if (ledgerSeq >= 1 && rSeq > ledgerSeq) {
-              continue;
-            }
-            if (
-              hasPersistedLiveCommitted &&
-              rSeq > liveCommittedSeq &&
-              !legacySnapshotSeqs.has(rSeq)
-            ) {
-              continue;
-            }
-            if (
-              rSeq === ledgerSeq &&
-              typeof ledger.contentFingerprint === 'string' &&
-              ledger.contentFingerprint.length > 0 &&
-              r.fingerprint !== ledger.contentFingerprint
-            ) {
+            if (verdict !== 'ok') {
               continue;
             }
             const emitTs = this.readFiniteBsonNumber(r.emitTs);
@@ -7513,8 +8080,13 @@ export class GlobalEventRepository implements OnModuleInit {
                 merged.delete(rSeq);
               } else if (
                 recStatus === 'committed' &&
-                this.isPlainDocumentObject(stagingRow.event) &&
-                stagingRow.event['id'] === eventId
+                this.evaluateCommittedOutboxOwnership(
+                  eventId,
+                  ledger,
+                  stagingRow,
+                  rSeq,
+                  ownershipCtx,
+                ) === 'ok'
               ) {
                 const emitTs = this.readFiniteBsonNumber(stagingRow.emitTs);
                 if (emitTs === null) continue;
@@ -7537,6 +8109,8 @@ export class GlobalEventRepository implements OnModuleInit {
       liveCommittedSeq,
       liveCommittedSeqPersisted: hasPersistedLiveCommitted,
       outboxCompactedThroughSeq,
+      legacySnapshotSeqs: Array.from(legacySnapshotSeqs),
+      abandonedSeqs: Array.from(abandonedSeqSet).sort((a, b) => a - b),
       closed: this.isLedgerClosed(ledger),
       contentFingerprint: ledger.contentFingerprint ?? undefined,
       contentPersistedAtMs:

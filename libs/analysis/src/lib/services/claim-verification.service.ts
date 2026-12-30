@@ -6307,7 +6307,7 @@ Rules:
       }
       return snipTokResult.technicalPathSpans;
     };
-    const expandJsonBoundaries = (
+    const computeExpandedJsonBounds = (
       text: string,
       start: number,
       end: number,
@@ -6316,7 +6316,7 @@ Rules:
       includeContainers = true,
       candStartsWithContainer = false,
       candEndsWithContainer = false,
-    ): string => {
+    ): { s: number; e: number } => {
       let s = start;
       let e = end;
       if (s > lo && text[s - 1] === '"') s -= 1;
@@ -6353,7 +6353,29 @@ Rules:
           }
         }
       }
-      return text.slice(s, e).trim();
+      return { s, e };
+    };
+    const expandJsonBoundaries = (
+      text: string,
+      start: number,
+      end: number,
+      lo = 0,
+      hi = text.length,
+      includeContainers = true,
+      candStartsWithContainer = false,
+      candEndsWithContainer = false,
+    ): string => {
+      const bounds = computeExpandedJsonBounds(
+        text,
+        start,
+        end,
+        lo,
+        hi,
+        includeContainers,
+        candStartsWithContainer,
+        candEndsWithContainer,
+      );
+      return text.slice(bounds.s, bounds.e).trim();
     };
     const verifyJsonGrounding = (
       cNormalized: string,
@@ -6472,6 +6494,97 @@ Rules:
       const overlapping = sJsonSpans.filter(
         (sp) => sp.end > extSnipStart && sp.start < extSnipEnd,
       );
+      const hasStructChar = (s: string): boolean => /[{}[\]":,]/.test(s);
+      const verifyGapsAroundMatchedSpans = (
+        spans: ReadonlyArray<{ cj: JsonSpan; ms: NestedJsonSpan }>,
+        rangeStart: number,
+        rangeEnd: number,
+        outerBound?: JsonSpan,
+        outerBoundLex?: ReadonlyArray<{ start: number; end: number; tok: string }>,
+        srcBeforeOuter?: string,
+        srcAfterOuter?: string,
+      ): boolean => {
+        if (spans.length === 0) return true;
+        const findContainingOuter = (
+          ms: NestedJsonSpan,
+        ): {
+          outer: JsonSpan;
+          outerLex: ReadonlyArray<{ start: number; end: number; tok: string }>;
+        } | null => {
+          if (
+            outerBound &&
+            outerBoundLex &&
+            ms.start >= outerBound.start &&
+            ms.end <= outerBound.end
+          ) {
+            return { outer: outerBound, outerLex: outerBoundLex };
+          }
+          for (const ov of overlapping) {
+            if (ms.start >= ov.start && ms.end <= ov.end) {
+              const lex = lexJsonWithOffsets(snippetNormalized, ov.start, ov.end);
+              if (lex) return { outer: ov, outerLex: lex };
+            }
+          }
+          return null;
+        };
+        let lead = cNormalized.slice(rangeStart, spans[0]!.cj.start).trim();
+        if (srcBeforeOuter && srcBeforeOuter.length > 0 && lead.startsWith(srcBeforeOuter)) {
+          lead = lead.slice(srcBeforeOuter.length).trim();
+        }
+        if (hasStructChar(lead)) {
+          const containing = findContainingOuter(spans[0]!.ms);
+          if (!containing) return false;
+          const firstIdx = containing.outerLex.findIndex((t) => t.start >= spans[0]!.ms.start);
+          const leadLex = lexJsonSlice(lead);
+          if (
+            !leadLex ||
+            leadLex.length === 0 ||
+            firstIdx < leadLex.length ||
+            !jsonLexMatches(
+              containing.outerLex.slice(firstIdx - leadLex.length, firstIdx).map((t) => t.tok),
+              leadLex,
+            )
+          ) {
+            return false;
+          }
+        }
+        const lastPair = spans[spans.length - 1]!;
+        let trail = cNormalized.slice(lastPair.cj.end, rangeEnd).trim();
+        if (srcAfterOuter && srcAfterOuter.length > 0 && trail.endsWith(srcAfterOuter)) {
+          trail = trail.slice(0, trail.length - srcAfterOuter.length).trim();
+        }
+        if (hasStructChar(trail)) {
+          const containing = findContainingOuter(lastPair.ms);
+          if (!containing) return false;
+          const rawAfterIdx = containing.outerLex.findIndex((t) => t.start >= lastPair.ms.end);
+          const afterIdx = rawAfterIdx === -1 ? containing.outerLex.length : rawAfterIdx;
+          const trailLex = lexJsonSlice(trail);
+          if (
+            !trailLex ||
+            trailLex.length === 0 ||
+            afterIdx + trailLex.length > containing.outerLex.length ||
+            !jsonLexMatches(
+              containing.outerLex.slice(afterIdx, afterIdx + trailLex.length).map((t) => t.tok),
+              trailLex,
+            )
+          ) {
+            return false;
+          }
+        }
+        for (let i = 0; i + 1 < spans.length; i += 1) {
+          const betweenCited = cNormalized.slice(spans[i]!.cj.end, spans[i + 1]!.cj.start).trim();
+          if (!hasStructChar(betweenCited)) continue;
+          const betweenCLex = lexJsonSlice(betweenCited);
+          const betweenSource = snippetNormalized
+            .slice(spans[i]!.ms.end, spans[i + 1]!.ms.start)
+            .trim();
+          const betweenSLex = betweenSource.length === 0 ? [] : lexJsonSlice(betweenSource);
+          if (!betweenCLex || !betweenSLex || !jsonLexMatches(betweenSLex, betweenCLex)) {
+            return false;
+          }
+        }
+        return true;
+      };
       const matchedSourceSpans: NestedJsonSpan[] = [];
       if (cJsonSpans.length > 0) {
         const allSourceSpans: NestedJsonSpan[] = overlapping.flatMap((sj) => sj.nestedSpans);
@@ -6548,7 +6661,8 @@ Rules:
           cJsonSpans.some((cj) => tok.start >= cj.start && tok.end <= cj.end),
         );
         if (allTokensCovered) {
-          return true;
+          const paired = cJsonSpans.map((cj, i) => ({ cj, ms: matchedSourceSpans[i]! }));
+          return verifyGapsAroundMatchedSpans(paired, 0, cNormalized.length);
         }
       }
       if (overlapping.length === 0) return true;
@@ -6642,6 +6756,43 @@ Rules:
           continue;
         }
         if (allOuterTokensVerified) {
+          const outerPairs: Array<{ cj: JsonSpan; ms: NestedJsonSpan }> = [];
+          for (let i = 0; i < cJsonSpans.length && i < matchedSourceSpans.length; i += 1) {
+            const ms = matchedSourceSpans[i]!;
+            if (ms.start >= outer.start && ms.end <= outer.end) {
+              outerPairs.push({ cj: cJsonSpans[i]!, ms });
+            }
+          }
+          const outerCLo = firstOuterK > 0 ? cTokensRef[firstOuterK - 1]!.end : 0;
+          const outerCHi =
+            lastOuterK + 1 < cTokensRef.length
+              ? cTokensRef[lastOuterK + 1]!.start
+              : cNormalized.length;
+          const srcBeforeOuter =
+            firstOuterK > 0
+              ? snippetNormalized
+                  .slice(snippetTokens[getSnipIdx(firstOuterK - 1)]!.end, outer.start)
+                  .trim()
+              : undefined;
+          const srcAfterOuter =
+            lastOuterK + 1 < cTokensRef.length
+              ? snippetNormalized
+                  .slice(outer.end, snippetTokens[getSnipIdx(lastOuterK + 1)]!.start)
+                  .trim()
+              : undefined;
+          if (
+            !verifyGapsAroundMatchedSpans(
+              outerPairs,
+              outerCLo,
+              outerCHi,
+              outer,
+              outerLex ?? undefined,
+              srcBeforeOuter,
+              srcAfterOuter,
+            )
+          ) {
+            return false;
+          }
           continue;
         }
         const wholeCitationInOuter = firstOuterK === 0 && lastOuterK === cTokensRef.length - 1;
@@ -6963,8 +7114,30 @@ Rules:
                 midCited.length === 0
                   ? []
                   : (lexJsonSlice(midCited) ?? lexRelaxedJsonSlice(midCited));
+              if (!midCLex) {
+                let bsCount = 0;
+                for (let b = midCited.length - 2; b >= 0 && midCited[b] === '\\'; b -= 1) {
+                  bsCount += 1;
+                }
+                if (midCited.endsWith('"') && bsCount % 2 === 0) {
+                  const stripped = midCited.slice(0, -1).trim();
+                  const strippedLex =
+                    stripped.length === 0
+                      ? []
+                      : (lexJsonSlice(stripped) ?? lexRelaxedJsonSlice(stripped));
+                  if (
+                    strippedLex &&
+                    strippedLex.length < midSLex.length &&
+                    jsonLexMatches(midSLex.slice(0, strippedLex.length), strippedLex) &&
+                    midSLex[strippedLex.length]!.startsWith('STR:') &&
+                    checkRawQuotedStrings(midSLex.slice(0, strippedLex.length))
+                  ) {
+                    continue;
+                  }
+                }
+                return false;
+              }
               if (
-                !midCLex ||
                 midCLex.length === 0 ||
                 midCLex.length > midSLex.length ||
                 !jsonLexMatches(midSLex.slice(0, midCLex.length), midCLex)
@@ -7008,8 +7181,29 @@ Rules:
               midCited.length === 0
                 ? []
                 : (lexJsonSlice(midCited) ?? lexRelaxedJsonSlice(midCited));
+            if (!midCLex) {
+              if (midCited.startsWith('"')) {
+                const stripped = midCited.slice(1).trim();
+                const strippedLex =
+                  stripped.length === 0
+                    ? []
+                    : (lexJsonSlice(stripped) ?? lexRelaxedJsonSlice(stripped));
+                if (
+                  strippedLex &&
+                  strippedLex.length < midSLex.length &&
+                  jsonLexMatches(
+                    midSLex.slice(midSLex.length - strippedLex.length),
+                    strippedLex,
+                  ) &&
+                  midSLex[midSLex.length - strippedLex.length - 1]!.startsWith('STR:') &&
+                  checkRawQuotedStrings(midSLex.slice(midSLex.length - strippedLex.length))
+                ) {
+                  continue;
+                }
+              }
+              return false;
+            }
             if (
-              !midCLex ||
               midCLex.length === 0 ||
               midCLex.length > midSLex.length ||
               !jsonLexMatches(midSLex.slice(midSLex.length - midCLex.length), midCLex)
@@ -7141,15 +7335,83 @@ Rules:
           /[{}[\]"]/.test(cSliceText) ||
           ((leadingClipped || trailingClipped) &&
             sLex.some((t) => t.startsWith('PRIM:') || t.startsWith('NUM:')));
-        if (!isStructuredSlice) continue;
+        if (!isStructuredSlice) {
+          if (effFirstLex && effFirstLex === effLastLex) {
+            const leadGap = cNormalized.slice(effCLo, cTokensRef[firstOuterK]!.start);
+            const trailGap = cNormalized.slice(cTokensRef[lastOuterK]!.end, effCHi);
+            const leadHasDelim = /[,:]/.test(leadGap);
+            const trailHasDelim = /[,:]/.test(trailGap);
+            if (effFirstLex.tok.startsWith('STR:')) {
+              const firstSnipIdx = getSnipIdx(firstOuterK);
+              const lastSnipIdx = getSnipIdx(lastOuterK);
+              const srcLeadInside = snippetNormalized.slice(
+                effFirstLex.start + 1,
+                snippetTokens[firstSnipIdx]!.start,
+              );
+              const srcTrailInside = snippetNormalized.slice(
+                snippetTokens[lastSnipIdx]!.end,
+                effFirstLex.end - 1,
+              );
+              const srcInner = snippetNormalized.slice(
+                snippetTokens[firstSnipIdx]!.start,
+                snippetTokens[lastSnipIdx]!.end,
+              );
+              const citedInner = cNormalized.slice(
+                cTokensRef[firstOuterK]!.start,
+                cTokensRef[lastOuterK]!.end,
+              );
+              if (
+                (leadHasDelim && !srcLeadInside.trimEnd().endsWith(leadGap.trim())) ||
+                (trailHasDelim && !srcTrailInside.trimStart().startsWith(trailGap.trim())) ||
+                (citedInner.includes(',') && !srcInner.includes(',')) ||
+                (citedInner.includes(':') && !srcInner.includes(':'))
+              ) {
+                return false;
+              }
+            } else if ((leadHasDelim || trailHasDelim) && outerLex) {
+              const effLexIdx = outerLex.indexOf(effFirstLex);
+              if (leadHasDelim) {
+                const leadLex = lexJsonSlice(leadGap.trim());
+                if (
+                  !leadLex ||
+                  effLexIdx < leadLex.length ||
+                  !jsonLexMatches(
+                    outerLex.slice(effLexIdx - leadLex.length, effLexIdx).map((t) => t.tok),
+                    leadLex,
+                  )
+                ) {
+                  return false;
+                }
+              }
+              if (trailHasDelim) {
+                const trailLex = lexJsonSlice(trailGap.trim());
+                if (
+                  !trailLex ||
+                  effLexIdx < 0 ||
+                  effLexIdx + 1 + trailLex.length > outerLex.length ||
+                  !jsonLexMatches(
+                    outerLex
+                      .slice(effLexIdx + 1, effLexIdx + 1 + trailLex.length)
+                      .map((t) => t.tok),
+                    trailLex,
+                  )
+                ) {
+                  return false;
+                }
+              }
+            }
+          }
+          continue;
+        }
         let cLex: string[] | null = null;
         let usedRawDirect = false;
+        let cExpBounds: { s: number; e: number } | null = null;
         if (useWholeRaw && cNormalized === citedNormalized) {
           cLex = lexJsonSlice(rawTrimmed) ?? lexRelaxedJsonSlice(rawTrimmed);
           if (cLex) usedRawDirect = true;
         }
         if (!cLex) {
-          const cExpanded = expandJsonBoundaries(
+          cExpBounds = computeExpandedJsonBounds(
             cNormalized,
             effCStart,
             effCEnd,
@@ -7159,6 +7421,7 @@ Rules:
             /^[{[]/.test(cNormalized.slice(effCStart, effCEnd).trim()),
             /[}\]]$/.test(cNormalized.slice(effCStart, effCEnd).trim()),
           );
+          const cExpanded = cNormalized.slice(cExpBounds.s, cExpBounds.e).trim();
           cLex = lexJsonSlice(cExpanded) ?? lexRelaxedJsonSlice(cExpanded);
           if (cLex && !usedRawDirect && rawQuotedSet) {
             for (let i = 0; i < sLex.length; i++) {
@@ -7172,6 +7435,63 @@ Rules:
           }
         }
         if (!cLex || !jsonLexMatches(sLex, cLex)) return false;
+        if (!usedRawDirect && cExpBounds && outerLex && effFirstLex && effLastLex) {
+          const srcBeforeOuter =
+            firstOuterK > 0
+              ? snippetNormalized
+                  .slice(snippetTokens[getSnipIdx(firstOuterK - 1)]!.end, outer.start)
+                  .trim()
+              : '';
+          const srcAfterOuter =
+            lastOuterK + 1 < cTokensRef.length
+              ? snippetNormalized
+                  .slice(outer.end, snippetTokens[getSnipIdx(lastOuterK + 1)]!.start)
+                  .trim()
+              : '';
+          let leadUnconsumed = cNormalized.slice(effCLo, cExpBounds.s).trim();
+          if (srcBeforeOuter.length > 0 && leadUnconsumed.startsWith(srcBeforeOuter)) {
+            leadUnconsumed = leadUnconsumed.slice(srcBeforeOuter.length).trim();
+          }
+          if (hasStructChar(leadUnconsumed)) {
+            const firstLexIdx = outerLex.indexOf(effFirstLex);
+            const leadLex = lexJsonSlice(leadUnconsumed);
+            if (
+              !leadLex ||
+              leadLex.length === 0 ||
+              firstLexIdx < leadLex.length ||
+              !jsonLexMatches(
+                outerLex.slice(firstLexIdx - leadLex.length, firstLexIdx).map((t) => t.tok),
+                leadLex,
+              )
+            ) {
+              return false;
+            }
+          }
+          let trailUnconsumed = cNormalized.slice(cExpBounds.e, effCHi).trim();
+          if (srcAfterOuter.length > 0 && trailUnconsumed.endsWith(srcAfterOuter)) {
+            trailUnconsumed = trailUnconsumed
+              .slice(0, trailUnconsumed.length - srcAfterOuter.length)
+              .trim();
+          }
+          if (hasStructChar(trailUnconsumed)) {
+            const lastLexIdx = outerLex.indexOf(effLastLex);
+            const trailLex = lexJsonSlice(trailUnconsumed);
+            if (
+              !trailLex ||
+              trailLex.length === 0 ||
+              lastLexIdx < 0 ||
+              lastLexIdx + 1 + trailLex.length > outerLex.length ||
+              !jsonLexMatches(
+                outerLex
+                  .slice(lastLexIdx + 1, lastLexIdx + 1 + trailLex.length)
+                  .map((t) => t.tok),
+                trailLex,
+              )
+            ) {
+              return false;
+            }
+          }
+        }
       }
       return true;
     };

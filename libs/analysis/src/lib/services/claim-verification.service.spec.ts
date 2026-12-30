@@ -11695,5 +11695,97 @@ describe('ClaimVerificationService', () => {
         });
       }
     });
+
+    it('guards complete-value JSON delimiters, unmatched container boundaries on tokenless values, unclipped edge drops, and verbatim dangling edge quotes', async () => {
+      mockEvidenceFetch(fetchSpy, [], []);
+      const makeSingleAdapter = (source: string, excerpt: string): EvidenceAdapter => ({
+        name: `JSON Guard ${source}`,
+        sourceType: 'network' as const,
+        claimDomains: ['json-guard'],
+        canVerify: () => true,
+        fetchEvidence: async () => [
+          {
+            source,
+            sourceType: 'network' as const,
+            credibilityScore: 0.9,
+            data: {},
+            excerpt,
+            relevance: 0.9,
+            freshness: 0.95,
+            stance: 'neutral' as const,
+            retrievedAt: '2026-12-28T05:00:00.000Z',
+          },
+        ],
+      });
+      let idx = 0;
+      const runCase = async (
+        status: 'verified' | 'false',
+        snippet: string,
+        excerpt: string,
+      ) => {
+        const svc = new ClaimVerificationService(makeConfigService('test-key'), undefined, undefined, [
+          makeSingleAdapter('Observer', snippet),
+        ]);
+        const citations = [{ source: 'Observer', excerpt, credibility: 'high' as const }];
+        installMockLlm(svc, {
+          status,
+          confidence: 0.9,
+          supporting: status === 'verified' ? citations : [],
+          contradicting: status === 'false' ? citations : [],
+          reasoning: `JSON guard audit ${idx}`,
+          caveats: [],
+        });
+        return svc.verifySingleClaim(makeClaim({ claim: `JSON guard audit ${++idx}` }));
+      };
+
+      const mustReject: ReadonlyArray<[string, string]> = [
+        // Complete-value comma and colon delimiter fabrications
+        ['{"note":"true"}', ',true,'],
+        ['{"note":"true"}', ':true,'],
+        ['{"note":"123 routes"}', ',123 routes,'],
+        ['{"note":"123 routes"}', '123, routes'],
+        ['{"active":true}', ',true,'],
+        ['{"active":true}', ':true,'],
+        // Tokenless-value exemption with fabricated surrounding container boundaries
+        ['{"a":1,"errors":[]}', '{"a":1,"errors":[]}}'],
+        ['{"a":1,"errors":[]}', '{"a":1,"errors":[]}]'],
+        ['{"a":1,"errors":[]}', '{{"a":1,"errors":[]}'],
+        ['{"a":1,"errors":{}}', '{"a":1,"errors":{}}}'],
+        ['{"a":1,"note":""}', '{"a":1,"note":""}}'],
+        ['Alert {"a":1,"errors":[]} logged', 'Alert {"a":1,"errors":[]}} logged'],
+        // Dropped trailing/leading empty element across prose boundary
+        ['Alert [703,""] logged', '703] logged'],
+        ['Alert [false,""] logged', 'false] logged'],
+        ['Alert ["",703] logged', 'Alert [703 logged'],
+        // Non-string adjacent to dangling edge quote
+        ['[["alpha, routes Tehran"],194,true]', 'Tehran"],194,"'],
+        ['[1,194,["Tehran routes"]]', '",194,["Tehran'],
+      ];
+      for (const [snip, ex] of mustReject) {
+        expect({ snip, ex, status: (await runCase('verified', snip, ex)).status }).toEqual({
+          snip,
+          ex,
+          status: 'unverified',
+        });
+      }
+
+      const mustAccept: ReadonlyArray<[string, string]> = [
+        ['{"note":",123 routes,"}', ',123 routes,'],
+        ['{"active":true}', ':true'],
+        ['[{"a":1,"errors":[]}]', '{"a":1,"errors":[]}]'],
+        ['Alert [703,""] logged', '703,""] logged'],
+        ['Alert ["",703] logged', 'Alert ["",703 logged'],
+        ['Alert [703] logged', '703] logged'],
+        ['[["alpha, routes Tehran"],194,""]', 'Tehran"],194,"'],
+        ['["",194,["Tehran routes"]]', '",194,["Tehran'],
+      ];
+      for (const [snip, ex] of mustAccept) {
+        expect({ snip, ex, status: (await runCase('verified', snip, ex)).status }).toEqual({
+          snip,
+          ex,
+          status: 'verified',
+        });
+      }
+    });
   });
 });

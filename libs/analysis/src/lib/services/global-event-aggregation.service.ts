@@ -170,6 +170,8 @@ interface EventRepository {
     liveCommittedSeq?: number;
     liveCommittedSeqPersisted?: boolean;
     outboxCompactedThroughSeq?: number;
+    legacySnapshotSeqs?: number[];
+    abandonedSeqs?: number[];
     closed: boolean;
     contentFingerprint?: string;
     contentPersistedAtMs?: number;
@@ -193,6 +195,32 @@ interface EventRepository {
       skipOutboxCleanup?: boolean;
     },
   ): Promise<boolean | void>;
+  validateOutboxRowForPublish?(
+    eventId: string,
+    row: {
+      outboxKey?: string;
+      eventId?: string;
+      seq: number;
+      fingerprint: string;
+      emitTs: number;
+      event: Record<string, unknown>;
+      status?: string;
+    },
+  ): Promise<'ok' | 'abandoned' | 'reject'>;
+  validateOutboxRowsForPublishBatch?(
+    items: Array<{
+      eventId: string;
+      row: {
+        outboxKey?: string;
+        eventId?: string;
+        seq: number;
+        fingerprint: string;
+        emitTs: number;
+        event: Record<string, unknown>;
+        status?: string;
+      };
+    }>,
+  ): Promise<Map<string, 'ok' | 'abandoned' | 'reject'>>;
   getFoldOutboxIndexByKeys?(outboxKeys: string[]): Promise<
     Array<{
       outboxKey: string;
@@ -2558,7 +2586,6 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
               if (stopDrain || retryPage) break;
 
               const workingRow: OutboxLike = { ...row, seq: rowSeq };
-              const wasInitiallyCommitted = workingRow.status === 'committed';
               let effectiveStatus: unknown = workingRow.status;
               if (effectiveStatus === 'staging') {
                 if (typeof this.eventRepo.reconcileStagingOutboxRow === 'function') {
@@ -2577,6 +2604,70 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
                   );
                   stopDrain = true;
                   break;
+                }
+              }
+              if (isPersistedOutbox && effectiveStatus === 'committed') {
+                workingRow.status = 'committed';
+                if (typeof this.eventRepo.validateOutboxRowForPublish === 'function') {
+                  const pubCheck = await this.eventRepo.validateOutboxRowForPublish(
+                    eventId,
+                    workingRow,
+                  );
+                  if (pubCheck === 'abandoned') {
+                    effectiveStatus = 'abandoned';
+                  } else if (pubCheck !== 'ok') {
+                    this.logger.warn(
+                      `Refusing to emit unowned or tampered committed outbox row ${eventId}#${rowSeq}`,
+                    );
+                    await this.eventRepo
+                      .deferFoldOutboxRetry?.(eventId, rowSeq, 5_000)
+                      .catch(() => undefined);
+                    stopDrain = true;
+                    break;
+                  }
+                } else {
+                  const checkCommittedOwnership = (lc: NonNullable<typeof lifecycle>) => {
+                    if (Array.isArray(lc.abandonedSeqs) && lc.abandonedSeqs.includes(rowSeq)) {
+                      return 'abandoned' as const;
+                    }
+                    const enforceLiveCommitted = lc.liveCommittedSeqPersisted !== false;
+                    const isLegacyExempt =
+                      Array.isArray(lc.legacySnapshotSeqs) &&
+                      lc.legacySnapshotSeqs.includes(rowSeq);
+                    const exceedsLive =
+                      enforceLiveCommitted &&
+                      !isLegacyExempt &&
+                      typeof lc.liveCommittedSeq === 'number' &&
+                      rowSeq > lc.liveCommittedSeq;
+                    const tipMismatch =
+                      rowSeq === lc.revisionSeq &&
+                      typeof lc.contentFingerprint === 'string' &&
+                      lc.contentFingerprint.length > 0 &&
+                      workingRow.fingerprint !== lc.contentFingerprint;
+                    return exceedsLive || tipMismatch ? ('reject' as const) : ('ok' as const);
+                  };
+                  let ownVerdict = checkCommittedOwnership(lifecycle);
+                  if (ownVerdict === 'reject') {
+                    const freshLc = await this.eventRepo
+                      .getLifecycleState?.(eventId, { includeSnapshots: false })
+                      .catch(() => null);
+                    if (freshLc) {
+                      lifecycle = freshLc;
+                    }
+                    ownVerdict = checkCommittedOwnership(lifecycle);
+                  }
+                  if (ownVerdict === 'abandoned') {
+                    effectiveStatus = 'abandoned';
+                  } else if (ownVerdict !== 'ok') {
+                    this.logger.warn(
+                      `Refusing to emit unowned committed outbox row ${eventId}#${rowSeq}`,
+                    );
+                    await this.eventRepo
+                      .deferFoldOutboxRetry?.(eventId, rowSeq, 5_000)
+                      .catch(() => undefined);
+                    stopDrain = true;
+                    break;
+                  }
                 }
               }
               const assertFence =
@@ -2618,39 +2709,6 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
                   .catch(() => undefined);
                 stopDrain = true;
                 break;
-              }
-              if (isPersistedOutbox && wasInitiallyCommitted) {
-                const checkCommittedOwnership = (lc: NonNullable<typeof lifecycle>) => {
-                  const enforceLiveCommitted = lc.liveCommittedSeqPersisted !== false;
-                  const exceedsLive =
-                    enforceLiveCommitted &&
-                    typeof lc.liveCommittedSeq === 'number' &&
-                    rowSeq > lc.liveCommittedSeq;
-                  const tipMismatch =
-                    rowSeq === lc.revisionSeq &&
-                    typeof lc.contentFingerprint === 'string' &&
-                    lc.contentFingerprint.length > 0 &&
-                    workingRow.fingerprint !== lc.contentFingerprint;
-                  return exceedsLive || tipMismatch;
-                };
-                if (checkCommittedOwnership(lifecycle)) {
-                  const freshLc = await this.eventRepo
-                    .getLifecycleState?.(eventId, { includeSnapshots: false })
-                    .catch(() => null);
-                  if (freshLc) {
-                    lifecycle = freshLc;
-                  }
-                  if (checkCommittedOwnership(lifecycle)) {
-                    this.logger.warn(
-                      `Refusing to emit unowned committed outbox row ${eventId}#${rowSeq}`,
-                    );
-                    await this.eventRepo
-                      .deferFoldOutboxRetry?.(eventId, rowSeq, 5_000)
-                      .catch(() => undefined);
-                    stopDrain = true;
-                    break;
-                  }
-                }
               }
               const snapEvent = workingRow.event;
               if (!this.isPlainEventObject(snapEvent) || snapEvent.id !== eventId) {
@@ -3130,19 +3188,55 @@ export class GlobalEventAggregationService implements OnModuleInit, OnModuleDest
               rowByKey.set(r.outboxKey, r);
             }
           }
+          const candidateEntries = leased.filter((entry) => {
+            const expectedKey = `${entry.item.eventId}#1`;
+            const row = rowByKey.get(expectedKey);
+            return Boolean(
+              row &&
+                row.outboxKey === expectedKey &&
+                row.eventId === entry.item.eventId &&
+                this.readSafePositiveInt(row.seq) === 1 &&
+                row.status === 'committed' &&
+                this.isPlainEventObject(row.event) &&
+                row.event.id === entry.item.eventId,
+            );
+          });
+          let batchVerdicts: Map<string, 'ok' | 'abandoned' | 'reject'> | null = null;
+          if (
+            candidateEntries.length > 0 &&
+            typeof this.eventRepo?.validateOutboxRowsForPublishBatch === 'function'
+          ) {
+            batchVerdicts = await this.eventRepo
+              .validateOutboxRowsForPublishBatch(
+                candidateEntries.map((entry) => ({
+                  eventId: entry.item.eventId,
+                  row: rowByKey.get(`${entry.item.eventId}#1`)!,
+                })),
+              )
+              .catch(() => null);
+          }
           const readyToAppend: typeof leased = [];
           for (const entry of leased) {
             const expectedKey = `${entry.item.eventId}#1`;
             const row = rowByKey.get(expectedKey);
-            if (
+            const structurallyValid = Boolean(
               row &&
-              row.outboxKey === expectedKey &&
-              row.eventId === entry.item.eventId &&
-              this.readSafePositiveInt(row.seq) === 1 &&
-              row.status === 'committed' &&
-              this.isPlainEventObject(row.event) &&
-              row.event.id === entry.item.eventId
-            ) {
+                row.outboxKey === expectedKey &&
+                row.eventId === entry.item.eventId &&
+                this.readSafePositiveInt(row.seq) === 1 &&
+                row.status === 'committed' &&
+                this.isPlainEventObject(row.event) &&
+                row.event.id === entry.item.eventId,
+            );
+            const ownershipOk =
+              structurallyValid &&
+              (batchVerdicts
+                ? batchVerdicts.get(expectedKey) === 'ok'
+                : typeof this.eventRepo?.validateOutboxRowForPublish !== 'function' ||
+                  (await this.eventRepo
+                    .validateOutboxRowForPublish(entry.item.eventId, row!)
+                    .catch(() => 'reject')) === 'ok');
+            if (ownershipOk) {
               readyToAppend.push(entry);
             } else {
               if (typeof this.eventRepo?.releaseFoldDrainLease === 'function') {

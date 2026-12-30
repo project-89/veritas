@@ -14028,14 +14028,19 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
           { eventId: 'cf-r60-budget' },
           { revisionSeq: 10, liveCommittedSeq: 10 },
         );
+        const snapFp = (ev: unknown): string =>
+          (
+            repo as unknown as { computeSnapshotEventFingerprint: (e: unknown) => string }
+          ).computeSnapshotEventFingerprint(ev);
         for (let seq = 2; seq <= 10; seq += 1) {
+          const ev = mkEvent('cf-r60-budget', baseMs + seq * 1000, { title: `Budget ${seq}` });
           await outboxCol.create({
             outboxKey: `cf-r60-budget#${seq}`,
             eventId: 'cf-r60-budget',
             seq,
-            fingerprint: String(seq).padStart(64, '0'),
+            fingerprint: snapFp(ev),
             emitTs: baseMs + seq * 1000,
-            event: mkEvent('cf-r60-budget', baseMs + seq * 1000, { title: `Budget ${seq}` }),
+            event: ev,
             payloadBytes: twoMiB,
             status: 'committed',
             attemptCount: 0,
@@ -15222,6 +15227,14 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         [],
       );
       const now = Date.now();
+      const snapFp = (ev: unknown): string =>
+        (
+          repo as unknown as { computeSnapshotEventFingerprint: (e: unknown) => string }
+        ).computeSnapshotEventFingerprint(ev);
+      const rev1Ev = mkR62Event('cf-r62-gap', now - 120_000, { title: 'Rev 1' });
+      const rev3Ev = mkR62Event('cf-r62-gap', now - 90_000, { title: 'Rev 3' });
+      const fp1 = snapFp(rev1Ev);
+      const fp3 = snapFp(rev3Ev);
       closures.push({
         _id: 'c-gap',
         eventId: 'cf-r62-gap',
@@ -15235,7 +15248,7 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         drainLeaseExpiresAt: 0,
         drainLeaseEpoch: 0,
         contentPersistedAt: new Date(now - 120_000),
-        contentFingerprint: 'fp3',
+        contentFingerprint: fp3,
         source: 'IODA',
       });
       // 3 MiB rev 1, missing rev 2, 10 MiB rev 3.
@@ -15245,9 +15258,9 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
           outboxKey: 'cf-r62-gap#1',
           eventId: 'cf-r62-gap',
           seq: 1,
-          fingerprint: 'fp1',
+          fingerprint: fp1,
           emitTs: now - 120_000,
-          event: mkR62Event('cf-r62-gap', now - 120_000, { title: 'Rev 1' }),
+          event: rev1Ev,
           payloadBytes: 3 * 1024 * 1024,
           status: 'committed',
           attemptCount: 0,
@@ -15259,9 +15272,9 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
           outboxKey: 'cf-r62-gap#3',
           eventId: 'cf-r62-gap',
           seq: 3,
-          fingerprint: 'fp3',
+          fingerprint: fp3,
           emitTs: now - 90_000,
-          event: mkR62Event('cf-r62-gap', now - 90_000, { title: 'Rev 3' }),
+          event: rev3Ev,
           payloadBytes: 10 * 1024 * 1024,
           status: 'committed',
           attemptCount: 0,
@@ -24865,6 +24878,9 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         title: 'Legacy Inline Snapshot Rev 1',
         timestamp: startIso,
       });
+      const snapFp = (
+        repo as unknown as { computeSnapshotEventFingerprint: (e: unknown) => string }
+      ).computeSnapshotEventFingerprint(snapEvent);
       closures.push({
         _id: new mongoose.Types.ObjectId(),
         eventId,
@@ -24878,12 +24894,12 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         abandonedCount: 0,
         liveCommittedSeq: 1,
         outboxCompactedThroughSeq: 0,
-        contentFingerprint: 'f'.repeat(64),
+        contentFingerprint: snapFp,
         source: 'Cloudflare Radar',
         revisionSnapshots: [
           {
             seq: 1,
-            fingerprint: 'f'.repeat(64),
+            fingerprint: snapFp,
             emitTs: baseMs,
             event: snapEvent as unknown as Record<string, unknown>,
           },
@@ -25165,6 +25181,12 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
       const eventId = 'cf-r75-legacy-partial-mig';
       const ev1 = mkR72Event(eventId, baseMs, { title: 'Legacy Rev 1', timestamp: startIso });
       const ev2 = mkR72Event(eventId, baseMs + 10_000, { title: 'Legacy Rev 2', timestamp: startIso });
+      const snapFp = (e: unknown): string =>
+        (
+          repo as unknown as { computeSnapshotEventFingerprint: (x: unknown) => string }
+        ).computeSnapshotEventFingerprint(e);
+      const fp1 = snapFp(ev1);
+      const fp2 = snapFp(ev2);
       closures.push({
         _id: new mongoose.Types.ObjectId(),
         eventId,
@@ -25178,11 +25200,11 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         abandonedCount: 0,
         liveCommittedSeq: 2,
         outboxCompactedThroughSeq: 0,
-        contentFingerprint: 'a'.repeat(64),
+        contentFingerprint: fp2,
         source: 'Cloudflare Radar',
         revisionSnapshots: [
-          { seq: 2, fingerprint: 'a'.repeat(64), emitTs: baseMs + 10_000, event: ev2 as unknown as Record<string, unknown> },
-          { seq: 1, fingerprint: 'b'.repeat(64), emitTs: baseMs, event: ev1 as unknown as Record<string, unknown> },
+          { seq: 2, fingerprint: fp2, emitTs: baseMs + 10_000, event: ev2 as unknown as Record<string, unknown> },
+          { seq: 1, fingerprint: fp1, emitTs: baseMs, event: ev1 as unknown as Record<string, unknown> },
         ],
       });
 
@@ -25204,7 +25226,7 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         outboxKey: `${eventId}#2`,
         eventId,
         seq: 2,
-        fingerprint: 'a'.repeat(64),
+        fingerprint: fp2,
         emitTs: baseMs + 10_000,
         event: ev2 as unknown as Record<string, unknown>,
         payloadBytes: 256,
@@ -25747,6 +25769,9 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
       await repo.onModuleInit();
       const eventId = 'cf-r76-legacy-backoff';
       const ev = mkR72Event(eventId, nowMs - 60_000, { title: 'Legacy Backoff Rev 1' });
+      const evFp = (
+        repo as unknown as { computeSnapshotEventFingerprint: (e: unknown) => string }
+      ).computeSnapshotEventFingerprint(ev);
       closures.push({
         _id: new mongoose.Types.ObjectId(),
         eventId,
@@ -25763,7 +25788,7 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         revisionSnapshots: [
           {
             seq: 1,
-            fingerprint: 'a'.repeat(64),
+            fingerprint: evFp,
             emitTs: nowMs - 60_000,
             event: ev as unknown as Record<string, unknown>,
           },
@@ -26807,20 +26832,27 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
           title,
           metadata: { ongoing: true, endDate: null },
         });
-      const mkOutboxRow = (eventId: string, seq: number, title: string, nextAttemptAt: Date) => ({
-        _id: new mongoose.Types.ObjectId(),
-        outboxKey: `${eventId}#${seq}`,
-        eventId,
-        seq,
-        fingerprint: String(seq).repeat(64).slice(0, 64),
-        emitTs: nowMs - 20_000 + seq * 1000,
-        event: mkObsEvent(eventId, title),
-        payloadBytes: 128,
-        status: 'committed',
-        attemptCount: 0,
-        nextAttemptAt,
-        createdAt: new Date(nowMs - 20_000 + seq * 1000),
-      });
+      const snapFp = (ev: unknown): string =>
+        (
+          repo as unknown as { computeSnapshotEventFingerprint: (e: unknown) => string }
+        ).computeSnapshotEventFingerprint(ev);
+      const mkOutboxRow = (eventId: string, seq: number, title: string, nextAttemptAt: Date) => {
+        const event = mkObsEvent(eventId, title);
+        return {
+          _id: new mongoose.Types.ObjectId(),
+          outboxKey: `${eventId}#${seq}`,
+          eventId,
+          seq,
+          fingerprint: snapFp(event),
+          emitTs: nowMs - 20_000 + seq * 1000,
+          event,
+          payloadBytes: 128,
+          status: 'committed',
+          attemptCount: 0,
+          nextAttemptAt,
+          createdAt: new Date(nowMs - 20_000 + seq * 1000),
+        };
+      };
 
       const mkClosure = (eventId: string, revSeq: number) => ({
         _id: new mongoose.Types.ObjectId(),
@@ -27360,13 +27392,18 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
       });
 
       // Scenario 1: 1 event with ready rev 1 (t-1000), deferred rev 2 (now+300s), and earlier-sorting due revs 3-5 (t-5000).
+      const snapFpEarly = (ev: unknown): string =>
+        (
+          repo as unknown as { computeSnapshotEventFingerprint: (e: unknown) => string }
+        ).computeSnapshotEventFingerprint(ev);
+      const earlyEvs = [1, 2, 3, 4, 5].map((s) => mkObsEvent('evt-early-later-seqs', `R${s}`));
       closures.push(mkClosure('evt-early-later-seqs', 5));
       outboxRows.push(
-        { _id: new mongoose.Types.ObjectId(), outboxKey: 'evt-early-later-seqs#1', eventId: 'evt-early-later-seqs', seq: 1, fingerprint: '1'.repeat(64), emitTs: nowMs - 5000, event: mkObsEvent('evt-early-later-seqs', 'R1'), payloadBytes: 64, status: 'committed', attemptCount: 0, nextAttemptAt: new Date(nowMs - 1_000), createdAt: new Date(nowMs - 5000) },
-        { _id: new mongoose.Types.ObjectId(), outboxKey: 'evt-early-later-seqs#2', eventId: 'evt-early-later-seqs', seq: 2, fingerprint: '2'.repeat(64), emitTs: nowMs - 4000, event: mkObsEvent('evt-early-later-seqs', 'R2'), payloadBytes: 64, status: 'committed', attemptCount: 0, nextAttemptAt: new Date(nowMs + 300_000), createdAt: new Date(nowMs - 4000) },
-        { _id: new mongoose.Types.ObjectId(), outboxKey: 'evt-early-later-seqs#3', eventId: 'evt-early-later-seqs', seq: 3, fingerprint: '3'.repeat(64), emitTs: nowMs - 3000, event: mkObsEvent('evt-early-later-seqs', 'R3'), payloadBytes: 64, status: 'committed', attemptCount: 0, nextAttemptAt: new Date(nowMs - 5_000), createdAt: new Date(nowMs - 3000) },
-        { _id: new mongoose.Types.ObjectId(), outboxKey: 'evt-early-later-seqs#4', eventId: 'evt-early-later-seqs', seq: 4, fingerprint: '4'.repeat(64), emitTs: nowMs - 2000, event: mkObsEvent('evt-early-later-seqs', 'R4'), payloadBytes: 64, status: 'committed', attemptCount: 0, nextAttemptAt: new Date(nowMs - 5_000), createdAt: new Date(nowMs - 2000) },
-        { _id: new mongoose.Types.ObjectId(), outboxKey: 'evt-early-later-seqs#5', eventId: 'evt-early-later-seqs', seq: 5, fingerprint: '5'.repeat(64), emitTs: nowMs - 1000, event: mkObsEvent('evt-early-later-seqs', 'R5'), payloadBytes: 64, status: 'committed', attemptCount: 0, nextAttemptAt: new Date(nowMs - 5_000), createdAt: new Date(nowMs - 1000) },
+        { _id: new mongoose.Types.ObjectId(), outboxKey: 'evt-early-later-seqs#1', eventId: 'evt-early-later-seqs', seq: 1, fingerprint: snapFpEarly(earlyEvs[0]), emitTs: nowMs - 5000, event: earlyEvs[0], payloadBytes: 64, status: 'committed', attemptCount: 0, nextAttemptAt: new Date(nowMs - 1_000), createdAt: new Date(nowMs - 5000) },
+        { _id: new mongoose.Types.ObjectId(), outboxKey: 'evt-early-later-seqs#2', eventId: 'evt-early-later-seqs', seq: 2, fingerprint: snapFpEarly(earlyEvs[1]), emitTs: nowMs - 4000, event: earlyEvs[1], payloadBytes: 64, status: 'committed', attemptCount: 0, nextAttemptAt: new Date(nowMs + 300_000), createdAt: new Date(nowMs - 4000) },
+        { _id: new mongoose.Types.ObjectId(), outboxKey: 'evt-early-later-seqs#3', eventId: 'evt-early-later-seqs', seq: 3, fingerprint: snapFpEarly(earlyEvs[2]), emitTs: nowMs - 3000, event: earlyEvs[2], payloadBytes: 64, status: 'committed', attemptCount: 0, nextAttemptAt: new Date(nowMs - 5_000), createdAt: new Date(nowMs - 3000) },
+        { _id: new mongoose.Types.ObjectId(), outboxKey: 'evt-early-later-seqs#4', eventId: 'evt-early-later-seqs', seq: 4, fingerprint: snapFpEarly(earlyEvs[3]), emitTs: nowMs - 2000, event: earlyEvs[3], payloadBytes: 64, status: 'committed', attemptCount: 0, nextAttemptAt: new Date(nowMs - 5_000), createdAt: new Date(nowMs - 2000) },
+        { _id: new mongoose.Types.ObjectId(), outboxKey: 'evt-early-later-seqs#5', eventId: 'evt-early-later-seqs', seq: 5, fingerprint: snapFpEarly(earlyEvs[4]), emitTs: nowMs - 1000, event: earlyEvs[4], payloadBytes: 64, status: 'committed', attemptCount: 0, nextAttemptAt: new Date(nowMs - 5_000), createdAt: new Date(nowMs - 1000) },
       );
       expect(await repo.listPendingFoldOutboxEventIds(1, nowMs)).toEqual(['evt-early-later-seqs']);
       const drainedPrefix = await agg.drainPendingFoldOutbox(1);
@@ -28056,14 +28093,13 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
 
     it('stops single-event drain without advancing watermark when markFoldPublished returns false or throws', async () => {
       const nowMs = Date.now();
-      const mkCommittedRow = (eventId: string, seq: number, status: 'committed' | 'abandoned' = 'committed') => ({
-        _id: new mongoose.Types.ObjectId(),
-        outboxKey: `${eventId}#${seq}`,
-        eventId,
-        seq,
-        fingerprint: String(seq).repeat(64).slice(0, 64),
-        emitTs: nowMs - 5000 + seq * 100,
-        event: {
+      const mkCommittedRow = (
+        eventId: string,
+        seq: number,
+        status: 'committed' | 'abandoned' = 'committed',
+        fpFn?: (ev: unknown) => string,
+      ) => {
+        const event = {
           id: eventId,
           source: 'Cloudflare Radar',
           category: 'network',
@@ -28074,13 +28110,22 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
           location: { lat: 32, lng: 53, label: 'Iran', countryCode: 'IR', region: 'me' },
           magnitude: 0.8,
           metadata: { ongoing: true, endDate: null },
-        },
-        payloadBytes: 256,
-        status,
-        attemptCount: 0,
-        nextAttemptAt: new Date(nowMs - 1000),
-        createdAt: new Date(nowMs - 5000),
-      });
+        };
+        return {
+          _id: new mongoose.Types.ObjectId(),
+          outboxKey: `${eventId}#${seq}`,
+          eventId,
+          seq,
+          fingerprint: fpFn ? fpFn(event) : String(seq).repeat(64).slice(0, 64),
+          emitTs: nowMs - 5000 + seq * 100,
+          event,
+          payloadBytes: 256,
+          status,
+          attemptCount: 0,
+          nextAttemptAt: new Date(nowMs - 1000),
+          createdAt: new Date(nowMs - 5000),
+        };
+      };
 
       const mkLedger = (eventId: string, revisionSeq: number) => ({
         _id: new mongoose.Types.ObjectId(),
@@ -28116,14 +28161,18 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         );
 
         const eid = `cf-mark-fail-${mode}`;
+        const fpFn = (ev: unknown): string =>
+          (
+            repo as unknown as { computeSnapshotEventFingerprint: (e: unknown) => string }
+          ).computeSnapshotEventFingerprint(ev);
         closures.push(mkLedger(eid, 2));
         if (mode === 'gap_abandoned_throw') {
           jest.spyOn(repo, 'reconcileOutboxGap').mockResolvedValue('repaired_abandoned');
-          outboxRows.push(mkCommittedRow(eid, 2, 'committed'));
+          outboxRows.push(mkCommittedRow(eid, 2, 'committed', fpFn));
         } else if (mode === 'abandoned_false') {
-          outboxRows.push(mkCommittedRow(eid, 1, 'abandoned'), mkCommittedRow(eid, 2, 'committed'));
+          outboxRows.push(mkCommittedRow(eid, 1, 'abandoned', fpFn), mkCommittedRow(eid, 2, 'committed', fpFn));
         } else {
-          outboxRows.push(mkCommittedRow(eid, 1, 'committed'), mkCommittedRow(eid, 2, 'committed'));
+          outboxRows.push(mkCommittedRow(eid, 1, 'committed', fpFn), mkCommittedRow(eid, 2, 'committed', fpFn));
         }
 
         const markSpy = jest.spyOn(repo, 'markFoldPublished');
@@ -29903,6 +29952,23 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
           metadata: {},
           expiresAt: new Date(nowMs + 86_400_000),
         });
+        const repo = new GlobalEventRepository(dbService as never);
+        await repo.onModuleInit();
+        const wrapEv = {
+          id: eventId,
+          source: 'Cloudflare Radar',
+          category: 'network',
+          severity: 'high',
+          title: eventId,
+          description: 'desc',
+          timestamp: new Date(nowMs - 60_000).toISOString(),
+          location: { lat: 32, lng: 53, label: 'Iran', countryCode: 'IR', region: 'me' },
+          magnitude: 0.8,
+          metadata: {},
+        };
+        const wrapFp = (
+          repo as unknown as { computeSnapshotEventFingerprint: (e: unknown) => string }
+        ).computeSnapshotEventFingerprint(wrapEv);
         closures.push({
           _id: new mongoose.Types.ObjectId(),
           eventId,
@@ -29916,11 +29982,9 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
           outboxCompactedThroughSeq: 0,
           source: 'Cloudflare Radar',
           revisionSnapshots: [
-            { seq: seqWrap, fingerprint: 'b'.repeat(64), emitTs: new BSON.Long(nowMs - 60_000), event: { id: eventId } },
+            { seq: seqWrap, fingerprint: wrapFp, emitTs: new BSON.Long(nowMs - 60_000), event: wrapEv },
           ],
         });
-        const repo = new GlobalEventRepository(dbService as never);
-        await repo.onModuleInit();
         const claimFn = (repo as unknown as { claimDurableAbandonment: (e: string, s: number) => Promise<string> }).claimDurableAbandonment.bind(repo);
         expect(await repo.getEventById(eventId)).not.toBeNull();
         expect(await claimFn(eventId, 2)).toBe('committed');
@@ -31326,6 +31390,462 @@ describe('VF-07 NetOps Plugin Pack (@veritas/plugin-netops)', () => {
         expect(upRes.accepted).toBe(true);
         expect(upRes.revisionSeq).toBe(5);
         expect(docs[0]?.['title']).toBe('rev-4-reallocated');
+      }
+    });
+
+    it('preserves rollback across concurrent publication, recovers from ambiguous/transient staging writes and abandoned holes, rejects tampered or abandoned publishes, publishes valid legacy snapshots, and handles non-finite metadata numbers', async () => {
+      const nowMs = Date.now();
+      const startIso = new Date(nowMs - 60_000).toISOString();
+      const endIso = new Date(nowMs - 10_000).toISOString();
+      const makeEvent = (
+        id: string,
+        title: string,
+        tsOffsetMs = 0,
+        meta: Record<string, unknown> = {},
+      ) => ({
+        id,
+        source: 'Cloudflare Radar',
+        category: 'network' as const,
+        severity: 'high' as const,
+        title,
+        description: `desc-${title}`,
+        timestamp: startIso,
+        location: { lat: 32, lng: 53, label: 'Iran', countryCode: 'IR', region: 'me' },
+        magnitude: 0.8,
+        metadata: {
+          provenance: { ingestedAt: new Date(nowMs - 30_000 + tsOffsetMs).toISOString() },
+          ...meta,
+        },
+        expiresAt: new Date(nowMs + 86_400_000).toISOString(),
+      });
+      const makeLiveDoc = (id: string, title: string, revisionSeq: number) => ({
+        _id: `live-${id}`,
+        eventId: id,
+        revisionSeq,
+        source: 'Cloudflare Radar',
+        category: 'network',
+        severity: 'high',
+        title,
+        description: `desc-${title}`,
+        timestamp: new Date(nowMs - 60_000),
+        ongoing: true,
+        endTimestamp: null,
+        location: { lat: 32, lng: 53, label: 'Iran', countryCode: 'IR', region: 'me' },
+        magnitude: 0.8,
+        metadata: {
+          ongoing: true,
+          provenance: { ingestedAt: new Date(nowMs - 30_000).toISOString() },
+        },
+        expiresAt: new Date(nowMs + 86_400_000),
+      });
+
+      // 1. Concurrent publication of rev 3 during closing rev 4 collision still rolls back ledger to open rev 3 (existing & bootstrap).
+      for (const mode of ['existing', 'bootstrap'] as const) {
+        const { docs, closures, outboxRows, dbService } = makeR72HydratedDb();
+        const eid = `pub-rb-${mode}`;
+        const live3 = makeLiveDoc(eid, 'open-3', 3);
+        docs.push(live3);
+        const repo = new GlobalEventRepository(dbService as never);
+        await repo.onModuleInit();
+        const fpFn = (
+          repo as unknown as { computeSubstantiveFingerprint: (d: Record<string, unknown>) => string }
+        ).computeSubstantiveFingerprint.bind(repo);
+        const open3Fp = fpFn(live3);
+        outboxRows.push({
+          _id: new mongoose.Types.ObjectId(),
+          outboxKey: `${eid}#3`,
+          eventId: eid,
+          seq: 3,
+          status: 'committed',
+          fingerprint: open3Fp,
+          emitTs: nowMs - 30_000,
+          event: makeEvent(eid, 'open-3', 0, { ongoing: true }),
+        });
+        const closureCol = dbService.getRepository('GlobalEventClosure') as unknown as {
+          create: (d: Record<string, unknown>) => Promise<Record<string, unknown>>;
+          updateMany: (f: Record<string, unknown>, u: Record<string, unknown>) => Promise<number>;
+        };
+        if (mode === 'existing') {
+          closures.push({
+            _id: new mongoose.Types.ObjectId(),
+            eventId: eid,
+            closed: false,
+            endTimestamp: null,
+            ingestedAt: new Date(nowMs - 30_000),
+            closedIngestedAt: null,
+            revisionSeq: 3,
+            liveCommittedSeq: 3,
+            foldPublishedSeq: 2,
+            outboxCompactedThroughSeq: 0,
+            lastAbandonedSeq: 0,
+            abandonedSeqs: [],
+            abandonedSeqsOverflowThroughSeq: 0,
+            abandonedCount: 0,
+            contentPersistedAt: new Date(nowMs - 30_000),
+            contentFingerprint: open3Fp,
+            source: 'Cloudflare Radar',
+          });
+          const origUpdateMany = closureCol.updateMany;
+          let injected = false;
+          closureCol.updateMany = async (f, u) => {
+            const mod = await origUpdateMany(f, u);
+            if (!injected && mod > 0 && u['revisionSeq'] === 4) {
+              injected = true;
+              closures[0]!['foldPublishedSeq'] = 3;
+              outboxRows.push({
+                _id: new mongoose.Types.ObjectId(),
+                outboxKey: `${eid}#4`,
+                eventId: eid,
+                seq: 4,
+                status: 'staging',
+                fingerprint: 'f'.repeat(64),
+                emitTs: nowMs - 10_000,
+                event: makeEvent(eid, 'foreign-4', 1_000, { ongoing: true }),
+              });
+            }
+            return mod;
+          };
+        } else {
+          const origCreate = closureCol.create;
+          closureCol.create = async (d) => {
+            const created = await origCreate(d);
+            closures[0]!['foldPublishedSeq'] = 3;
+            outboxRows.push({
+              _id: new mongoose.Types.ObjectId(),
+              outboxKey: `${eid}#4`,
+              eventId: eid,
+              seq: 4,
+              status: 'staging',
+              fingerprint: 'f'.repeat(64),
+              emitTs: nowMs - 10_000,
+              event: makeEvent(eid, 'foreign-4', 1_000, { ongoing: true }),
+            });
+            return created;
+          };
+        }
+        await expect(
+          repo.upsertEvent(makeEvent(eid, 'close-4', 5_000, { ongoing: false, endDate: endIso })),
+        ).rejects.toThrow(/Outbox sequence collision/);
+        expect(closures[0]?.['closed']).toBe(false);
+        expect(closures[0]?.['revisionSeq']).toBe(3);
+        expect(closures[0]?.['liveCommittedSeq']).toBe(3);
+        expect(closures[0]?.['foldPublishedSeq']).toBe(3);
+        // After collision cleared, subsequent open update succeeds.
+        const collIdx = outboxRows.findIndex((r) => r['outboxKey'] === `${eid}#4`);
+        outboxRows.splice(collIdx, 1);
+        const openNext = await repo.upsertEvent(
+          makeEvent(eid, 'open-4', 6_000, { ongoing: true }),
+        );
+        expect(openNext.accepted).toBe(true);
+        expect(openNext.revisionSeq).toBe(4);
+      }
+
+      // 2. Ambiguous staging write (persisted row + lost-ack error) self-heals without stranding the event.
+      {
+        const { closures, outboxRows, dbService } = makeR72HydratedDb();
+        const repo = new GlobalEventRepository(dbService as never);
+        await repo.onModuleInit();
+        expect(
+          (await repo.upsertEvent(makeEvent('ambig-ev', 'rev-1', 0, { ongoing: true }))).accepted,
+        ).toBe(true);
+        const outboxCol = dbService.getRepository('GlobalEventFoldOutbox') as unknown as {
+          create: (d: Record<string, unknown>) => Promise<Record<string, unknown>>;
+        };
+        const origCreate = outboxCol.create;
+        let failOnce = true;
+        outboxCol.create = async (d) => {
+          const created = await origCreate(d);
+          if (failOnce && d['outboxKey'] === 'ambig-ev#2') {
+            failOnce = false;
+            throw new Error('network lost ack');
+          }
+          return created;
+        };
+        const r2 = await repo.upsertEvent(makeEvent('ambig-ev', 'rev-2', 5_000, { ongoing: true }));
+        expect(r2.accepted).toBe(true);
+        expect(r2.revisionSeq).toBe(2);
+        const r3 = await repo.upsertEvent(makeEvent('ambig-ev', 'rev-3', 10_000, { ongoing: true }));
+        expect(r3.accepted).toBe(true);
+        expect(r3.revisionSeq).toBe(3);
+        const rClose = await repo.upsertEvent(
+          makeEvent('ambig-ev', 'closed-4', 15_000, { ongoing: false, endDate: endIso }),
+        );
+        expect(rClose.accepted).toBe(true);
+        expect(rClose.revisionSeq).toBe(4);
+        expect(closures[0]?.['closed']).toBe(true);
+        expect(outboxRows.some((r) => r['outboxKey'] === 'ambig-ev#2')).toBe(true);
+      }
+
+      // 3. Transient staging failure without persistence does not roll back ledger, and abandoned hole at N+1 is skipped cleanly.
+      {
+        const { closures, outboxRows, dbService } = makeR72HydratedDb();
+        const repoA = new GlobalEventRepository(dbService as never);
+        const repoB = new GlobalEventRepository(dbService as never);
+        await repoA.onModuleInit();
+        await repoB.onModuleInit();
+        await repoA.upsertEvent(makeEvent('hole-ev', 'rev-1', 0, { ongoing: true }));
+        const outboxCol = dbService.getRepository('GlobalEventFoldOutbox') as unknown as {
+          create: (d: Record<string, unknown>) => Promise<Record<string, unknown>>;
+        };
+        const origCreate = outboxCol.create;
+        outboxCol.create = async (d) => {
+          if (d['outboxKey'] === 'hole-ev#2') {
+            throw new Error('transient staging write failure');
+          }
+          return origCreate(d);
+        };
+        await expect(
+          repoA.upsertEvent(makeEvent('hole-ev', 'rev-2', 5_000, { ongoing: true })),
+        ).rejects.toThrow(/transient staging write failure/);
+        expect(closures[0]?.['revisionSeq']).toBe(2);
+        outboxCol.create = origCreate;
+        const bRes = await repoB.upsertEvent(
+          makeEvent('hole-ev', 'rev-2', 5_000, { ongoing: true }),
+        );
+        expect(bRes.accepted).toBe(true);
+        expect(bRes.revisionSeq).toBe(2);
+
+        // Even with an abandoned tombstone left at N+1 above ledger.revisionSeq=N, later updates skip it.
+        outboxRows.push({
+          _id: new mongoose.Types.ObjectId(),
+          outboxKey: 'hole-ev#3',
+          eventId: 'hole-ev',
+          seq: 3,
+          status: 'abandoned',
+          fingerprint: '0'.repeat(64),
+          emitTs: nowMs - 10_000,
+          event: {},
+          payloadBytes: 2,
+        });
+        const nextRes = await repoA.upsertEvent(
+          makeEvent('hole-ev', 'rev-skip-3', 10_000, { ongoing: true }),
+        );
+        expect(nextRes.accepted).toBe(true);
+        expect(nextRes.revisionSeq).toBe(4);
+        const closeRes = await repoA.upsertEvent(
+          makeEvent('hole-ev', 'rev-close-5', 15_000, { ongoing: false, endDate: endIso }),
+        );
+        expect(closeRes.accepted).toBe(true);
+        expect(closeRes.revisionSeq).toBe(5);
+      }
+
+      // 4. Tampered committed row (matching fingerprint metadata, altered payload) is rejected across lifecycle, drain, batch, and lost-CAS recovery.
+      {
+        const { closures, outboxRows, dbService } = makeR72HydratedDb();
+        const repo = new GlobalEventRepository(dbService as never);
+        await repo.onModuleInit();
+        const foldRepo = new FoldJournalRepository(dbService as never);
+        await foldRepo.onModuleInit();
+        const agg = new GlobalEventAggregationService(
+          { get: jest.fn() } as unknown as ModuleRef,
+          repo as never,
+          foldRepo,
+          [],
+          undefined,
+          [],
+        );
+        const goodEv = makeEvent('tamper-ev', 'good-title', 5_000, { ongoing: true });
+        const tamperedEv = makeEvent('tamper-ev', 'tampered-title', 5_000, { ongoing: true });
+        const goodFp = (
+          repo as unknown as { computeSnapshotEventFingerprint: (e: unknown) => string }
+        ).computeSnapshotEventFingerprint(goodEv);
+        closures.push({
+          _id: new mongoose.Types.ObjectId(),
+          eventId: 'tamper-ev',
+          closed: false,
+          revisionSeq: 4,
+          liveCommittedSeq: 4,
+          foldPublishedSeq: 3,
+          outboxCompactedThroughSeq: 0,
+          lastAbandonedSeq: 0,
+          abandonedSeqs: [],
+          abandonedSeqsOverflowThroughSeq: 0,
+          abandonedCount: 0,
+          contentFingerprint: goodFp,
+          source: 'Cloudflare Radar',
+        });
+        outboxRows.push({
+          _id: new mongoose.Types.ObjectId(),
+          outboxKey: 'tamper-ev#4',
+          eventId: 'tamper-ev',
+          seq: 4,
+          status: 'committed',
+          fingerprint: goodFp,
+          emitTs: nowMs - 10_000,
+          event: tamperedEv,
+          payloadBytes: 256,
+          nextAttemptAt: new Date(nowMs - 1_000),
+          createdAt: new Date(nowMs - 10_000),
+        });
+        expect((await repo.getLifecycleState('tamper-ev'))?.revisionSnapshots).toEqual([]);
+        expect(await repo.validateOutboxRowForPublish('tamper-ev', outboxRows[0] as never)).toBe(
+          'reject',
+        );
+        const appendSpy = jest.spyOn(foldRepo, 'appendChecked');
+        const drainRes = await agg.drainPendingFoldOutbox(5);
+        expect(drainRes.publishedRevisions).toBe(0);
+        expect(appendSpy).not.toHaveBeenCalled();
+        expect(closures[0]?.['foldPublishedSeq']).toBe(3);
+
+        const recOut = await repo.reconcileStagingOutboxRow(
+          'tamper-ev',
+          { ...outboxRows[0]!, status: 'staging' } as never,
+          nowMs,
+        );
+        expect(recOut).not.toBe('committed');
+        await agg.onModuleDestroy();
+      }
+
+      // 5. Durably abandoned seq 4 with a structurally valid committed row is skipped as abandoned, not emitted to Fold.
+      {
+        const { closures, outboxRows, dbService } = makeR72HydratedDb();
+        const repo = new GlobalEventRepository(dbService as never);
+        await repo.onModuleInit();
+        const foldRepo = new FoldJournalRepository(dbService as never);
+        await foldRepo.onModuleInit();
+        const agg = new GlobalEventAggregationService(
+          { get: jest.fn() } as unknown as ModuleRef,
+          repo as never,
+          foldRepo,
+          [],
+          undefined,
+          [],
+        );
+        const ev4 = makeEvent('ab-skip', 'abandoned-4', 0, { ongoing: true });
+        const ev5 = makeEvent('ab-skip', 'valid-5', 5_000, { ongoing: true });
+        const fpFn = (ev: unknown): string =>
+          (
+            repo as unknown as { computeSnapshotEventFingerprint: (e: unknown) => string }
+          ).computeSnapshotEventFingerprint(ev);
+        closures.push({
+          _id: new mongoose.Types.ObjectId(),
+          eventId: 'ab-skip',
+          closed: false,
+          revisionSeq: 5,
+          liveCommittedSeq: 5,
+          foldPublishedSeq: 3,
+          outboxCompactedThroughSeq: 0,
+          lastAbandonedSeq: 4,
+          abandonedSeqs: [4],
+          abandonedSeqsOverflowThroughSeq: 0,
+          abandonedCount: 1,
+          contentFingerprint: fpFn(ev5),
+          source: 'Cloudflare Radar',
+        });
+        outboxRows.push(
+          {
+            _id: new mongoose.Types.ObjectId(),
+            outboxKey: 'ab-skip#4',
+            eventId: 'ab-skip',
+            seq: 4,
+            status: 'committed',
+            fingerprint: fpFn(ev4),
+            emitTs: nowMs - 20_000,
+            event: ev4,
+            payloadBytes: 256,
+            nextAttemptAt: new Date(nowMs - 1_000),
+            createdAt: new Date(nowMs - 20_000),
+          },
+          {
+            _id: new mongoose.Types.ObjectId(),
+            outboxKey: 'ab-skip#5',
+            eventId: 'ab-skip',
+            seq: 5,
+            status: 'committed',
+            fingerprint: fpFn(ev5),
+            emitTs: nowMs - 10_000,
+            event: ev5,
+            payloadBytes: 256,
+            nextAttemptAt: new Date(nowMs - 1_000),
+            createdAt: new Date(nowMs - 10_000),
+          },
+        );
+        expect((await repo.getLifecycleState('ab-skip'))?.revisionSnapshots.map((s) => s.seq)).toEqual([
+          5,
+        ]);
+        await agg.drainPendingFoldOutbox(5);
+        const foldTitles = (await foldRepo.read({ limit: 10 }))
+          .filter((r) => r.eventId.includes('ab-skip'))
+          .map((r) => (r.event as { title: string }).title);
+        expect(foldTitles).toEqual(['valid-5']);
+        expect(closures[0]?.['foldPublishedSeq']).toBe(5);
+        await agg.onModuleDestroy();
+      }
+
+      // 6. Valid legacy inline snapshot at rev 4 with persisted liveCommittedSeq=3 and expired live doc publishes cleanly.
+      {
+        const { closures, outboxRows, dbService } = makeR72HydratedDb();
+        const repo = new GlobalEventRepository(dbService as never);
+        await repo.onModuleInit();
+        const foldRepo = new FoldJournalRepository(dbService as never);
+        await foldRepo.onModuleInit();
+        const agg = new GlobalEventAggregationService(
+          { get: jest.fn() } as unknown as ModuleRef,
+          repo as never,
+          foldRepo,
+          [],
+          undefined,
+          [],
+        );
+        const ev4 = makeEvent('leg-pub', 'legacy-4', 5_000, { ongoing: true });
+        const fp4 = (
+          repo as unknown as { computeSnapshotEventFingerprint: (e: unknown) => string }
+        ).computeSnapshotEventFingerprint(ev4);
+        closures.push({
+          _id: new mongoose.Types.ObjectId(),
+          eventId: 'leg-pub',
+          closed: false,
+          revisionSeq: 4,
+          liveCommittedSeq: 3,
+          foldPublishedSeq: 3,
+          outboxCompactedThroughSeq: 0,
+          lastAbandonedSeq: 0,
+          abandonedSeqs: [],
+          abandonedSeqsOverflowThroughSeq: 0,
+          abandonedCount: 0,
+          contentFingerprint: fp4,
+          source: 'Cloudflare Radar',
+          revisionSnapshots: [
+            { seq: 4, fingerprint: fp4, emitTs: nowMs - 10_000, event: ev4 },
+          ],
+        });
+        outboxRows.push({
+          _id: new mongoose.Types.ObjectId(),
+          outboxKey: 'leg-pub#4',
+          eventId: 'leg-pub',
+          seq: 4,
+          status: 'committed',
+          fingerprint: fp4,
+          emitTs: nowMs - 10_000,
+          event: ev4,
+          payloadBytes: 256,
+          nextAttemptAt: new Date(nowMs - 1_000),
+          createdAt: new Date(nowMs - 10_000),
+        });
+        const drainRes = await agg.drainPendingFoldOutbox(5);
+        expect(drainRes.publishedRevisions).toBe(1);
+        expect(closures[0]?.['foldPublishedSeq']).toBe(4);
+        await agg.onModuleDestroy();
+      }
+
+      // 7. Non-finite metadata numbers (NaN, Infinity) canonicalize identically across document and JSON snapshot fingerprints.
+      {
+        const { dbService } = makeR72HydratedDb();
+        const repo = new GlobalEventRepository(dbService as never);
+        await repo.onModuleInit();
+        const r1 = await repo.upsertEvent(
+          makeEvent('nan-meta', 'first', 0, {
+            ongoing: true,
+            mag: Number.NaN,
+            inf: Number.POSITIVE_INFINITY,
+          }),
+        );
+        expect(r1.accepted).toBe(true);
+        const r2 = await repo.upsertEvent(
+          makeEvent('nan-meta', 'second', 5_000, { ongoing: true, mag: 1.5 }),
+        );
+        expect(r2.accepted).toBe(true);
+        expect(r2.revisionSeq).toBe(2);
       }
     });
   });

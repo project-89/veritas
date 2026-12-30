@@ -321,6 +321,10 @@ export function canonicalizeSubstantiveMetadata(
   depth = 0,
 ): unknown {
   if (value === null || value === undefined) return undefined;
+  if (typeof value === 'number') {
+    if (!Number.isFinite(value)) return undefined;
+    return Object.is(value, -0) ? 0 : value;
+  }
   if (value instanceof Date) return value.toISOString();
   if (depth > maxDepth) {
     return typeof value === 'object' ? stableDeepSerialize(value, new WeakSet<object>()) : value;
